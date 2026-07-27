@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+.cache/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# External tools
+.kilo/
+.opencode/
+
+# Compiled outputs
+*.o
+*.obj
+*.exe
+*.out
+*.app
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# OS files
+.DS_Store
+Thumbs.db
