@@ -1,0 +1,141 @@
+# ADR-0005: Maintenance State-Machine, Offset-Aware Summarizer Template, and Query-Time Latency Budget
+
+**Status:** Accepted
+**Date:** 2026-07-31
+**Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
+**Amends:** ADR-0004 §3c (re-cluster authority tightened to RC4 state-machine)
+**Resolves:** ADR-0004 Open Question "Propagation depth cap" (PD1 — propagate to root)
+
+## Context
+
+ADR-0004 captured the maintenance-trigger model (M4) but left three sub-decisions loose: (a) propagation depth on synchronous insertion (its Open Question "Propagation depth cap"); (b) the AI-maintainer's re-cluster authority (ADRs-0004 §3c left the maintainer's "judgement" unconstrained — text that was loose and in need of tightening); and (c) the offset-aware summarization prompt template (referenced throughout ADRs 0001, 0003, 0004 but never specified concretely). This ADR locks those three and the query-time latency budget / embedder topology.
+
+The grilling session's intent was unambiguous: maintenance-time decisions must be metric-gated, not oracle-judgement-based. The maintainer cannot be a "judge raggedness" oracle — every maintainer action must be a response to a concrete metric breach. This formalism aligns the maintainer's role with the demand-driven maintenance philosophy (ADR-0004 §3b) and produces a testable, auditable state-machine.
+
+## Decisions
+
+### 1. Propagation depth — Propagate to root always (PD1)
+
+On synchronous leaf insertion, the partial fidelity/loss update (ADR-0004 §3a) propagates up the affected ancestor chain **to the root unconditionally** in v0. There is no depth cap.
+
+Rationale: the adRAP/EraRAG `≤5 layers` propagation cap from the literature was designed for *re-summarization* (LLM-bound, expensive). Under ADR-0004's separation of cheap arithmetic (§3a, the propagation step) from expensive LLM (§3b, the re-summary step), the cap's justification does not survive the cheap-arithmetic step. At depth 5 with `d_emb=768`, propagation is ~4K float ops per insert — negligible. The root is the most signal-bearing node in the tree cut; making it stale just to save arithmetic is a bad trade.
+
+A future depth-cap ADR could re-emerge only if depth empirically exceeds ~5 AND propagation becomes a measurable hot spot. Neither is expected in v0.
+
+### 2. (Include §1 above as the PD1 lockdown.)
+
+### 3. Offset-aware Summarizer Template — Subtree-Wide Anchor Search with Fidelity-Corrected Scoring (Fb″)
+
+The offset-aware summarization requirement (ADR-0001 §3 consequence; ADR-0003 reference) is made concrete as follows. The summarizer model is invoked to generate a new parent summary `summary(P)` over children `{C_1 ... C_n}`. The prompt receives, for each child `C_k` whose `||fidelity(C_k)|| ≥ ε`:
+
+1. **Subtree anchor search.** Walk all *proper descendants* of `C_k` — internal nodes AND leaves — and rank them by `cos( emb(X) + fidelity(X), fidelity(C_k) )`. This is the **fidelity-corrected position** of `X`: `emb(X) + fidelity(X)` is the approximate centroid of `X`'s own leaves (by ADR-0003 §3, recursively), so it scores where `X`'s actual content lies — NOT its possibly-lossy summary embedding. Take the top `k_anchor` (=3 placeholder) as anchors for `C_k`.
+
+   **Leaves participate in the same scoring** with no special handling. Their fidelity is zero by definition (`emb(X) + 0 = emb(X)`), so they serve as the guaranteed-honest fallback when no internal node aligns. This formalises the design intent that "leaves are guaranteed-honest anchors because they have zero fidelity."
+
+2. **Own-fidelity gate.** Accept an internal node `X` as an anchor only if `||fidelity(X)|| < α · ||fidelity(C_k)||` (placeholder `α = 0.5`). Otherwise, skip it and fall back to lower-ranked candidates (or to leaves). This gate prevents the anchor selection itself from propagating a lossy node's drift into the new parent summary: an internal node whose own drift is comparable to or exceeds the child's drift cannot be trusted to honestly represent that child's subtree.
+
+3. **Soft bias-counter dedupe instruction (T2).** The prompt includes a brief instruction to the summarizer: "Counter the known biases of each child by ensuring the new parent summary re-covers the directions each child's fidelity vector points away from. Where anchors from multiple siblings overlap, prefer deduplication by presenting the overlapping content once at a higher abstraction level rather than re-stating it per sibling." This is a *soft* instruction in v0 (not a strict must-re-cover directive); the (T1) strict variant is deferred to a future round only if (T2) shows underperformance empirically.
+
+4. **Always-run with uniform template regardless of zero fidelities.** The offset-aware template is invoked uniformly — even if every child's `||fidelity(C_k)|| < ε` (every child contributes no anchors), the summarizer still runs the offset-aware pass with an empty anchor set. This keeps maintenance code uniform and avoids a special-case code path.
+
+**New calibration parameters** pooled with `τ`/`β`/`T_period`/`k_min` from prior ADRs:
+- `ε` — fidelity-floor below which a child contributes no anchors.
+- `k_anchor` — anchor count per child (=3 placeholder).
+- `α` — own-fidelity gate threshold for internal-node anchors (=0.5 placeholder).
+
+Anchor search time complexity: `O(|proper descendants of C_k| · d_emb)`. Bounded by subtree size; in the worst case (large flat subtree) the search dominates maintenance wall-clock. A future optimization could limit the walk to top-k nearest neighbours via HNSW (already in place for cluster build per ADR-0004 §2a); left as v1 optimization.
+
+### 4. AI-Maintainer Re-Cluster Authority — Metric-Gated State-Machine (RC4)
+
+Supersedes the loose text in ADR-0004 §3c (which referred to "maintainer's discretion" and "Judges whether the subtree's cluster boundaries have grown ragged"). The maintainer no longer judges raggedness — concrete metric triggers do.
+
+Maintainer actions are responses to **two metric gates**, both evaluated over the re-summarized subtree:
+
+1. **Sibling-anomaly gate (RC3).** At any time during a maintenance pass on a parent `P`'s subtree, if some child `C_k` has `loss(C_k) > 3 × median({ loss(C_j) : j ≠ k, C_j sibling of C_k })` — i.e. that child's subtree-deviation is anomalously large relative to its siblings — trigger a re-cluster of `C_k`'s subtree. This gate catches the case where one subtree has accumulated ragged leaves that stretch it semantically beyond what its siblings see.
+
+2. **Post-summary floor gate (RC2).** If, after `N = 2` consecutive re-summarization attempts on the same parent, `||fidelity(P)||` cannot be driven below the **re-summary floor** — locked by ADR-0006 §3c as `re_summary_floor(P) = 1.5 × median({ ||fidelity(C_i)|| : i = children of P })` (local-sibling-median, fixed 1.5× multiplier, computed per parent in the maintenance pass) — trigger a re-cluster of the parent's full child set. Re-summarization alone is expected to drive `||fidelity||` down on the first or second try; persistent elevation above the floor indicates ragged cluster boundaries (a structural problem) rather than a bad summary (a content problem).
+
+**Re-cluster algorithm:** **Leiden always** (consistent with ADR-0004 §2a's deterministic build recipe). LLM-facilitated clustering is permitted only when `|child set| < k_min` (placeholder `k_min = 5`; below this size Leiden's modularity is unstable and the set is small enough for the LLM to enumerate the partition directly).
+
+The maintainer prompt becomes a **tool-call template** with two operations, invoked as metric gates fire:
+- `re_summarize_subtree(P)`: invoke the offset-aware summarizer (§3 of this ADR).
+- `re_cluster_subtree(child_set)`: re-partition the child set into new communities (Leiden, or LLM-facilitated when `|child set| < k_min`). After re-clustering, the new parent summaries and fidelities propagate up via ADR-0004 §3a's synchronous recurrence.
+
+### 5. Query-Time Latency Budget — (L4) Embedder Topology + Profile
+
+The query-time path is:
+1. Embed prompt once: ~5–15ms (sentence embedder, depending on CPU vs GPU).
+2. L2-normalize: <1ms.
+3. Traverse from root; per-node capability eval `dot(q_unit, fidelity(P)) + β · loss(P) < τ`. One dot product (at `d_emb = 768`, ~1500 FLOPs) is <0.1ms per node. Recurse all children if not capable.
+4. Concatenate tree cut: <1ms.
+5. Hand context+prompt to target LLM (out of scope of this ADR — downstream of retrieval).
+
+**Budget math:** ~5–15ms embedder call dominates. The capability evaluation is sub-millisecond per visited node; at ~10K visited nodes (far above realistic) total capability eval is ~1s only in the catastrophic-tail case. At realistic visited counts (single-digit thousands), capability eval is well under 100ms.
+
+**Embedder deployment topology = (L4) configurable; v0 default = (L1) in-process.**
+- `(L1)` In-process embedder (default v0). ~3-5ms on GPU; 10-15ms on CPU. No socket overhead.
+- `(L2)` Local service over HTTP/gRPC. ~1ms socket RTT.
+- `(L3)` Cloud embedding API. 50-100ms RTT; legal under ADR-0002 §6 (only target LLM is forbidden online; embedding APIs are not the target LLM).
+- The `Embedder` interface (referenced in CONTEXT.md / ADR-0002 §4) exposes `embed(text) -> Vec<f32>`. A default in-process implementation of (L1) is provided in v0; swap to (L2) or (L3) is via configuration, not code change. Consistent with the established swappable-interface pattern.
+
+**Latency profile:**
+- **P50 query latency target: ≤ 100ms** (50× safety margin below the hard cap).
+- **P99 query latency target: ≤ 1000ms** (matches the budget; gives headroom for tail RTT if a cloud embedder (L3) is configured).
+- **Hard cap: 1000ms** (matches ADR-0002 §6's Query-Time Budget and the user's original first-message specification). The hard cap is the point at which the design breaks — at which point the (Ca) capability predictor would have to be abandoned in favour of RAPTOR-style pure-retrieval fallback.
+
+## What stays locked from earlier ADRs
+
+- **ADR-0001 §3 consequence** — offset-aware summarization. This ADR specifies the concrete template form (§3, (Fb″)).
+- **ADR-0003 §3-§4** — additive DP for fidelity/loss. The (Fb″) subtree anchor search relies on `emb(X) + fidelity(X)` being the approximate centroid of `X`'s leaves (by ADR-0003 §3, recursively).
+- **ADR-0004 §2a** — HNSW-Leiden build phase. RC4's "Leiden always" for re-cluster is consistent with this.
+- **ADR-0004 §3a** — synchronous partial fidelity/loss update. PD1 in this ADR locks its propagation depth as "to the root, always."
+- **ADR-0004 §3b** — dual re-summary trigger (periodic OR threshold). RC4's state-machine runs *inside* a re-summary pass; (RC3) sibling anomaly fires during the walk and (RC2) floor fires after `N=2` re-summary attempts.
+- **ADR-0002 §6** — online invariant: target LLM never invoked at query time. The latency budget here is for the embedder and capability eval only.
+
+## What is explicitly abandoned
+
+- **(RC5) "trust maintainer intuition":** ADR-0004's original loose text ("Judges whether the subtree's cluster boundaries have grown ragged") is superseded. Maintainer actions are now metric-gated (RC3 anomaly + RC2 floor). The LLM is not an oracle for raggedness; concrete metrics are.
+- **(Fa) PCA over per-child fidelities, pass top-k directions:** noisy and abstract to the summarizer LLM — PCA directions are not interpretable semantic content. Rejected in favour of (Fb″)'s anchor-phrase approach.
+- **(Fb) anchored-vocab nearest-neighbour phrases:** would require an external vocab anchor set; the (Fb″) subtree-walk approach removes the dependency by using the tree's own descendants.
+- **(T1) strict must-re-cover instruction:** rejected for v0 as brittle on sibling overlap (two siblings whose drift is along the same direction cannot both "must-re-cover" the same content without producing contradictory summaries).
+- **(T3) (T2)-then-(T1)-fallback:** deferred to a future round only if (T2) underperforms empirically.
+- **(PD2/PD3/PD4) propagation depth caps:** the adRAP ≤5-layer cap was for LLM-bound re-summarization, not cheap arithmetic. (PD3) heuristic-based stopping, (PD4) arity-dependent cap — neither has a principled justification under this design's separation of cheap arithmetic from expensive LLM.
+
+## Open Questions (all resolved by ADR-0006)
+
+The following bullets were pooled for calibration in earlier drafts. ADR-0006 resolves all of them. The three empirical placeholders (`α₁`, `β`, `τ`) are deferred to a calibration note (not a future ADR) once the system runs on a real KB.
+
+- **`τ` (capability threshold)** — RESOLVED by ADR-0006 §1 — (G2) global per-deployment scalar; placeholder, defer to empirical tuning.
+- **`β` (loss-vs-direction scalar weight)** — RESOLVED by ADR-0006 §1 — (B-β) unit-free β via loss normalisation (`β · loss(P) / loss_baseline`); placeholder, defer to empirical tuning.
+- **`T_period` (maintenance pass cadence)** — RESOLVED by ADR-0006 §5 — (TP4) two-tier: 30s baseline-refresh walk + 5min maintenance LLM pass.
+- **`k_min` (small-set LLM-clustering threshold)** — RESOLVED by ADR-0006 §3d — locked at 5.
+- **`ε` (offset-aware fidelity floor)** — RESOLVED by ADR-0006 §2a — (Eps2-restated) `ε = α₁ · fidelity_baseline`; α₁ placeholder.
+- **`k_anchor` (anchor count per child)** — RESOLVED by ADR-0006 §2c — locked at 3.
+- **`α` (own-fidelity gate for internal-node anchors)** — RESOLVED by ADR-0006 §2b — locked at 0.5.
+- **Anomaly-threshold multiplier (RC3)** — RESOLVED by ADR-0006 §3a — locked at 3× (local sibling median).
+- **Re-summary floor (RC2)** — RESOLVED by ADR-0006 §3c — (R-α) `1.5 × median({ ||fidelity(C_i)|| : children of P })` (fixed multiplier, computed per parent).
+- **HNSW/Leiden hyperparameters** — RESOLVED by ADR-0006 §4 — (HC2) library defaults exposed via per-deployment `resolution=1.0`, `min_comm_size=4`; HNSW knobs lib-internal.
+
+## Consequences
+
+1. **Maintenance is fully metric-gated.** Every maintainer action (re-summarize or re-cluster) is a response to a concrete metric breach. No LLM-judgement in the trigger; the LLM only generates content once a metric has invoked it.
+
+2. **The maintainer prompt is a tool-call template, not an oracle** with `re_summarize_subtree(P)` and `re_cluster_subtree(child_set)` as the two operations. This makes maintenance code uniform, auditable, and testable.
+
+3. **Offset-aware summarization is concretely specified.** ADR-0001 §3 consequence and ADR-0003 reference are now backed by a real prompt template (§3 (Fb″)). The subtree-walk anchor search uses the tree's own structure (descendants + their fidelity-corrected positions) and the α-gate limits anchor-induced drift propagation.
+
+4. **Propagation is uncapped, intentionally.** (PD1) propagates to the root on every synchronous insertion. This is the right trade-off under ADR-0004's separation of cheap arithmetic from expensive LLM.
+
+5. **Latency budget is dominated by the embedder call, not capability eval.** The 1000ms budget is structurally safe under (Ca); P50 ≤ 100ms gives a 50× safety margin. (L4) configurable embedder with (L1) in-process default aligns with the swappable-`Embedder`-interface pattern already established in ADR-0002 §4.
+
+6. **The hard cap is the design-break point.** The 1000ms hard cap is not a soft target; it is the point at which the (Ca) capability predictor would have to be abandoned in favour of RAPTOR-style pure-retrieval fallback. The 100ms P50 was chosen to give 10× headroom against this cap under realistic load.
+
+## References
+
+- ADR-0001: offset-aware summarization consequence (§3).
+- ADR-0003 §3-§4: additive DP formulas relied on by §2 (propagation) and §3 (fidelity-corrected position).
+- ADR-0004 §2a: HNSW-Leiden build recipe — RC4's re-cluster algorithm aligns with it.
+- ADR-0004 §3a-§3b: synchronous partial update and dual re-summary trigger — §2 of this ADR locks propagation depth; §4 of this ADR's RC4 state-machine runs inside the §3b pass.
+- ADR-0002 §4, §6: embedder interface; online invariant.
+- adRAP / EraRAG: literature context for the ≤5-layer propagation cap (rejected here for v0).
+- RUMS (Fisher et al., arXiv 2604.14473, 2026): capability-decision prior art; the latency budget set in §5 is what makes the (Ca) geometric predictor viable at query time.

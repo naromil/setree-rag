@@ -1,0 +1,79 @@
+# Tree RAG
+
+Tree RAG is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
+
+## Language
+
+### Tree structure
+
+**Knowledge Base**:
+The user-specific factual content the system is retrieving from. Organized as a hierarchical summary tree at index time.
+_Avoid_: corpus, document store, database (the DB term is reserved for the storage layer, not the conceptual content).
+
+**Node**:
+A tree vertex that holds a summary. Internal nodes have children; the root has no parent; leaves hold atomic facts.
+_Avoid_: vertex.
+
+**Leaf**:
+The most concrete node in a subtree. Holds an atomic fact directly from the knowledge base. Always selected in any tree cut (no children to delegate to).
+_Avoid_: atomic node, base unit.
+
+**Summary**:
+The textual content of an internal node, generated from its children's content at maintenance time. RAPTOR-style: a representative rewrite, not just a concatenation.
+
+**Root**:
+The single topmost node of the tree. Holds the holistic portrait of the user. Not guaranteed to be selected in a tree cut — selected only when its own summary is judged capable for the given prompt.
+
+### Retrieval
+
+**Tree Cut**:
+The retrieval result — an antichain where every root-to-leaf path has exactly one selected node. Every leaf is represented by exactly one of its ancestors. Supersedes "connected component from root" (the original spec wording was a misstatement).
+_Avoid_: connected component, retrieved set, hit list.
+
+**Capable**:
+The property that, for a given prompt, using a node's summary as context produces responses that do not materially differ from using the full subtree leaves. Formally bounded by RUMS-style conditional mutual information I(response; leaves | summary, prompt) below threshold τ.
+_Avoid_: sufficient, good-enough, complete.
+
+**Capability Score**:
+A scalar computed at query time from a node's stored fidelity and loss plus the prompt embedding. `capability(P, q) = dot(q_unit, fidelity(P)) + β · loss(P)`. Capable iff `capability(P, q) < τ`. Not capable ⇒ recurse into all children.
+_Avoid_: utility, relevance score.
+
+### Fidelity (build-time per-node signal)
+
+**Fidelity**:
+A single ambient embedding-vector-valued property of a tree node, of dimension `d_emb` (the embedder's ambient dimensionality, fixed across all nodes). Represents the node's drift from its subtree leaves: `fidelity(P) ≈ centroid(leaves(P)) − emb(P)`. Zero fidelity ⇒ the node's summary perfectly represents its leaves. Computed at maintenance time, propagated upward via additive DP, updated incrementally on KB churn. See ADR-0003.
+_Avoid_: drift vector (drift is a colloquial synonym for the geometric concept; fidelity is the canonical name in the ADRs), loss vector (loss is the separate scalar — see below), PCA-fidelity (PCA was abandoned).
+
+**Loss**:
+A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). See ADR-0003 §4.
+_Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity).
+
+**Offset-Aware Summarization**:
+A maintenance-pipeline requirement: when an AI maintainer generates a parent summary from children's summaries, the prompt to the summarizer takes each child's fidelity vector as input and the resulting summary counters the known biases/loss-directions of each child. See ADR-0001 §3 consequence; clarified in ADR-0003; concrete template specified in ADR-0005 §3.
+_Avoid_: bias-corrected summary, fid-guided summary.
+
+### Embedding model
+
+**Embedder**:
+A frozen off-the-shelf sentence embedding model used for both node summaries and leaves. Vendor-agnostic and swappable via interface. (E1) was chosen for v0; the same model is used at build and query time. See ADR-0002 §4.
+_Avoid_: text encoder, embedding API.
+
+### Budget
+
+**Context Budget**:
+The maximum token count allowed in the final tree cut's combined context. The greedy descent is bounded by this budget. (Originally specified in the user's first message.)
+_Avoid_: context length limit, token cap.
+
+**Query-Time Budget**:
+The maximum wall-clock time for the query-time capability decision path. Currently set to ≤ 1000ms. Binds the choice of capability predictor (must not call the target LLM at query time; must be geometric / embedder-only).
+_Avoid_: latency budget, response time.
+
+### Target
+
+**Target LLM**:
+The cloud-API LLM that consumes the tree cut as context. Not invoked at query time (online invariant — see ADR-0002 §6); only used at maintenance time for summary generation and would-be-distillation probes (the latter abandoned for v0).
+_Avoid_: generation model, downstream model, the model.
+
+**Prompt**:
+The incoming user query, embedded once at the start of a query. The embedding is L2-normalized for the capability score computation.
+_Avoid_: query, question (question implies a narrower class than what the system actually serves).

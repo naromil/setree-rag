@@ -1,0 +1,158 @@
+# ADR-0004: Leaf Granularity, Tree Construction, and Maintenance Triggers
+
+**Status:** Accepted
+**Date:** 2026-07-30
+**Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
+
+## Context
+
+Sessions to date have locked three build-time and maintenance-time design choices that were left open by ADR-0003: (a) the granularity of a leaf (ADR-0003 §4 Open Questions), (b) the tree construction algorithm (ADR-0002 §1; ADR-0003 Open Questions), and (c) the maintenance trigger model (ADR-0003 Open Questions; rest of maintenance pillar). This ADR consolidates those three decisions.
+
+## Decisions
+
+### 1. Leaf Granularity — Single-Sentence Atomic Assertions (LG3)
+
+A leaf holds exactly one single-sentence atomic assertion from the knowledge base. Default length guide: optimistically ≤30 words, no hard maximum. The assertion is written as a self-contained truth claim about the user that can be re-stated, re-summarised, and embedded without losing semantic anchoring.
+
+Rejected alternatives:
+- **(LG1) RAPTOR ~100-token chunks**: too coarse; mandatory co-location of unrelated facts in one embedding dilutes directional fidelity signal (ADR-0003 §1); and one leaf being expanded pulls the whole chunk into the tree-cut output even for irrelevant co-located facts.
+- **(LG2) SAV triples**: out-of-distribution for sentence embedders (bge/gte/mpnet are trained on natural sentences, not subject-predicate-object tuples); tokens reassembled from triples are unnatural language the LLM struggles to re-summarize faithfully.
+- **(LG4) Paragraph→extract**: architecturally redundant under LG3 + offset-aware summarization; the LLM summarizer at build time already plays the role of "extract the essence."
+- **(LG5) Unconstrained**: no principled per-leaf semantic anchoring — makes the `emb(leaf)` axis ill-defined and breaks the all-children-descent invariant (a leaf with three mixed claims pulls the whole tree down through false-capable parents).
+
+#### 1a. Two intake modes feeding leaves
+
+Both modes produce the same leaf shape downstream; the leaf shape is shape-stable regardless of provenance.
+
+- **(Intake-α) AI-chat maintenance:** during normal chat turns the target LLM uses tool calls to emit atomic assertions as leaves; each assertion is a single-LLM-pass per-leaf (no separate extraction pipeline; the summarizer authoring maintenance assertions is the same model that will later read them).
+- **(Intake-β) Source-material intake:** the summarizer model extensively extracts atomic assertions from longer-form source material (interview transcripts, bulk uploads). Extraction pass over already-existing material, not over live chat.
+
+#### 1b. Refuting facts
+
+When a new fact contradicts an existing leaf (e.g. "loves Python" vs a new "hates Python"), the maintainer must NEVER leave two contradictory leaves standing side-by-side. Two acceptable resolutions:
+
+- (Preferred) Synthesise a single nuanced assertion that captures the temporal/conditional fact: "Used to like Python; switched to disliking it after maintaining a legacy async ORM."
+- (Acceptable) If the temporal nuance is non-trivial, keep both assertions as separate leaves with *explicit temporal markers* — but the maintainer must ensure the tree can summarise them together into a non-contradictory parent.
+
+This invariant is required because two contradictory leaves cannot have a meaningful centroid (their embeddings are nearly antiparallel) and would corrupt the parent's fidelity vector.
+
+### 2. Tree Construction — Hybrid: HNSW-Leiden Build + AI-Maintainer Re-Cluster (TC7 with TC4)
+
+Initial tree build is deterministic: **Leiden community detection over a kNN graph built via HNSW**. Maintenance re-clustering is delegated to the AI maintainer on small ragged subtrees.
+
+#### 2a. Build phase (deterministic)
+
+1. Embed all leaves with the chosen embedder (per ADR-0002 §4).
+2. Construct a k-NN graph over leaves using HNSW (hierarchical navigable small world). HNSW gives sub-linear approximate k-NN lookup, which scales past brute-force k-NN once leaf counts exceed ~10⁴–10⁵.
+3. Run Leiden community detection on the kNN graph to partition leaves into communities. Leiden guarantees connected communities (no orphaned vertices) and refines partitions greedily by maximising modularity with a resolution parameter.
+4. Recurse: each community becomes a parent node; summarizer model produces an offset-aware summary of the community's leaves per the offset-aware summarization requirement (ADR-0001 §3 consequence, clarified by ADR-0003). Embed the summary to get `emb(P)`. Compute `fidelity(P)` and `loss(P)` per ADR-0003 §3-§4.
+5. At the next layer, cluster the parent summaries (embeddings) by the same HNSW-Leiden recipe. Continue until one root node remains.
+
+Rejected alternatives:
+- **(TC1) RAPTOR GMM-soft clustering** (default RAPTOR mode): soft cluster assignments produce a DAG, not a tree; incompatible with the tree-cut invariant which requires exactly one parent per node.
+- **(TC2) RAPTOR hard-assign GMM**: viable but rigid (Gaussian clusters with uniform shape assumption); the Ψ-RAG (ICML 2026) critique of k-means/GMM uniform cluster-shape bias on skewed corpora applies equally to this design's user-KB regime.
+- **(TC3) HAC average-linkage strict tree**: viable and produces a strict tree by construction. Rejected in favour of Leiden because Leiden handles large leaf counts more gracefully (HAC is O(n²) for full matrix constructions, O(n log n) for SLINK but with worse cluster quality) and has a robust open-source ecosystem on the de-facto reference implementation.
+- **(TC5) Hierarchical k-means**: same uniform-cluster-shape critique as TC2; fails on skewed corpora where a single topic dominates.
+- **(TC6) AI-maintainer clusters everything**: viable but expensive at scale (LLM tokens = O(n log n) for full clustering); non-deterministic, harder to audit; leaves initial build un-calibrated. Relegated to maintenance-only.
+
+#### 2b. Branching factor cap — arity ≤ 7 (hard cap, no minimum)
+
+When Leiden produces a community with more than 7 leaves or children, the build phase must re-partition that community (by increasing the Leiden resolution parameter or falling back to HAC average-linkage on that subgraph) until arity ≤ 7. There is no minimum arity (a parent with 1 child is permitted, though it indicates over-decomposition and is a maintenance signal).
+
+**Rationale — branching factor is load-bearing in this design.** A capability failure multiplies context by arity: when a node's summary is judged not-capable, the tree-cut descent enters ALL of that node's children (every-leaf-represented invariant, ADR-0002 §2). Unlike RAPTOR's beam-k descent into top-k children, the tree cut's completeness invariant forces descent into ALL children — the context-budget impact of a non-capable node is `arity × budget_at_children`. Tight arity (≤7) bounds the depth-vs-budget slope more tightly than RAPTOR's effective arity (~6.7). This design explicitly favours depth over breadth.
+
+Note: this is an *upper bound* on arity, not a target. The target is "as many communities as Leiden finds naturally, capped at 7." Lower arity than RAPTOR's ~6.7 is preferred, not avoided.
+
+### 3. Maintenance Trigger Model — Hybrid: Synchronous Cheap Insert + Dual-Trigger Async Re-Summarization (M4)
+
+#### 3a. Synchronous insertion: leaf placement + partial fidelity/loss update
+
+On a new leaf insertion (from either intake mode), the system synchronously performs the cheap, no-LLM parts of maintenance:
+
+1. Embed the leaf (call embedder).
+2. Place it in the kNN graph (HNSW update; sub-linear) and in the Leiden community structure (incremental Leiden supports single-vertex insertion in O(1) expected time per affected community).
+3. Recompute the affected parent's `fidelity(P)` and `loss(P)` via the ADR-0003 §3-§4 formulas. This is pure arithmetic:
+   - `fidelity(P) = (mean_i emb(C_i) − emb(P)) + mean_i fidelity(C_i)`
+   - `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`
+4. Propagate the updated `(fidelity, loss)` one recurrence step up to the grandparent, and so on up the affected ancestor chain to the root. Each step is O(d_emb) on a CPU/GPU embedding scale.
+
+What is deferred to the asynchronous pass: **re-summarization** (LLM-bound — generation of a new summary text). Parent summaries can be stale; the tree cut's completeness invariant means stale summaries don't *drop* information, they just waste descent work (false-capable at a stale parent is mitigated by offset-aware summarization at the next maintenance pass — see ADR-0001 §3 consequence).
+
+#### 3b. Re-summarization trigger — dual: periodic OR threshold-triggered
+
+Re-summarization of a subtree is triggered automatically by either of:
+
+1. **Periodic:** the maintenance pass fires every `T_period` seconds. Default: 30-60 seconds (lib config — should be tunable per deployment). On firing, the pass walks the tree, identifies subtrees whose summaries are stale relative to their current `fidelity`/`loss`, and re-summarizes those subtrees' parents.
+2. **Threshold-triggered:** when `||fidelity(P)||` or `loss(P)` at any node grows beyond the configured threshold — which happens automatically as new leaves are inserted into that subtree, because the parent's summary ages out of alignment with its children's actual centroid — trigger re-summarization of that subtree's parent sooner than `T_period`.
+
+The design is demand-driven: the tree's own error metric (`fidelity`, `loss`) tells the maintenance system which subtrees need rewriting. Quiet trees don't trigger maintenance; busy trees do.
+
+**Monotone correctness:** under ADR-0003 §3-§4, `||fidelity(P)||` and `loss(P)` are monotone non-decreasing in the number of inserted leaves (as long as the parent summary is unchanged). The threshold trigger is monotone-correct. Edge case: if a leaf is *removed* (temporal refutation per §1b), `||fidelity||` may decrease — but the trigger is "≥ threshold triggers," never "< threshold triggers," so a decrease merely delays the next maintenance without producing a false trigger.
+
+#### 3c. AI-maintainer re-cluster authority — metric-gated state-machine (RC4)
+
+Maintainer actions are not oracle-judgement; they are metric-gated triggers with concrete tool-call templates. On re-summarization of a subtree, the AI maintainer follows a state-machine:
+
+1. **Step 1 — Re-summarize the parent** with the offset-aware template (see ADR-0005 §3, the (Fb″) subtree anchor-search template). This is always attempted first.
+
+2. **Step 2 — Check sibling anomaly (RC3):** at any time during the pass, if a child `C_k` of the re-summarized parent has `loss(C_k) > 3 × median({ loss(C_j) : j ≠ k, C_j sibling of C_k })` — i.e. its subtree-deviation is anomalously large relative to its siblings — trigger a re-cluster of that child's subtree.
+
+3. **Step 3 — Check post-summary floor (RC2):** if, after `N=2` consecutive re-summarization attempts on the same parent, `||fidelity(P)||` cannot be driven below a re-summary floor (placeholder: the floor is `median({ ||fidelity(C_i)|| })` of the parent's own children, plus 50% headroom), trigger a re-cluster of the parent's full child set. (Two attempts is the heuristic floor — re-summarization alone is expected to drive `||fidelity||` down on the first or second try; persistent elevation indicates ragged cluster boundaries, not a bad summary.)
+
+**Both gates are metric-based**, not AI-judgement-based. The maintainer prompt becomes a tool-call template with two operations:
+- `re_summarize_subtree(P)`: invoke the offset-aware summarizer template with proper-descendant anchors (ADR-0005 §3).
+- `re_cluster_subtree(child_set)`: re-partition the child set into new communities. Algorithm = **Leiden always**, LLM-facilitated clustering only when `|child set| < k_min` (placeholder `k_min=5`; below this size, Leiden's modularity is unstable and LLM-facilitated clustering is plausible because the set is small enough for the LLM to enumerate the partition directly).
+
+The re-cluster authority is scoped to the re-summarized subtree only; large-scale tree restructuring requires a full periodic rebuild pass (out-of-scope for v0; future ADR).
+
+## What stays locked from earlier ADRs
+
+- **ADR-0002 §1** — node content is hierarchical summaries (RAPTOR-style). This ADR specifies what a *leaf* contains, not the mechanism by which internal node summaries are generated — the latter continues to follow the offset-aware summarization requirement.
+- **ADR-0002 §2** — tree cut retrieval with every-leaf-represented invariant. The branching-factor cap in §2b is a direct structural consequence of this invariant — the cap exists because capability failure multiplies context by arity under this retrieval shape.
+- **ADR-0002 §6** — online invariant: target LLM never invoked at query time. Maintenance-time LLM calls are in-bounds and required for re-summarization (§3b).
+- **ADR-0003 §3-§4** — additive DP for fidelity and loss. §3a step 3 depends on these formulas; the threshold trigger in §3b depends on their monotonicity.
+- **ADR-0001 §3 consequence** — offset-aware summarization. Invoked in §2a step 4 and §3c (re-summary must counter known child biases).
+
+## What is explicitly abandoned
+
+- **Pure periodic maintenance (M3):** rejected because high-churn subtrees get under-maintained and low-churn subtrees waste LLM calls. The dual-trigger design supersedes it.
+- **Event-driven synchronous re-summarization (M1):** rejected because re-summarization is LLM-bound and would blow chat-latency on every leaf insertion.
+- **(TC1/TC6) entirely AI maintainer-driven or entirely soft-clustered build:** the hybrid model is the agreed v0 path; fully-AI or fully-GMM build patterns are not pursued in parallel.
+
+## Removed alternatives (briefly documented for posterity)
+
+- M2 event-driven batched without threshold trigger: a strict subset of M4; rejected for missing the demand-driven property.
+- M5 pure event-on-flush: too coarse-grained, flush boundaries don't correlate with subtree raggedness.
+
+## Open Questions
+
+- **Re-summarization threshold formula:** what specific norm-of-fidelity / loss value triggers a threshold-triggered re-summary? Binds on the embedder chosen (vector magnitudes differ across bge-large, gte, mpnet). Defer to a calibration round alongside `τ` and `β` from ADR-0003.
+- **`T_period` default:** 30-60s is a placeholder. Real default depends on whether this is a long-running daemon (favour shorter period) or a chat-bound library (favour longer period to avoid maintenance work during conversations). Defer.
+- **Propagation depth cap:** RESOLVED by ADR-0005 §2 — propagate to root always (v0). No depth cap; cheap per-step arithmetic makes this safe.
+- **HNSW/Leiden hyperparameters:** `k` for kNN, Leiden resolution parameter, HNSW ef_construction. These are lib-config defaults that should be tuned empirically on representative KBs.
+- **Full periodic rebuild policy:** triggering criteria for periodic full-tree rebuild (vs only subtree re-cluster) are out of scope for v0; future ADR.
+
+## Consequences
+
+1. **Leaves and embedder are tightly coupled.** Choosing (LG3) makes the leaf shape exactly what the embedder was trained on, maximising the meaningfulness of both `emb(leaf)` and any cosine/dot product computed against it. This is a quiet structural decision that pays off in every downstream computation.
+
+2. **Tree construction is deterministic and audit-friendly.** HNSW-Leiden build phase produces the same tree from the same leaves regardless of LLM nondeterminism; open-source reference implementations exist (hnswlib, leidenalg). Offset-aware summarization is the only LLM-bound step at build time.
+
+3. **Tight arity is load-bearing for context budget.** The branching-factor cap of ≤7 is not a stylistic preference; it is a direct quantitative consequence of the tree-cut invariant. Each non-capable node multiplies downstream context cost by its arity; arities >7 blow the context budget rapidly with depth.
+
+4. **Maintenance is demand-driven.** The threshold trigger makes the tree self-diagnose: subtrees that need rewriting are rewritten; calm subtrees stay cold. This bounds maintenance cost to the actual churn rate of each subtree rather than to global cadence.
+
+5. **Stale parent summaries are acceptable but bounded.** §3a's deferral of re-summarization means a parent's summary may lag its true children's centroid. This does not break correctness — the tree cut still descends when capability fails, never drops information — but it does mean the capability predictor is evaluating a slightly stale signal. The dual trigger bounds staleness in wall-clock time.
+
+6. **AI maintainer re-cluster is metric-gated, not heuristic.** The RC4 state-machine in §3c triggers re-cluster on concrete metrics (sibling anomaly `loss(C_k) > 3 × median(sibling loss)`, persistent fidelity elevation after N=2 re-summary attempts). The maintainer prompt is a tool-call template (`re_summarize_subtree(P)`, `re_cluster_subtree(child_set)`), not an oracle. (Tightened by ADR-0005 §4.)
+
+## References
+
+- ADR-0001: original fidelity formulation (superseded sections not depended on here; §3 consequence on offset-aware summarization is still accepted).
+- ADR-0002 §1, §2, §6: hierarchical summaries; tree cut invariant; online invariant.
+- ADR-0003 §3-§4: additive DP for fidelity and loss; monotonicity relied on in §3b.
+- RAPTOR: Sarthi et al., ICLR 2024 (GMM-soft clustering approach).
+- Leiden: Traag, Waltman, van Eck, *Scientific Reports* 2019.
+- HNSW: Malkov & Yashunin, *TPAMI* 2020.
+- adRAP / EraRAG: incremental tree maintenance with bounded propagation (≤5 levels).
+- Ψ-RAG (ICML 2026): uniform-cluster-shape critique of k-means/GMM on skewed corpora.
