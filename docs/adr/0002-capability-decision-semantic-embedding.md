@@ -29,6 +29,8 @@ The retrieval traverses from root downward. For each visited node, a capability 
 
 Invariant: every leaf corresponds to exactly one selected node on its path from root. No subtree is ever dropped entirely.
 
+**Budget-collapse note (PART 1 / PART 2):** The traversal is bounded by the Context Budget (`max_tokens`). When a not-capable node's children-recursion would overflow that budget, the overflowing subtree collapses to its **own immediate parent** (the node whose child-recursion is overflowing) — selecting the parent as that subtree's single representative and halting descent below it, while preserving sibling-branch selections already committed outside the subtree. This is always a strict-or-equal saving given the maintenance-time size constraint that a parent summary's token size never exceeds the sum of its children's (`estimate_tokens(summary(P)) ≤ Σ estimate_tokens(child_i.text)`, enforced at summarization time in `libs/maintain`), which makes the hierarchy budget-monotone. Details and the degenerate last-resort (root as sole representative) are documented in `libs/core/include/tree_rag/core/tree_cut.hpp`.
+
 *This differs from RAPTOR (collapsed tree retrieval from all levels in parallel), GraphRAG (prunes irrelevant branches), and standard beam-k traversal.*
 
 ### 3. Capability definition: response-difference (B3, RUMS-style)

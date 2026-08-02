@@ -14,29 +14,29 @@ endif()
 # Project options
 option(ENABLE_SANITIZERS "Enable address and undefined behavior sanitizers" ON)
 
-add_executable(tree_rag src/main.cpp)
+# Shared warning flags applied to every target (libraries and executables).
+set(TREE_RAG_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
 
-# Use hyphen in binary name, underscore in CMake project name
-set_target_properties(tree_rag PROPERTIES OUTPUT_NAME "tree-rag")
+# Applies the shared warning flags plus per-config flags:
+#   - Debug + ENABLE_SANITIZERS  -> address/undefined sanitizers
+#   - Release                    -> -O3 -march=native
+function(tree_rag_configure_target target)
+    target_compile_options(${target} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${TREE_RAG_WARNINGS}>)
+    target_compile_options(${target} PRIVATE
+        $<$<AND:$<CONFIG:Debug>,$<BOOL:${ENABLE_SANITIZERS}>>:-fsanitize=address,undefined>)
+    target_link_options(${target} PRIVATE
+        $<$<AND:$<CONFIG:Debug>,$<BOOL:${ENABLE_SANITIZERS}>>:-fsanitize=address,undefined>)
+    target_compile_options(${target} PRIVATE
+        $<$<CONFIG:Release>:-O3 -march=native>)
+endfunction()
 
-target_include_directories(tree_rag PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
+# Libraries first, then apps (executables are the only wiring points),
+# then tests (registered with ctest).
+add_subdirectory(libs)
+add_subdirectory(apps)
 
-# Set compiler warnings
-target_compile_options(tree_rag PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion>
-)
-
-# Debug configuration with sanitizers
-target_compile_options(tree_rag PRIVATE
-    $<$<AND:$<CONFIG:Debug>,$<BOOL:${ENABLE_SANITIZERS}>>:-fsanitize=address,undefined>
-)
-target_link_options(tree_rag PRIVATE
-    $<$<AND:$<CONFIG:Debug>,$<BOOL:${ENABLE_SANITIZERS}>>:-fsanitize=address,undefined>
-)
-
-# Release optimization
-target_compile_options(tree_rag PRIVATE
-    $<$<CONFIG:Release>:-O3 -march=native>
-)
+# Test discovery (Major #2): makes the self-contained assert-based test executor
+# reachable via `ctest` so it runs in CI.
+enable_testing()
+add_subdirectory(tests)

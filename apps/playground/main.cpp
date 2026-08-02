@@ -1,0 +1,230 @@
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <random>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "tree_rag/core/capability.hpp"
+#include "tree_rag/core/context.hpp"
+#include "tree_rag/core/embedder.hpp"
+#include "tree_rag/core/embedding.hpp"
+#include "tree_rag/core/fidelity.hpp"
+#include "tree_rag/core/tree.hpp"
+#include "tree_rag/core/tree_cut.hpp"
+#include "tree_rag/core/tree_node.hpp"
+
+namespace core = tree_rag::core;
+
+// =============================================================================
+// Helper: simple timer for benchmarking the query path
+// =============================================================================
+class Timer {
+    std::chrono::high_resolution_clock::time_point start_;
+
+   public:
+    Timer() : start_(std::chrono::high_resolution_clock::now()) {}
+
+    auto elapsed() const {
+        const auto now = std::chrono::high_resolution_clock::now();
+        return std::chrono::duration<double>(now - start_).count();
+    }
+
+    void reset() { start_ = std::chrono::high_resolution_clock::now(); }
+};
+
+std::ostream& operator<<(std::ostream& os, const Timer& t) {
+    return os << std::fixed << std::setprecision(6) << t.elapsed() << "s";
+}
+
+// =============================================================================
+// Fake embedder: a deterministic test double so lib/core needs no ONNX dependency.
+// Returns explicit override vectors when present, else deterministic pseudo-random
+// vectors (seeded by text hash) of the ambient dimension.
+// =============================================================================
+class FakeEmbedder : public core::Embedder {
+   public:
+    explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
+
+    std::vector<float> embed(std::string_view text) const override {
+        const auto it = overrides_.find(std::string(text));
+        if (it != overrides_.end()) {
+            return it->second;
+        }
+
+        std::vector<float> vec(dim_);
+        std::mt19937 gen(static_cast<std::uint32_t>(std::hash<std::string>{}(std::string(text))));
+        std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
+        for (float& value : vec) {
+            value = dist(gen);
+        }
+        return vec;
+    }
+
+    std::size_t dim() const override { return dim_; }
+
+    void set(std::string text, std::vector<float> vec) {
+        overrides_[std::move(text)] = std::move(vec);
+    }
+
+   private:
+    std::size_t dim_;
+    std::unordered_map<std::string, std::vector<float>> overrides_;
+};
+
+float fidelity_magnitude(const core::Node& node) {
+    return std::sqrt(std::accumulate(node.fidelity.begin(), node.fidelity.end(), 0.0F,
+                                     [](float acc, float value) { return acc + value * value; }));
+}
+
+void print_fidelity(const core::Tree& tree, core::NodeId id, std::size_t depth) {
+    const core::Node& node = tree.node(id);
+    std::cout << std::string(depth * 2, ' ') << "[id=" << id << "] "
+              << (node.is_leaf ? "LEAF    " : "INTERNAL")
+              << " ||fidelity||=" << std::fixed << std::setprecision(3) << fidelity_magnitude(node)
+              << " loss=" << node.loss << "  \"" << node.text << "\"\n";
+    for (core::NodeId child : tree.children(id)) {
+        print_fidelity(tree, child, depth + 1);
+    }
+}
+
+// Build a node with only the identity fields set; the rest use Node's defaults.
+core::Node make_node(std::string text, bool is_leaf) {
+    core::Node node;
+    node.text = std::move(text);
+    node.is_leaf = is_leaf;
+    return node;
+}
+
+int main() {
+    constexpr std::size_t kDim = 4;
+
+    FakeEmbedder embedder(kDim);
+
+    // ========================================================================
+    // Build a small hand-fabricated in-memory tree (arena, index-addressed):
+    //     root (internal)
+    //     ├─ A (internal)  a1, a2            (leaves)
+    //     └─ B (internal)  b1, b2, b3        (leaves)
+    // ========================================================================
+    core::Tree tree;
+    tree.add_node(make_node("user's overall technical profile", false));  // id 0 (root)
+    tree.add_node(make_node("development setup and tooling", false));     // id 1 (A)
+    tree.add_node(make_node("daily workflows and habits", false));        // id 2 (B)
+    tree.add_node(make_node("uses SSH keys for authentication", true));   // id 3 (a1)
+    tree.add_node(make_node("prefers tmux for long sessions", true));     // id 4 (a2)
+    tree.add_node(make_node("checks email every morning", true));         // id 5 (b1)
+    tree.add_node(make_node("uses vim for edits", true));                 // id 6 (b2)
+    tree.add_node(make_node("runs tests before each commit", true));      // id 7 (b3)
+
+    constexpr core::NodeId kRoot = 0, kA = 1, kB = 2;
+    tree.node(kA).child_ids = {3, 4};
+    tree.node(kB).child_ids = {5, 6, 7};
+    tree.node(kRoot).child_ids = {kA, kB};
+
+    // Embed the prompt up front: the B node's override below steers B's *fidelity*
+    // into exact alignment with this normalized prompt so B is deterministically
+    // not-capable regardless of the pseudo-random leaf embeddings.
+    const auto pick_prompt = [&](std::string_view text) {
+        return embedder.embed_normalized(text);
+    };
+    const core::Embedding q_unit = pick_prompt("how does the user manage their developer tooling?");
+
+    // Fix the two branches to demonstrate BOTH traversal behaviours deterministically:
+    //   * A's summary embedding is set to exactly the mean of its two leaves, so the DP
+    //     yields zero fidelity/loss there and A is deterministically "capable" (select A,
+    //     halt descent).
+    //   * B's summary embedding is forced far from its leaf centroid so fidelity(B)
+    //     points in the prompt's own direction; capability(B) >= τ, so B is
+    //     deterministically "not capable" and always descends into all three leaves.
+    {
+        const std::vector<float> a1 = embedder.embed(tree.node(3).text);
+        const std::vector<float> a2 = embedder.embed(tree.node(4).text);
+        std::vector<float> a_mean(kDim);
+        for (std::size_t d = 0; d < kDim; ++d) {
+            a_mean[d] = (a1[d] + a2[d]) * 0.5F;
+        }
+        embedder.set(tree.node(kA).text, std::move(a_mean));
+
+        const std::vector<float> b1 = embedder.embed(tree.node(5).text);
+        const std::vector<float> b2 = embedder.embed(tree.node(6).text);
+        const std::vector<float> b3 = embedder.embed(tree.node(7).text);
+        std::vector<float> b_mean(kDim);
+        for (std::size_t d = 0; d < kDim; ++d) {
+            b_mean[d] = (b1[d] + b2[d] + b3[d]) / 3.0F;
+        }
+        // emb(B) = b_centroid - q_unit  =>  fidelity(B) = b_centroid - emb(B) = q_unit.
+        // capability(B) = dot(q_unit, q_unit) + β·loss(B)/baseline = 1 + β > τ (τ=0.5).
+        for (std::size_t d = 0; d < kDim; ++d) {
+            b_mean[d] -= q_unit.values[d];
+        }
+        embedder.set(tree.node(kB).text, std::move(b_mean));
+    }
+
+    // Populate each internal node's children_embeddings with its direct children's
+    // own embeddings (bottom-up), as the fidelity DP consumes them.
+    for (core::NodeId parent_id : {kRoot, kA, kB}) {
+        core::Node& parent = tree.node(parent_id);
+        for (core::NodeId child_id : parent.child_ids) {
+            parent.children_embeddings.push_back(
+                core::Embedding{embedder.embed(tree.node(child_id).text)});
+        }
+    }
+
+    // ========================================================================
+    // Run the additive fidelity/loss DP (ADR-0003 §3-§4). The parent's own
+    // embedding emb(P) comes from the fake embedder via the embed_node hook.
+    // ========================================================================
+    std::cout << "=== Additive fidelity/loss DP (dim=" << kDim << ") ===\n";
+    core::compute_fidelity_loss(tree, kDim,
+                                [&](const core::Node& node) { return embedder.embed(node.text); });
+    print_fidelity(tree, kRoot, 0);
+
+    // ========================================================================
+    // Query path: pick a cut, assemble context, time it.
+    // ========================================================================
+    core::Calibration calib{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
+    constexpr std::size_t kMaxTokens = 4096;
+
+    std::cout << "\n=== Query path: select_tree_cut + assemble_context ===\n";
+    Timer timer;
+    const core::TreeCut cut = core::select_tree_cut(tree, embedder, q_unit, calib, kMaxTokens);
+    const std::string context = core::assemble_context(cut);
+    const double elapsed = timer.elapsed();
+
+    std::cout << "calibration: beta=" << calib.beta << " tau=" << calib.tau
+              << " loss_baseline=" << calib.loss_baseline << '\n';
+    std::cout << "max_tokens=" << kMaxTokens << " selected=" << cut.nodes.size()
+              << " token_count=" << cut.token_count << '\n';
+    std::cout << "query path (embed+traverse+assemble): " << timer << '\n';
+
+    std::cout << "\n--- Selected nodes (antichain: one per root-to-leaf path) ---\n";
+    for (const core::SelectedNode& selected : cut.nodes) {
+        const core::Node& node = *selected.node;
+        const float score = core::capability_score(node, q_unit, calib);
+        // Annotate which traversal behaviour led to each selection.
+        std::string_view behaviour = "leaf (always selected)";
+        if (selected.id == kA) {
+            behaviour = "A: capable -> halts branch";
+        } else if (selected.id == kB) {
+            behaviour = "B: not capable -> would descend";
+        }
+        std::cout << "  depth=" << selected.depth << " id=" << selected.id
+                  << (node.is_leaf ? " LEAF " : " INTR ") << " capability=" << std::fixed
+                  << std::setprecision(3) << score << "  [" << behaviour << "]  \""
+                  << node.text << "\"\n";
+    }
+
+    std::cout << "\n--- Assembled context (" << context.size() << " chars) ---\n" << context;
+
+    std::cout << "\nSmoke test complete (elapsed " << elapsed << "s).\n";
+    return 0;
+}

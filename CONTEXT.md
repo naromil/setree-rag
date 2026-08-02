@@ -2,6 +2,10 @@
 
 TreeSE RAG (short for Tree Selective Expansion) is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
 
+## Code mapping
+
+The product name is **TreeSE RAG** (`tree-rag`), but the internal code identifier is `tree_rag` (CMake targets `tree_rag_core`, namespaces `tree_rag::core`), kept deliberately to match the repository directory name. Follow the code slug `tree_rag` in code; use "TreeSE RAG" in prose and documentation.
+
 ## Language
 
 ### Tree structure
@@ -63,6 +67,10 @@ _Avoid_: text encoder, embedding API.
 **Context Budget**:
 The maximum token count allowed in the final tree cut's combined context. The greedy descent is bounded by this budget. (Originally specified in the user's first message.)
 _Avoid_: context length limit, token cap.
+
+**Parent-Summary Size Constraint** *(maintenance-time invariant, PART 1)*:
+A parent summary's token size must never exceed the sum of its children's token sizes: `estimate_tokens(summary(P)) ≤ Σ_i estimate_tokens(child_i.text)`. Enforced at summarization time (initial build AND re-summarization) by the offset-aware summarizer. It makes the hierarchy budget-monotone — ascending to an ancestor never increases context cost — which is what guarantees that a budget collapse to a node's immediate parent is always a strict-or-equal saving. Enforced in `libs/maintain` (future); recorded and relied upon in `tree_cut.hpp` and ADR-0002 §2.
+_Avoid_: token cap on summaries.
 
 **Query-Time Budget**:
 The maximum wall-clock time for the query-time capability decision path. Currently set to ≤ 1000ms. Binds the choice of capability predictor (must not call the target LLM at query time; must be geometric / embedder-only).
