@@ -1,4 +1,4 @@
-# ADR-L: Tree RAG Capability Decision — Semantic Embedding Approach
+# ADR-L: TreeSE RAG Capability Decision — Semantic Embedding Approach
 
 **Status:** Sections 1, 2, 3, 6 Accepted. Sections 4, 5 Superseded by ADR-0003.  
 **Date:** 2026-07-29  
@@ -6,7 +6,7 @@
 
 ## Context
 
-Tree RAG is a retrieval algorithm that organizes a user knowledge base into a hierarchical summary tree (RAPTOR-style). At query time, the retrieval produces a **tree cut** — an antichain where every root-to-leaf path has exactly one selected node. The central algorithmic question is: **given a prompt, should a node's summary be used as context, or must the system descend into its subtree for more detail?**
+TreeSE RAG is a retrieval algorithm that organizes a user knowledge base into a hierarchical summary tree (RAPTOR-style). At query time, the retrieval produces a **tree cut** — an antichain where every root-to-leaf path has exactly one selected node. The central algorithmic question is: **given a prompt, should a node's summary be used as context, or must the system descend into its subtree for more detail?**
 
 This ADR records the decisions made during a grilling session that explored the design space. Several paths were proposed, evaluated against the 1000ms query-time budget and the cloud-API deployment target, and ultimately abandoned.
 

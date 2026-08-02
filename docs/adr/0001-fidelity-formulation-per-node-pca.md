@@ -1,4 +1,4 @@
-# ADR-G: Tree RAG Fidelity Formulation — Per-Node PCA with Dynamic Composition
+# ADR-G: TreeSE RAG Fidelity Formulation — Per-Node PCA with Dynamic Composition
 
 **Status:** Superseded (sections 1, 2, 3) by ADR-0003
 **Date:** 2026-07-29
@@ -6,7 +6,7 @@
 
 ## Context
 
-Tree RAG's capability decision requires a **fidelity vector** per node — a compact representation of how much information the node's summary loses relative to its subtree content. The grilling session explored several formulations for building this vector, differing in what they compare against (leaves vs children), how they compress the comparison (per-node PCA vs global PCA), and how fidelity propagates up the tree.
+TreeSE RAG's capability decision requires a **fidelity vector** per node — a compact representation of how much information the node's summary loses relative to its subtree content. The grilling session explored several formulations for building this vector, differing in what they compare against (leaves vs children), how they compress the comparison (per-node PCA vs global PCA), and how fidelity propagates up the tree.
 
 This ADR records the chosen approach: **per-node PCA (G2-per-node) comparing the node summary against its direct children's summaries, with parent fidelity dynamically derived from children's fidelities via feature composition.**
 

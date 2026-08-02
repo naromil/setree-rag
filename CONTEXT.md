@@ -1,6 +1,6 @@
-# Tree RAG
+# TreeSE RAG
 
-Tree RAG is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
+TreeSE RAG (short for Tree Selective Expansion) is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
 
 ## Language
 

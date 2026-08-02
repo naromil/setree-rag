@@ -1,4 +1,4 @@
-# ADR-0003: Tree RAG Fidelity Restate — Ambient Embedding Vector with Additive DP
+# ADR-0003: TreeSE RAG Fidelity Restate — Ambient Embedding Vector with Additive DP
 
 **Status:** Accepted
 **Date:** 2026-07-30
