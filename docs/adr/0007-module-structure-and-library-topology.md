@@ -1,0 +1,116 @@
+# ADR-0007: Module Structure and Library Topology
+
+**Status:** Accepted
+**Date:** 2026-08-02
+**Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview (module-boundary grilling)
+**Amends:** ADR-0004 §1b (conflict-resolution responsibility — see Decision 9 and the amendment section)
+
+## Context
+
+The grilling sessions locked the full design across ADR-0001..0006: fidelity as an ambient vector with additive DP, the (Ca) capability score, the metric-gated maintenance state-machine, the (Fb″) offset-aware summarizer template, and the v0 calibration pool. What remained unspecified was the *code shape*: how the design's subsystems become libraries, where executables live, and how the online/offline invariant is enforced structurally rather than by convention. This ADR records the module-boundary grilling outcome: packaging shape, library topology, project layout, storage, calibration placement, the public query API, the target-LLM interface, the intake split, and the rename of the algorithm.
+
+## Decisions
+
+### 1. Name: TreeSE RAG
+
+The algorithm is renamed from "Tree RAG" to **TreeSE RAG** — full name "Tree Selective Expansion (TreeSE) RAG", short "TreeSE", repo/dir slug "treese-rag". The name encodes the core design: expansion from generic context to specific detail decided at query time by need. It literally contains "Expansion", is composed of common words (RAPTOR-style), and is not a rare-word coinage. Applies to human-readable text (README intro, CONTEXT.md heading + intro, ADR titles). Code identifiers (`tree_rag` / `tree-rag`) are unchanged for now; a later refactor may realign them.
+
+### 2. Packaging shape — library-first, two deployment shapes
+
+The project is **library-first**, not application-first: the library is the unit of truth and is consumed by two deployment shapes:
+
+1. **Host-embedding:** auto-injection of the retrieved context on every user prompt in supported AI chats (a host app links the library and calls the per-prompt retrieval API).
+2. **MCP server:** the library is wrapped as an MCP (Model Context Protocol) server exposing the retrieval as a tool.
+
+Both are thin consumers of the same library. The query API must therefore be callable per-prompt by a host AND exposable as an MCP tool — a clean synchronous `retrieve(prompt, budget) -> tree cut` surface, plus a wrapper layer (host-injection adapter + MCP server) outside the algorithmic core.
+
+Rejected: application-first (daemon/service over IPC) as the primary shape — the extraction path is a callable request→response and the in-process embedder default points to a library boundary.
+
+### 3. Two libraries with one-way dependency — online/offline seam as a linker error
+
+- **`tree_rag_core`** — the ONLINE surface: embedder interface, tree read path, capability eval `dot(q_unit, fidelity(P)) + β·loss(P)/loss_baseline < τ`, tree-cut greedy traversal + context assembly under budget, calibration read side (loss_baseline, fidelity_baseline, τ, β, α₁). Depends on **NOTHING**.
+- **`tree_rag_maintain`** — the OFFLINE surface: HNSW-Leiden build, synchronous insertion + fidelity/loss DP propagation to root (PD1), RC4 maintainer state-machine (`re_summarize_subtree` / `re_cluster_subtree`), the (Fb″) offset-aware summarizer, periodic walks (30s baselines / 5min LLM pass), and the TargetLLM client (maintenance only). Depends on **core**, never the reverse.
+
+This enforces ADR-0002 §6's online invariant (target LLM never invoked at query time) as a **linker error**, not a code-review catch. A query-only consumer (a chat host doing only `retrieve()`, with the tree built elsewhere) links just the small online library with no LLM/HNSW/Leiden baggage.
+
+### 4. Library topology (final)
+
+```
+libs/
+  core/      → tree_rag_core     (domain types: tree/node/leaf/fidelity/loss; Embedder INTERFACE; TreeStore INTERFACE; capability eval; tree-cut traversal; context assembly; calibration read)  — dep-free
+  embed/     → tree_rag_embed    (Embedder impls; L1 in-process ONNX Runtime default; L2/L3 behind config)  — links core
+  store/     → tree_rag_store    (SQLite TreeStore impl: schema, migrations, prepared statements)  — links core
+  maintain/  → tree_rag_maintain (HNSW-Leiden build; insert_leaf; RC4 state-machine; (Fb″) offset-aware summarizer; periodic walks; TargetLLM interface + impls)  — links core+embed+store, never reversed
+  mcp/       → tree_rag_mcp      (MCP server: retrieve + trigger_maintain tools)
+apps/
+  playground/                    (the old src/main.cpp demo — moved here)
+  mcp-server/                    (future: MCP server app linking libs/mcp)
+```
+
+Project layout: **one CMakeLists.txt per library directory** with `add_subdirectory()` from the root. Executables live in `apps/`, libraries in `libs/`; the old `src/` directory is retired. Apps are the only places allowed to wire concrete embedder + store + maintain together, so the online/offline seam is visible at a glance from apps.
+
+### 5. Storage — SQLite embedded DB
+
+Tree persistence is **SQLite** (embedded DB), not snapshot-to-RAM. Chosen for incremental writes, transactional durability, and cross-machine/proc sharing. The `TreeStore` interface lives in core (dep-free); the SQLite implementation lives in `tree_rag_store` (schema, migrations, prepared statements) and links core. Query-only consumers may supply their own store.
+
+### 6. Calibration config placement
+
+- **Static placeholders** (τ, β, α₁) → **config file** (TOML/JSON) loaded at startup. Tunable without recompile.
+- **Dynamic baselines** (loss_baseline, fidelity_baseline) → **SQLite calibration table**: written by maintain's 30s periodic walk, read by core at each capability eval. Persists and shares correctly across processes.
+
+### 7. Public query API — (R3) structured cut + assembly helper
+
+- `retrieve(prompt, budget) -> structured tree cut` — returns the structured antichain of selected nodes (summary text + path metadata). The structured form is required because a future MCP tool may expose **manual directional expansion** (human-guided descent).
+- `assemble_context(cut, budget) -> string` — a thin helper producing the serialized context string.
+- **Context Budget is a per-call parameter** (with a config default); hosts adapt the token window per request.
+- **No API-level caching in v0** — the query path is already under budget; caching is premature optimization left to wrapper layers.
+
+### 8. TargetLLM interface — abstract, one generic method, local+cloud impls
+
+The `TargetLLM` interface is **abstract, in maintain** (mirrors the Embedder/TreeStore precedent). It exposes **one generic `complete()`/`chat()`** method; the role (summarize vs cluster) is a property of the prompt **template**, not of the model call (M1).
+
+Impls (behind base-URL / endpoint configuration): **local OpenAI-compatible REST client** (v0, model runs out-of-process — llama-server/Ollama/vLLM on the same GPU-capable host), plus cloud adapters (Anthropic/OpenAI). **Zero in-process inference code lives in this repo** — the GPU hosts a separate model server; maintain talks HTTP chat-completions shape. Latency is a non-issue because maintenance runs on a ~5min cadence.
+
+### 9. Intake split — deterministic insert, conflict resolution at maintenance time
+
+- **intake-β** (source-material extraction from transcripts) lives in maintain.
+- **intake-α** (AI-chat): the host prepares the atomic fact and calls a deterministic `insert_leaf(assertion)` API exposed by (maintain or via core interface). The insert path does: place the leaf + DP-propagate fidelity/loss to root — **pure arithmetic, no LLM, no conflict resolution**.
+
+When two bare atomic facts conflict semantically (e.g. "used to hate Python" vs "now loves Python"), resolution happens **during maintenance** via re-clustering/re-summarization in the RC4 state-machine — NOT at insertion time.
+
+### 10. Embedder runtime — ONNX Runtime (R-A)
+
+The L1 in-process embedder uses **ONNX Runtime** (sentence-embedding ONNX exports: bge/gte/e5). GPU-capable host is assumed (most users run local LLMs for the maintenance-path summarization/re-clustering). The ONNX export step itself lives outside the repo; `tree_rag_embed` is a thin wrapper.
+
+## What is explicitly abandoned
+
+- **Application-first / daemon-service packaging** — rejected as the primary shape for v0.
+- **Snapshot-to-RAM tree persistence** — SQLite chosen instead.
+- **In-process model serving** (llama.cpp/GGUF linked directly into maintain) — heavy dep buying nothing since maintenance isn't latency-critical.
+- **Per-call API caching** in v0.
+- **Tree RAG** name — superseded by TreeSE RAG (though code identifiers are unchanged for now).
+
+## ADR-0004 §1b amendment — conflict-resolution responsibility
+
+ADR-0004 §1b originally placed "synthesize a nuanced assertion / temporal markers" resolution at *insertion time*. **Amended:** the insert path (intake-α, this ADR §9) is deterministic and conflict-blind. Conflict reconciliation happens during maintenance in the RC4 re-clustering/re-summarization state-machine. Insert offers no conflict resolution.
+
+## Consequences
+
+1. **Online/offline invariant enforced at link time.** `tree_rag_core` has no LLM/HNSW/Leiden/none of the maintenance stack in its dependency graph — linking failure is the enforcement mechanism, not review discipline.
+
+2. **Core is a pure, dependency-free library** — algorithmically testable in isolation; `retrieve`/`assemble_context`/capability math can be tested with a mock embedder + mock store and no third-party deps.
+
+3. **Apps are the only wiring points.** Concrete embedder + store + maintain get stitched together in apps; the seam is visible at a glance (query-any app links core+embed+store, maintenance-capable apps also link maintain).
+
+4. **Storage and embedder are swappable via config/interface**, consistent with the established swappable-interface pattern (ADR-0002 §4).
+
+5. **MCP + host-injection are thin, testable layers** rather than embedded logic — the protocol and the algorithm stay decoupled.
+
+6. **The GPU assumption surfaces the maintenance stack's needs:** local model server (out-of-process) for summarize/cluster, plus cloud fallback, all behind one TargetLLM interface.
+
+## References
+
+- ADR-0001..0006: the design decisions this topology implements (fidelity ambient vector, capability (Ca), LG3 leaves, HNSW-Leiden build, M4 maintenance, RC4 state-machine, (Fb″) summarizer template, calibration pool).
+- ADR-0002 §6: online invariant — structurally enforced here.
+- ADR-0004 §1b: leaf granularity / refuting facts — amended here (conflict resolution).
+- MCP (Model Context Protocol): the wrapper protocol for `tree_rag_mcp`.

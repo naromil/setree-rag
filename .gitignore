@@ -13,6 +13,9 @@ build/
 .kilo/
 .opencode/
 
+# Archived session transcripts
+archive/
+
 # Compiled outputs
 *.o
 *.obj

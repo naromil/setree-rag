@@ -36,6 +36,8 @@ When a new fact contradicts an existing leaf (e.g. "loves Python" vs a new "hate
 
 This invariant is required because two contradictory leaves cannot have a meaningful centroid (their embeddings are nearly antiparallel) and would corrupt the parent's fidelity vector.
 
+**Amendment (ADR-0007):** responsibility for conflict resolution moves from insertion time to maintenance time. The insert path (intake-α, ADR-0007 §9) is deterministic and conflict-blind — it places the leaf and DP-propagates fidelity/loss to root, offering NO conflict resolution. When two bare atomic facts conflict semantically, resolution happens during maintenance via re-clustering/re-summarization in the RC4 state-machine. References the two acceptable resolutions above as maintenance-time responsibilities.
+
 ### 2. Tree Construction — Hybrid: HNSW-Leiden Build + AI-Maintainer Re-Cluster (TC7 with TC4)
 
 Initial tree build is deterministic: **Leiden community detection over a kNN graph built via HNSW**. Maintenance re-clustering is delegated to the AI maintainer on small ragged subtrees.
