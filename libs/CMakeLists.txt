@@ -1,3 +1,4 @@
-# Only `core` exists in this first structural slice (ADR-0007).
-# embed / store / maintain / mcp are future tasks.
+# Library topology (ADR-0007 §4). Each library is a subdirectory with its own
+# CMakeLists; apps (the only wiring points) live under apps/.
 add_subdirectory(core)
+add_subdirectory(embed)

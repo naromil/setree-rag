@@ -7,6 +7,7 @@ add_library(tree_rag_core STATIC
     src/capability.cpp
     src/tree_cut.cpp
     src/context.cpp
+    src/query.cpp
 )
 
 target_include_directories(tree_rag_core PUBLIC

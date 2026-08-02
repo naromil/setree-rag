@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -18,11 +19,14 @@
 #include "tree_rag/core/embedder.hpp"
 #include "tree_rag/core/embedding.hpp"
 #include "tree_rag/core/fidelity.hpp"
+#include "tree_rag/core/query.hpp"
 #include "tree_rag/core/tree.hpp"
 #include "tree_rag/core/tree_cut.hpp"
 #include "tree_rag/core/tree_node.hpp"
+#include "tree_rag/embed/onnx_embedder.hpp"
 
 namespace core = tree_rag::core;
+namespace embed = tree_rag::embed;
 
 // =============================================================================
 // Helper: simple timer for benchmarking the query path
@@ -194,10 +198,10 @@ int main() {
     core::Calibration calib{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
     constexpr std::size_t kMaxTokens = 4096;
 
-    std::cout << "\n=== Query path: select_tree_cut + assemble_context ===\n";
+    std::cout << "\n=== Query path: select_tree_cut + assemble_context (direct) ===\n";
     Timer timer;
     const core::TreeCut cut = core::select_tree_cut(tree, embedder, q_unit, calib, kMaxTokens);
-    const std::string context = core::assemble_context(cut);
+    const std::string context = core::assemble_context(cut, kMaxTokens);
     const double elapsed = timer.elapsed();
 
     std::cout << "calibration: beta=" << calib.beta << " tau=" << calib.tau
@@ -224,6 +228,57 @@ int main() {
     }
 
     std::cout << "\n--- Assembled context (" << context.size() << " chars) ---\n" << context;
+
+    // ========================================================================
+    // Public query surface (ADR-0007 Decision 7): the host-embedding seam. retrieve()
+    // re-embeds the prompt once and must yield the exact same cut + context as the
+    // hand-threaded direct path above (same embedder, tree, calibration, budget).
+    // ========================================================================
+    std::cout << "\n=== Public query surface: retrieve + assemble_context ===\n";
+    {
+        Timer qtimer;
+        const core::TreeCut qcut = core::retrieve(tree, embedder, calib, "how does the user manage their developer tooling?", kMaxTokens);
+        const std::string qcontext = core::assemble_context(qcut, kMaxTokens);
+        const bool same_cut = (qcut.nodes.size() == cut.nodes.size()) &&
+                              [&] {
+                                  for (std::size_t i = 0; i < cut.nodes.size(); ++i) {
+                                      if (qcut.nodes[i].id != cut.nodes[i].id ||
+                                          qcut.nodes[i].depth != cut.nodes[i].depth) {
+                                          return false;
+                                      }
+                                  }
+                                  return true;
+                              }();
+        std::cout << "retrieve: selected=" << qcut.nodes.size()
+                  << " token_count=" << qcut.token_count
+                  << " same_cut_as_direct_path=" << (same_cut ? "yes" : "NO")
+                  << " context_identical=" << (qcontext == context ? "yes" : "NO")
+                  << " (elapsed " << qtimer << ")\n";
+    }
+
+    std::cout << "\n=== Real embedder demo (all-MiniLM-L6-v2 via ONNX) ===\n";
+    {
+        // Gated gracefully: only runs when the model file is present on disk.
+        std::error_code ec;
+        const std::filesystem::path model = embed::default_all_minilm_model_path();
+        if (!std::filesystem::exists(model, ec)) {
+            std::cout << "model not present at " << model
+                      << " — run scripts/fetch_all_minilm_l6_v2.sh; skipping.\n";
+        } else {
+            try {
+                embed::OnnxEmbedder em(model, embed::default_all_minilm_vocab_path());
+                const auto v = em.embed("the quick brown fox jumps over the lazy dog");
+                double n = 0.0;
+                for (const float x : v) n += static_cast<double>(x) * static_cast<double>(x);
+                std::cout << "dim=" << em.dim()
+                          << " L2_norm=" << std::fixed << std::setprecision(4)
+                          << std::sqrt(n) << " first5=" << v[0] << " " << v[1] << " "
+                          << v[2] << " " << v[3] << " " << v[4] << '\n';
+            } catch (const std::exception& ex) {
+                std::cout << "embedder demo failed: " << ex.what() << '\n';
+            }
+        }
+    }
 
     std::cout << "\nSmoke test complete (elapsed " << elapsed << "s).\n";
     return 0;

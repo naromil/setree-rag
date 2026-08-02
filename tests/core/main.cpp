@@ -25,8 +25,10 @@
 #include <vector>
 
 #include "tree_rag/core/capability.hpp"
+#include "tree_rag/core/context.hpp"
 #include "tree_rag/core/embedder.hpp"
 #include "tree_rag/core/embedding.hpp"
+#include "tree_rag/core/query.hpp"
 #include "tree_rag/core/tree.hpp"
 #include "tree_rag/core/tree_cut.hpp"
 #include "tree_rag/core/tree_node.hpp"
@@ -56,6 +58,33 @@ struct TestEmbedder : core::Embedder {
     std::vector<float> embed(std::string_view) const override {
         return std::vector<float>(kDim, 0.0F);
     }
+};
+
+// Query-surface embedder for the public `retrieve` seam. Returns a fixed NON-zero vector
+// (so L2-normalization stays finite) and counts how many times `embed` is invoked — the
+// prompt must be embedded exactly ONCE per `retrieve` call (normalize-once, ADR-0005 §5),
+// since select_tree_cut only reads `dim()` and the stored fidelity/loss.
+struct CountingEmbedder : core::Embedder {
+    mutable std::size_t embed_calls{0};
+    std::size_t dim() const override { return kDim; }
+    std::vector<float> embed(std::string_view) const override {
+        ++embed_calls;
+        return std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F};
+    }
+};
+
+// Corrupted-contract embedders for the retrieve() fail-fast paths: `embed` returns a
+// vector whose dimension disagrees with `dim()`, or an empty vector.
+struct WrongDimEmbedder : core::Embedder {
+    std::size_t dim() const override { return kDim + 1; }
+    std::vector<float> embed(std::string_view) const override {
+        return std::vector<float>(kDim, 1.0F);  // non-zero, but kDim != dim() == kDim+1
+    }
+};
+
+struct EmptyEmbedder : core::Embedder {
+    std::size_t dim() const override { return kDim; }
+    std::vector<float> embed(std::string_view) const override { return {}; }
 };
 
 // Convenience token estimator mirroring the implementation (used to double-check
@@ -483,6 +512,182 @@ void run_root_over_budget() {
           "degenerate root cut must remain a valid antichain", "root over budget");
 }
 
+// -----------------------------------------------------------------------------------
+// (j) Public query surface — retrieve() + assemble_context() end-to-end (ADR-0007 R3).
+//     A, B, R (internal) with distinct texts; losses pick A as capable (0.2 < 0.5), B and
+//     the root as not-capable (1.0 >= 0.5). All nodes cost 1 token (text <= 4 chars), so
+//     with a generous budget the full-budget cut is {A, b1, b2} at 3 tokens: A halts its
+//     branch as the capable representative; B descends into its leaves.
+// -----------------------------------------------------------------------------------
+void run_retrieve_end_to_end() {
+    Builder b;
+    const core::NodeId root = b.add("root!", /*leaf=*/false, 1.0F);
+    const core::NodeId A = b.add("AAA", /*leaf=*/false, 0.2F);   // capable
+    const core::NodeId B = b.add("BBB", /*leaf=*/false, 1.0F);   // not capable
+    const core::NodeId a1 = b.add("a1", true, 0.0F), a2 = b.add("a2", true, 0.0F);
+    const core::NodeId b1 = b.add("b1", true, 0.0F), b2 = b.add("b2", true, 0.0F);
+    b.link(A, {a1, a2});
+    b.link(B, {b1, b2});
+    b.link(root, {A, B});
+    b.tree.set_root(root);
+
+    CountingEmbedder emb;
+    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
+
+    const core::TreeCut cut = core::retrieve(b.tree, emb, cal, "the user's developer tooling?", 100);
+
+    // normalize-once: `embed` must be called exactly once at the start of the query
+    // (the traversal only queries `dim()` + stored fidelity/loss).
+    CHECK(emb.embed_calls == 1, "retrieve must embed the prompt exactly once", "retrieve e2e");
+    CHECK(is_valid_antichain(b.tree, cut), "retrieve cut must be a valid antichain", "retrieve e2e");
+    const std::vector<core::NodeId> ids = selected_ids(cut);
+    CHECK(ids.size() == 3 && contains(ids, A) && contains(ids, b1) && contains(ids, b2),
+          "expected selected A (capable) + B's leaves (not capable)", "retrieve e2e");
+    CHECK(cut.token_count == 3, "retrieve token_count must be the 3 selected 1-token nodes", "retrieve e2e");
+    CHECK(cut.token_count <= 100, "retrieve cut must respect the budget", "retrieve e2e");
+
+    const std::string ctx = core::assemble_context(cut, 100);
+    const std::size_t pos_a = ctx.find("AAA"), pos_b1 = ctx.find("b1"), pos_b2 = ctx.find("b2");
+    CHECK(pos_a != std::string::npos && pos_b1 != std::string::npos && pos_b2 != std::string::npos &&
+              pos_a < pos_b1 && pos_b1 < pos_b2,
+          "assembled context must contain the selected node texts in traversal order", "retrieve e2e");
+
+    // Guard ordering: an empty prompt must be rejected BEFORE any embedding happens.
+    {
+        bool threw = false;
+        try {
+            (void)core::retrieve(b.tree, emb, cal, "", 100);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw, "empty prompt must throw std::invalid_argument", "retrieve empty prompt");
+        CHECK(emb.embed_calls == 1, "empty prompt must be rejected before embedding", "retrieve empty prompt");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (k) Budget collapse through the public seam: max_tokens=2 forces B's frame to collapse
+//     to {B} (its two 1-token leaves would be 2+1=3 > 2), yielding {A, B} at 2 tokens.
+// -----------------------------------------------------------------------------------
+void run_retrieve_budget_respected() {
+    Builder b;
+    const core::NodeId root = b.add("root!", false, 1.0F);
+    const core::NodeId A = b.add("AAA", false, 0.2F);
+    const core::NodeId B = b.add("BBB", false, 1.0F);
+    b.link(A, {b.add("a1", true, 0.0F), b.add("a2", true, 0.0F)});
+    b.link(B, {b.add("b1", true, 0.0F), b.add("b2", true, 0.0F)});
+    b.link(root, {A, B});
+    b.tree.set_root(root);
+
+    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::TreeCut cut = core::retrieve(b.tree, CountingEmbedder{}, cal, "prompt", 2);
+
+    CHECK(is_valid_antichain(b.tree, cut), "retrieve(budget=2) cut must remain a valid antichain",
+          "retrieve budget");
+    CHECK(cut.token_count <= 2, "retrieve(budget=2) must respect the budget", "retrieve budget");
+    const std::vector<core::NodeId> ids = selected_ids(cut);
+    CHECK(ids.size() == 2 && contains(ids, A) && contains(ids, B),
+          "budget=2 must collapse B's frame to {A, B}", "retrieve budget");
+
+    const std::string ctx = core::assemble_context(cut, 2);
+    CHECK(ctx.find("AAA") != std::string::npos && ctx.find("BBB") != std::string::npos &&
+              ctx.find("AAA") < ctx.find("BBB"),
+          "collapsed context must contain A and B texts in order", "retrieve budget");
+}
+
+// -----------------------------------------------------------------------------------
+// (l) retrieve() must fail fast on embedder-contract corruptions: a prompt embedding of
+//     the wrong dimension, or an empty prompt embedding, both throw std::logic_error.
+// -----------------------------------------------------------------------------------
+void run_retrieve_dimension_mismatch_throws() {
+    Builder b;
+    const core::NodeId root = b.add("root!", false, 1.0F);
+    b.link(root, {b.add("a1", true, 0.0F), b.add("a2", true, 0.0F)});
+    b.tree.set_root(root);
+    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+
+    {
+        WrongDimEmbedder emb;  // embed() returns kDim but dim() == kDim+1
+        bool threw = false;
+        try {
+            (void)core::retrieve(b.tree, emb, cal, "prompt", 100);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw, "prompt embedding dimension mismatch must throw std::logic_error",
+              "retrieve dim mismatch");
+    }
+    {
+        EmptyEmbedder emb;  // embed() returns an empty vector
+        bool threw = false;
+        try {
+            (void)core::retrieve(b.tree, emb, cal, "prompt", 100);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw, "empty prompt embedding must throw std::logic_error", "retrieve empty embed");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (m) max_tokens == 0 through the public seam must yield the same empty cut as the direct
+//     traversal (preserved locked behavior).
+// -----------------------------------------------------------------------------------
+void run_retrieve_zero_budget() {
+    Builder b;
+    const core::NodeId root = b.add("root!", false, 1.0F);
+    b.link(root, {b.add("a1", true, 0.0F), b.add("a2", true, 0.0F)});
+    b.tree.set_root(root);
+
+    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::TreeCut cut = core::retrieve(b.tree, CountingEmbedder{}, cal, "prompt", 0);
+    CHECK(cut.nodes.empty(), "retrieve(max_tokens=0) must yield an empty cut", "retrieve zero");
+    CHECK(cut.token_count == 0, "retrieve(max_tokens=0) token_count must be 0", "retrieve zero");
+}
+
+// -----------------------------------------------------------------------------------
+// (n) assemble_context's fail-fast budget guard: a MULTI-node cut whose token_count
+//     exceeds the budget is corrupt (select_tree_cut never produces one) and must throw;
+//     the documented degenerate last resort — exactly ONE forced representative over
+//     budget — must still assemble.
+// -----------------------------------------------------------------------------------
+void run_assemble_context_budget_guard() {
+    core::Node node_x;  // 1 token, valid address while the cut lives
+    node_x.text = "X";
+    core::Node node_y;
+    node_y.text = "Y";
+
+    {
+        core::TreeCut corrupt;
+        corrupt.nodes = {{0, &node_x, 0}, {1, &node_y, 1}};
+        corrupt.token_count = 999;  // multi-node over-budget cut: corrupt
+        bool threw = false;
+        try {
+            (void)core::assemble_context(corrupt, 5);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw, "multi-node over-budget cut must be rejected with std::logic_error",
+              "assemble guard");
+    }
+    {
+        core::TreeCut degenerate;
+        degenerate.nodes = {{0, &node_x, 0}};  // single forced representative
+        degenerate.token_count = 999;          // the one documented over-budget exception
+        bool threw = false;
+        std::string ctx;
+        try {
+            ctx = core::assemble_context(degenerate, 5);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(!threw, "degenerate single-representative over-budget cut must assemble",
+              "assemble guard");
+        CHECK(ctx.find("X") != std::string::npos, "degenerate cut must serialize its node text",
+              "assemble guard");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -496,6 +701,11 @@ int main() {
     run_dimension_mismatch_throws();
     run_empty_tree();
     run_root_over_budget();
+    run_retrieve_end_to_end();
+    run_retrieve_budget_respected();
+    run_retrieve_dimension_mismatch_throws();
+    run_retrieve_zero_budget();
+    run_assemble_context_budget_guard();
 
     if (g_failures == 0) {
         std::printf("tree-rag-core-test: ALL CHECKS PASSED\n");

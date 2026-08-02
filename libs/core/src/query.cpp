@@ -1,0 +1,46 @@
+#include "tree_rag/core/query.hpp"
+
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+#include "tree_rag/core/embedding.hpp"
+#include "tree_rag/core/tree_cut.hpp"
+
+namespace tree_rag::core {
+
+// The query path's only embedder call: embed `prompt` once and L2-normalize
+// (ADR-0005 §5 step 1-2). Boundary validation happens here — the result is a trusted,
+// typed `Embedding` before any traversal logic touches it (Parse-Don't-Validate, Law 2).
+TreeCut retrieve(const Tree& tree, const Embedder& embedder, const Calibration& cal,
+                 std::string_view prompt, std::size_t max_tokens) {
+    // Early exit: an empty prompt has nothing to retrieve for (and most embedders treat
+    // it as a degenerate input). Fail fast with a descriptive error rather than letting a
+    // meaningless embedding flow into the traversal.
+    if (prompt.empty()) {
+        throw std::invalid_argument("retrieve: prompt must not be empty");
+    }
+
+    const std::size_t d_emb = embedder.dim();
+    Embedding q_unit = embedder.embed_normalized(prompt);
+
+    // Fail fast (Law 4): these are embedder-contract corruptions, not edge cases to paper
+    // over. An empty embedding is never a usable prompt; a prompt embedding whose
+    // dimension disagrees with `embedder.dim()` would poison every capability dot product
+    // in the traversal below.
+    if (q_unit.values.empty()) {
+        throw std::logic_error("retrieve: embedder returned an empty prompt embedding");
+    }
+    if (q_unit.values.size() != d_emb) {
+        throw std::logic_error(
+            "retrieve: prompt embedding dimension " + std::to_string(q_unit.values.size()) +
+            " != embedder dimension " + std::to_string(d_emb));
+    }
+
+    // The traversal and capability logic all live in select_tree_cut (tree_cut.cpp); this
+    // seam just hands it the trusted normalized prompt embedding and the per-call budget.
+    return select_tree_cut(tree, embedder, q_unit, cal, max_tokens);
+}
+
+}  // namespace tree_rag::core

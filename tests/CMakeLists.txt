@@ -11,3 +11,6 @@ set_target_properties(tree_rag_core_test PROPERTIES OUTPUT_NAME "tree-rag-core-t
 tree_rag_configure_target(tree_rag_core_test)
 
 add_test(NAME tree_rag_core_test COMMAND tree_rag_core_test)
+
+# Embed tests (slice 3): WordPiece tokenizer golden tests + gated OnnxEmbedder smoke.
+add_subdirectory(embed)
