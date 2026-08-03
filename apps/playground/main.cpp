@@ -173,23 +173,22 @@ int main() {
         embedder.set(tree.node(kB).text, std::move(b_mean));
     }
 
-    // Populate each internal node's children_embeddings with its direct children's
-    // own embeddings (bottom-up), as the fidelity DP consumes them.
-    for (core::NodeId parent_id : {kRoot, kA, kB}) {
-        core::Node& parent = tree.node(parent_id);
-        for (core::NodeId child_id : parent.child_ids) {
-            parent.children_embeddings.push_back(
-                core::Embedding{embedder.embed(tree.node(child_id).text)});
-        }
+    // Set each node's OWN embedding emb(this) from the fake embedder (design (B)):
+    // the DP reads every child's own_embedding out of the arena, so leaves and
+    // internals alike carry their own vector. The A/B overrides above are honored
+    // because embed() consults the override map by node text.
+    const core::NodeId all_ids[] = {kRoot, kA, kB, 3u, 4u, 5u, 6u, 7u};
+    for (const core::NodeId id : all_ids) {
+        core::Node& node = tree.node(id);
+        node.own_embedding = core::Embedding{embedder.embed(node.text)};
     }
 
     // ========================================================================
-    // Run the additive fidelity/loss DP (ADR-0003 §3-§4). The parent's own
-    // embedding emb(P) comes from the fake embedder via the embed_node hook.
+    // Run the additive fidelity/loss DP (ADR-0003 §3-§4). Pure arithmetic over
+    // the stored own_embeddings — no embedder hook is threaded anymore.
     // ========================================================================
     std::cout << "=== Additive fidelity/loss DP (dim=" << kDim << ") ===\n";
-    core::compute_fidelity_loss(tree, kDim,
-                                [&](const core::Node& node) { return embedder.embed(node.text); });
+    core::compute_fidelity_loss(tree, kDim);
     print_fidelity(tree, kRoot, 0);
 
     // ========================================================================

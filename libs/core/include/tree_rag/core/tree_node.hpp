@@ -18,8 +18,13 @@ struct Node {
     std::string text;                          // summary (internal) or atomic assertion (leaf)
     bool is_leaf{false};
 
-    // Embeddings of the direct children (used by the additive fidelity DP, ADR-0003 §3).
-    std::vector<Embedding> children_embeddings;
+    // THIS node's own embedding, emb(this) — the embedding of this node's text
+    // (a summary for an internal node, an atomic assertion for a leaf), in the
+    // ambient dimension d_emb. A parent derives its children's embeddings by
+    // reading each child's own_embedding from the arena via child_ids (design
+    // decision (B)); the additive fidelity DP (ADR-0003 §3) needs no per-parent
+    // copy because every child's embedding is stored with the child itself.
+    Embedding own_embedding;
     std::vector<NodeId> child_ids;             // for traversal (index-based children)
 
     // Baseline default-constructed, filled by the fidelity/loss DP (ADR-0003 §3-§4):

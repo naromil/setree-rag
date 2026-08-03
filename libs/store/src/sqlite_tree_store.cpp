@@ -16,7 +16,6 @@ namespace tree_rag::store {
 
 namespace {
 
-using tree_rag::core::Embedding;
 using tree_rag::core::Node;
 using tree_rag::core::NodeId;
 using tree_rag::core::Tree;
@@ -110,9 +109,9 @@ void step_to_done(sqlite3_stmt* stmt, const char* what, sqlite3* db) {
 
 // ---------------------------------------------------------------------------
 // Binary serialization — a stable little-endian format shared by save/load:
-//   * std::vector<float>  -> u64 LE count, then that many 4-byte LE IEEE-754 floats.
-//   * children_embeddings -> u64 LE count of embeddings, then per embedding a
-//                            u64 LE value-count followed by that many 4-byte LE floats.
+//   * std::vector<float> -> u64 LE count, then that many 4-byte LE IEEE-754 floats.
+//   * own_embedding      -> a single embedding, serialized exactly as the
+//                           std::vector<float> above (no per-embedding count).
 // ---------------------------------------------------------------------------
 void append_u64(std::vector<std::byte>& out, std::uint64_t v) {
     for (int i = 0; i < 8; ++i) {
@@ -140,15 +139,6 @@ void append_floats(std::vector<std::byte>& out, const std::vector<float>& floats
 std::vector<std::byte> serialize_floats(const std::vector<float>& floats) {
     std::vector<std::byte> out;
     append_floats(out, floats);
-    return out;
-}
-
-std::vector<std::byte> serialize_embeddings(const std::vector<Embedding>& embeddings) {
-    std::vector<std::byte> out;
-    append_u64(out, static_cast<std::uint64_t>(embeddings.size()));
-    for (const Embedding& e : embeddings) {
-        append_floats(out, e.values);
-    }
     return out;
 }
 
@@ -202,21 +192,6 @@ class BlobReader {
             floats.push_back(take_f32());
         }
         return floats;
-    }
-
-    std::vector<Embedding> take_embeddings() {
-        const std::uint64_t count = take_u64();
-        if (count > len_) {
-            fail("implausible embedding count");
-        }
-        std::vector<Embedding> embeddings;
-        embeddings.reserve(static_cast<std::size_t>(count));
-        for (std::uint64_t i = 0; i < count; ++i) {
-            Embedding e;
-            e.values = take_floats();
-            embeddings.push_back(std::move(e));
-        }
-        return embeddings;
     }
 
    private:
@@ -304,7 +279,7 @@ void SqliteTreeStore::create_schema() {
         "  is_leaf INTEGER NOT NULL,"
         "  fidelity BLOB NOT NULL,"
         "  loss REAL NOT NULL,"
-        "  children_embeddings BLOB NOT NULL);"
+        "  own_embedding BLOB NOT NULL);"
         "CREATE TABLE IF NOT EXISTS edges("
         "  parent_id INTEGER NOT NULL,"
         "  child_id INTEGER NOT NULL,"
@@ -327,7 +302,7 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
         if (!tree.empty()) {
             std::vector<NodeId> ids = collect_all_ids(tree);
             const char* insert_node =
-                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, children_embeddings) "
+                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, own_embedding) "
                 "VALUES(?1, ?2, ?3, ?4, ?5, ?6)";
             const char* insert_edge =
                 "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
@@ -340,14 +315,15 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
             for (const NodeId id : ids) {
                 const Node& n = tree.node(id);
                 const std::vector<std::byte> fidelity = serialize_floats(n.fidelity);
-                const std::vector<std::byte> children = serialize_embeddings(n.children_embeddings);
+                const std::vector<std::byte> own =
+                    serialize_floats(n.own_embedding.values);
 
                 bind_int64(st_node.get(), 1, static_cast<std::int64_t>(id), "bind node id", db_);
                 bind_text(st_node.get(), 2, n.text, "bind node text", db_);
                 bind_int64(st_node.get(), 3, n.is_leaf ? 1 : 0, "bind node leaf", db_);
                 bind_blob(st_node.get(), 4, fidelity, "bind node fidelity", db_);
                 bind_double(st_node.get(), 5, static_cast<double>(n.loss), "bind node loss", db_);
-                bind_blob(st_node.get(), 6, children, "bind node children", db_);
+                bind_blob(st_node.get(), 6, own, "bind node own_embedding", db_);
                 step_to_done(st_node.get(), "insert node", db_);
 
                 const std::vector<NodeId> child_ids = tree.children(id);
@@ -387,7 +363,7 @@ Tree SqliteTreeStore::load_tree() const {
     Tree tree;
 
     const char* select_nodes =
-        "SELECT id, text, is_leaf, fidelity, loss, children_embeddings "
+        "SELECT id, text, is_leaf, fidelity, loss, own_embedding "
         "FROM nodes ORDER BY id";
     Prepared st_nodes(db_, select_nodes, "select nodes");
     while (true) {
@@ -403,7 +379,7 @@ Tree SqliteTreeStore::load_tree() const {
         const int col_leaf = 2;
         const int col_fidelity = 3;
         const int col_loss = 4;
-        const int col_children = 5;
+        const int col_own = 5;
 
         Node n;
         // add_node() reassigns id to the arena index, so the stored id is not written
@@ -423,10 +399,10 @@ Tree SqliteTreeStore::load_tree() const {
                               "node fidelity blob");
         n.fidelity = fid_reader.take_floats();
 
-        BlobReader ch_reader(sqlite3_column_blob(st_nodes.get(), col_children),
-                             static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_children)),
-                             "children embeddings blob");
-        n.children_embeddings = ch_reader.take_embeddings();
+        BlobReader own_reader(sqlite3_column_blob(st_nodes.get(), col_own),
+                              static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_own)),
+                              "own_embedding blob");
+        n.own_embedding.values = own_reader.take_floats();
 
         tree.add_node(std::move(n));
     }

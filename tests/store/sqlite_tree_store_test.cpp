@@ -59,7 +59,7 @@ core::Embedding make_emb(std::vector<float> values) {
 
 // Builds a non-trivial multi-level tree: root -> [A, B]; A -> [a1, a2];
 // B -> [b1, b2]. Nodes carry distinct texts, leaf flags, fidelity vectors, loss,
-// and children_embeddings aligned with child_ids order.
+// and a per-node own_embedding (the node's own embedding, design decision (B)).
 core::Tree make_tree() {
     core::Tree t;
 
@@ -68,6 +68,7 @@ core::Tree make_tree() {
     root.is_leaf = false;
     root.fidelity = {0.10F, 0.20F, 0.30F, 0.40F};
     root.loss = 0.90F;
+    root.own_embedding = make_emb({0.010F, 0.011F, 0.012F, 0.013F});
     t.add_node(std::move(root));  // id 0
 
     core::Node a;
@@ -75,6 +76,7 @@ core::Tree make_tree() {
     a.is_leaf = false;
     a.fidelity = {0.11F, 0.21F, 0.31F, 0.41F};
     a.loss = 0.80F;
+    a.own_embedding = make_emb({0.110F, 0.111F, 0.112F, 0.113F});
     t.add_node(std::move(a));  // id 1
 
     core::Node a1;
@@ -82,6 +84,7 @@ core::Tree make_tree() {
     a1.is_leaf = true;
     a1.fidelity = {1.00F, 0.00F, 0.00F, 0.00F};
     a1.loss = 0.01F;
+    a1.own_embedding = make_emb({0.210F, 0.211F, 0.212F, 0.213F});
     t.add_node(std::move(a1));  // id 2
 
     core::Node a2;
@@ -89,6 +92,7 @@ core::Tree make_tree() {
     a2.is_leaf = true;
     a2.fidelity = {0.00F, 1.00F, 0.00F, 0.00F};
     a2.loss = 0.02F;
+    a2.own_embedding = make_emb({0.310F, 0.311F, 0.312F, 0.313F});
     t.add_node(std::move(a2));  // id 3
 
     core::Node b;
@@ -96,6 +100,7 @@ core::Tree make_tree() {
     b.is_leaf = false;
     b.fidelity = {0.12F, 0.22F, 0.32F, 0.42F};
     b.loss = 0.70F;
+    b.own_embedding = make_emb({0.410F, 0.411F, 0.412F, 0.413F});
     t.add_node(std::move(b));  // id 4
 
     core::Node b1;
@@ -103,6 +108,7 @@ core::Tree make_tree() {
     b1.is_leaf = true;
     b1.fidelity = {0.50F, 0.51F, 0.52F, 0.53F};  // deliberately non-trivial values
     b1.loss = 0.03F;
+    b1.own_embedding = make_emb({0.510F, 0.511F, 0.512F, 0.513F});
     t.add_node(std::move(b1));  // id 5
 
     core::Node b2;
@@ -110,24 +116,12 @@ core::Tree make_tree() {
     b2.is_leaf = true;
     b2.fidelity = {0.60F, 0.61F, 0.62F, 0.63F};
     b2.loss = 0.04F;
+    b2.own_embedding = make_emb({0.610F, 0.611F, 0.612F, 0.613F});
     t.add_node(std::move(b2));  // id 6
 
-    // children_embeddings aligned with child_ids order.
     t.node(0).child_ids = {1, 4};
-    t.node(0).children_embeddings = {
-        make_emb({0.010F, 0.011F, 0.012F, 0.013F}),
-        make_emb({0.014F, 0.015F, 0.016F, 0.017F}),
-    };
     t.node(1).child_ids = {2, 3};
-    t.node(1).children_embeddings = {
-        make_emb({0.110F, 0.111F, 0.112F, 0.113F}),
-        make_emb({0.114F, 0.115F, 0.116F, 0.117F}),
-    };
     t.node(4).child_ids = {5, 6};
-    t.node(4).children_embeddings = {
-        make_emb({0.500F, 0.501F, 0.502F, 0.503F}),
-        make_emb({0.504F, 0.505F, 0.506F, 0.507F}),
-    };
 
     t.set_root(0);
     return t;
@@ -159,17 +153,8 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-bool embeddings_approx(const std::vector<core::Embedding>& a,
-                       const std::vector<core::Embedding>& b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (!floats_approx(a[i].values, b[i].values)) {
-            return false;
-        }
-    }
-    return true;
+bool embeddings_approx(const core::Embedding& a, const core::Embedding& b) {
+    return floats_approx(a.values, b.values);
 }
 
 bool nodes_equal(const core::Tree& x, const core::Tree& y) {
@@ -192,7 +177,7 @@ bool nodes_equal(const core::Tree& x, const core::Tree& y) {
         if (a.child_ids != b.child_ids) {
             return false;
         }
-        if (!embeddings_approx(a.children_embeddings, b.children_embeddings)) {
+        if (!embeddings_approx(a.own_embedding, b.own_embedding)) {
             return false;
         }
     }
@@ -297,8 +282,8 @@ void run_embedding_integrity() {
     n.text = "embedding carrier";
     n.is_leaf = true;
     n.fidelity = std::vector<float>(kGolden, kGolden + 4);
+    n.own_embedding = make_emb(std::vector<float>(kGolden, kGolden + 4));
     t.add_node(std::move(n));  // id 0
-    t.node(0).children_embeddings = {make_emb(std::vector<float>(kGolden, kGolden + 4))};
     t.set_root(0);
 
     store.save_tree(t);
@@ -307,9 +292,8 @@ void run_embedding_integrity() {
                         std::vector<float>(kGolden, kGolden + 4)),
           "fidelity vector must round-trip bit-consistently (float tolerance)",
           "embedding integrity");
-    CHECK(embeddings_approx(loaded.node(0).children_embeddings,
-                            t.node(0).children_embeddings),
-          "children embeddings must round-trip bit-consistently (float tolerance)",
+    CHECK(embeddings_approx(loaded.node(0).own_embedding, t.node(0).own_embedding),
+          "own_embedding must round-trip bit-consistently (float tolerance)",
           "embedding integrity");
 }
 

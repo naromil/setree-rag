@@ -1,30 +1,33 @@
 #pragma once
 
 #include <cstddef>
-#include <functional>
-#include <vector>
 
 #include "tree_rag/core/tree.hpp"
 
 namespace tree_rag::core {
 
-// Caller-supplied source of a node's own embedding emb(X) in ambient dim d_emb.
-// This replaces the absent in-core embedder: the online slice stores no per-node
-// embeddings other than `children_embeddings`, so the caller drives the DP with
-// synthetic or real embeddings through this hook.
-using EmbedNodeFn = std::function<std::vector<float>(const Node&)>;
-
 // Post-order (children-before-parent) additive DP from ADR-0003 §3-§4, canonical
-// form. For each internal node P:
-//   approx_leaves_centroid(P) = mean_i ( emb(C_i) + fidelity(C_i) )
-//   fidelity(P)               = approx_leaves_centroid(P) - emb(P)
-//   loss(P)                   = ||fidelity(P)|| + mean_i loss(C_i)
-// Each child's embedding emb(C_i) is read from `P.children_embeddings` when that
-// vector is fully populated (one entry per child); otherwise it comes from
-// `embed_node(child)`. The parent's own embedding emb(P) always comes from
-// `embed_node(P)`; because the root has no parent, its embedding is never stored
-// anywhere, so `embed_node` must supply one for it. Leaves keep fidelity = 0-vector
-// and loss = 0 by definition.
-void compute_fidelity_loss(Tree& tree, std::size_t d_emb, const EmbedNodeFn& embed_node);
+// form. For each internal node P with children C_i:
+//   fidelity(P) = ( mean_i emb(C_i.own_embedding) − emb(P.own_embedding) )
+//               + mean_i fidelity(C_i)
+//   loss(P)     = ||fidelity(P)|| + mean_i loss(C_i)
+// Leaves keep fidelity = 0-vector and loss = 0 by definition.
+//
+// Every embedding is read from stored state (design decision (B)): a child's
+// emb(C_i) is that child's own `own_embedding` in the arena, and the parent's
+// emb(P) is its own `own_embedding`. There is no caller-supplied embed hook — the
+// DP is pure arithmetic over the tree it is given. The root has no parent, so its
+// `own_embedding` must be set like any other internal node's before this runs.
+//
+// @param tree  the arena to compute in place; fidelity/loss are filled on every node
+// @param d_emb the ambient embedder dimension; every own_embedding (and the
+//              resulting fidelity) must have exactly this many components
+//
+// @throws std::logic_error   if an internal node's own_embedding is unset (empty)
+//                            or has the wrong dimension, or if a child's
+//                            own_embedding dimension disagrees with d_emb
+// @throws std::invalid_argument if d_emb == 0 (would silently degenerate every
+//                               fidelity to empty and corrupt capability scoring)
+void compute_fidelity_loss(Tree& tree, std::size_t d_emb);
 
 }  // namespace tree_rag::core

@@ -1,14 +1,17 @@
 #include "tree_rag/core/fidelity.hpp"
 
 #include <cmath>
-#include <functional>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace tree_rag::core {
 namespace {
 
-// Post-order (children-before-parent) DP over the arena starting at `id`.
-void dp_walk(Tree& tree, NodeId id, std::size_t d_emb, const EmbedNodeFn& embed_node) {
+// Post-order (children-before-parent) DP over the arena starting at `id`. Pure
+// arithmetic over stored state: every node's embedding comes from its own
+// `own_embedding`, read out of the arena (design decision (B)).
+void dp_walk(Tree& tree, NodeId id, std::size_t d_emb) {
     Node& node = tree.node(id);
 
     // Leaves are their own representative: zero fidelity and zero loss by definition.
@@ -23,27 +26,39 @@ void dp_walk(Tree& tree, NodeId id, std::size_t d_emb, const EmbedNodeFn& embed_
         throw std::logic_error("compute_fidelity_loss: internal node has no children");
     }
 
-    // Recurse into children first (post-order).
-    for (NodeId child_id : child_ids) {
-        dp_walk(tree, child_id, d_emb, embed_node);
+    // Fail fast: an unchecked empty own_embedding would corrupt every descent score,
+    // and there is no embed hook left to synthesize one (ADR-0003 §3 design (B)).
+    if (node.own_embedding.values.empty()) {
+        throw std::logic_error("compute_fidelity_loss: internal node id=" + std::to_string(id) +
+                               " has an unset (empty) own_embedding; set it before the DP");
+    }
+    if (node.own_embedding.values.size() != d_emb) {
+        throw std::logic_error("compute_fidelity_loss: internal node id=" + std::to_string(id) +
+                               " own_embedding dimension " +
+                               std::to_string(node.own_embedding.values.size()) +
+                               " != d_emb=" + std::to_string(d_emb));
     }
 
-    const std::vector<Embedding>& stored = node.children_embeddings;
-    const bool use_stored = (stored.size() == child_ids.size());
+    // Recurse into children first (post-order).
+    for (NodeId child_id : child_ids) {
+        dp_walk(tree, child_id, d_emb);
+    }
 
     std::vector<float> centroid(d_emb, 0.0F);
     float child_loss_sum = 0.0F;
 
-    for (std::size_t i = 0; i < child_ids.size(); ++i) {
-        const Node& child = tree.node(child_ids[i]);
+    for (NodeId child_id : child_ids) {
+        const Node& child = tree.node(child_id);
 
-        // Child's own embedding: prefer stored children_embeddings, else embed_node.
-        const std::vector<float> child_emb =
-            use_stored ? stored[i].values : embed_node(child);
+        // Each child's own embedding emb(C_i) is its stored own_embedding; the DP
+        // never consults an embedder, so a dimension mismatch here is a corrupt tree.
+        const std::vector<float>& child_emb = child.own_embedding.values;
         if (child_emb.size() != d_emb) {
-            throw std::logic_error("compute_fidelity_loss: child embedding dimension mismatch");
+            throw std::logic_error("compute_fidelity_loss: child id=" + std::to_string(child_id) +
+                                   " own_embedding dimension mismatch (expected d_emb=" +
+                                   std::to_string(d_emb) + ", got " +
+                                   std::to_string(child_emb.size()) + ")");
         }
-
         for (std::size_t d = 0; d < d_emb; ++d) {
             centroid[d] += child_emb[d] + child.fidelity[d];
         }
@@ -55,17 +70,11 @@ void dp_walk(Tree& tree, NodeId id, std::size_t d_emb, const EmbedNodeFn& embed_
         centroid[d] /= child_count;
     }
 
-    // Parent's own embedding emb(P) always comes from the caller-supplied hook.
-    const std::vector<float> parent_emb = embed_node(node);
-    if (parent_emb.size() != d_emb) {
-        throw std::logic_error("compute_fidelity_loss: node embedding dimension mismatch");
-    }
-
-    // fidelity(P) = approx_leaves_centroid(P) - emb(P)
+    // fidelity(P) = (mean_i emb(C_i) − emb(P)) + mean_i fidelity(C_i)
     std::vector<float> fidelity(d_emb, 0.0F);
     float fidelity_norm_sq = 0.0F;
     for (std::size_t d = 0; d < d_emb; ++d) {
-        fidelity[d] = centroid[d] - parent_emb[d];
+        fidelity[d] = centroid[d] - node.own_embedding.values[d];
         fidelity_norm_sq += fidelity[d] * fidelity[d];
     }
 
@@ -77,11 +86,15 @@ void dp_walk(Tree& tree, NodeId id, std::size_t d_emb, const EmbedNodeFn& embed_
 
 }  // namespace
 
-void compute_fidelity_loss(Tree& tree, std::size_t d_emb, const EmbedNodeFn& embed_node) {
-    if (!embed_node) {
-        throw std::invalid_argument("compute_fidelity_loss: embed_node is required");
+void compute_fidelity_loss(Tree& tree, std::size_t d_emb) {
+    if (d_emb == 0) {
+        throw std::invalid_argument("compute_fidelity_loss: d_emb must be positive");
     }
-    dp_walk(tree, tree.root(), d_emb, embed_node);
+    // An empty arena has no root to walk — nothing to compute.
+    if (tree.empty()) {
+        return;
+    }
+    dp_walk(tree, tree.root(), d_emb);
 }
 
 }  // namespace tree_rag::core
