@@ -17,3 +17,7 @@ add_subdirectory(embed)
 
 # Store tests (slice 2): SQLite-backed SqliteTreeStore round-trips on a temp file.
 add_subdirectory(store)
+
+# Maintain tests (slice 4a): TargetLLM interface + OpenAI-compatible REST client
+# against an in-process TCP mock server.
+add_subdirectory(maintain)

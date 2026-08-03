@@ -1,0 +1,224 @@
+// OpenAiCompatibleLlm — local OpenAI-compatible REST TargetLLM (slice 4a).
+//
+// One generic complete() (M1) speaking the OpenAI chat-completions wire format:
+//   POST {base_url}/chat/completions
+//   body:  {"model", "messages", "temperature", "max_tokens"}
+//   hdrs:  Content-Type: application/json [+ Authorization: Bearer <key> iff set]
+//
+// Retry policy (E2), owned entirely here — callers see success-or-throw:
+//   * retry ONLY on CURLE_COULDNT_CONNECT, CURLE_OPERATION_TIMEDOUT, HTTP 5xx
+//   * permanent (throw immediately): HTTP 4xx and malformed response JSON
+//   * bounded by config_.max_retries total attempts; backoff 250/500/1000ms
+//
+// libcurl's automatic global init (>= 7.84) is relied upon; this TU never calls
+// curl_global_init/cleanup so a library instance can't tear down another user's
+// global state on destruction.
+
+#include "tree_rag/maintain/openai_compatible_llm.hpp"
+
+#include <chrono>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+#include <nlohmann/json.hpp>
+
+namespace tree_rag::maintain {
+namespace {
+
+using json = nlohmann::json;
+
+constexpr long kBackoffMs[] = {250, 500, 1000};  // per retry number: 1st 250, 2nd 500, 3rd+ 1000
+
+// curl write callback: appends every received chunk to the scratch response buffer.
+std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* userdata) {
+    auto* buf = static_cast<std::string*>(userdata);
+    buf->append(data, size * nmemb);
+    return size * nmemb;
+}
+
+std::string endpoint_url(const std::string& base_url) {
+    std::string url = base_url;
+    if (!url.empty() && url.back() == '/') {
+        url.pop_back();  // base_url documented without a trailing slash; tolerate one
+    }
+    return url + "/chat/completions";
+}
+
+// A transient failure is one worth retrying (E2): connect refused/aborted or a read
+// timeout at transport level, or any HTTP 5xx server error.
+bool is_transient(CURLcode result, long http_code) {
+    if (result == CURLE_COULDNT_CONNECT || result == CURLE_OPERATION_TIMEDOUT) {
+        return true;
+    }
+    return http_code >= 500 && http_code != 0;
+}
+
+std::string describe_failure(CURLcode result, long http_code, const std::string& http_body) {
+    std::string msg;
+    if (result != CURLE_OK) {
+        msg += std::string("libcurl error (") +
+               std::string(curl_easy_strerror(result)) + ")";
+    }
+    if (http_code != 0) {
+        if (!msg.empty()) {
+            msg += "; ";
+        }
+        msg += "HTTP " + std::to_string(http_code);
+    }
+    // OpenAI-compatible servers return an "error" object in the body; surface a short
+    // excerpt of it (bounded) so failures are descriptive, not opaque.
+    const std::size_t excerpt_len = 300;
+    if (!http_body.empty()) {
+        msg += "; response body: ";
+        msg += http_body.substr(0, excerpt_len);
+        if (http_body.size() > excerpt_len) {
+            msg += "...";
+        }
+    }
+    return msg;
+}
+
+void sleep_backoff(int retry_number) {
+    const int idx = (retry_number - 1 < 3) ? retry_number - 1 : 2;
+    std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[idx]));
+}
+
+// RAII for a curl_slist header chain: freed on scope exit whether complete() returns
+// or throws, so no manual free is needed on any path.
+struct CurlSlistGuard {
+    curl_slist* list{nullptr};
+    ~CurlSlistGuard() {
+        if (list != nullptr) {
+            curl_slist_free_all(list);
+        }
+    }
+};
+
+// Boundary parse (Parse, Don't Validate): checks the HTTP response's shape ONCE here
+// and hands a trusted ChatResult to the caller. Any malformed/missing field is a
+// permanent, immediate std::runtime_error — response parsing is never retried.
+ChatResult parse_response(const std::string& body) {
+    json doc;
+    try {
+        doc = json::parse(body);
+    } catch (const json::parse_error& e) {
+        throw std::runtime_error("malformed JSON from Target LLM: " +
+                                 std::string(e.what()));
+    }
+
+    const bool well_formed = doc.is_object() && doc.contains("choices") &&
+                             doc["choices"].is_array() && !doc["choices"].empty() &&
+                             doc["choices"][0].is_object() &&
+                             doc["choices"][0].contains("message") &&
+                             doc["choices"][0]["message"].is_object() &&
+                             doc["choices"][0]["message"].contains("content") &&
+                             doc["choices"][0]["message"]["content"].is_string();
+    if (!well_formed) {
+        throw std::runtime_error(
+            "malformed Target LLM response: missing choices[0].message.content");
+    }
+
+    ChatResult result;
+    result.content = doc["choices"][0]["message"]["content"].get<std::string>();
+    return result;
+}
+
+json serialize_request(const ChatParams& params, const std::string& model) {
+    json request;
+    if (!model.empty()) {
+        request["model"] = model;  // empty model => omit, let the endpoint default
+    }
+    json messages = json::array();
+    for (const ChatMessage& message : params.messages) {
+        messages.push_back({{"role", message.role}, {"content", message.content}});
+    }
+    request["messages"] = std::move(messages);
+    request["temperature"] = params.temperature;
+    request["max_tokens"] = params.max_tokens;
+    return request;
+}
+
+}  // namespace
+
+OpenAiCompatibleLlm::OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config)
+    : config_(std::move(config)), handle_(nullptr) {
+    if (config_.base_url.empty()) {
+        throw std::invalid_argument(
+            "OpenAiCompatibleLlmConfig::base_url is required (e.g. "
+            "\"http://localhost:8080/v1\")");
+    }
+    handle_ = curl_easy_init();
+    if (handle_ == nullptr) {
+        throw std::runtime_error(
+            "OpenAiCompatibleLlm: curl_easy_init failed (no easy handle available)");
+    }
+}
+
+OpenAiCompatibleLlm::~OpenAiCompatibleLlm() {
+    if (handle_ != nullptr) {
+        curl_easy_cleanup(handle_);
+    }
+}
+
+ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
+    if (handle_ == nullptr) {
+        throw std::logic_error("OpenAiCompatibleLlm used after resource was freed");
+    }
+
+    const std::string url = endpoint_url(config_.base_url);
+    const std::string body = serialize_request(params, config_.model).dump();
+    CurlSlistGuard headers;
+    headers.list = curl_slist_append(nullptr, "Content-Type: application/json");
+    if (headers.list == nullptr) {
+        throw std::runtime_error("OpenAiCompatibleLlm: out of memory building request headers");
+    }
+    if (!config_.api_key.empty()) {
+        curl_slist* with_auth =
+            curl_slist_append(headers.list, ("Authorization: Bearer " + config_.api_key).c_str());
+        if (with_auth == nullptr) {
+            throw std::runtime_error("OpenAiCompatibleLlm: out of memory building request headers");
+        }
+        headers.list = with_auth;
+    }
+
+    curl_easy_setopt(handle_, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(handle_, CURLOPT_POST, 1L);
+    curl_easy_setopt(handle_, CURLOPT_COPYPOSTFIELDS, body.c_str());  // copied by libcurl
+    curl_easy_setopt(handle_, CURLOPT_HTTPHEADER, headers.list);
+    curl_easy_setopt(handle_, CURLOPT_TIMEOUT_MS, config_.timeout_s * 1000L);
+    curl_easy_setopt(handle_, CURLOPT_CONNECTTIMEOUT_MS, 10L * 1000L);
+    curl_easy_setopt(handle_, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(handle_, CURLOPT_WRITEFUNCTION, on_write);
+    curl_easy_setopt(handle_, CURLOPT_WRITEDATA, std::addressof(response_body_));
+
+    const int max_attempts = (config_.max_retries < 1) ? 1 : config_.max_retries;
+    CURLcode result = CURLE_OK;
+    long http_code = 0;
+    for (int attempt = 1; attempt <= max_attempts; ++attempt) {
+        response_body_.clear();
+        result = curl_easy_perform(handle_);
+        http_code = 0;
+        (void)curl_easy_getinfo(handle_, CURLINFO_RESPONSE_CODE, &http_code);
+
+        if (result == CURLE_OK && http_code >= 200 && http_code < 300) {
+            return parse_response(response_body_);  // headers freed by the RAII guard
+        }
+
+        const bool last_attempt = (attempt == max_attempts);
+        if (is_transient(result, http_code) && !last_attempt) {
+            sleep_backoff(attempt);
+            continue;  // retry: same handle, same URL/headers; only the buffer is re-cleared
+        }
+
+        const std::string excerpt =
+            result == CURLE_OK ? response_body_ : std::string{};  // HTTP-level failure
+        throw std::runtime_error(
+            "OpenAiCompatibleLlm::complete failed after " + std::to_string(attempt) +
+            " attempt(s): " + describe_failure(result, http_code, excerpt));
+    }
+    throw std::logic_error("OpenAiCompatibleLlm::complete retry loop fell through");
+}
+
+}  // namespace tree_rag::maintain
