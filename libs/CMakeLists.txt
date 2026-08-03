@@ -2,3 +2,4 @@
 # CMakeLists; apps (the only wiring points) live under apps/.
 add_subdirectory(core)
 add_subdirectory(embed)
+add_subdirectory(store)

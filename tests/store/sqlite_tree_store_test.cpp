@@ -1,0 +1,331 @@
+// SqliteTreeStore round-trip tests (slice 2).
+//
+// Zero-dependency assert harness (mirrors tests/core/main.cpp): CHECK macro +
+// main returning failure. Uses a REAL temp file (not :memory:) so on-disk
+// serialization is genuinely exercised, and includes a durability round-trip
+// across a fresh connection (close + reopen the same db path).
+
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include "tree_rag/core/embedding.hpp"
+#include "tree_rag/core/tree.hpp"
+#include "tree_rag/core/tree_node.hpp"
+#include "tree_rag/store/sqlite_tree_store.hpp"
+
+namespace core = tree_rag::core;
+namespace store = tree_rag::store;
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(cond, msg, tag)                                                           \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            ++g_failures;                                                               \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
+        }                                                                               \
+    } while (0)
+
+// A unique temp db path under the system temp dir; removed on destruction.
+struct TempDb {
+    std::filesystem::path path;
+    TempDb() {
+        const std::string name = "tree_rag_store_test_" +
+                                 std::to_string(static_cast<unsigned long long>(
+                                     ::getpid())) + "_" + std::to_string(g_serial++);
+        path = std::filesystem::temp_directory_path() / name;
+    }
+    ~TempDb() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    static int g_serial;
+};
+int TempDb::g_serial = 0;
+
+core::Embedding make_emb(std::vector<float> values) {
+    core::Embedding e;
+    e.values = std::move(values);
+    return e;
+}
+
+// Builds a non-trivial multi-level tree: root -> [A, B]; A -> [a1, a2];
+// B -> [b1, b2]. Nodes carry distinct texts, leaf flags, fidelity vectors, loss,
+// and children_embeddings aligned with child_ids order.
+core::Tree make_tree() {
+    core::Tree t;
+
+    core::Node root;
+    root.text = "root summary";
+    root.is_leaf = false;
+    root.fidelity = {0.10F, 0.20F, 0.30F, 0.40F};
+    root.loss = 0.90F;
+    t.add_node(std::move(root));  // id 0
+
+    core::Node a;
+    a.text = "A summary";
+    a.is_leaf = false;
+    a.fidelity = {0.11F, 0.21F, 0.31F, 0.41F};
+    a.loss = 0.80F;
+    t.add_node(std::move(a));  // id 1
+
+    core::Node a1;
+    a1.text = "a1 fact";
+    a1.is_leaf = true;
+    a1.fidelity = {1.00F, 0.00F, 0.00F, 0.00F};
+    a1.loss = 0.01F;
+    t.add_node(std::move(a1));  // id 2
+
+    core::Node a2;
+    a2.text = "a2 fact";
+    a2.is_leaf = true;
+    a2.fidelity = {0.00F, 1.00F, 0.00F, 0.00F};
+    a2.loss = 0.02F;
+    t.add_node(std::move(a2));  // id 3
+
+    core::Node b;
+    b.text = "B summary";
+    b.is_leaf = false;
+    b.fidelity = {0.12F, 0.22F, 0.32F, 0.42F};
+    b.loss = 0.70F;
+    t.add_node(std::move(b));  // id 4
+
+    core::Node b1;
+    b1.text = "b1 fact";
+    b1.is_leaf = true;
+    b1.fidelity = {0.50F, 0.51F, 0.52F, 0.53F};  // deliberately non-trivial values
+    b1.loss = 0.03F;
+    t.add_node(std::move(b1));  // id 5
+
+    core::Node b2;
+    b2.text = "b2 fact";
+    b2.is_leaf = true;
+    b2.fidelity = {0.60F, 0.61F, 0.62F, 0.63F};
+    b2.loss = 0.04F;
+    t.add_node(std::move(b2));  // id 6
+
+    // children_embeddings aligned with child_ids order.
+    t.node(0).child_ids = {1, 4};
+    t.node(0).children_embeddings = {
+        make_emb({0.010F, 0.011F, 0.012F, 0.013F}),
+        make_emb({0.014F, 0.015F, 0.016F, 0.017F}),
+    };
+    t.node(1).child_ids = {2, 3};
+    t.node(1).children_embeddings = {
+        make_emb({0.110F, 0.111F, 0.112F, 0.113F}),
+        make_emb({0.114F, 0.115F, 0.116F, 0.117F}),
+    };
+    t.node(4).child_ids = {5, 6};
+    t.node(4).children_embeddings = {
+        make_emb({0.500F, 0.501F, 0.502F, 0.503F}),
+        make_emb({0.504F, 0.505F, 0.506F, 0.507F}),
+    };
+
+    t.set_root(0);
+    return t;
+}
+
+// Number of nodes in the flat arena (probed by index until out of range).
+std::size_t node_count(const core::Tree& t) {
+    std::size_t n = 0;
+    while (true) {
+        try {
+            (void)t.node(static_cast<core::NodeId>(n));
+            ++n;
+        } catch (const std::out_of_range&) {
+            break;
+        }
+    }
+    return n;
+}
+
+bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!(std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])) <= 1e-5)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool embeddings_approx(const std::vector<core::Embedding>& a,
+                       const std::vector<core::Embedding>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!floats_approx(a[i].values, b[i].values)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool nodes_equal(const core::Tree& x, const core::Tree& y) {
+    if (node_count(x) != node_count(y)) {
+        return false;
+    }
+    if (x.root() != y.root()) {
+        return false;
+    }
+    const std::size_t n = node_count(x);
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node& a = x.node(static_cast<core::NodeId>(i));
+        const core::Node& b = y.node(static_cast<core::NodeId>(i));
+        if (a.text != b.text || a.is_leaf != b.is_leaf || a.loss != b.loss) {
+            return false;
+        }
+        if (!floats_approx(a.fidelity, b.fidelity)) {
+            return false;
+        }
+        if (a.child_ids != b.child_ids) {
+            return false;
+        }
+        if (!embeddings_approx(a.children_embeddings, b.children_embeddings)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void run_round_trip_same_connection() {
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    const core::Tree original = make_tree();
+
+    store.save_tree(original);
+    const core::Tree loaded = store.load_tree();
+    CHECK(node_count(loaded) == 7, "loaded tree must contain all 7 nodes", "round-trip");
+    CHECK(nodes_equal(original, loaded), "loaded tree must equal the saved tree", "round-trip");
+}
+
+void run_calibration_round_trip() {
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+
+    // Defaults before any save.
+    {
+        const auto [loss, fidelity] = store.load_calibration_baselines();
+        CHECK(loss == 1.0F && fidelity == 1.0F,
+              "no baselines stored -> defaults (1.0, 1.0) without throwing", "calibration");
+    }
+
+    store.save_calibration_baselines(0.75F, 0.25F);
+    {
+        const auto [loss, fidelity] = store.load_calibration_baselines();
+        CHECK(loss == 0.75F && fidelity == 0.25F, "saved baselines must load back",
+              "calibration");
+    }
+
+    // Overwrite (UPSERT) semantics.
+    store.save_calibration_baselines(0.50F, 0.50F);
+    {
+        const auto [loss, fidelity] = store.load_calibration_baselines();
+        CHECK(loss == 0.50F && fidelity == 0.50F, "UPSERT must overwrite prior baselines",
+              "calibration");
+    }
+}
+
+void run_durability_across_connection() {
+    const TempDb db;
+
+    // Write with one connection, then close it.
+    {
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(make_tree());
+        writer.save_calibration_baselines(0.60F, 0.40F);
+    }
+
+    // Reopen the same file with a fresh connection and read it back.
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(nodes_equal(make_tree(), loaded), "durable tree must survive a fresh connection",
+          "durability");
+    const auto [loss, fidelity] = reader.load_calibration_baselines();
+    CHECK(loss == 0.60F && fidelity == 0.40F, "baselines must survive a fresh connection",
+          "durability");
+}
+
+void run_empty_throws() {
+    // A brand-new, never-saved db has no nodes -> load_tree throws.
+    {
+        const TempDb db;
+        store::SqliteTreeStore store(db.path);
+        bool threw = false;
+        try {
+            (void)store.load_tree();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "load_tree on a never-saved db must throw runtime_error", "empty");
+    }
+
+    // Saving an empty tree, then loading, must also throw.
+    {
+        const TempDb db;
+        store::SqliteTreeStore store(db.path);
+        const core::Tree empty;
+        store.save_tree(empty);  // persists an empty set; allowed
+        bool threw = false;
+        try {
+            (void)store.load_tree();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "load_tree after saving an empty tree must throw runtime_error", "empty");
+    }
+}
+
+void run_embedding_integrity() {
+    const float kGolden[] = {0.1234567F, -0.7654321F, 3.14159265F, 2.7182818F};
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+
+    core::Tree t;
+    core::Node n;
+    n.text = "embedding carrier";
+    n.is_leaf = true;
+    n.fidelity = std::vector<float>(kGolden, kGolden + 4);
+    t.add_node(std::move(n));  // id 0
+    t.node(0).children_embeddings = {make_emb(std::vector<float>(kGolden, kGolden + 4))};
+    t.set_root(0);
+
+    store.save_tree(t);
+    const core::Tree loaded = store.load_tree();
+    CHECK(floats_approx(loaded.node(0).fidelity,
+                        std::vector<float>(kGolden, kGolden + 4)),
+          "fidelity vector must round-trip bit-consistently (float tolerance)",
+          "embedding integrity");
+    CHECK(embeddings_approx(loaded.node(0).children_embeddings,
+                            t.node(0).children_embeddings),
+          "children embeddings must round-trip bit-consistently (float tolerance)",
+          "embedding integrity");
+}
+
+}  // namespace
+
+int main() {
+    run_round_trip_same_connection();
+    run_calibration_round_trip();
+    run_durability_across_connection();
+    run_empty_throws();
+    run_embedding_integrity();
+
+    if (g_failures == 0) {
+        std::printf("tree-rag-store-test: ALL CHECKS PASSED\n");
+        return EXIT_SUCCESS;
+    }
+    std::fprintf(stderr, "tree-rag-store-test: %d CHECK(S) FAILED\n", g_failures);
+    return EXIT_FAILURE;
+}

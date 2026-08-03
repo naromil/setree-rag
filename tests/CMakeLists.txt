@@ -14,3 +14,6 @@ add_test(NAME tree_rag_core_test COMMAND tree_rag_core_test)
 
 # Embed tests (slice 3): WordPiece tokenizer golden tests + gated OnnxEmbedder smoke.
 add_subdirectory(embed)
+
+# Store tests (slice 2): SQLite-backed SqliteTreeStore round-trips on a temp file.
+add_subdirectory(store)
