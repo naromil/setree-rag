@@ -1,17 +1,12 @@
 #include "tree_rag/core/tree_cut.hpp"
 
-#include <algorithm>
+#include "tree_rag/core/tokens.hpp"
+
 #include <functional>
 #include <stdexcept>
 
 namespace tree_rag::core {
 namespace {
-
-// Rough token estimate: ~4 characters per token, floored at 1 so every node costs at
-// least one token of assembled context (a collapsed representative is never "free").
-std::size_t estimate_tokens(const std::string& text) {
-    return std::max<std::size_t>(1, text.size() / 4);
-}
 
 // Restore `cut` to the state captured by `marker_nodes`/`marker_tokens` — the commit
 // point just before a not-capable frame began expanding its children. Rolling back to a

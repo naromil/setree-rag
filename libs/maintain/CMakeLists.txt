@@ -1,11 +1,14 @@
 # tree_rag_maintain — the OFFLINE maintenance surface (ADR-0007 §3 §4). The TargetLLM
-# abstract interface + concrete local OpenAI-compatible REST client (slice 4a), and the
+# abstract interface + concrete local OpenAI-compatible REST client (slice 4a), the
 # deterministic insert_leaf maintenance API (slice 4b) — the no-LLM, pure-arithmetic
-# synchronous insertion path (ADR-0004 §3a, ADR-0007 §9). insert_leaf depends only on
-# core's abstract Embedder/TreeStore interfaces (the concrete store is injected by the
-# caller), so just as tree_rag_store binds libsqlite3, this library binds libcurl
-# (transport) and nlohmann/json (wire format) — the online/offline seam stays intact
-# because tree_rag_core never links these.
+# synchronous insertion path (ADR-0004 §3a, ADR-0007 §9) — and the offset-aware
+# summarize_subtree maintenance API (slice 4c, ADR-0005 §3 (Fb″)): Target-LLM-driven
+# parent-summary rewrites with ε-gated fidelity-anchor search and (E4) size
+# enforcement under the Parent-Summary Size Constraint (PART 1). The maintainers
+# depend only on core's abstract Embedder/TreeStore/TargetLLM interfaces (the
+# concrete store is injected by the caller), so just as tree_rag_store binds
+# libsqlite3, this library binds libcurl (transport) and nlohmann/json (wire format)
+# — the online/offline seam stays intact because tree_rag_core never links these.
 #
 # Dependencies found via pkg-config (verified on this system: `libcurl`, `nlohmann_json`
 # both present). No hard-coded include paths.
@@ -16,6 +19,7 @@ pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
 add_library(tree_rag_maintain STATIC
     src/insert_leaf.cpp
     src/openai_compatible_llm.cpp
+    src/summarize_subtree.cpp
 )
 
 target_include_directories(tree_rag_maintain PUBLIC
