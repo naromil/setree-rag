@@ -1,6 +1,7 @@
 #include "tree_rag/core/fidelity.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,6 +85,37 @@ void dp_walk(Tree& tree, NodeId id, std::size_t d_emb) {
     node.loss = fidelity_norm + child_loss_sum / child_count;
 }
 
+// Post-order (children-before-parent) depth pass over the arena starting at `id`.
+// Pure arithmetic over stored structure: a leaf has no children and is 0; an
+// internal node is 1 + the largest of its children's depths. Mirrors the shape of
+// dp_walk so both passes share one structural guard.
+void depth_walk(Tree& tree, NodeId id) {
+    Node& node = tree.node(id);
+
+    // Leaves hold no subtree: zero depth by definition.
+    if (node.is_leaf) {
+        node.subtree_depth = 0;
+        return;
+    }
+
+    const std::vector<NodeId> child_ids = tree.children(id);
+    if (child_ids.empty()) {
+        throw std::logic_error("compute_subtree_depths: internal node has no children");
+    }
+
+    // Recurse into children first (post-order), then take the max child depth.
+    std::uint32_t max_child_depth = 0;
+    for (NodeId child_id : child_ids) {
+        depth_walk(tree, child_id);
+        const std::uint32_t child_depth = tree.node(child_id).subtree_depth;
+        if (child_depth > max_child_depth) {
+            max_child_depth = child_depth;
+        }
+    }
+
+    node.subtree_depth = max_child_depth + 1;
+}
+
 }  // namespace
 
 void compute_fidelity_loss(Tree& tree, std::size_t d_emb) {
@@ -95,6 +127,14 @@ void compute_fidelity_loss(Tree& tree, std::size_t d_emb) {
         return;
     }
     dp_walk(tree, tree.root(), d_emb);
+}
+
+void compute_subtree_depths(Tree& tree) {
+    // An empty arena has no root to walk — nothing to compute.
+    if (tree.empty()) {
+        return;
+    }
+    depth_walk(tree, tree.root());
 }
 
 }  // namespace tree_rag::core

@@ -279,6 +279,7 @@ void SqliteTreeStore::create_schema() {
         "  is_leaf INTEGER NOT NULL,"
         "  fidelity BLOB NOT NULL,"
         "  loss REAL NOT NULL,"
+        "  subtree_depth INTEGER NOT NULL,"
         "  own_embedding BLOB NOT NULL);"
         "CREATE TABLE IF NOT EXISTS edges("
         "  parent_id INTEGER NOT NULL,"
@@ -302,8 +303,9 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
         if (!tree.empty()) {
             std::vector<NodeId> ids = collect_all_ids(tree);
             const char* insert_node =
-                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, own_embedding) "
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6)";
+                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
+                "own_embedding) "
+                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)";
             const char* insert_edge =
                 "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
             const char* insert_root = "INSERT INTO root(node_id) VALUES(?1)";
@@ -323,7 +325,9 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
                 bind_int64(st_node.get(), 3, n.is_leaf ? 1 : 0, "bind node leaf", db_);
                 bind_blob(st_node.get(), 4, fidelity, "bind node fidelity", db_);
                 bind_double(st_node.get(), 5, static_cast<double>(n.loss), "bind node loss", db_);
-                bind_blob(st_node.get(), 6, own, "bind node own_embedding", db_);
+                bind_int64(st_node.get(), 6, static_cast<std::int64_t>(n.subtree_depth),
+                           "bind node subtree_depth", db_);
+                bind_blob(st_node.get(), 7, own, "bind node own_embedding", db_);
                 step_to_done(st_node.get(), "insert node", db_);
 
                 const std::vector<NodeId> child_ids = tree.children(id);
@@ -363,7 +367,7 @@ Tree SqliteTreeStore::load_tree() const {
     Tree tree;
 
     const char* select_nodes =
-        "SELECT id, text, is_leaf, fidelity, loss, own_embedding "
+        "SELECT id, text, is_leaf, fidelity, loss, subtree_depth, own_embedding "
         "FROM nodes ORDER BY id";
     Prepared st_nodes(db_, select_nodes, "select nodes");
     while (true) {
@@ -379,7 +383,8 @@ Tree SqliteTreeStore::load_tree() const {
         const int col_leaf = 2;
         const int col_fidelity = 3;
         const int col_loss = 4;
-        const int col_own = 5;
+        const int col_subtree_depth = 5;
+        const int col_own = 6;
 
         Node n;
         // add_node() reassigns id to the arena index, so the stored id is not written
@@ -393,6 +398,8 @@ Tree SqliteTreeStore::load_tree() const {
         }
         n.is_leaf = sqlite3_column_int(st_nodes.get(), col_leaf) != 0;
         n.loss = static_cast<float>(sqlite3_column_double(st_nodes.get(), col_loss));
+        n.subtree_depth =
+            static_cast<std::uint32_t>(sqlite3_column_int64(st_nodes.get(), col_subtree_depth));
 
         BlobReader fid_reader(sqlite3_column_blob(st_nodes.get(), col_fidelity),
                               static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_fidelity)),

@@ -29,7 +29,13 @@ struct Node {
 
     // Baseline default-constructed, filled by the fidelity/loss DP (ADR-0003 §3-§4):
     std::vector<float> fidelity;               // ambient dim d_emb; empty until computed
-    float loss{0.0f};                          // additive scalar
+    float loss{0.0F};                          // additive scalar
+
+    // Baseline default-constructed, filled by the whole-tree depth pass
+    // (core::compute_subtree_depths): the max root-to-leaf path below THIS node,
+    // counted in edges. A leaf has no children, so its subtree depth is 0; an
+    // internal node's is 1 + max over its children.
+    std::uint32_t subtree_depth{0};
 };
 
 }  // namespace tree_rag::core

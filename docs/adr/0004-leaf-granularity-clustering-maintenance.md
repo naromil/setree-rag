@@ -158,3 +158,7 @@ The re-cluster authority is scoped to the re-summarized subtree only; large-scal
 - HNSW: Malkov & Yashunin, *TPAMI* 2020.
 - adRAP / EraRAG: incremental tree maintenance with bounded propagation (≤5 levels).
 - Ψ-RAG (ICML 2026): uniform-cluster-shape critique of k-means/GMM on skewed corpora.
+
+## Note (slice 4d): arity breach is a maintenance-time trigger
+
+The hard branching-factor cap of 7 (ADR-0004 §2b) is enforced at build time (Leiden resolution/min_comm_size) and, at incremental maintenance time, by the arity-anomaly trigger in the RC4 state machine (ADR-0005 §4 amendment): any parent observed with more than 7 children is a candidate for re-clustering. Rationale: a capability failure multiplies context by arity in the tree cut, so an unchecked fanout breach compounds query-time budget cost.

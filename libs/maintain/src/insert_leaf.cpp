@@ -251,6 +251,11 @@ InsertResult insert_leaf(tree_rag::core::Tree& tree,
     // diverging from the canonical form. Leaves stay 0/0 by the DP's definition.
     tree_rag::core::compute_fidelity_loss(tree, d_emb);
 
+    // The arena shape changed (a new leaf edge), so every node's subtree_depth is
+    // stale; recompute it with the same canonical whole-tree pass. Depths are pure
+    // structure (no embedder), so this second pass is cheap.
+    tree_rag::core::compute_subtree_depths(tree);
+
     // Persist the mutated tree (R2-a: the save happens inside insert_leaf).
     store.save_tree(tree);
 

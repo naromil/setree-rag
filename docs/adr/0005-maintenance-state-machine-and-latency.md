@@ -139,3 +139,20 @@ The following bullets were pooled for calibration in earlier drafts. ADR-0006 re
 - ADR-0002 §4, §6: embedder interface; online invariant.
 - adRAP / EraRAG: literature context for the ≤5-layer propagation cap (rejected here for v0).
 - RUMS (Fisher et al., arXiv 2604.14473, 2026): capability-decision prior art; the latency budget set in §5 is what makes the (Ca) geometric predictor viable at query time.
+
+## Amendment (slice 4d): RC4 re-cluster refinement — depth-2 slice, four triggers, flag percolation
+
+**Date:** 2026-08-05
+
+The RC4 state machine was refined during implementation review (slice 4d). Only `re_cluster_subtree()` and `insert_leaf()` change tree shape at incremental time; since `insert_leaf` is a simple greedy placement, re-clustering must (a) cover insert_leaf's placement mistakes, (b) express all tree shapes that insert_leaf combined with re-clustering can produce, (c) keep the tree relatively balanced (similar leaf depths — balance is a TREND, not a hard invariant), and (d) be cheap (never processes all of P's leaves).
+
+1. **Scope is P's local depth-2 slice.** `re_cluster_subtree` operates over P, its children, and its grandchildren (≤ 1 + 7 + 49 nodes), not over P's full leaf set.
+2. **New per-node field `subtree_depth`.** `uint32`, the max root-to-leaf path length below the node (leaf = 0; internal = 1 + max over children); maintained by a whole-tree post-order pass after every shape change (`core::compute_subtree_depths`), alongside the fidelity/loss DP. Persisted in the store's `nodes` table.
+3. **Four entry triggers** (evaluated in order, one structural action max per call, no recursion):
+   - **Depth anomaly:** some child C_k has `subtree_depth(C_k) > median(sibling depths) + Δ` (Δ = 1). Action: **flatten** — promote exactly ONE node (C_k's deepest grandchild) up to P; skipped if C_k has < 2 children (the arena has no node deletion, so flatten would strand C_k).
+   - **Arity anomaly (T4):** `|children(P)| > 7`. Action: defer to `re_cluster_subtree` (Leiden, slice 4f) — no incremental change. A capability failure multiplies context by arity (ADR-0004 §2b), so fanout is capped at 7 and the breach is a maintenance trigger.
+   - **RC3 sibling anomaly / flag:** a child C_k with `flagged_children.contains(C_k)` or `loss(C_k) > 3 × median(sibling losses)`. Action: **regroup** C_k's CHILDREN (never nodes inserted between P and C_k — loss(C_k) measures C_k's whole subtree, so C_k's own mess is not fixable from above).
+   - **RC2 re-summary floor:** only when no structural trigger fired. After N = 2 failed re-summarization attempts (`re_summary_floor(P) = 1.5 × median(‖fidelity(C_i)‖)`), the set of leaves is a bad fit for P; set `restructure_needed` and percolate up the sweep.
+4. **Regroup materialization.** The LLM clusters the child set (grammar `Group <n>: <id>; <id>; ...`, exactly-once membership, ≤ 7 per group; |S| ≥ k_min = 5 defers to Leiden). All-singleton or one-group-holds-all outcomes are no-ops. The FIRST non-singleton group re-purposes C_k itself (C_k.child_ids = first group ∪ singletons, singleton relative order preserved); every OTHER non-singleton group becomes a NEW internal sibling under P with mean-of-members birth embedding. Then bottom-up re-summarization (new nodes → C_k → P) and depth refresh.
+5. **`restructure_needed` percolation.** A node cannot fix its own leaf-set fit — its parent can. RC2 failure sets `restructure_needed = true`; `maintenance_sweep` (bottom-up, post-order) carries a sweep-local flagged set and processes a node iff `needs_maintenance(node)` (loss > λ_l·loss_baseline OR ‖fidelity‖ > λ_f·fidelity_baseline) OR any of its children was flagged.
+6. **Deep persistent mess** is a full-rebuild candidate (slice 4f HNSW-Leiden machinery), out of re_cluster scope.

@@ -12,7 +12,7 @@ namespace tree_rag::store {
 // the abstract core::TreeStore interface.
 //
 // On-disk format:
-//   * nodes(id, text, is_leaf, fidelity BLOB, loss, own_embedding BLOB)
+//   * nodes(id, text, is_leaf, fidelity BLOB, loss, subtree_depth, own_embedding BLOB)
 //       `fidelity` and `own_embedding` are the little-endian blobs documented in
 //       sqlite_tree_store.cpp's serialization notes.
 //   * edges(parent_id, child_id, child_order)   — sibling order preserved.

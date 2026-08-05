@@ -30,4 +30,20 @@ namespace tree_rag::core {
 //                               fidelity to empty and corrupt capability scoring)
 void compute_fidelity_loss(Tree& tree, std::size_t d_emb);
 
+// Post-order (children-before-parent) whole-tree pass that fills every node's
+// `subtree_depth`: the max root-to-leaf path below the node, counted in edges.
+//   leaf     -> 0                          (a leaf has no children)
+//   internal -> 1 + max_i subtree_depth(C_i)
+//
+// Pure arithmetic over the arena — it reads only child_ids and is_leaf, never an
+// embedder, and writes only subtree_depth. An empty tree has no root to walk and
+// is a no-op.
+//
+// @param tree  the arena to compute in place; subtree_depth is filled on every node
+//
+// @throws std::logic_error if a non-leaf node has no children (malformed tree —
+//                          the same well-formedness assumption compute_fidelity_loss
+//                          relies on, so the two passes can share one guard style)
+void compute_subtree_depths(Tree& tree);
+
 }  // namespace tree_rag::core

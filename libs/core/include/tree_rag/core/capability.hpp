@@ -6,12 +6,15 @@
 namespace tree_rag::core {
 
 // v0 calibration pool (ADR-0006 §1). Static placeholders τ/β live in config and are
-// loaded at startup; `loss_baseline` is the median loss over internal nodes, written
-// by maintain's periodic walk and read here at each capability evaluation.
+// loaded at startup; `loss_baseline` and `fidelity_baseline` are the medians over
+// internal nodes (ADR-0006 §1, §2a), written by maintain's periodic walk and read
+// here at each capability evaluation (`fidelity_baseline` also anchors the
+// offset-aware ε floor and the needs_maintenance gate).
 struct Calibration {
-    float beta{1.0f};            // loss-vs-direction weight (placeholder, unit-free via normalization)
-    float tau{0.5f};             // capability threshold (placeholder)
-    float loss_baseline{1.0f};   // median loss over internal nodes (default 1.0)
+    float beta{1.0f};                // loss-vs-direction weight (placeholder, unit-free via normalization)
+    float tau{0.5f};                 // capability threshold (placeholder)
+    float loss_baseline{1.0f};       // median loss over internal nodes (default 1.0)
+    float fidelity_baseline{1.0f};   // median ||fidelity|| over internal nodes (default 1.0)
 };
 
 // Two-signal additive capability score (ADR-0003 §5, ADR-0006 §1):

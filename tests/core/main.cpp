@@ -28,6 +28,7 @@
 #include "tree_rag/core/context.hpp"
 #include "tree_rag/core/embedder.hpp"
 #include "tree_rag/core/embedding.hpp"
+#include "tree_rag/core/fidelity.hpp"
 #include "tree_rag/core/query.hpp"
 #include "tree_rag/core/tree.hpp"
 #include "tree_rag/core/tree_cut.hpp"
@@ -688,6 +689,84 @@ void run_assemble_context_budget_guard() {
     }
 }
 
+// -----------------------------------------------------------------------------------
+// (o) compute_subtree_depths: the whole-tree post-order depth pass must fill every
+//     node's subtree_depth as max root-to-leaf path below it in edges — leaves 0,
+//     parents of leaves 1, a 3-level chain root 2, and a node with children of
+//     different depths takes the max+1. Empty tree is a no-op; a non-leaf node
+//     without children is a malformed tree and must fail fast.
+// -----------------------------------------------------------------------------------
+void run_compute_subtree_depths() {
+    Builder b;
+    // 0: root -> {1, 4, 6, 9}; 1: A -> {2, 3} leaves; 4: 2-level chain -> {5};
+    // 6: 3-level chain -> 7 -> 8; 9: mixed-depth node -> {10 (leaf), 11 -> 12}.
+    const core::NodeId root = b.internal(1, 1.0F);      // id 0
+    const core::NodeId A = b.internal(1, 1.0F);         // id 1
+    const core::NodeId a1 = b.leaf(1);                  // id 2
+    const core::NodeId a2 = b.leaf(1);                  // id 3
+    const core::NodeId two_level_root = b.internal(1, 1.0F);  // id 4
+    const core::NodeId two_level_leaf = b.leaf(1);      // id 5
+    const core::NodeId three_level_root = b.internal(1, 1.0F);  // id 6
+    const core::NodeId three_level_mid = b.internal(1, 1.0F);   // id 7
+    const core::NodeId three_level_leaf = b.leaf(1);    // id 8
+    const core::NodeId mixed = b.internal(1, 1.0F);     // id 9
+    const core::NodeId mixed_leaf = b.leaf(1);          // id 10
+    const core::NodeId mixed_chain = b.internal(1, 1.0F);  // id 11
+    const core::NodeId mixed_chain_leaf = b.leaf(1);    // id 12
+
+    b.link(A, {a1, a2});
+    b.link(two_level_root, {two_level_leaf});
+    b.link(three_level_root, {three_level_mid});
+    b.link(three_level_mid, {three_level_leaf});
+    b.link(mixed, {mixed_leaf, mixed_chain});
+    b.link(mixed_chain, {mixed_chain_leaf});
+    b.link(root, {A, two_level_root, three_level_root, mixed});
+    b.tree.set_root(root);
+
+    core::compute_subtree_depths(b.tree);
+
+    const struct { core::NodeId id; std::uint32_t expected; } kExpect[] = {
+        {root, 3},                  // max(1, 1, 2, 2) + 1
+        {A, 1}, {a1, 0}, {a2, 0},   // parent of leaves / leaves
+        {two_level_root, 1}, {two_level_leaf, 0},
+        {three_level_root, 2}, {three_level_mid, 1}, {three_level_leaf, 0},
+        {mixed, 2},                 // children of depths 0 (leaf) and 1 (chain)
+        {mixed_leaf, 0}, {mixed_chain, 1}, {mixed_chain_leaf, 0},
+    };
+    for (const auto& [id, expected] : kExpect) {
+        CHECK(b.tree.node(id).subtree_depth == expected,
+              "subtree_depth must equal the max root-to-leaf path below the node",
+              ("compute_subtree_depths [id=" + std::to_string(id) + "]").c_str());
+    }
+
+    // An empty arena has no root to walk: must be a silent no-op.
+    {
+        core::Tree empty;
+        bool threw = false;
+        try {
+            core::compute_subtree_depths(empty);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(!threw, "empty tree must be a silent no-op", "compute_subtree_depths empty");
+    }
+
+    // A non-leaf node without children is a malformed tree: fail fast.
+    {
+        Builder malformed;
+        const core::NodeId bad = malformed.internal(1, 1.0F);  // internal, no children
+        malformed.tree.set_root(bad);
+        bool threw = false;
+        try {
+            core::compute_subtree_depths(malformed.tree);
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw, "an internal node without children must throw std::logic_error",
+              "compute_subtree_depths malformed");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -706,6 +785,7 @@ int main() {
     run_retrieve_dimension_mismatch_throws();
     run_retrieve_zero_budget();
     run_assemble_context_budget_guard();
+    run_compute_subtree_depths();
 
     if (g_failures == 0) {
         std::printf("tree-rag-core-test: ALL CHECKS PASSED\n");
