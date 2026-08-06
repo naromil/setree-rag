@@ -51,6 +51,7 @@ tests/               zero-dependency test harnesses per target
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/adr/0001–0014** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
+- [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, MCP server, HNSW scale-up, v1 capability-predictor slots)
 
 ## Status
 
