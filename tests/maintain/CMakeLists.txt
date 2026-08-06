@@ -1,8 +1,10 @@
 # Maintain tests: TargetLLM interface + local OpenAI-compatible REST client (slice 4a),
 # the deterministic insert_leaf maintenance API (slice 4b), the offset-aware
-# summarize_subtree API (slice 4c), and the RC4 maintainer state machine
+# summarize_subtree API (slice 4c), the RC4 maintainer state machine
 # maintain_subtree (slice 4d, PART 1: gate, flatten, arity deferral, RC2 floor,
-# guards). The OpenAiCompatibleLlm test exercises the real
+# guards), and the host-facing maintenance-pass layer (slice 4e: baseline refresh,
+# due_for_maintenance, run_maintenance_pass with per-node error isolation, and
+# trigger_maintain). The OpenAiCompatibleLlm test exercises the real
 # libcurl + JSON wire path against an in-process TCP mock server (loopback only, no
 # subprocess, no external network), so it runs un-gated inside ctest. The mock server
 # needs std::thread -> Threads. The insert_leaf and summarize_subtree tests are pure
@@ -46,3 +48,16 @@ set_target_properties(tree_rag_maintain_maintain_subtree_test PROPERTIES
 tree_rag_configure_target(tree_rag_maintain_maintain_subtree_test)
 add_test(NAME tree_rag_maintain_maintain_subtree_test COMMAND
     tree_rag_maintain_maintain_subtree_test)
+
+# The slice 4e host-facing pass test follows the insert_leaf pattern: pure arithmetic
+# + fake doubles, with the persistence cases (baseline medians, end-of-pass save,
+# trigger_maintain round-trip) driving the REAL SqliteTreeStore against a temp file —
+# hence tree_rag_maintain + tree_rag_store.
+add_executable(tree_rag_maintain_maintenance_pass_test maintenance_pass_test.cpp)
+target_link_libraries(tree_rag_maintain_maintenance_pass_test PRIVATE
+    tree_rag_maintain tree_rag_store)
+set_target_properties(tree_rag_maintain_maintenance_pass_test PROPERTIES
+    OUTPUT_NAME "tree-rag-maintain-maintenance-pass-test")
+tree_rag_configure_target(tree_rag_maintain_maintenance_pass_test)
+add_test(NAME tree_rag_maintain_maintenance_pass_test COMMAND
+    tree_rag_maintain_maintenance_pass_test)

@@ -162,3 +162,15 @@ The re-cluster authority is scoped to the re-summarized subtree only; large-scal
 ## Note (slice 4d): arity breach is a maintenance-time trigger
 
 The hard branching-factor cap of 7 (ADR-0004 §2b) is enforced at build time (Leiden resolution/min_comm_size) and, at incremental maintenance time, by the arity-anomaly trigger in the RC4 state machine (ADR-0005 §4 amendment): any parent observed with more than 7 children is a candidate for re-clustering. Rationale: a capability failure multiplies context by arity in the tree cut, so an unchecked fanout breach compounds query-time budget cost.
+
+## Amendment (slice 4e): periodic maintenance passes — host-owned scheduling
+
+Date: 2026-08-06
+
+The maintenance cadence of ADR-0004 §3b is concretized in the library as pure, deterministic functions; the scheduling loop itself lives in the host (or the MCP server), not inside the library. The library's surface is `refresh_baselines`, `due_for_maintenance`, `run_maintenance_pass`, and the `trigger_maintain` convenience.
+
+1. **Host-owned scheduling.** The library exposes pure functions; the host owns the 30s baseline-refresh timer and the 5min maintenance-pass timer (one-loop glue). This keeps the library free of background threads and keeps query-path concurrency an explicit host concern.
+2. **`refresh_baselines` (30s cadence, no LLM).** A read-only walk collecting `loss` and `‖fidelity‖` over internal nodes only (leaves are 0/0 by definition); lower-middle medians (index `(n-1)/2`, the same convention as the 4d flatten median) are written to the SQLite calibration table via `TreeStore::save_calibration_baselines`. An empty tree or a tree with no internal nodes skips the write entirely (store defaults stay in effect; quiet trees never touch the calibration table). Store-write failure propagates.
+3. **`due_for_maintenance` (threshold-triggered early sweep probe).** A read-only probe returning every internal node passing the `needs_maintenance` gate (`loss > λ_l·loss_baseline` OR `‖fidelity‖ > λ_f·fidelity_baseline`), in ascending NodeId order. The host polls it after insert bursts and fires an early maintenance pass when it is non-empty — this is the demand-driven front line of ADR-0004 §3b.
+4. **`run_maintenance_pass` (5min cadence, also fired early).** Runs the RC4 maintenance over the in-memory tree with per-node error isolation: a `std::runtime_error` from one node (e.g. an LLM transport failure after the client's bounded retries) is counted into `errors` and the sweep continues — the failed node is never modified and is retried on the next pass. `std::logic_error` / `std::out_of_range` (corrupted arena) still propagate. The tree is persisted exactly once at the end (`TreeStore::save_tree`), so partial progress survives. Returns a `MaintainPassResult` with aggregate counts (nodes processed, flattened, regrouped, deferred, truncated, errors, restructure pending).
+5. **`trigger_maintain` (MCP tool surface).** The convenience entry for the MCP server's `trigger_maintain` tool: refreshes baselines first (fresh baselines drive the pass gates), then runs the pass with the refreshed calibration.
