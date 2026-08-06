@@ -196,3 +196,13 @@ None at the ADR level. The three empirical placeholders (`α₁, β, τ`) are de
 - ADR-0005 §5 — query-time latency budget (the 30s baseline cadence here is the cheaper tier; the 5min maintenance cadence is the expensive tier; both consistent with L4).
 - ADR-0004 §2b — arity ≤ 7 hard cap (upper-bounds min_comm_size).
 - RUMS (Fisher et al., arXiv 2604.14473, 2026) — Pearson ceiling warning; motivates the conservative threshold-model choice (G2 rather than (G4) scale-free).
+
+## Amendment (slice 4f): exact kNN for v0; HNSW as the documented scale-up path
+
+Date: 2026-08-06
+
+The initial-build deterministic phase (ADR-0004 §2 / TC4) uses Leiden community detection over a k-nearest-neighbor graph. HC2's HNSW index is deferred for v0.
+
+1. **Exact kNN for v0.** The kNN graph is built by brute-force cosine similarity over L2-normalized leaf/summary embeddings — `O(n²·d)` with `k = 32` neighbors per node, similarity clamped at 0 (negative similarities are not edges), ties broken by lowest NodeId. Deterministic, zero new dependencies. The build is an offline operation (not the 1000ms query path) and v0 corpora (hundreds to low thousands of leaves) make brute force seconds-fast on the same CPU the embedder uses.
+2. **HNSW remains the documented scale-up path.** When a corpus outgrows brute force, the kNN index is swapped for HNSW with the HC2 knob values (`M=16, ef_construction=200, ef_search=50, k=32`) — `k=32` is unchanged; only the index becomes approximate. The neighborhood-size contract that shapes the tree is preserved exactly.
+3. **Leiden is hand-rolled** (Traag, Waltman & van Eck 2019): local-moving + refinement + aggregation, deterministic (ascending vertex order, ties to lowest community id), communities guaranteed connected, bounded passes/levels for guaranteed termination. Consistent with the repo's dependency-free component pattern (hand-rolled WordPiece tokenizer, exact kNN).

@@ -29,6 +29,9 @@ pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
 add_library(tree_rag_maintain STATIC
     src/insert_leaf.cpp
     src/maintenance_pass.cpp
+    src/leiden.cpp
+    src/clustering.cpp
+    src/build_tree.cpp
     src/maintain_subtree.cpp
     src/openai_compatible_llm.cpp
     src/summarize_subtree.cpp

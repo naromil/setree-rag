@@ -61,3 +61,24 @@ set_target_properties(tree_rag_maintain_maintenance_pass_test PROPERTIES
 tree_rag_configure_target(tree_rag_maintain_maintenance_pass_test)
 add_test(NAME tree_rag_maintain_maintenance_pass_test COMMAND
     tree_rag_maintain_maintenance_pass_test)
+
+# The slice 4f Leiden test is pure arithmetic over hand-built Graph fixtures —
+# tree_rag_maintain only, no store.
+add_executable(tree_rag_maintain_leiden_test leiden_test.cpp)
+target_link_libraries(tree_rag_maintain_leiden_test PRIVATE tree_rag_maintain)
+set_target_properties(tree_rag_maintain_leiden_test PROPERTIES
+    OUTPUT_NAME "tree-rag-maintain-leiden-test")
+tree_rag_configure_target(tree_rag_maintain_leiden_test)
+add_test(NAME tree_rag_maintain_leiden_test COMMAND tree_rag_maintain_leiden_test)
+
+# The slice 4f build_tree test follows the insert_leaf persistence pattern: pure
+# arithmetic + fake embedder/LLM doubles, with the build's inside persistence driving
+# the REAL SqliteTreeStore against a temp file — hence tree_rag_maintain +
+# tree_rag_store.
+add_executable(tree_rag_maintain_build_tree_test build_tree_test.cpp)
+target_link_libraries(tree_rag_maintain_build_tree_test PRIVATE
+    tree_rag_maintain tree_rag_store)
+set_target_properties(tree_rag_maintain_build_tree_test PROPERTIES
+    OUTPUT_NAME "tree-rag-maintain-build-tree-test")
+tree_rag_configure_target(tree_rag_maintain_build_tree_test)
+add_test(NAME tree_rag_maintain_build_tree_test COMMAND tree_rag_maintain_build_tree_test)
