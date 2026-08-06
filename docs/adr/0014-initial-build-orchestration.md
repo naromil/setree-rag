@@ -1,0 +1,44 @@
+# ADR-0014: Initial Build Orchestration — build_tree (Exact kNN + Leiden + Arity Cap)
+
+**Status:** Accepted
+**Date:** 2026-08-06
+**Source:** V0 implementation session (ses_05a7 continuation) — slice-grilling + implementation records
+**Resolves:** ADR-0004 §2's open build-pipeline question (how the deterministic initial build assembles the tree), and ADR-0006's slice-4f amendment (exact kNN for v0; HNSW as the documented scale-up path).
+
+## Context
+
+ADR-0004 §2 locked the hybrid build (TC7): a deterministic clusterer at initial build time, with the AI maintainer re-clustering ragged subtrees at maintenance time, and a hard branching-factor cap of 7 (a capability failure multiplies context by arity in the tree cut — ADR-0004 §2b). ADR-0006's slice-4f amendment locked exact kNN for v0 with HNSW knobs (M=16, ef_construction=200, ef_search=50, k=32) as the documented scale-up contract. This ADR locks the build pipeline implemented in slice 4f: `build_tree`.
+
+## Decisions
+
+### 1. Public API
+
+`build_tree(leaves, embedder, llm, store, opts) → BuildResult{tree, root}` with `LeafInput{text}`, `BuildOptions{resolution=1.0, min_comm_size=4, k_neighbors=32, arity_cap=7, summarize}`. All option/input validation happens BEFORE any mutation or LLM call (blank leaf → invalid_argument; resolution ≤ 0, min_comm_size == 0, k_neighbors == 0, arity_cap == 0 → invalid_argument; embedder.dim() == 0 → logic_error). The function persists via `store.save_tree(tree)` itself and returns the moved Tree + root so the host can serve queries immediately.
+
+### 2. Exact kNN for v0 (HNSW deferred)
+
+The level graph is built by exact brute-force kNN: embeddings L2-normalized once, cosine similarities clamped at 0 (negative similarities are never edges), per-vertex top-k by (similarity desc, id asc), undirected symmetric edges with weight = similarity. k = 32 default. HNSW remains the documented scale-up path (ADR-0006 amendment): when corpus size makes brute-force quadratic cost unacceptable, swap the builder behind the same `knn_graph` contract.
+
+### 3. Per-level pipeline
+
+For each level's vertex set (embeddings in hand): knn_graph → leiden_communities → merge_small_communities (any community with < min_comm_size members merges into its most-similar NEIGHBORING community by mean-embedding cosine, ties → lowest community id; a community with no neighbor stays; iterate to fixpoint) → enforce_arity_cap (recursive Leiden on each oversized community's induced subgraph while it makes progress — ≥ 2 sub-communities with max sub-size < current size; otherwise similarity-greedy bisection: seed1 = member farthest from the piece centroid, seed2 = member farthest from seed1, remaining members assigned to the nearer seed, tie → lower id; bisection halves sizes so it terminates). Result: every community ≤ arity_cap = 7.
+
+### 4. Node construction and summarization
+
+Each community becomes ONE internal node: child_ids in ascending member order, birth own_embedding = the mean of the members' own_embeddings, text initially empty. Nodes are then summarized bottom-up (creation order) with the offset-aware summarizer (ADR-0012). Level 1 is a clean children-only rewrite (leaves have zero fidelity → the ε-gate admits all children but leaves have no proper descendants → no anchors); higher levels exercise the (Fb″) anchor walk naturally on real-fidelity children. The mean birth embedding is overwritten by the summarizer's re-embed of the draft. Leaf embeddings are computed exactly once per leaf.
+
+### 5. Convergence and the forest handling
+
+After a level: exactly 1 community → that node IS the root; 2–7 communities → a NEW summarizing root over them (mean birth embedding, summarized once); more than 7 → ascend one level over the post-summarize own_embeddings. Level cap 16, with a degenerate last resort: if the community count stops decreasing or the cap is reached, a final root is created over ALL current nodes (arity violation accepted and documented). IMPORTANT structural fact: the arena is a FOREST during the build — `summarize_subtree`'s whole-tree fidelity DP walks from `tree.root()`, so each new internal node is set_root'd BEFORE its own summarize; the final root is set at convergence.
+
+### 6. Small inputs
+
+0 leaves → empty tree persisted (load_tree on it throws, per the store contract) and root 0 returned. 1 leaf → the leaf is the root. 2–7 leaves → Leiden yields one community → a single internal root over all leaves, summarized once.
+
+## Consequences
+
+1. The build is deterministic and dependency-free (no external graph library, no ANN index in v0).
+2. Every internal node has ≤ 7 children (except the documented degenerate root), keeping the tree cut's arity-multiplier bounded (ADR-0004 §2b).
+3. Build cost is dominated by the exact kNN (O(n²) per level) and by one LLM summarize per internal node; HNSW is the drop-in scale-up and the maintainer's re-clustering covers build mistakes incrementally (ADR-0005 §4 amendment).
+4. The built tree feeds `retrieve` unchanged — same arena, same store contract, same NodeId stability.
+5. Reproducibility: identical leaf sets + identical embedder + deterministic LLM drafts (temperature 0) → identical trees.

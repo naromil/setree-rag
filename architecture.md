@@ -1,0 +1,109 @@
+# TreeSE RAG — Architecture
+
+**Product:** TreeSE RAG (Tree Selective Expansion). **Code slug:** `tree_rag`.
+**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0014 (decision records).
+
+## 1. Overview
+
+TreeSE RAG is a retrieval algorithm for LLMs that organizes a user knowledge base into a **hierarchical summary tree** and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail. Extraction is fast (query path P50 ≤ 100ms, hard cap 1000ms) and the target LLM is **never invoked at query time** (online invariant, ADR-0002 §6). Maintenance (summarization, re-clustering, calibration) runs offline, driven by an AI maintainer.
+
+```
+                      ┌─────────────────────────────────────────────┐
+   host app / MCP     │  query path (online, ≤1000ms hard cap)      │
+   ─────────────────► │  retrieve() → tree cut → assemble_context()  │
+                      └─────────────────────────────────────────────┘
+                                        │ reads (never writes)
+                                        ▼
+                      ┌─────────────────────────────────────────────┐
+                      │  SQLite TreeStore (single source of truth)  │
+                      └─────────────────────────────────────────────┘
+                                        ▲ writes
+                      ┌─────────────────────────────────────────────┐
+   host-owned timer   │  maintenance path (offline, AI maintainer)  │
+   ─────────────────► │  build_tree / insert_leaf / maintenance_*   │
+                      └─────────────────────────────────────────────┘
+```
+
+## 2. Module topology (ADR-0007)
+
+All libraries are static; the namespace convention is `tree_rag::<lib>` (core uses `tree_rag::core`).
+
+| Directory | Target | Responsibility | Depends on |
+|---|---|---|---|
+| `libs/core` | `tree_rag_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cut traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
+| `libs/embed` | `tree_rag_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
+| `libs/store` | `tree_rag_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
+| `libs/maintain` | `tree_rag_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`/`enforce_arity_cap`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
+| `libs/mcp` | (not yet created) | MCP server bridging `retrieve` + `trigger_maintain` | future |
+| `apps/playground` | `tree-rag-playground` | Smoke/demo executable | all libs |
+
+**The seam:** `core` depends on nothing; `maintain` depends on `core` (never the reverse). A query-only consumer (a chat host doing only `retrieve`) links just the tiny online lib and physically cannot pull in the LLM/HNSW/Leiden machinery — the online invariant is a link-level guarantee, not a code-review catch.
+
+## 3. Key contracts
+
+### 3.1 Core domain
+
+- `Node{id, text, is_leaf, own_embedding, fidelity, loss, subtree_depth, child_ids}` — each node stores ONLY its own embedding; parents derive children's via the arena (ADR-0009).
+- `Tree` — flat index-based arena; `NodeId` is the arena index (stable across load/save cycles, ADR-0010).
+- `Embedding` — float vector + normalize/dot/cosine.
+- Fidelity DP: `fidelity(P) = mean_i emb(child_i) − emb(P) + mean_i fidelity(child_i)`; `loss(P) = ‖fidelity(P)‖ + mean_i loss(child_i)`; leaves 0/0 (ADR-0003, ADR-0009). Whole-tree recompute `compute_fidelity_loss(tree, d_emb)` + `compute_subtree_depths(tree)` after every change.
+- Capability: `capability(P, q) = dot(q_unit, fidelity(P)) + β·loss(P)/loss_baseline`; capable iff `< τ`; zero-baseline guard (loss term → 0, no NaN) (ADR-0003 §5, ADR-0006 §1).
+
+### 3.2 Query surface (online)
+
+- `retrieve(tree, embedder, cal, prompt, max_tokens) → TreeCut` — embeds the prompt exactly once, walks the tree greedily, selects the cut (every leaf represented by exactly one ancestor), collapses frames under budget pressure (go-back-to-parent; root-as-sole-representative last resort) (ADR-0002 §2 note).
+- `assemble_context(cut, max_tokens) → string` — depth-indented lines; fail-fast guard on corrupt over-budget multi-node cuts.
+- `estimate_tokens(text) = size()/4 min 1` — the shared token measure for budget and size constraint.
+
+### 3.3 Intake (online-ish, deterministic, no LLM)
+
+- `insert_leaf(tree, embedder, store, assertion_text) → InsertResult` — conflict-blind; least-drift greedy placement; auto-root on empty tree; DP + depths + save (ADR-0004 §3a).
+
+### 3.4 Maintenance (offline, AI maintainer)
+
+- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — exact kNN → Leiden → min_comm_size merge → arity cap → per-community internal nodes summarized bottom-up; convergence to a root (ADR-0014).
+- `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
+- `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — four triggers (depth→flatten, arity→defer, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
+- `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
+- `refresh_baselines(tree, store, cal) → Calibration` — 30s internal-node medians → loss_baseline/fidelity_baseline persisted.
+- `run_maintenance_pass(...) → MaintainPassResult` — per-node error isolation (only std::runtime_error caught), one save per pass.
+- `trigger_maintain(...)` — refresh baselines, then run the pass.
+- `TargetLLM` abstract interface + `OpenAiCompatibleLlm` — one client covers cloud and local via required `base_url`; bounded transient-only retries (ADR-0011).
+
+## 4. Data flow
+
+**Build path:** leaf assertions → embed once each → level loop (kNN → Leiden → merge → arity cap → internal nodes → summarize bottom-up) → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
+
+**Query path (per prompt):** embed prompt once (~10ms) → walk from root: capable → select; not capable → recurse into ALL children → budget collapse on overflow → TreeCut → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
+
+**Maintenance path (host-owned timer):** every 30s `refresh_baselines` (pure arithmetic); every 5min `run_maintenance_pass` (gate → re-summarize → flatten/regroup/defer; errors isolated; one save); `insert_leaf` runs synchronously on each new atomic fact (pure arithmetic + save).
+
+## 5. Calibration
+
+- **Auto (30s walk):** `loss_baseline`, `fidelity_baseline` — medians over internal nodes, persisted to the calibration table.
+- **Empirical placeholders (tuning pass on a real KB):** τ, β, α₁.
+- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; min_comm_size 4; k = 32; arity_cap 7; 30s/5min cadence (ADR-0006).
+
+## 6. Latency budget and invariants
+
+| Target | Value |
+|---|---|
+| Query path P50 | ≤ 100ms |
+| Query path P99 | ≤ 1000ms |
+| Hard cap | 1000ms (the design breaks above it — fall back to RAPTOR-style retrieval) |
+
+Invariants: every-leaf-represented antichain in every cut; Parent-Summary Size Constraint (budget-monotone hierarchy, mechanically enforced); no target-LLM calls at query time; arity ≤ 7; determinism (identical inputs → identical trees and cuts); no partial mutation on throw.
+
+## 7. Persistence (ADR-0010)
+
+SQLite, four tables (`nodes`, `edges`, `root`, `calibration`); little-endian blob serialization for vectors; replace-all transactional saves; arena-index invariant on load. The store is the single source of truth shared between online reads and offline writes; core never writes.
+
+## 8. Testing
+
+11 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke test skips with exit 77 when the model asset is absent):
+
+core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree.
+
+## 9. Deployment shapes (ADR-0007)
+
+The library is the unit of truth; two consumers are planned: (1) **host-embedding** — a chat host links the library and calls `retrieve` per prompt; (2) **MCP server** — a thin wrapper exposing `retrieve` and `trigger_maintain` as tools (v0 MCP tool set; `expand_node` deferred).
