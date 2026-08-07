@@ -25,18 +25,32 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 11 targets; the ONNX smoke skips (exit 77) if the model is absent
+ctest --test-dir build          # 13 targets; the ONNX smoke skips (exit 77) if the model is absent
 ./build/apps/playground/tree-rag-playground
 ```
+
+### MCP server quickstart
+
+```sh
+# Serve retrieve + trigger_maintain over JSON-RPC 2.0 / stdio (add --llm-base-url to enable trigger_maintain):
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"what does the user work on?","budget":512}}}' \
+  | ./build/apps/mcp-server/tree-rag-mcp-server --db kb.db
+```
+
+Note: `kb.db` must already hold a tree — a fresh database loads as an empty tree and `retrieve` returns an empty context.
 
 ## Repository layout
 
 ```
 apps/playground/     demo executable
+apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain) to the concrete stack
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cut, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
 libs/maintain/       offline: insert_leaf, summarizer, RC4 state machine, maintenance passes, Leiden, build_tree
+libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
 docs/adr/            decision records 0001–0014
 docs/algorithm.md    the algorithm top to bottom, with every debated decision
 architecture.md      module topology, contracts, data flow
@@ -51,8 +65,8 @@ tests/               zero-dependency test harnesses per target
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/adr/0001–0014** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
-- [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, MCP server, HNSW scale-up, v1 capability-predictor slots)
+- [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
 
 ## Status
 
-v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests. Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The MCP server and the HNSW scale-up (documented contract) are the planned next steps.
+v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve` + `trigger_maintain`). Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.

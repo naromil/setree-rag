@@ -34,7 +34,8 @@ All libraries are static; the namespace convention is `tree_rag::<lib>` (core us
 | `libs/embed` | `tree_rag_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
 | `libs/store` | `tree_rag_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
 | `libs/maintain` | `tree_rag_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`/`enforce_arity_cap`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
-| `libs/mcp` | (not yet created) | MCP server bridging `retrieve` + `trigger_maintain` | future |
+| `libs/mcp` | `tree_rag_mcp` | Protocol-pure MCP layer (slice B4): JSON-RPC 2.0 over stdio, newline-delimited messages; tools injected as `std::function` handlers; version negotiation (supported set exactly `{"2025-06-18"}`) | nlohmann-json ONLY (NOT core/maintain/store) |
+| `apps/mcp-server` | `tree-rag-mcp-server` | The MCP wiring app: binds embedder/store/LLM to the protocol layer via `register_default_tools` (the v0 tool surface: `retrieve`, `trigger_maintain`) | all libs |
 | `apps/playground` | `tree-rag-playground` | Smoke/demo executable | all libs |
 
 **The seam:** `core` depends on nothing; `maintain` depends on `core` (never the reverse). A query-only consumer (a chat host doing only `retrieve`) links just the tiny online lib and physically cannot pull in the LLM/HNSW/Leiden machinery — the online invariant is a link-level guarantee, not a code-review catch.
@@ -100,10 +101,10 @@ SQLite, four tables (`nodes`, `edges`, `root`, `calibration`); little-endian blo
 
 ## 8. Testing
 
-11 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke test skips with exit 77 when the model asset is absent):
+13 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke test skips with exit 77 when the model asset is absent):
 
-core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree.
+core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree, mcp, mcp_tools.
 
 ## 9. Deployment shapes (ADR-0007)
 
-The library is the unit of truth; two consumers are planned: (1) **host-embedding** — a chat host links the library and calls `retrieve` per prompt; (2) **MCP server** — a thin wrapper exposing `retrieve` and `trigger_maintain` as tools (v0 MCP tool set; `expand_node` deferred).
+The library is the unit of truth; two consumers are planned: (1) **host-embedding** — a chat host links the library and calls `retrieve` per prompt; (2) **MCP server** — a thin wrapper exposing `retrieve` and `trigger_maintain` as tools (v0 MCP tool set; `expand_node` deferred). The MCP shape is BUILT (`apps/mcp-server` + `libs/mcp`, slice B4): a protocol-pure JSON-RPC 2.0-over-stdio library with tools injected as handlers, wired by the app to the concrete embedder/store/LLM. The server boots without LLM config — `trigger_maintain` then answers with an isError tool result — and serves retrieve with an empty tree when the store holds no nodes (documented discriminated catch on the store's pinned "no nodes" message).

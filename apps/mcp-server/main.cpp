@@ -1,0 +1,284 @@
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "mcp_server_tools.hpp"
+#include "tree_rag/core/capability.hpp"
+#include "tree_rag/core/tree.hpp"
+#include "tree_rag/embed/onnx_embedder.hpp"
+#include "tree_rag/mcp/mcp_server.hpp"
+#include "tree_rag/maintain/openai_compatible_llm.hpp"
+#include "tree_rag/store/sqlite_tree_store.hpp"
+
+namespace core = tree_rag::core;
+namespace embed = tree_rag::embed;
+namespace maintain = tree_rag::maintain;
+namespace mcp = tree_rag::mcp;
+namespace store = tree_rag::store;
+
+namespace {
+
+// The store's pinned "no nodes" message (SqliteTreeStore::load_tree,
+// sqlite_tree_store.cpp) — the ONE discriminated catch this app makes: a fresh
+// database is a legal empty start, anything else fails fast.
+constexpr const char* kEmptyStoreMessage =
+    "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
+
+struct CliOptions {
+    std::filesystem::path db_path;
+    std::filesystem::path model_path;
+    std::filesystem::path vocab_path;
+    std::string llm_base_url;
+    std::string llm_model;
+    std::string llm_api_key;  // explicit override of TREE_RAG_LLM_API_KEY
+    float beta{1.0F};
+    float tau{0.5F};
+    std::size_t default_budget{4096};
+    bool show_help{false};
+};
+
+struct CliParse {
+    CliOptions options;
+    bool valid{true};
+};
+
+void print_usage(std::ostream& out) {
+    out << "Usage: tree-rag-mcp-server --db <path> [options]\n"
+        << "\n"
+        << "Required:\n"
+        << "  --db <path>          SQLite database holding the tree (required)\n"
+        << "\n"
+        << "Options:\n"
+        << "  --model <path>       ONNX embedding model (default: env "
+           "TREE_RAG_ALL_MINILM_MODEL_PATH or the vendored asset)\n"
+        << "  --vocab <path>       tokenizer vocab (default: env "
+           "TREE_RAG_ALL_MINILM_VOCAB_PATH or the vendored asset)\n"
+        << "  --llm-base-url <url> OpenAI-compatible chat-completions base URL; enables "
+           "trigger_maintain\n"
+        << "  --llm-model <name>   model name sent to the LLM endpoint (default: "
+           "endpoint default)\n"
+        << "  --llm-api-key <key>  explicit API key override, for non-shell "
+           "environments only\n"
+        << "                       (default: env TREE_RAG_LLM_API_KEY; never echoed "
+           "in usage or errors)\n"
+        << "  --beta <float>       capability beta (default: 1.0)\n"
+        << "  --tau <float>        capability tau (default: 0.5)\n"
+        << "  --default-budget <n> retrieve token budget when the tool omits it "
+           "(default: 4096, must be >= 1)\n"
+        << "  --help               show this usage text\n";
+}
+
+bool parse_float(std::string_view text, float& out) {
+    std::string owned(text);
+    char* end = nullptr;
+    const float value = std::strtof(owned.c_str(), &end);
+    if (end == owned.c_str() || *end != '\0' || !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parse_budget(std::string_view text, std::size_t& out) {
+    // Fail fast on a leading sign: strtoull("-1") succeeds as ULLONG_MAX without
+    // setting errno, silently becoming the max budget instead of a usage error.
+    if (text.empty() || text.front() == '-' || text.front() == '+') {
+        return false;
+    }
+    std::string owned(text);
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(owned.c_str(), &end, 10);
+    if (end == owned.c_str() || *end != '\0') {
+        return false;
+    }
+    const unsigned long long size_max =
+        static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max());
+    if (value < 1 || value > size_max) {
+        return false;
+    }
+    out = static_cast<std::size_t>(value);
+    return true;
+}
+
+// The CLI is parsed by hand (no new dependencies). Fail fast: an unknown flag, a
+// missing flag value, an invalid number, or a missing --db makes the parse invalid
+// (the caller prints usage and exits).
+CliParse parse_cli(int argc, char* argv[]) {
+    CliParse parsed;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--help") {
+            parsed.options.show_help = true;
+            return parsed;
+        }
+        const auto value_of = [&]() -> std::optional<std::string_view> {
+            if (i + 1 >= argc) {
+                return std::nullopt;
+            }
+            return std::string_view(argv[++i]);
+        };
+        if (arg == "--db") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.db_path = std::string(*value);
+        } else if (arg == "--model") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.model_path = std::string(*value);
+        } else if (arg == "--vocab") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.vocab_path = std::string(*value);
+        } else if (arg == "--llm-base-url") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.llm_base_url = std::string(*value);
+        } else if (arg == "--llm-model") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.llm_model = std::string(*value);
+        } else if (arg == "--llm-api-key") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.llm_api_key = std::string(*value);
+        } else if (arg == "--beta") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value() || !parse_float(*value, parsed.options.beta)) {
+                parsed.valid = false;
+                return parsed;
+            }
+        } else if (arg == "--tau") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value() || !parse_float(*value, parsed.options.tau)) {
+                parsed.valid = false;
+                return parsed;
+            }
+        } else if (arg == "--default-budget") {
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value() ||
+                !parse_budget(*value, parsed.options.default_budget)) {
+                parsed.valid = false;
+                return parsed;
+            }
+        } else {
+            parsed.valid = false;
+            return parsed;
+        }
+    }
+    if (parsed.options.db_path.empty()) {
+        parsed.valid = false;
+    }
+    return parsed;
+}
+
+std::string env_or_empty(const char* name) {
+    const char* value = std::getenv(name);
+    return (value == nullptr) ? std::string() : std::string(value);
+}
+
+}  // namespace
+
+int main(int argc, char* argv[]) {
+    const CliParse parsed = parse_cli(argc, argv);
+    if (parsed.options.show_help) {
+        print_usage(std::cout);
+        return EXIT_SUCCESS;
+    }
+    if (!parsed.valid) {
+        print_usage(std::cerr);
+        return EXIT_FAILURE;
+    }
+    const CliOptions& opts = parsed.options;
+
+    // --llm-model / --llm-api-key without --llm-base-url: warn and ignore (the
+    // API key is never echoed anywhere).
+    if (opts.llm_base_url.empty() && (!opts.llm_model.empty() || !opts.llm_api_key.empty())) {
+        std::fprintf(stderr,
+                     "tree-rag-mcp-server: warning: --llm-model/--llm-api-key without "
+                     "--llm-base-url are ignored (trigger_maintain stays disabled)\n");
+    }
+
+    try {
+        // Guard clauses: every hard dependency must be up before the protocol starts.
+        store::SqliteTreeStore tree_store(opts.db_path);  // throws runtime_error if unopenable
+
+        const std::filesystem::path model_path =
+            opts.model_path.empty() ? embed::default_all_minilm_model_path() : opts.model_path;
+        const std::filesystem::path vocab_path =
+            opts.vocab_path.empty() ? embed::default_all_minilm_vocab_path() : opts.vocab_path;
+        embed::OnnxEmbedder onnx_embedder(model_path, vocab_path);  // throws if absent
+
+        // The one discriminated catch in the wiring: the pinned "no nodes" message
+        // means a fresh database — start with an empty tree and a stderr warning;
+        // ANY other exception rethrows (fail fast, no blanket catch).
+        core::Tree tree;
+        try {
+            tree = tree_store.load_tree();
+        } catch (const std::runtime_error& ex) {
+            if (std::string_view(ex.what()) != kEmptyStoreMessage) {
+                throw;
+            }
+            std::fprintf(stderr,
+                         "tree-rag-mcp-server: warning: %s — starting with an empty "
+                         "tree\n",
+                         ex.what());
+        }
+
+        const auto [loss_baseline, fidelity_baseline] =
+            tree_store.load_calibration_baselines();
+        core::Calibration calib{opts.beta, opts.tau, loss_baseline, fidelity_baseline};
+
+        // The Target LLM is OPTIONAL: built only when --llm-base-url is present.
+        // The API key is env-first (TREE_RAG_LLM_API_KEY); --llm-api-key is an
+        // explicit override for non-shell environments only.
+        std::optional<maintain::OpenAiCompatibleLlm> llm;
+        if (!opts.llm_base_url.empty()) {
+            maintain::OpenAiCompatibleLlmConfig config;
+            config.base_url = opts.llm_base_url;
+            config.model = opts.llm_model;
+            config.api_key = opts.llm_api_key.empty()
+                                 ? env_or_empty("TREE_RAG_LLM_API_KEY")
+                                 : opts.llm_api_key;
+            llm.emplace(std::move(config));
+        }
+        std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
+        if (llm.has_value()) {
+            llm_ref.emplace(*llm);
+        }
+
+        mcp::McpServer server(mcp::McpServerInfo{"tree-rag-mcp-server", TREE_RAG_VERSION});
+        tree_rag::app::register_default_tools(server, tree, onnx_embedder, tree_store,
+                                              llm_ref, calib, opts.default_budget);
+        mcp::serve_stdio(server, std::cin, std::cout);
+        return EXIT_SUCCESS;
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "tree-rag-mcp-server: fatal: %s\n", ex.what());
+        return EXIT_FAILURE;
+    }
+}

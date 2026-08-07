@@ -1,6 +1,6 @@
 # TreeSE RAG — Future Work
 
-Status of the v0 system: the core algorithm is implemented, tested (11/11 ctest targets), and documented (see `docs/algorithm.md`, `architecture.md`, and `docs/adr/0001..0014`). This document is the roadmap of everything known to remain, grouped by theme, with status markers and a suggested execution order.
+Status of the v0 system: the core algorithm is implemented, tested (13/13 ctest targets), and documented (see `docs/algorithm.md`, `architecture.md`, and `docs/adr/0001..0014`). This document is the roadmap of everything known to remain, grouped by theme, with status markers and a suggested execution order.
 
 **Status legend:** *planned-contract* — already specified in an ADR; only implementation remains. *open* — design decisions remain. *per-deployment* — deliberately outside the library.
 
@@ -14,7 +14,7 @@ The biggest open item. Everything in the calibration pool (ADR-0006) ships at a 
 
 ## B. Product surfaces promised in the topology
 
-4. **MCP server — `libs/mcp` + `apps/mcp-server`** (*planned-contract*, ADR-0007 Decision 8). The natural next slice. v0 tool surface locked: `retrieve(prompt, budget) → context` and `trigger_maintain`. `expand_node` (manual directional descent, motivated by the structured tree-cut return) is the deferred MCP v2 tool.
+4. **MCP server — `libs/mcp` + `apps/mcp-server`** (**DONE — slice B4**). The v0 tool surface (`retrieve(prompt, budget) → context` and `trigger_maintain`) ships over a protocol-pure JSON-RPC 2.0 / stdio layer, wired by the app (ADR-0007 Decision 2 — the MCP deployment shape — anchors the tool surface; the ADR-0004 §3b amendment that gave `trigger_maintain` its MCP tool surface is the secondary anchor; ADR-0007 Decision 8 is the TargetLLM *interface*, not the tool surface). `expand_node` (manual directional descent, motivated by the structured tree-cut return) remains the deferred MCP v2 tool.
 5. **Reference host wiring** (*planned-contract*). The seam "apps are the only places allowed to wire embedder + store + maintain together" exists, but no production app exercises it (the playground is a smoke demo). Includes the host-side scheduler for the 30s baseline walk / 5-minute maintenance pass — host-owned by design (ADR-0004, slice 4e amendment).
 6. **Static config file loader** (*planned-contract*, ADR-0007 Decision 6). τ/β/α₁ were to be loaded from a TOML/JSON file at startup. The dynamic baselines (loss_baseline, fidelity_baseline) are fully implemented in the SQLite calibration table via `refresh_baselines`; the config-file loader was never built.
 7. **Host-injection adapter** (*per-deployment*). Vendor-coupled glue for real AI chats; deliberately outside the library.
@@ -40,7 +40,7 @@ The biggest open item. Everything in the calibration pool (ADR-0006) ships at a 
 
 ## Suggested order
 
-1. **MCP server (B4)** — the highest-value self-contained next slice.
+1. **MCP server (B4)** — **done** (slice B4); `expand_node` remains MCP v2.
 2. **Static config loader (B6)** — small, unblocks deployment ergonomics.
 3. **Real-corpus benchmark (E15)** — pairs with the calibration pass: both need a real knowledge base.
 4. **Empirical calibration (A1 + A2)** — τ, β, α₁, λ_l, λ_f on the benchmarked corpus.

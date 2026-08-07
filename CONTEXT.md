@@ -85,3 +85,17 @@ _Avoid_: generation model, downstream model, the model.
 **Prompt**:
 The incoming user query, embedded once at the start of a query. The embedding is L2-normalized for the capability score computation.
 _Avoid_: query, question (question implies a narrower class than what the system actually serves).
+
+### Protocol (MCP)
+
+**MCP tool**:
+One callable operation the server exposes to an MCP client (the Model Context Protocol's tool surface). The v0 tool set is locked to two: `retrieve(prompt, budget?) → context` and `trigger_maintain() → summary`. Tool registration happens ONLY in the app (`apps/mcp-server`), never in the protocol library — apps are the sole wiring points (ADR-0007). A tool call whose arguments pass the dispatch schema checks but fail the handler's semantic checks (empty prompt, budget < 1) returns an `isError` tool result, not a protocol error.
+_Avoid_: command, endpoint, plugin.
+
+**JSON-RPC 2.0**:
+The wire protocol of the MCP server (spec §5.1): requests/responses/notifications over a JSON object with `jsonrpc: "2.0"`, a `method`, optional `params`, and an `id` (absent ⇒ notification ⇒ no response). Error objects carry pinned standard message texts ("Parse error", "Invalid Request", "Method not found", "Invalid params", "Internal error") — never paraphrased. The dispatch layer validates `params` shape and `arguments` types against the registered `input_schema` (−32602); unknown extra properties are ignored; `minimum` ranges are advisory and enforced semantically by the handler.
+_Avoid_: RPC, REST, WebSocket protocol.
+
+**stdio transport**:
+The MCP server's I/O channel: each JSON-RPC message is one newline-delimited line on stdin/stdout (CRLF tolerated, blank lines skipped, responses flushed per line). The transport is protocol-pure — the server library knows nothing about trees or LLMs.
+_Avoid_: HTTP transport, TCP socket, pipes (the transport term is "stdio").

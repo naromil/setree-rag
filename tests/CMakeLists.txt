@@ -21,3 +21,8 @@ add_subdirectory(store)
 # Maintain tests (slice 4a): TargetLLM interface + OpenAI-compatible REST client
 # against an in-process TCP mock server.
 add_subdirectory(maintain)
+
+# MCP tests (slice B4): JSON-RPC 2.0 protocol behavior (protocol_test.cpp) + the
+# v0 tool-surface seam (tools_test.cpp, compiling the app's register_default_tools
+# directly into the test — ADR-0007 keeps tool wiring app-side).
+add_subdirectory(mcp)
