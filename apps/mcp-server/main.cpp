@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 
+#include "config.hpp"
 #include "mcp_server_tools.hpp"
 #include "tree_rag/core/capability.hpp"
 #include "tree_rag/core/tree.hpp"
@@ -18,6 +19,7 @@
 #include "tree_rag/maintain/openai_compatible_llm.hpp"
 #include "tree_rag/store/sqlite_tree_store.hpp"
 
+namespace app = tree_rag::app;
 namespace core = tree_rag::core;
 namespace embed = tree_rag::embed;
 namespace maintain = tree_rag::maintain;
@@ -32,21 +34,8 @@ namespace {
 constexpr const char* kEmptyStoreMessage =
     "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
 
-struct CliOptions {
-    std::filesystem::path db_path;
-    std::filesystem::path model_path;
-    std::filesystem::path vocab_path;
-    std::string llm_base_url;
-    std::string llm_model;
-    std::string llm_api_key;  // explicit override of TREE_RAG_LLM_API_KEY
-    float beta{1.0F};
-    float tau{0.5F};
-    std::size_t default_budget{4096};
-    bool show_help{false};
-};
-
 struct CliParse {
-    CliOptions options;
+    app::CliOptions options;
     bool valid{true};
 };
 
@@ -73,6 +62,8 @@ void print_usage(std::ostream& out) {
         << "  --tau <float>        capability tau (default: 0.5)\n"
         << "  --default-budget <n> retrieve token budget when the tool omits it "
            "(default: 4096, must be >= 1)\n"
+        << "  --config <path>      startup config JSON (default: env "
+           "TREE_RAG_CONFIG; built-in defaults when neither is given)\n"
         << "  --help               show this usage text\n";
 }
 
@@ -169,23 +160,39 @@ CliParse parse_cli(int argc, char* argv[]) {
             parsed.options.llm_api_key = std::string(*value);
         } else if (arg == "--beta") {
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() || !parse_float(*value, parsed.options.beta)) {
+            float parsed_beta = 0.0F;
+            if (!value.has_value() || !parse_float(*value, parsed_beta)) {
                 parsed.valid = false;
                 return parsed;
             }
+            parsed.options.beta = parsed_beta;
         } else if (arg == "--tau") {
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() || !parse_float(*value, parsed.options.tau)) {
+            float parsed_tau = 0.0F;
+            if (!value.has_value() || !parse_float(*value, parsed_tau)) {
                 parsed.valid = false;
                 return parsed;
             }
+            parsed.options.tau = parsed_tau;
         } else if (arg == "--default-budget") {
             const std::optional<std::string_view> value = value_of();
+            std::size_t parsed_budget = 0;
             if (!value.has_value() ||
-                !parse_budget(*value, parsed.options.default_budget)) {
+                !parse_budget(*value, parsed_budget)) {
                 parsed.valid = false;
                 return parsed;
             }
+            parsed.options.default_budget = parsed_budget;
+        } else if (arg == "--config") {
+            // --config <path> requires a NON-EMPTY value: `--config ""` is a parse
+            // error (mirrors --db "" strictness).
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value() || value->empty()) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.config_path = std::string(*value);
+            parsed.options.config_given = true;
         } else {
             parsed.valid = false;
             return parsed;
@@ -214,7 +221,7 @@ int main(int argc, char* argv[]) {
         print_usage(std::cerr);
         return EXIT_FAILURE;
     }
-    const CliOptions& opts = parsed.options;
+    const app::CliOptions& opts = parsed.options;
 
     // --llm-model / --llm-api-key without --llm-base-url: warn and ignore (the
     // API key is never echoed anywhere).
@@ -224,7 +231,21 @@ int main(int argc, char* argv[]) {
                      "--llm-base-url are ignored (trigger_maintain stays disabled)\n");
     }
 
+    // Config path: --config wins; TREE_RAG_CONFIG is the env fallback. An EMPTY
+    // env value means "not given" (mirrors the TREE_RAG_LLM_API_KEY semantics); a
+    // given-but-missing/unreadable path fails the boot inside load_config_file.
+    const std::filesystem::path config_path =
+        opts.config_given ? opts.config_path
+                          : std::filesystem::path(env_or_empty("TREE_RAG_CONFIG"));
+
     try {
+        // Startup config FIRST (slice B6, ADR-0007 Decision 6): CLI > file >
+        // built-in defaults. load_config_file throws on any violation (strict
+        // schema, missing/unreadable file) before a heavy dependency is opened.
+        app::ServerConfig cfg =
+            config_path.empty() ? app::ServerConfig{} : app::load_config_file(config_path);
+        apply_cli_overrides(cfg, opts);
+
         // Guard clauses: every hard dependency must be up before the protocol starts.
         store::SqliteTreeStore tree_store(opts.db_path);  // throws runtime_error if unopenable
 
@@ -252,7 +273,7 @@ int main(int argc, char* argv[]) {
 
         const auto [loss_baseline, fidelity_baseline] =
             tree_store.load_calibration_baselines();
-        core::Calibration calib{opts.beta, opts.tau, loss_baseline, fidelity_baseline};
+        core::Calibration calib{cfg.beta, cfg.tau, loss_baseline, fidelity_baseline};
 
         // The Target LLM is OPTIONAL: built only when --llm-base-url is present.
         // The API key is env-first (TREE_RAG_LLM_API_KEY); --llm-api-key is an
@@ -274,7 +295,8 @@ int main(int argc, char* argv[]) {
 
         mcp::McpServer server(mcp::McpServerInfo{"tree-rag-mcp-server", TREE_RAG_VERSION});
         tree_rag::app::register_default_tools(server, tree, onnx_embedder, tree_store,
-                                              llm_ref, calib, opts.default_budget);
+                                              llm_ref, calib, cfg.default_budget,
+                                              cfg.alpha_1);
         mcp::serve_stdio(server, std::cin, std::cout);
         return EXIT_SUCCESS;
     } catch (const std::exception& ex) {

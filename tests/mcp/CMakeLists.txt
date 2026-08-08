@@ -1,5 +1,5 @@
-# MCP tests (slice B4). Two suites, same zero-dependency CHECK harness as the other
-# test dirs:
+# MCP tests (slice B4, B6). Three suites, same zero-dependency CHECK harness as the
+# other test dirs:
 #
 #  * tree_rag_mcp_test (protocol_test.cpp) — the JSON-RPC 2.0 wire behavior, driven
 #    by calling McpServer::handle_line directly with raw JSON strings (no subprocess,
@@ -30,3 +30,17 @@ target_link_libraries(tree_rag_mcp_tools_test PRIVATE
 set_target_properties(tree_rag_mcp_tools_test PROPERTIES OUTPUT_NAME "tree-rag-mcp-tools-test")
 tree_rag_configure_target(tree_rag_mcp_tools_test)
 add_test(NAME tree_rag_mcp_tools_test COMMAND tree_rag_mcp_tools_test)
+
+#  * tree_rag_mcp_config_test (config_test.cpp) — the startup config loader seam
+#    (slice B6): load_config_file's fail-fast strict schema (unknown keys, wrong
+#    types, non-finite floats, budget range) and the CLI > file > defaults merge
+#    (apply_cli_overrides). Same documented deviation as the tools test: the app
+#    seam source (config.cpp) is compiled DIRECTLY into this test rather than
+#    duplicated in-tree. nlohmann-json comes in transitively via tree_rag_mcp.
+add_executable(tree_rag_mcp_config_test config_test.cpp ../../apps/mcp-server/config.cpp)
+target_include_directories(tree_rag_mcp_config_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/mcp-server)
+target_link_libraries(tree_rag_mcp_config_test PRIVATE tree_rag_mcp)
+set_target_properties(tree_rag_mcp_config_test PROPERTIES OUTPUT_NAME "tree-rag-mcp-config-test")
+tree_rag_configure_target(tree_rag_mcp_config_test)
+add_test(NAME tree_rag_mcp_config_test COMMAND tree_rag_mcp_config_test)

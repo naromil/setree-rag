@@ -43,15 +43,18 @@ namespace tree_rag::app {
 // The handlers capture `tree`, `embedder`, `store`, `calib`, and `llm` by
 // reference — all must outlive `server`.
 //
-// MaintainOptions{} defaults (ε = 0.0F and the locked v0 knobs) match the v0
-// calibration pool, so the pass runs under the same gates as every other v0
-// maintenance call.
+// The maintenance pass runs under MaintainOptions{.epsilon = alpha_1 ·
+// fidelity_baseline} (ADR-0006 §2a) plus the locked v0 knobs (k_anchor=3, α=0.5,
+// λ_loss=λ_fid=2.0, delta=1): the pass gates (needs_maintenance) run on the
+// baselines trigger_maintain refreshes internally FIRST, while ε carries the
+// in-memory calibration at handler entry (≤1 pass lag — see mcp_server_tools.cpp).
 void register_default_tools(tree_rag::mcp::McpServer& server,
                             tree_rag::core::Tree& tree,
                             const tree_rag::core::Embedder& embedder,
                             tree_rag::core::TreeStore& store,
                             const std::optional<std::reference_wrapper<
                                 const tree_rag::maintain::TargetLLM>>& llm,
-                            tree_rag::core::Calibration& calib, std::size_t default_budget);
+                            tree_rag::core::Calibration& calib, std::size_t default_budget,
+                            float alpha_1 = 1.0F);
 
 }  // namespace tree_rag::app

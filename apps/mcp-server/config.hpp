@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cstddef>
+#include <filesystem>
+#include <optional>
+#include <string>
+
+namespace tree_rag::app {
+
+// The MCP server's startup configuration (slice B6; ADR-0007 Decision 6, ADR-0006
+// §1 + §2a). Scope is deliberately MINIMAL — the static v0 placeholders plus the
+// retrieve context-budget default:
+//
+//   {
+//     "calibration": { "beta": 1.0, "tau": 0.5, "alpha_1": 1.0 },  // all optional
+//     "default_budget": 4096                                       // optional
+//   }
+//
+// The dynamic baselines (loss_baseline, fidelity_baseline) are NOT config — they
+// live in the store's calibration table, refreshed by the maintenance walk
+// (ADR-0007 Decision 6). λ_loss/λ_fid stay locked in MaintainOptions defaults;
+// T_periods/resolution/min_comm_size arrive with slice B5 and are rejected by the
+// strict schema until then.
+//
+// Precedence: CLI flag > config file > built-in default (apply_cli_overrides).
+// Strictness: unknown keys fail the boot (top level AND inside calibration — a
+// typo must not silently degrade every request); non-finite floats, alpha_1 < 0,
+// and out-of-range budgets are rejected. Flag-vs-env empty semantics: `--config
+// ""` is a parse error (mirrors --db), while an EMPTY TREE_RAG_CONFIG env value
+// means "not given".
+struct ServerConfig {
+    float beta{1.0F};                  // capability loss-vs-direction weight (ADR-0006 §1)
+    float tau{0.5F};                   // capability threshold (ADR-0006 §1)
+    float alpha_1{1.0F};               // ε = α₁ · fidelity_baseline (ADR-0006 §2a)
+    std::size_t default_budget{4096};  // retrieve budget when the tool omits it
+};
+
+// The app's full CLI surface (parse_cli lives in main.cpp; declared here so
+// apply_cli_overrides is testable from tests/mcp). beta/tau/default_budget are
+// std::optional: an absent flag must be distinguishable from a present one (CLI >
+// file > defaults). config_path is --config; config_given marks a present flag
+// (--config "" is a parse error, so a present flag always carries a path).
+struct CliOptions {
+    std::filesystem::path db_path;
+    std::filesystem::path model_path;
+    std::filesystem::path vocab_path;
+    std::string llm_base_url;
+    std::string llm_model;
+    std::string llm_api_key;  // explicit override of TREE_RAG_LLM_API_KEY
+    std::filesystem::path config_path;
+    bool config_given{false};
+    std::optional<float> beta;
+    std::optional<float> tau;
+    std::optional<std::size_t> default_budget;
+    bool show_help{false};
+};
+
+// Loads and validates the startup config file. Throws std::runtime_error with a
+// "config file <path>: <detail>" prefix on ANY violation: unreadable file, JSON
+// parse failure, non-object top level, non-object "calibration", unknown key (top
+// level or inside calibration — the error names the key), wrong-typed value,
+// non-finite float (1e999 parses to +inf and must not reach the gates),
+// alpha_1 < 0, default_budget < 1 or beyond size_t (mirrors the CLI cap).
+// Everything is validated BEFORE returning: a partially-valid file never yields a
+// partial config.
+ServerConfig load_config_file(const std::filesystem::path& path);
+
+// CLI-present fields win over the file/defaults; absent fields are left untouched.
+void apply_cli_overrides(ServerConfig& cfg, const CliOptions& cli);
+
+}  // namespace tree_rag::app

@@ -64,7 +64,8 @@ std::string describe_pass(const maintain::MaintainPassResult& pass) {
 void register_default_tools(mcp::McpServer& server, core::Tree& tree,
                             const core::Embedder& embedder, core::TreeStore& store,
                             const std::optional<std::reference_wrapper<const maintain::TargetLLM>>& llm,
-                            core::Calibration& calib, std::size_t default_budget) {
+                            core::Calibration& calib, std::size_t default_budget,
+                            float alpha_1) {
     server.register_tool(
         "retrieve", "Retrieves context for a prompt from the knowledge tree.",
         kRetrieveInputSchema,
@@ -110,16 +111,24 @@ void register_default_tools(mcp::McpServer& server, core::Tree& tree,
     server.register_tool(
         "trigger_maintain", "Runs one maintenance pass over the knowledge tree.",
         kTriggerMaintainInputSchema,
-        [&tree, &embedder, &store, &calib, &llm](
+        [&tree, &embedder, &store, &calib, &llm, alpha_1](
             const nlohmann::json&) -> mcp::McpToolResult {
             if (!llm.has_value()) {
                 return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
             }
-            // MaintainOptions{} defaults (ε = 0.0F and the locked v0 knobs) match
-            // the v0 calibration pool. trigger_maintain refreshes the baselines
-            // FIRST (fresh medians drive the pass gates), then runs the pass.
+            // ε = α₁ · fidelity_baseline (ADR-0006 §2a), computed HERE from the
+            // in-memory calib at lambda entry. ≤1 pass lag, KEPT deliberately:
+            // trigger_maintain refreshes the baselines internally FIRST — the
+            // pass's own gates (needs_maintenance) run on the fresh medians,
+            // while ε carries the calibration from the PREVIOUS reload. Pass-1
+            // after boot: a fresh-DB boot gates at ε from the store-default
+            // baselines, a stale-DB boot at ε from the last walk's medians. The
+            // caller supplies the concrete baseline-scaled ε (maintain_subtree
+            // contract — maintain_subtree.hpp).
+            const maintain::MaintainOptions opts{
+                .epsilon = alpha_1 * calib.fidelity_baseline};
             const maintain::MaintainPassResult pass = maintain::trigger_maintain(
-                tree, embedder, llm->get(), store, calib, maintain::MaintainOptions{});
+                tree, embedder, llm->get(), store, calib, opts);
             // Reload the baselines the pass just persisted so subsequent retrieves
             // run against the refreshed medians.
             const auto [loss_baseline, fidelity_baseline] =

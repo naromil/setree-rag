@@ -206,3 +206,13 @@ The initial-build deterministic phase (ADR-0004 §2 / TC4) uses Leiden community
 1. **Exact kNN for v0.** The kNN graph is built by brute-force cosine similarity over L2-normalized leaf/summary embeddings — `O(n²·d)` with `k = 32` neighbors per node, similarity clamped at 0 (negative similarities are not edges), ties broken by lowest NodeId. Deterministic, zero new dependencies. The build is an offline operation (not the 1000ms query path) and v0 corpora (hundreds to low thousands of leaves) make brute force seconds-fast on the same CPU the embedder uses.
 2. **HNSW remains the documented scale-up path.** When a corpus outgrows brute force, the kNN index is swapped for HNSW with the HC2 knob values (`M=16, ef_construction=200, ef_search=50, k=32`) — `k=32` is unchanged; only the index becomes approximate. The neighborhood-size contract that shapes the tree is preserved exactly.
 3. **Leiden is hand-rolled** (Traag, Waltman & van Eck 2019): local-moving + refinement + aggregation, deterministic (ascending vertex order, ties to lowest community id), communities guaranteed connected, bounded passes/levels for guaranteed termination. Consistent with the repo's dependency-free component pattern (hand-rolled WordPiece tokenizer, exact kNN).
+
+## Amendment (slice B6): α₁ v0 ship default and ε wiring
+
+Date: 2026-08-08
+
+ADR-0006 §2a left α₁ as an empirical placeholder with no shipped value. Slice B6 ships the static-config default **α₁ = 1.0** (`calibration.alpha_1` in the startup JSON, CLI > file > defaults) and wires it into the MCP `trigger_maintain` handler: the summarizer ε is now computed as **ε = α₁ · fidelity_baseline** from the live in-memory calibration at handler entry — previously the handler ran `MaintainOptions{}`, which defaulted ε to 0.0.
+
+1. **Behavior change on pass 1 after boot.** With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last walk's medians. The ≤1 pass lag is KEPT deliberately: `trigger_maintain` refreshes the baselines internally first — the pass's own gates run on fresh medians, while ε carries the calibration from the previous reload.
+2. **α₁ remains an empirical placeholder in value.** 1.0 is the shipped default, overridable per deployment via config; the eventual calibration pass (ADR-0006 Consequence 1) can change it with no code change.
+3. **No maintain-library API change.** ε stays caller-supplied per `maintain_subtree.hpp` (the `MaintainOptions.epsilon` field); only the app-side handler computes the calibrated form.

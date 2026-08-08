@@ -93,12 +93,15 @@ struct FakeEmbedder : core::Embedder {
 };
 
 // A scripted TargetLLM: call i returns script[i]; a call past the end of the script
-// degrades to the short default draft "ok".
+// degrades to the short default draft "ok". Every request is captured so tests can
+// assert prompt content (the ε-gate discriminator test reads the anchor block from
+// the user message).
 class FakeLLM : public maintain::TargetLLM {
    public:
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams&) const override {
+    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        requests_.push_back(params);
         const std::size_t i = call_count_++;
         maintain::ChatResult result;
         result.content = (i < script_.size()) ? script_[i] : std::string("ok");
@@ -106,10 +109,12 @@ class FakeLLM : public maintain::TargetLLM {
     }
 
     std::size_t call_count() const { return call_count_; }
+    const std::vector<maintain::ChatParams>& requests() const { return requests_; }
 
    private:
     std::vector<std::string> script_;
     mutable std::size_t call_count_{0};
+    mutable std::vector<maintain::ChatParams> requests_;
 };
 
 // A unique temp db path under the system temp dir; removed on destruction (mirrors
@@ -199,9 +204,11 @@ struct ServerFixture {
     mcp::McpServer server;
 
     // `cal` is the calibration the server serves with; `script` scripts the FakeLLM
-    // when the LLM is engaged.
+    // when the LLM is engaged; `alpha_1` is the ε ratio passed to
+    // register_default_tools (slice B6 — ε = α₁ · fidelity_baseline).
     ServerFixture(const core::Calibration& cal, std::size_t default_budget,
-                  bool engage_llm, std::vector<std::string> script)
+                  bool engage_llm, std::vector<std::string> script,
+                  float alpha_1 = 1.0F)
         : store(db.path), calib(cal),
           server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"}) {
         build_skewed_tree(tree);
@@ -214,7 +221,115 @@ struct ServerFixture {
             llm_ref.emplace(*llm);
         }
         tree_rag::app::register_default_tools(server, tree, embedder, store, llm_ref,
-                                              calib, default_budget);
+                                              calib, default_budget, alpha_1);
+    }
+};
+
+// The ε-gate arena (slice B6) — the ONLY arena that exercises the summarizer's ε
+// gate through trigger_maintain (the G6 arena cannot: its summarize calls are C1's
+// RC2 drafts whose children are leaves ‖fid‖ = 0, and C1's ‖fid‖ = 5.0 only matters
+// when C1 is a child of a summarized node, which never happens in G6):
+//   P(0, loss 15, ‖fid‖ 0) -> A(1, ‖fid‖ 5.0) -> L1(2), L2(3)
+//                            B(4, ‖fid‖ 5.0) -> L3(5), L4(6)
+//
+// Fidelity/loss is HAND-SET (the make_epsilon_tree pattern — never
+// compute_fidelity_loss first, it would overwrite); the arena stays DP-valid
+// (every internal has children, every own_embedding set, depths computed) so the
+// pass's final whole-tree recompute succeeds.
+//
+// CRITICAL embedding convention: embeddings follow the pattern's centroid chain
+// (emb(P) = mean of A/B embs, emb(A) = mean of L1/L2 embs, emb(B) = mean of L3/L4
+// embs) and leaves within a child get IDENTICAL embeddings with zero fidelities —
+// REQUIRED because the first summarize's whole-tree DP fidelity recompute
+// overwrites the hand-set fidelities, so RC2 draft-1 success (recomputed
+// ‖fid(P)‖ ≈ 0.707 < floor 7.5) and the anchor tie-break order (lower id first,
+// collect_anchors) both depend on this convention.
+void build_epsilon_arena(core::Tree& t) {
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.5F, 0.5F});  // mean of emb(A), emb(B)
+    t.add_node(std::move(p));                  // id 0
+
+    core::Node a;
+    a.text = "A";
+    a.is_leaf = false;
+    a.own_embedding = make_emb({1.0F, 0.0F});  // mean of L1, L2
+    t.add_node(std::move(a));                  // id 1
+    core::Node l1;
+    l1.text = "L1 fact";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(l1));  // id 2
+    core::Node l2;
+    l2.text = "L2 fact";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({1.0F, 0.0F});  // IDENTICAL to L1 (score tie)
+    t.add_node(std::move(l2));                  // id 3
+
+    core::Node b;
+    b.text = "B";
+    b.is_leaf = false;
+    b.own_embedding = make_emb({0.0F, 1.0F});  // mean of L3, L4
+    t.add_node(std::move(b));                  // id 4
+    core::Node l3;
+    l3.text = "L3 fact";
+    l3.is_leaf = true;
+    l3.own_embedding = make_emb({0.0F, 1.0F});
+    t.add_node(std::move(l3));  // id 5
+    core::Node l4;
+    l4.text = "L4 fact";
+    l4.is_leaf = true;
+    l4.own_embedding = make_emb({0.0F, 1.0F});  // IDENTICAL to L3 (score tie)
+    t.add_node(std::move(l4));                  // id 6
+
+    t.node(0).child_ids = {1, 4};
+    t.node(1).child_ids = {2, 3};
+    t.node(4).child_ids = {5, 6};
+    t.set_root(0);
+
+    // Hand-set fidelity/loss — the ε-gate and RC2-floor inputs. Every node needs
+    // an ambient-dimension fidelity (the anchor walk / floor demand it). NEVER
+    // recomputed before the pass; the pass's own summarize recomputes the
+    // whole-tree DP after its draft, which is fine.
+    t.node(0).fidelity = {0.0F, 0.0F};
+    t.node(0).loss = 15.0F;
+    t.node(1).fidelity = {5.0F, 0.0F};
+    t.node(1).loss = 0.0F;
+    t.node(2).fidelity = {0.0F, 0.0F};
+    t.node(3).fidelity = {0.0F, 0.0F};
+    t.node(4).fidelity = {0.0F, 5.0F};
+    t.node(4).loss = 0.0F;
+    t.node(5).fidelity = {0.0F, 0.0F};
+    t.node(6).fidelity = {0.0F, 0.0F};
+    core::compute_subtree_depths(t);
+}
+
+// The ε-gate fixture: the purpose-built arena saved to a temp-file store, served
+// with the given calibration and α₁ (mirrors ServerFixture but builds the epsilon
+// arena — the G6 arena cannot exercise the ε gate, see build_epsilon_arena).
+struct EpsilonFixture {
+    TempDb db;
+    store::SqliteTreeStore store;
+    core::Tree tree;
+    FakeEmbedder embedder;
+    core::Calibration calib;
+    std::optional<FakeLLM> llm;
+    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
+    mcp::McpServer server;
+
+    EpsilonFixture(const core::Calibration& cal, bool engage_llm,
+                   std::vector<std::string> script, float alpha_1)
+        : store(db.path), calib(cal),
+          server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"}) {
+        build_epsilon_arena(tree);
+        store.save_tree(tree);
+        if (engage_llm) {
+            llm.emplace(std::move(script));
+            llm_ref.emplace(*llm);
+        }
+        tree_rag::app::register_default_tools(server, tree, embedder, store, llm_ref,
+                                              calib, /*default_budget=*/4096, alpha_1);
     }
 };
 
@@ -418,6 +533,74 @@ void run_trigger_maintain_engaged() {
           "maintain engaged");
 }
 
+// The ε discriminator test (slice B6): ε = α₁ · fidelity_baseline is computed from
+// the LIVE calib at handler entry (≤1 pass lag — the pass gates still run on the
+// baselines trigger_maintain refreshes internally first). With kRetrieveCal
+// (fidelity_baseline 1.0, α₁ = 1.0) ε = 1.0 ≤ ‖fid(A)‖ = 5 -> A's anchor block
+// appears in the draft prompt; with kStaleCal (fidelity_baseline 100.0) ε = 100.0
+// > 5 -> no anchor block at all. Both runs gate identically (fresh medians loss 0,
+// fid 5): only P breaches (15 > 2·0); A/B never do (0 !> 0, 5 < 2·5).
+void run_trigger_maintain_epsilon_gate() {
+    // ε = 1.0: A and B qualify; the identical-embedding leaves tie-break by lower
+    // arena id (L1 then L2, L3 then L4).
+    {
+        EpsilonFixture fx(kRetrieveCal, /*engage_llm=*/true, {"ok"},
+                          /*alpha_1=*/1.0F);
+        const nlohmann::json response = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"trigger_maintain","arguments":{}}})",
+            "maintain epsilon");
+        CHECK(!response.contains("error") && !is_tool_error(response),
+              "an engaged trigger_maintain must succeed", "maintain epsilon");
+        CHECK(tool_text(response).find("nodes_processed=1") != std::string::npos,
+              "only P breaches the fresh loss gate (15 > 2·0); A/B fail both legs",
+              "maintain epsilon");
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
+              "P's RC2 must succeed on draft 1 (floor 1.5·5 = 7.5 > recomputed "
+              "‖fid(P)‖ ≈ 0.707)",
+              "maintain epsilon");
+        const std::string& user = fx.llm->requests()[0].messages[1].content;
+        CHECK(user.find("Anchors for child 1: L1 fact; L2 fact") != std::string::npos,
+              "ε = 1.0 must qualify A and emit its anchors in id-tie-break order",
+              "maintain epsilon");
+        CHECK(user.find("Anchors for child 2: L3 fact; L4 fact") != std::string::npos,
+              "ε = 1.0 must qualify B the same way", "maintain epsilon");
+
+        // The handler reloads the freshly-persisted baselines into calib: the
+        // hand-set medians (loss 0, fid 5) must replace the served (1, 1).
+        CHECK(floats_close(fx.calib.loss_baseline, 0.0F) &&
+                  floats_close(fx.calib.fidelity_baseline, 5.0F),
+              "the post-pass reload must expose the refreshed medians",
+              "maintain epsilon");
+    }
+
+    // ε = 100.0: the same arena, the same gates — but no anchor block may reach
+    // the draft prompt.
+    {
+        EpsilonFixture fx(kStaleCal, /*engage_llm=*/true, {"ok"},
+                          /*alpha_1=*/1.0F);
+        const nlohmann::json response = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"trigger_maintain","arguments":{}}})",
+            "maintain epsilon stale");
+        CHECK(!response.contains("error") && !is_tool_error(response),
+              "an engaged trigger_maintain must succeed", "maintain epsilon stale");
+        CHECK(tool_text(response).find("nodes_processed=1") != std::string::npos,
+              "the gates still run on fresh medians, not the stale ε baseline",
+              "maintain epsilon stale");
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
+              "P's RC2 must still succeed on draft 1", "maintain epsilon stale");
+        const std::string& user = fx.llm->requests()[0].messages[1].content;
+        CHECK(user.find("Anchors for child") == std::string::npos,
+              "ε = 100.0 must gate A and B out: no anchor block in the draft prompt",
+              "maintain epsilon stale");
+        CHECK(user.find("Child 1: A") != std::string::npos &&
+                  user.find("Child 2: B") != std::string::npos,
+              "the child summary lines must still be present without anchors",
+              "maintain epsilon stale");
+    }
+}
+
 void run_trigger_maintain_extra_arguments_ignored() {
     // A bogus extra argument passes dispatch (unknown properties are ignored) and
     // the pass still runs to completion.
@@ -441,6 +624,7 @@ int main() {
     run_retrieve_validation_split();
     run_trigger_maintain_disengaged();
     run_trigger_maintain_engaged();
+    run_trigger_maintain_epsilon_gate();
     run_trigger_maintain_extra_arguments_ignored();
 
     if (g_failures == 0) {

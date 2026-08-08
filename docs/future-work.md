@@ -16,7 +16,7 @@ The biggest open item. Everything in the calibration pool (ADR-0006) ships at a 
 
 4. **MCP server — `libs/mcp` + `apps/mcp-server`** (**DONE — slice B4**). The v0 tool surface (`retrieve(prompt, budget) → context` and `trigger_maintain`) ships over a protocol-pure JSON-RPC 2.0 / stdio layer, wired by the app (ADR-0007 Decision 2 — the MCP deployment shape — anchors the tool surface; the ADR-0004 §3b amendment that gave `trigger_maintain` its MCP tool surface is the secondary anchor; ADR-0007 Decision 8 is the TargetLLM *interface*, not the tool surface). `expand_node` (manual directional descent, motivated by the structured tree-cut return) remains the deferred MCP v2 tool.
 5. **Reference host wiring** (*planned-contract*). The seam "apps are the only places allowed to wire embedder + store + maintain together" exists, but no production app exercises it (the playground is a smoke demo). Includes the host-side scheduler for the 30s baseline walk / 5-minute maintenance pass — host-owned by design (ADR-0004, slice 4e amendment).
-6. **Static config file loader** (*planned-contract*, ADR-0007 Decision 6). τ/β/α₁ were to be loaded from a TOML/JSON file at startup. The dynamic baselines (loss_baseline, fidelity_baseline) are fully implemented in the SQLite calibration table via `refresh_baselines`; the config-file loader was never built.
+6. **Static config file loader** (**DONE — slice B6**). Startup calibration now loads from a strict JSON config file (`apps/mcp-server/config.{hpp,cpp}` — `load_config_file` + `apply_cli_overrides`): the static placeholders τ/β/α₁ plus the retrieve `default_budget`, with CLI > file > built-in defaults precedence (`--config`, env fallback `TREE_RAG_CONFIG`). The dynamic baselines (loss_baseline, fidelity_baseline) are fully implemented in the SQLite calibration table via `refresh_baselines`. Forward-compat note: the schema is STRICT — the B5 additions (T_periods, resolution, min_comm_size) are rejected as unknown keys until B5 lands, then the key set extends.
 7. **Host-injection adapter** (*per-deployment*). Vendor-coupled glue for real AI chats; deliberately outside the library.
 
 ## C. Scale-up paths (documented contracts, not built)
@@ -41,7 +41,7 @@ The biggest open item. Everything in the calibration pool (ADR-0006) ships at a 
 ## Suggested order
 
 1. **MCP server (B4)** — **done** (slice B4); `expand_node` remains MCP v2.
-2. **Static config loader (B6)** — small, unblocks deployment ergonomics.
+2. **Static config loader (B6)** — **done** (slice B6): strict JSON config (`--config` / `TREE_RAG_CONFIG`, CLI > file > defaults), α₁ wired into the trigger_maintain ε gate (ε = α₁ · fidelity_baseline); B5's T_periods/resolution/min_comm_size keys land with slice B5.
 3. **Real-corpus benchmark (E15)** — pairs with the calibration pass: both need a real knowledge base.
 4. **Empirical calibration (A1 + A2)** — τ, β, α₁, λ_l, λ_f on the benchmarked corpus.
 5. **HNSW (C8)** — when the benchmark demands it.

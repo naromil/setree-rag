@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 13 targets; the ONNX smoke skips (exit 77) if the model is absent
+ctest --test-dir build          # 14 targets; the ONNX smoke skips (exit 77) if the model is absent
 ./build/apps/playground/tree-rag-playground
 ```
 
@@ -40,6 +40,23 @@ printf '%s\n' \
 ```
 
 Note: `kb.db` must already hold a tree — a fresh database loads as an empty tree and `retrieve` returns an empty context.
+
+### Server config file (optional)
+
+Startup calibration comes from a JSON config file, the CLI, or built-in defaults — in that order of precedence (CLI wins):
+
+```json
+{
+  "calibration": { "beta": 1.0, "tau": 0.5, "alpha_1": 1.0 },
+  "default_budget": 4096
+}
+```
+
+- Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request.
+- `--config <path>` selects the file; without it the server falls back to the `TREE_RAG_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
+- `beta`/`tau`/`alpha_1` must be finite numbers and `alpha_1 >= 0`; `default_budget` is an integer >= 1. `alpha_1` sets the summarizer's ε floor: ε = α₁ · fidelity_baseline.
+- The dynamic baselines (`loss_baseline`, `fidelity_baseline`) are **not** config — they live in the store's calibration table, refreshed by the maintenance walk.
+- `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
 
 ## Repository layout
 

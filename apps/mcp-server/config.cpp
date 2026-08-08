@@ -1,0 +1,141 @@
+#include "config.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+namespace tree_rag::app {
+
+namespace {
+
+using nlohmann::json;
+
+[[noreturn]] void config_error(const std::filesystem::path& path,
+                               const std::string& detail) {
+    throw std::runtime_error("config file " + path.string() + ": " + detail);
+}
+
+// One calibration float: must be a JSON number (JSON has one numeric type, so an
+// integer literal like 1 is accepted for a float field) and finite (1e999 parses
+// to +inf and must never reach the calibration gates).
+float read_float(const json& value, const char* key,
+                 const std::filesystem::path& path) {
+    if (!value.is_number()) {
+        config_error(path, std::string(key) + " must be a number");
+    }
+    const float parsed = value.get<float>();
+    if (!std::isfinite(parsed)) {
+        config_error(path, std::string(key) + " must be finite");
+    }
+    return parsed;
+}
+
+}  // namespace
+
+ServerConfig load_config_file(const std::filesystem::path& path) {
+    // Open + parse at the boundary: any failure is a loud boot error (fail fast).
+    std::ifstream in(path);
+    if (!in) {
+        config_error(path, "cannot open file (missing or unreadable)");
+    }
+    json doc;
+    try {
+        in >> doc;
+    } catch (const json::parse_error& ex) {
+        config_error(path, std::string("JSON parse error: ") + ex.what());
+    } catch (const json::out_of_range& ex) {
+        // nlohmann rejects out-of-double-range numbers (1e999) at parse time
+        // instead of storing inf — still a loud boot error (fail fast).
+        config_error(path, std::string("JSON number overflow: ") + ex.what());
+    }
+    if (!doc.is_object()) {
+        config_error(path, "top level must be a JSON object");
+    }
+
+    // Strict top level: only "calibration" and "default_budget" are known; a typo
+    // must fail the boot, not silently degrade every request.
+    for (auto it = doc.begin(); it != doc.end(); ++it) {
+        if (it.key() != "calibration" && it.key() != "default_budget") {
+            config_error(path, "unknown key \"" + it.key() + "\"");
+        }
+    }
+
+    ServerConfig cfg;
+    const auto calibration_it = doc.find("calibration");
+    if (calibration_it != doc.end()) {
+        // Explicitly reject a typed parent instead of silently defaulting it: a
+        // non-object "calibration" is a schema violation, not an absent key.
+        if (!calibration_it->is_object()) {
+            config_error(path, "calibration must be an object");
+        }
+        for (auto it = calibration_it->begin(); it != calibration_it->end(); ++it) {
+            if (it.key() != "beta" && it.key() != "tau" && it.key() != "alpha_1") {
+                config_error(path, "unknown key \"calibration." + it.key() + "\"");
+            }
+        }
+        if (const auto beta_it = calibration_it->find("beta");
+            beta_it != calibration_it->end()) {
+            cfg.beta = read_float(*beta_it, "calibration.beta", path);
+        }
+        if (const auto tau_it = calibration_it->find("tau");
+            tau_it != calibration_it->end()) {
+            cfg.tau = read_float(*tau_it, "calibration.tau", path);
+        }
+        if (const auto alpha_it = calibration_it->find("alpha_1");
+            alpha_it != calibration_it->end()) {
+            cfg.alpha_1 = read_float(*alpha_it, "calibration.alpha_1", path);
+            if (cfg.alpha_1 < 0.0F) {
+                config_error(path, "calibration.alpha_1 must be >= 0");
+            }
+        }
+    }
+
+    if (const auto budget_it = doc.find("default_budget"); budget_it != doc.end()) {
+        // Integers only (the CLI parse is integer-only too); the range cap mirrors
+        // parse_budget (main.cpp): 1 <= budget <= size_t max. nlohmann types every
+        // non-negative integer (0 included) as number_unsigned — and
+        // is_number_integer() matches those too — so the unsigned branch MUST come
+        // first: get<std::int64_t>() would wrap 2^63 (valid per the CLI cap) into a
+        // negative and reject it with a misleading "at least 1".
+        if (budget_it->is_number_unsigned()) {
+            const std::uint64_t value = budget_it->get<std::uint64_t>();
+            if (value < 1) {
+                config_error(path, "default_budget must be at least 1");
+            }
+            if (value >
+                static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                config_error(path, "default_budget is too large");
+            }
+            cfg.default_budget = static_cast<std::size_t>(value);
+        } else if (budget_it->is_number_integer()) {
+            const std::int64_t value = budget_it->get<std::int64_t>();
+            if (value < 1) {
+                config_error(path, "default_budget must be at least 1");
+            }
+            cfg.default_budget = static_cast<std::size_t>(value);
+        } else {
+            config_error(path, "default_budget must be an integer");
+        }
+    }
+
+    return cfg;
+}
+
+void apply_cli_overrides(ServerConfig& cfg, const CliOptions& cli) {
+    if (cli.beta.has_value()) {
+        cfg.beta = *cli.beta;
+    }
+    if (cli.tau.has_value()) {
+        cfg.tau = *cli.tau;
+    }
+    if (cli.default_budget.has_value()) {
+        cfg.default_budget = *cli.default_budget;
+    }
+}
+
+}  // namespace tree_rag::app
