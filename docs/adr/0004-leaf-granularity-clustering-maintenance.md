@@ -184,3 +184,17 @@ The deterministic initial build (ADR-0004 §2) is implemented as `tree_rag::main
 - Communities smaller than `min_comm_size` merge into their most similar neighboring community; communities larger than `arity_cap` (7) are recursively re-partitioned (Leiden on the induced subgraph, with similarity-greedy bisection as the guaranteed-termination fallback).
 - Each community becomes one internal node with a mean-of-members birth embedding, then is summarized bottom-up with the offset-aware summarizer (`summarize_subtree`): level-1 children are leaves (fidelity 0 → no anchors, children-only rewrite); higher levels exercise the (Fb″) anchor walk on real-fidelity children. The Parent-Summary Size Constraint is enforced by the summarizer (ADR-0005 §3 / E4).
 - Small inputs: 0 leaves → empty tree persisted; 1 leaf → that leaf as root; the final level yields the root (1 node) or a summarizing root over 2–7 nodes.
+
+## Amendment (arity-cap enforcement landed): every mutation enforces the cap
+
+Date: 2026-08-09
+
+The arity cap (ADR-0004 §2b) is now enforced by EVERY tree mutation — the build, the RC4 maintenance repairs, and leaf insertion:
+
+1. **Step-2 arity-anomaly repair materializes (no deferral).** The slice-4d note's maintenance-time trigger now repairs directly: a parent with more than `arity_cap` children is re-partitioned by the deterministic, LLM-free `cluster_children_into_groups` pipeline — Leiden over the complete kNN graph of P's children at `resolution`, a count-capping merge (only pairs whose combined size ≤ cap, max mean-cosine, deterministic ties), an oversized-group split via `enforce_arity_cap`, and a terminal sequential repack (≤ cap groups of ≤ cap members whenever m ≤ cap²) — and materialized uniformly under P: singletons stay direct children, every ≥2-member group becomes a new group node with a mean birth embedding (text "" until summarized). P's arity becomes the group count ≤ cap by construction. Deferred only for an infeasible packing (m > arity_cap² — ADR-0014-degenerate territory), retried the next pass. Deterministic end-to-end; no LLM needed.
+
+2. **Step-3 regroup |S| ≥ k_min no longer defers.** The regroup of a loss-anomalous or flagged child's children serves |S| ≥ 5 with the SAME deterministic helper, materialized uniformly under C_k — no re-purpose shape, no P-insertion — so P's capacity is never at risk on this path. The LLM-facilitated clustering path (ADR-0006 §3d) remains for |S| < k_min, unchanged, including its deferral cases (LLM-cluster failure after retry, the LLM-path P-capacity gate, and the infeasible m > arity_cap² packing).
+
+3. **insert enforces the cap.** `insert_leaf` is capacity-aware: a frame already holding `arity_cap` children never accepts — the descent is forced into its best internal child, and an all-leaf-children full frame is SPLIT by the insertion itself: the new leaf is folded with the frame's `min(2, arity_cap − 1)` nearest children under a new internal node (m + 1 ≤ arity_cap for every legal cap ≥ 2). Inserts never breach the cap.
+
+4. **Knobs.** `MaintainOptions` gained `resolution` (Leiden modularity for the deterministic regroup) and `arity_cap`; `InsertOptions` gained `arity_cap`. All ship-locked at the defaults (1.0 / `kDefaultArityCap` = 7 — the single shared constant with `BuildOptions`); `resolution` remains the future B5 config key.

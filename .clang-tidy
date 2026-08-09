@@ -26,6 +26,7 @@ Checks: >-
   cppcoreguidelines-no-malloc,
   cppcoreguidelines-slicing,
   cppcoreguidelines-virtual-class-destructor,
+  misc-include-cleaner,
   misc-unused-parameters,
   misc-unused-using-decls,
   misc-unused-alias-decls,
@@ -89,3 +90,5 @@ CheckOptions:
   readability-identifier-naming.VariableCase: lower_case
   readability-identifier-naming.ClassCase: CamelCase
   readability-identifier-naming.StructCase: CamelCase
+  misc-include-cleaner.UnusedIncludes: true
+  misc-include-cleaner.MissingIncludes: false

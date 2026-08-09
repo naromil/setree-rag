@@ -3,7 +3,10 @@
 // over internal nodes, persisted via the store), the read-only due_for_maintenance
 // probe, the 5-minute run_maintenance_pass cadence with per-node runtime-error
 // isolation and a single end-of-pass save, and the trigger_maintain
-// refresh-then-pass convenience.
+// refresh-then-pass convenience. The arity-cap cases (slice 4f intent) drive the
+// pass over the 8-child arena: due_for_maintenance's arity leg, the deterministic
+// step-2 repair, the pre-existing-breach round-trip, and the healthy at-cap
+// control.
 //
 // Zero-dependency assert harness (mirrors tests/maintain/insert_leaf_test.cpp and
 // summarize_subtree_test.cpp): CHECK macro + main returning failure. A FakeEmbedder
@@ -255,6 +258,65 @@ TreeSnapshot snapshot_tree(const core::Tree& t, std::size_t node_count) {
 bool snapshot_equal(const TreeSnapshot& a, const TreeSnapshot& b) {
     return a.child_ids == b.child_ids && a.texts == b.texts &&
            a.fidelities == b.fidelities && a.losses == b.losses;
+}
+
+// True when every internal node holds at most `cap` children — the ADR-0004 §2b
+// branching-factor invariant the arity repair must restore.
+bool all_arities_within_cap(const core::Tree& t, std::size_t cap) {
+    const std::size_t n = node_count(t);
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node& node = t.node(static_cast<core::NodeId>(i));
+        if (!node.is_leaf && node.child_ids.size() > cap) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The set of nodes reachable from the root by child_id traversal.
+std::vector<bool> reachable_from_root(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::vector<bool> seen(n, false);
+    std::vector<core::NodeId> stack{t.root()};
+    while (!stack.empty()) {
+        const core::NodeId id = stack.back();
+        stack.pop_back();
+        const std::size_t idx = static_cast<std::size_t>(id);
+        if (idx >= n || seen[idx]) {
+            continue;
+        }
+        seen[idx] = true;
+        for (const core::NodeId child : t.node(id).child_ids) {
+            stack.push_back(child);
+        }
+    }
+    return seen;
+}
+
+// True when exactly `leaf_count` leaf nodes are reachable from the root (the
+// arena's only leaves are the input leaves, so this proves every input leaf is
+// reachable and no other leaf exists).
+bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+    const std::vector<bool> seen = reachable_from_root(t);
+    std::size_t leaves_seen = 0;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] && t.node(static_cast<core::NodeId>(i)).is_leaf) {
+            ++leaves_seen;
+        }
+    }
+    return leaves_seen == leaf_count;
+}
+
+// True when every non-root node appears in exactly one parent's child list
+// (total child references == node_count - 1): no orphaned, no double-parented
+// nodes.
+bool no_orphan(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::size_t total_children = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        total_children += t.node(static_cast<core::NodeId>(i)).child_ids.size();
+    }
+    return total_children == n - 1;
 }
 
 // Fail-fast assertions: a call that throws the expected exception type returns true;
@@ -539,6 +601,93 @@ core::Tree make_skewed_tree() {
     return t;
 }
 
+// G7 arity arena (ported from maintain_subtree_test.cpp's make_arity_tree under a
+// new, parameterized name): P(0) with `leaf_count` leaf children (ids 1..leaf_count,
+// embeddings {i, 0}), all metrics hand-set healthy (loss 0, fidelity 0). Nothing on
+// the arity path reads computed loss/fidelity, so the tree never needs a DP or
+// depth pass.
+core::Tree make_arity_tree_with_leaves(std::size_t leaf_count) {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    p.loss = 0.0F;
+    p.fidelity = {0.0F, 0.0F};
+    t.add_node(std::move(p));
+
+    for (std::size_t i = 1; i <= leaf_count; ++i) {
+        core::Node leaf;
+        leaf.text = "leaf " + std::to_string(i) + " fact";
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({static_cast<float>(i), 0.0F});
+        leaf.loss = 0.0F;
+        leaf.fidelity = {0.0F, 0.0F};
+        t.add_node(std::move(leaf));
+    }
+
+    std::vector<core::NodeId> children;
+    children.reserve(leaf_count);
+    for (std::size_t i = 1; i <= leaf_count; ++i) {
+        children.push_back(static_cast<core::NodeId>(i));
+    }
+    t.node(0).child_ids = std::move(children);
+    t.set_root(0);
+    return t;
+}
+
+// G7 due arena — the arity-leg probe shape: root(0) holds its children in the
+// DELIBERATELY non-ascending order {2, 1, 3}, so the DFS collect order (root, 2,
+// 12..19, 1, 4..11, 3, 20..26) differs from id order and the probe's ascending
+// sort is what the test pins:
+//   node 1 (8 leaves 4..11)  — over the cap: due, all metrics healthy
+//   node 2 (8 leaves 12..19) — over the cap: due, all metrics healthy
+//   node 3 (7 leaves 20..26) — exactly at the cap: NOT due
+core::Tree make_arity_due_tree() {
+    core::Tree t;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.0F, 0.0F});
+    root.loss = 0.0F;
+    root.fidelity = {0.0F, 0.0F};
+    t.add_node(std::move(root));
+
+    for (std::size_t i = 1; i <= 3; ++i) {
+        core::Node internal;
+        internal.text = "N" + std::to_string(i);
+        internal.is_leaf = false;
+        internal.own_embedding = make_emb({0.0F, 0.0F});
+        internal.loss = 0.0F;
+        internal.fidelity = {0.0F, 0.0F};
+        t.add_node(std::move(internal));
+    }
+
+    // 8 leaves for node 1 (ids 4..11), 8 for node 2 (ids 12..19), 7 for node 3
+    // (ids 20..26).
+    const std::size_t child_counts[3] = {8, 8, 7};
+    std::size_t leaf_id = 4;
+    for (std::size_t i = 0; i < 3; ++i) {
+        std::vector<core::NodeId> children;
+        for (std::size_t k = 0; k < child_counts[i]; ++k) {
+            core::Node leaf;
+            leaf.text = "leaf";
+            leaf.is_leaf = true;
+            leaf.own_embedding = make_emb({static_cast<float>(leaf_id), 0.0F});
+            leaf.loss = 0.0F;
+            leaf.fidelity = {0.0F, 0.0F};
+            t.add_node(std::move(leaf));
+            children.push_back(static_cast<core::NodeId>(leaf_id));
+            ++leaf_id;
+        }
+        t.node(static_cast<core::NodeId>(i + 1)).child_ids = std::move(children);
+    }
+
+    t.node(0).child_ids = {2, 1, 3};
+    t.set_root(0);
+    return t;
+}
+
 // -----------------------------------------------------------------------------------
 // G1 — refresh_baselines: lower-middle medians over internal nodes, persisted
 // -----------------------------------------------------------------------------------
@@ -727,6 +876,38 @@ void run_due_for_maintenance() {
             maintain::due_for_maintenance(empty, cal, maintain::MaintainOptions{});
         CHECK(due.empty(), "an empty tree has nothing due", "g2-empty");
     }
+}
+
+// -----------------------------------------------------------------------------------
+// G2b — due_for_maintenance arity leg (ADR-0004 §2b): an internal node holding more
+// than the cap is ALWAYS due, even with healthy metrics; a node at exactly the cap
+// is not; the result stays in ascending NodeId order even when the DFS collect
+// order differs.
+// -----------------------------------------------------------------------------------
+void run_due_for_maintenance_arity() {
+    core::Tree tree = make_arity_due_tree();
+    const core::Calibration cal;    // loss_baseline 1, fidelity_baseline 1
+    const maintain::MaintainOptions opts;  // lambda_loss 2, lambda_fid 2, arity_cap 7
+    const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
+
+    const std::vector<core::NodeId> due =
+        maintain::due_for_maintenance(tree, cal, opts);
+
+    // The equality pins membership AND order: exactly the two 8-child internals
+    // (ids 1 and 2) in ASCENDING NodeId order — the DFS collect order was {2, 1} —
+    // and the 7-child node 3 (at exactly the cap) is absent.
+    CHECK(due == std::vector<core::NodeId>({1, 2}),
+          "the two 8-child internals must be due, in ascending NodeId order",
+          "arity-due");
+    CHECK(due.size() == 2, "exactly the two over-cap internals are due", "arity-due");
+    for (const core::NodeId id : due) {
+        CHECK(tree.node(id).child_ids.size() == 8,
+              "each due node must be one of the 8-child internals", "arity-due");
+        CHECK(!tree.node(id).is_leaf, "leaves are never due", "arity-due");
+    }
+    CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
+          "due_for_maintenance must be read-only: the arena is untouched",
+          "arity-due");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1013,16 +1194,190 @@ void run_trigger_maintain_refresh_then_pass() {
           "the persisted tree must carry C1's new summary", "g6");
 }
 
+// -----------------------------------------------------------------------------------
+// G7 — arity-cap repair through the pass layer (slice 4f intent): the arity leg of
+// the gate fires on an 8-child node even with healthy metrics, and
+// run_maintenance_pass repairs it via maintain_subtree's deterministic step-2
+// regroup — one new group node materialized under P, then both summarized
+// bottom-up — and persists the repaired shape exactly once at the end.
+// -----------------------------------------------------------------------------------
+
+void run_maintenance_pass_repairs_arity() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree = make_arity_tree_with_leaves(8);
+        FakeEmbedder emb(2);
+        // Step 2 materializes ONE new group node (id 9) and summarizes bottom-up:
+        // the group node first, then P — two in-budget draft calls total.
+        FakeLLM llm({"d9", "dP"});
+        // Baselines 1/1 with lambda 2: the metrics are healthy (0 loss, 0
+        // fidelity) — ONLY the arity leg can fire the gate.
+        const core::Calibration cal;
+        const maintain::MaintainOptions opts;
+
+        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
+            tree, emb, llm, store, cal, opts);
+
+        CHECK(res.nodes_processed == 1,
+              "exactly the gated 8-child node must be processed (leaves never)",
+              "arity-pass");
+        CHECK(res.regrouped == 1,
+              "the arity breach must materialize exactly one deterministic regroup",
+              "arity-pass");
+        CHECK(res.errors == 0,
+              "no runtime failures in the repair pass", "arity-pass");
+        CHECK(!res.restructure_pending,
+              "a successful regroup must not escalate restructure", "arity-pass");
+        CHECK(res.flattened == 0 && res.deferred == 0 && res.truncated == 0,
+              "no other structural action may fire alongside the regroup",
+              "arity-pass");
+        CHECK(llm.call_count() == 2 && llm.remaining() == 0,
+              "the script must be consumed exactly (group node, then P)",
+              "arity-pass");
+
+        // The repaired shape, pinned from maintain_subtree_test's run_g3: the 8
+        // collinear leaves cluster into {1,3,4,5,6,7,8} (the bisection peels {2}
+        // off) plus the singleton {2} — P ends at arity 2 with the new group node
+        // 9 first, then the singleton.
+        CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
+              "P must hold the new group node then the singleton (arity 2)",
+              "arity-pass");
+        CHECK(tree.node(9).child_ids ==
+                  std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+              "the group node must fold the 7-member group", "arity-pass");
+        CHECK(tree.node(9).text == "d9" && tree.node(0).text == "dP",
+              "both step-2 drafts must land in the arena", "arity-pass");
+        CHECK(node_count(tree) == 10,
+              "8 leaves + group 9 + root = 10 nodes", "arity-pass");
+        CHECK(all_arities_within_cap(tree, 7),
+              "every internal node must hold at most 7 children after the repair",
+              "arity-pass");
+        CHECK(all_leaves_reachable(tree, 8),
+              "all eight leaves must be reachable from the root", "arity-pass");
+        CHECK(no_orphan(tree),
+              "no node may be orphaned or double-parented", "arity-pass");
+    }
+
+    // Fresh connection: the pass's single end-of-pass save must have persisted the
+    // repaired shape.
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 10,
+          "the repaired arena must reload in full (10 nodes)", "arity-pass");
+    CHECK(loaded.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
+          "P's repaired arity must persist", "arity-pass");
+    CHECK(loaded.node(9).child_ids ==
+              std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+          "the group node's folded children must persist", "arity-pass");
+    CHECK(loaded.node(9).text == "d9" && loaded.node(0).text == "dP",
+          "the step-2 drafts must round-trip through the store", "arity-pass");
+    CHECK(all_arities_within_cap(loaded, 7) && all_leaves_reachable(loaded, 8) &&
+              no_orphan(loaded),
+          "the persisted shape must respect the cap with every leaf reachable",
+          "arity-pass");
+}
+
+// The pre-existing-breach variant: the 8-child arena is saved to disk and the
+// store is CLOSED before the pass runs — a DB produced before the arity repair
+// landed. A fresh store over the same file loads the breached arena; the pass
+// repairs it in place and persists the repaired shape over the breach.
+void run_maintenance_pass_repairs_pre_existing_breach() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree = make_arity_tree_with_leaves(8);
+        store.save_tree(tree);
+    }
+
+    {
+        // A fresh connection over the same file — the pre-existing breach.
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree = store.load_tree();
+        FakeEmbedder emb(2);
+        FakeLLM llm({"d9", "dP"});
+        const core::Calibration cal;
+        const maintain::MaintainOptions opts;
+
+        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
+            tree, emb, llm, store, cal, opts);
+
+        CHECK(res.nodes_processed == 1 && res.regrouped == 1,
+              "the reloaded 8-child node must be processed and regrouped",
+              "arity-pre");
+        CHECK(res.errors == 0 && !res.restructure_pending,
+              "the pre-existing breach must repair cleanly", "arity-pre");
+        CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
+              "the reloaded P must hold the group node then the singleton",
+              "arity-pre");
+        CHECK(node_count(tree) == 10,
+              "8 leaves + group 9 + root = 10 nodes", "arity-pre");
+        CHECK(all_arities_within_cap(tree, 7),
+              "the in-memory repair must bring every internal node under the cap",
+              "arity-pre");
+    }
+
+    {
+        // Fresh connection once more: the pass's end-of-pass save must have
+        // persisted the repaired shape OVER the breached one.
+        store::SqliteTreeStore reader(db.path);
+        const core::Tree loaded = reader.load_tree();
+        CHECK(node_count(loaded) == 10,
+              "the repaired arena must reload in full (10 nodes)", "arity-pre");
+        CHECK(loaded.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
+              "P's repaired arity must persist over the pre-existing breach",
+              "arity-pre");
+        CHECK(loaded.node(9).child_ids ==
+                  std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+              "the group node's fold must persist", "arity-pre");
+        CHECK(all_arities_within_cap(loaded, 7) && all_leaves_reachable(loaded, 8) &&
+                  no_orphan(loaded),
+              "the persisted shape must be repaired, capped, and complete",
+              "arity-pre");
+    }
+}
+
+// The healthy-tree control: a 7-child arena (exactly at the cap, healthy metrics)
+// fires nothing — the pass walks it, processes zero nodes, never calls the LLM,
+// and leaves the arena byte-for-byte identical.
+void run_maintenance_pass_healthy_tree_untouched() {
+    core::Tree tree = make_arity_tree_with_leaves(7);
+    FakeEmbedder emb(2);
+    FakeLLM llm({});
+    NoopTreeStore store;
+    const core::Calibration cal;
+    const maintain::MaintainOptions opts;
+    const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
+
+    const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
+        tree, emb, llm, store, cal, opts);
+
+    CHECK(res.nodes_processed == 0,
+          "a healthy at-cap tree: nothing fires the gate (7 not > 7, metrics 0)",
+          "arity-healthy");
+    CHECK(res.regrouped == 0 && res.flattened == 0 && res.deferred == 0 &&
+              res.truncated == 0 && res.errors == 0 && !res.restructure_pending,
+          "a healthy tree must produce an all-zero pass result", "arity-healthy");
+    CHECK(llm.call_count() == 0,
+          "a healthy tree must never call the LLM", "arity-healthy");
+    CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
+          "a healthy tree must pass through untouched", "arity-healthy");
+}
+
 }  // namespace
 
 int main() {
     run_refresh_baselines_medians_and_persistence();
     run_refresh_baselines_empty_and_leaf_only();
     run_due_for_maintenance();
+    run_due_for_maintenance_arity();
     run_maintenance_pass_end_to_end();
     run_per_node_error_isolation();
     run_corruption_propagates();
     run_trigger_maintain_refresh_then_pass();
+    run_maintenance_pass_repairs_arity();
+    run_maintenance_pass_repairs_pre_existing_breach();
+    run_maintenance_pass_healthy_tree_untouched();
 
     if (g_failures == 0) {
         std::printf("tree-rag-maintain-maintenance-pass-test: ALL CHECKS PASSED\n");

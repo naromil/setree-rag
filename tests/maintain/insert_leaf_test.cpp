@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -72,6 +73,7 @@ class FakeEmbedder : public core::Embedder {
     std::size_t dim() const override { return dim_; }
 
     std::vector<float> embed(std::string_view text) const override {
+        ++embed_count_;
         const std::string key(text);
         const auto it = overrides.find(key);
         if (it != overrides.end()) {
@@ -91,12 +93,15 @@ class FakeEmbedder : public core::Embedder {
         return v;
     }
 
+    std::size_t embed_count() const { return embed_count_; }
+
     // text -> exact embedding. An override MAY return a wrong-size vector; that is the
     // embedder-contract corruption the fail-fast tests rely on.
     std::map<std::string, std::vector<float>> overrides;
 
    private:
     std::size_t dim_;
+    mutable std::size_t embed_count_{0};
 };
 
 // A TreeStore that absorbs saves without persisting — the abstract-interface test
@@ -168,6 +173,52 @@ std::size_t node_count(const core::Tree& t) {
         }
     }
     return n;
+}
+
+// The set of nodes reachable from the root by child_id traversal.
+std::vector<bool> reachable_from_root(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::vector<bool> seen(n, false);
+    std::vector<core::NodeId> stack{t.root()};
+    while (!stack.empty()) {
+        const core::NodeId id = stack.back();
+        stack.pop_back();
+        const std::size_t idx = static_cast<std::size_t>(id);
+        if (idx >= n || seen[idx]) {
+            continue;
+        }
+        seen[idx] = true;
+        for (const core::NodeId child : t.node(id).child_ids) {
+            stack.push_back(child);
+        }
+    }
+    return seen;
+}
+
+// True when exactly `leaf_count` leaf nodes are reachable from the root (the
+// arena's only leaves are the inserted leaves, so this proves every inserted
+// leaf is reachable and no other leaf exists).
+bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+    const std::vector<bool> seen = reachable_from_root(t);
+    std::size_t leaves_seen = 0;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] && t.node(static_cast<core::NodeId>(i)).is_leaf) {
+            ++leaves_seen;
+        }
+    }
+    return leaves_seen == leaf_count;
+}
+
+// The what() of the std::invalid_argument `fn` throws, or "" when it throws
+// nothing (any OTHER exception type propagates — a wrong-type throw is a loud
+// test failure).
+std::string invalid_argument_message(const std::function<void()>& fn) {
+    try {
+        fn();
+    } catch (const std::invalid_argument& e) {
+        return std::string(e.what());
+    }
+    return "";
 }
 
 // -----------------------------------------------------------------------------------
@@ -585,6 +636,301 @@ void run_fail_fast() {
     }
 }
 
+// -----------------------------------------------------------------------------------
+// (7) Split at a full all-leaf frame (ADR-0004 §2b): 7 inserts fill the root to the
+// default arity cap; the 8th insert finds the root FULL with no internal child, so
+// insert_leaf folds the new leaf together with the root's two NEAREST children
+// (squared-L2, ties -> lower id) under a NEW internal group node. The root drops the
+// two folded children (order preserved) and appends the group: 7 -> 6 children.
+// -----------------------------------------------------------------------------------
+void run_split_at_full_leaf_frame() {
+    core::Tree tree;
+    FakeEmbedder emb(2);
+    emb.overrides["f1"] = {0.0F, 0.0F};
+    emb.overrides["f2"] = {1.0F, 0.0F};
+    emb.overrides["f3"] = {2.0F, 0.0F};
+    emb.overrides["f4"] = {3.0F, 0.0F};
+    emb.overrides["f5"] = {4.0F, 0.0F};
+    emb.overrides["f6"] = {5.0F, 0.0F};
+    emb.overrides["f7"] = {6.0F, 0.0F};
+    emb.overrides["f8"] = {3.5F, 0.0F};
+    NoopTreeStore store;
+
+    for (int i = 1; i <= 7; ++i) {
+        (void)maintain::insert_leaf(tree, emb, store, "f" + std::to_string(i));
+    }
+    const core::NodeId root = tree.root();
+    CHECK(tree.node(root).child_ids == std::vector<core::NodeId>({1, 2, 3, 4, 5, 6, 7}),
+          "seven inserts must fill the root to the default arity cap", "split");
+    CHECK(node_count(tree) == 8, "seven inserts must produce root + 7 leaves", "split");
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "f8");
+
+    // The new leaf is arena id 8; the group node is created after it (id 9).
+    CHECK(res.new_node == 8, "the 8th leaf must be arena id 8", "split");
+    CHECK(node_count(tree) == 10, "7 leaves + new leaf + group + root = 10 nodes", "split");
+    CHECK(tree.node(root).child_ids == std::vector<core::NodeId>({1, 2, 3, 6, 7, 9}),
+          "root must drop the two folded children and append the group (order preserved)",
+          "split");
+    CHECK(tree.node(root).child_ids.size() == 6,
+          "root arity must be 6 after the split (7 - 2 folded + 1 group)", "split");
+
+    const core::NodeId group = 9;
+    CHECK(!tree.node(group).is_leaf, "the group node must be internal", "split");
+    CHECK(tree.node(group).text.empty(), "the group node must carry an empty text", "split");
+    CHECK(tree.node(group).child_ids == std::vector<core::NodeId>({4, 5, 8}),
+          "the group must fold the two nearest children + the new leaf", "split");
+    CHECK(emb_approx(tree.node(group).own_embedding, make_emb({3.5F, 0.0F})),
+          "the group's birth embedding must be the component mean of its three children",
+          "split");
+    CHECK(tree.node(8).text == "f8" && tree.node(8).is_leaf,
+          "the new leaf must carry the assertion text", "split");
+
+    CHECK(res.affected_path == std::vector<core::NodeId>({group, root}),
+          "affected_path must start with the group node and end at the root", "split");
+    CHECK(all_leaves_reachable(tree, 8), "all 8 leaves must be reachable from the root",
+          "split");
+    CHECK(tree.node(root).subtree_depth == 2,
+          "root's subtree depth must be 2 (root -> group -> leaves)", "split");
+    CHECK(tree.node(group).subtree_depth == 1,
+          "the group's subtree depth must be 1 (leaves below)", "split");
+}
+
+// -----------------------------------------------------------------------------------
+// (8) Capacity-aware descent (ADR-0004 §2b): a FULL parent that still has an internal
+// child never accepts — the descent is FORCED into the best internal child (no split,
+// no breach). Root holds 7 children (one internal); the new leaf must attach under
+// that internal child, leaving the root's arity at 7.
+// -----------------------------------------------------------------------------------
+void run_capacity_aware_descent() {
+    core::Tree tree;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.0F, 0.0F});
+    tree.add_node(std::move(root));  // id 0
+
+    core::Node internal;
+    internal.text = "sub";
+    internal.is_leaf = false;
+    internal.own_embedding = make_emb({10.0F, 0.0F});
+    tree.add_node(std::move(internal));  // id 1
+
+    for (int i = 2; i <= 7; ++i) {
+        core::Node leaf;
+        leaf.text = "far" + std::to_string(i);
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({static_cast<float>(100 + i), 0.0F});
+        tree.add_node(std::move(leaf));
+    }
+    core::Node near1;
+    near1.text = "near1";
+    near1.is_leaf = true;
+    near1.own_embedding = make_emb({9.0F, 0.0F});
+    tree.add_node(std::move(near1));  // id 8
+    core::Node near2;
+    near2.text = "near2";
+    near2.is_leaf = true;
+    near2.own_embedding = make_emb({11.0F, 0.0F});
+    tree.add_node(std::move(near2));  // id 9
+
+    tree.node(0).child_ids = {1, 2, 3, 4, 5, 6, 7};
+    tree.node(1).child_ids = {8, 9};
+    tree.set_root(0);
+    core::compute_fidelity_loss(tree, 2);
+
+    FakeEmbedder emb(2);
+    emb.overrides["new fact"] = {10.5F, 0.0F};
+    NoopTreeStore store;
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "new fact");
+
+    CHECK(res.new_node == 10, "the new leaf must be arena id 10", "cap-desc");
+    CHECK(node_count(tree) == 11, "10 existing nodes + 1 leaf = 11 nodes", "cap-desc");
+    CHECK(tree.node(1).child_ids == std::vector<core::NodeId>({8, 9, 10}),
+          "the full root must force descent into its internal child", "cap-desc");
+    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3, 4, 5, 6, 7}),
+          "the root's arity must stay 7 (no split, no breach)", "cap-desc");
+    CHECK(res.affected_path == std::vector<core::NodeId>({1, 0}),
+          "affected_path must be {internal child, root}", "cap-desc");
+    CHECK(tree.node(0).subtree_depth == 2 && tree.node(1).subtree_depth == 1,
+          "subtree depths must reflect the forced descent", "cap-desc");
+}
+
+// -----------------------------------------------------------------------------------
+// (9) Split repairs a prior breach (ADR-0004 §2b): a hand-built root already holding
+// 8 children (over the default cap) is repaired by the next capped insert — the split
+// folds the two nearest children + the new leaf under a group node, dropping the root
+// arity from 8 to 7.
+// -----------------------------------------------------------------------------------
+void run_split_repairs_prior_breach() {
+    core::Tree tree;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.0F, 0.0F});
+    tree.add_node(std::move(root));  // id 0
+
+    for (int i = 1; i <= 8; ++i) {
+        core::Node leaf;
+        leaf.text = "b" + std::to_string(i);
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({static_cast<float>(i - 1), 0.0F});
+        tree.add_node(std::move(leaf));
+    }
+    tree.node(0).child_ids = {1, 2, 3, 4, 5, 6, 7, 8};
+    tree.set_root(0);
+    core::compute_fidelity_loss(tree, 2);
+
+    FakeEmbedder emb(2);
+    emb.overrides["breach fix"] = {3.5F, 0.0F};
+    NoopTreeStore store;
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "breach fix");
+
+    CHECK(res.new_node == 9, "the new leaf must be arena id 9", "breach");
+    CHECK(node_count(tree) == 11, "8 leaves + new leaf + group + root = 11 nodes", "breach");
+    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3, 6, 7, 8, 10}),
+          "the split must repair the root arity to 7 (8 - 2 folded + 1 group)", "breach");
+    CHECK(tree.node(0).child_ids.size() == 7,
+          "the repaired root must hold exactly 7 children", "breach");
+    const core::NodeId group = 10;
+    CHECK(!tree.node(group).is_leaf && tree.node(group).text.empty(),
+          "the group node must be an internal node with empty text", "breach");
+    CHECK(tree.node(group).child_ids == std::vector<core::NodeId>({4, 5, 9}),
+          "the group must fold the two nearest children + the new leaf", "breach");
+    CHECK(res.affected_path == std::vector<core::NodeId>({group, 0}),
+          "affected_path must start with the group node", "breach");
+    CHECK(tree.node(0).subtree_depth == 2,
+          "the repaired root's subtree depth must be 2", "breach");
+}
+
+// -----------------------------------------------------------------------------------
+// (10) Minimal split with arity_cap = 2: the 3rd insert into a 2-child root splits
+// into a group node of exactly ONE folded child (m = min(2, cap − 1) = 1) + the new
+// leaf — folding two would give a 3-child group and breach the cap. The two existing
+// children are equidistant from the new leaf (d² = 0.25 each), so the tie breaks to
+// the lower id (child 1). Pins the exact ids and child lists of the minimal split.
+// -----------------------------------------------------------------------------------
+void run_insert_arity_cap_two() {
+    core::Tree tree;
+    FakeEmbedder emb(2);
+    emb.overrides["g1"] = {0.0F, 0.0F};
+    emb.overrides["g2"] = {1.0F, 0.0F};
+    emb.overrides["g3"] = {0.5F, 0.0F};
+    NoopTreeStore store;
+    maintain::InsertOptions opts;
+    opts.arity_cap = 2;
+
+    (void)maintain::insert_leaf(tree, emb, store, "g1", opts);
+    (void)maintain::insert_leaf(tree, emb, store, "g2", opts);
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "g3", opts);
+
+    const core::NodeId root = tree.root();
+    CHECK(res.new_node == 3, "the 3rd leaf must be arena id 3", "cap2");
+    CHECK(node_count(tree) == 5, "root + 3 leaves + group = 5 nodes", "cap2");
+    CHECK(tree.node(root).child_ids == std::vector<core::NodeId>({2, 4}),
+          "the root must keep the far child (order preserved) and gain the group "
+          "node appended",
+          "cap2");
+    const core::NodeId group = 4;
+    CHECK(!tree.node(group).is_leaf && tree.node(group).text.empty(),
+          "the group node must be internal with empty text", "cap2");
+    CHECK(tree.node(group).child_ids == std::vector<core::NodeId>({1, 3}),
+          "the group must fold the single nearest child + the new leaf", "cap2");
+    CHECK(emb_approx(tree.node(group).own_embedding, make_emb({0.25F, 0.0F})),
+          "the group's birth embedding must be the mean of {nearest, new}", "cap2");
+    CHECK(res.affected_path == std::vector<core::NodeId>({group, root}),
+          "affected_path must be {group, root}", "cap2");
+    CHECK(tree.node(root).subtree_depth == 2 && tree.node(group).subtree_depth == 1,
+          "subtree depths must reflect the split", "cap2");
+}
+
+// -----------------------------------------------------------------------------------
+// (11) arity_cap guards: a cap below 2 makes the split undefined (a full frame would
+// hold a single child), so both 0 and 1 are rejected with std::invalid_argument and a
+// pinned message, before any mutation.
+// -----------------------------------------------------------------------------------
+void run_insert_arity_cap_guards() {
+    const std::string kExpected =
+        "insert_leaf: options.arity_cap must be >= 2 (a cap of 1 makes the split "
+        "undefined: a full frame would hold a single child)";
+
+    {
+        core::Tree tree;
+        FakeEmbedder emb(2);
+        NoopTreeStore store;
+        maintain::InsertOptions opts;
+        opts.arity_cap = 1;
+        const std::string msg = invalid_argument_message([&] {
+            (void)maintain::insert_leaf(tree, emb, store, "fact", opts);
+        });
+        CHECK(msg == kExpected,
+              "arity_cap == 1 must throw invalid_argument with the pinned message",
+              "cap-guard");
+        CHECK(tree.empty(), "the arity_cap guard must fire before any mutation",
+              "cap-guard");
+    }
+    {
+        core::Tree tree;
+        FakeEmbedder emb(2);
+        NoopTreeStore store;
+        maintain::InsertOptions opts;
+        opts.arity_cap = 0;
+        const std::string msg = invalid_argument_message([&] {
+            (void)maintain::insert_leaf(tree, emb, store, "fact", opts);
+        });
+        CHECK(msg == kExpected,
+              "arity_cap == 0 must throw invalid_argument with the pinned message",
+              "cap-guard");
+        CHECK(tree.empty(), "the arity_cap guard must fire before any mutation",
+              "cap-guard");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (12) Split persistence round-trip (R2-a): after a split, the mutated tree is saved
+// through the REAL SqliteTreeStore; a fresh connection reloads the split shape — the
+// group node, the repaired root child list, and the recomputed subtree depths all
+// survive.
+// -----------------------------------------------------------------------------------
+void run_split_persistence_round_trip() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree;
+        FakeEmbedder emb(2);
+        emb.overrides["f1"] = {0.0F, 0.0F};
+        emb.overrides["f2"] = {1.0F, 0.0F};
+        emb.overrides["f3"] = {2.0F, 0.0F};
+        emb.overrides["f4"] = {3.0F, 0.0F};
+        emb.overrides["f5"] = {4.0F, 0.0F};
+        emb.overrides["f6"] = {5.0F, 0.0F};
+        emb.overrides["f7"] = {6.0F, 0.0F};
+        emb.overrides["f8"] = {3.5F, 0.0F};
+        for (int i = 1; i <= 7; ++i) {
+            (void)maintain::insert_leaf(tree, emb, store, "f" + std::to_string(i));
+        }
+        const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "f8");
+        CHECK(res.new_node == 8 && tree.node(9).child_ids.size() == 3,
+              "the in-memory split must complete before the round-trip", "split-persist");
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 10, "reloaded tree must contain 10 nodes", "split-persist");
+    CHECK(loaded.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3, 6, 7, 9}),
+          "reloaded root must keep the repaired child list", "split-persist");
+    CHECK(!loaded.node(9).is_leaf && loaded.node(9).text.empty(),
+          "reloaded group node must be internal with empty text", "split-persist");
+    CHECK(loaded.node(9).child_ids == std::vector<core::NodeId>({4, 5, 8}),
+          "reloaded group must keep its three children", "split-persist");
+    CHECK(loaded.node(8).text == "f8" && loaded.node(8).is_leaf,
+          "reloaded new leaf must carry the assertion text", "split-persist");
+    CHECK(loaded.node(0).subtree_depth == 2 && loaded.node(9).subtree_depth == 1,
+          "reloaded subtree depths must survive the round-trip", "split-persist");
+}
+
 }  // namespace
 
 int main() {
@@ -595,6 +941,12 @@ int main() {
     run_dp_propagation_matches_canonical();
     run_persistence_round_trip();
     run_fail_fast();
+    run_split_at_full_leaf_frame();
+    run_capacity_aware_descent();
+    run_split_repairs_prior_breach();
+    run_insert_arity_cap_two();
+    run_insert_arity_cap_guards();
+    run_split_persistence_round_trip();
 
     if (g_failures == 0) {
         std::printf("tree-rag-maintain-insert-leaf-test: ALL CHECKS PASSED\n");

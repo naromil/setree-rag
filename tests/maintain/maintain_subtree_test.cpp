@@ -1,6 +1,6 @@
 // maintain_subtree tests (slice 4d, PART 1) — the RC4 maintainer state machine
 // (ADR-0005 §4, ADR-0006 §3): the needs_maintenance gate, the depth-anomaly flatten
-// (step 1), the arity deferral (step 2), the RC2 re-summarize floor (step 4), and
+// (step 1), the arity regroup (step 2), the RC2 re-summarize floor (step 4), and
 // the fail-fast guards. Step 3 (regroup) and maintenance_sweep are PART 2 (groups
 // G4/G4b/G4c/G4d/G4e/G6) and append to this same file.
 //
@@ -225,6 +225,87 @@ bool snapshot_equal(const TreeSnapshot& a, const TreeSnapshot& b) {
     return a.child_ids == b.child_ids && a.texts == b.texts;
 }
 
+std::size_t node_count(const core::Tree& t) {
+    std::size_t n = 0;
+    while (true) {
+        try {
+            (void)t.node(static_cast<core::NodeId>(n));
+            ++n;
+        } catch (const std::out_of_range&) {
+            break;
+        }
+    }
+    return n;
+}
+
+// The set of nodes reachable from the root by child_id traversal.
+std::vector<bool> reachable_from_root(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::vector<bool> seen(n, false);
+    std::vector<core::NodeId> stack{t.root()};
+    while (!stack.empty()) {
+        const core::NodeId id = stack.back();
+        stack.pop_back();
+        const std::size_t idx = static_cast<std::size_t>(id);
+        if (idx >= n || seen[idx]) {
+            continue;
+        }
+        seen[idx] = true;
+        for (const core::NodeId child : t.node(id).child_ids) {
+            stack.push_back(child);
+        }
+    }
+    return seen;
+}
+
+// True when exactly `leaf_count` leaf nodes are reachable from the root (the
+// arena's only leaves are the input leaves, so this proves every input leaf is
+// reachable and no other leaf exists).
+bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+    const std::vector<bool> seen = reachable_from_root(t);
+    std::size_t leaves_seen = 0;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] && t.node(static_cast<core::NodeId>(i)).is_leaf) {
+            ++leaves_seen;
+        }
+    }
+    return leaves_seen == leaf_count;
+}
+
+// True when every non-root node appears in exactly one parent's child list
+// (total child references == node_count - 1): no orphaned, no double-parented
+// nodes.
+bool no_orphan(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::size_t total_children = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        total_children += t.node(static_cast<core::NodeId>(i)).child_ids.size();
+    }
+    return total_children == n - 1;
+}
+
+// True when every input leaf (arena ids 0..leaf_count-1) appears in exactly one
+// parent's child list — a PER-LEAF reference count, so a missing or
+// double-parented leaf fails the check even if the aggregate count balances out.
+bool leaves_covered_exactly_once(const core::Tree& t, std::size_t leaf_count) {
+    const std::size_t n = node_count(t);
+    std::vector<std::size_t> references(leaf_count, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+        for (const core::NodeId child : t.node(static_cast<core::NodeId>(i)).child_ids) {
+            const std::size_t idx = static_cast<std::size_t>(child);
+            if (idx < leaf_count) {
+                ++references[idx];
+            }
+        }
+    }
+    for (const std::size_t count : references) {
+        if (count != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // -----------------------------------------------------------------------------------
 // Test fixtures
 // -----------------------------------------------------------------------------------
@@ -321,9 +402,10 @@ core::Tree make_skip_flatten_tree() {
 }
 
 // G3 arity arena: P(0) with EIGHT leaf children (1..8) — an arity breach (step 2,
-// > 7 children) defers with NO structural change. Nothing reads fidelity/loss on
-// this path, so they are hand-set to zero per the group recipe and the tree never
-// needs a DP or depth pass (leaf depths default to 0 — no anomaly).
+// > 7 children) fires the deterministic regroup (this fixture feeds
+// run_g3_arity_regrouped). Nothing reads fidelity/loss on this path, so they are
+// hand-set to zero per the group recipe and the tree never needs a DP or depth
+// pass (leaf depths default to 0 — no anomaly).
 core::Tree make_arity_tree() {
     core::Tree t;
     core::Node p;
@@ -456,8 +538,8 @@ core::Tree make_g4_tree() {
 
 // G4c k_min arena: P(0) -> C1(1), C2(2), C3(3); C2 has FIVE leaf children
 // (ids 4..8) instead of make_g4_tree's three — the smallest set that routes the
-// step-3 regroup to the Leiden deferral (|S| ≥ k_min = 5). C1/C3 keep their own
-// leaves at 9/10 (renumbered so 4..8 are free for C2's children).
+// step-3 regroup to the deterministic Leiden regroup (|S| ≥ k_min = 5). C1/C3
+// keep their own leaves at 9/10 (renumbered so 4..8 are free for C2's children).
 core::Tree make_g4c_tree() {
     core::Tree t;
     core::Node p;
@@ -599,6 +681,253 @@ core::Tree make_g6_tree() {
     return t;
 }
 
+// G2c flatten-gate arena: P(0) with SEVEN children (at the default cap) — C2(1,
+// internal, depth 2) plus six leaves (5..10). C2 breaches the depth median (2 >
+// 0+1) but the flatten is BARRED by the cap (P.child_ids.size() == 7 is not <
+// 7), so the machine falls through to step 2 (7 not > 7: no-op) and step 3 (all
+// children loss 0: no candidate) and lands on step 4's RC2 floor (0), which both
+// attempts fail. C2's embedding equals its children's mean, so the DP leaves
+// every child at zero fidelity/loss.
+core::Tree make_flatten_gate_tree() {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));  // 0
+
+    core::Node c2;
+    c2.text = "C2 summary";
+    c2.is_leaf = false;
+    c2.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(c2));  // 1
+
+    core::Node g;
+    g.text = "G summary";
+    g.is_leaf = false;
+    g.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(g));  // 2
+
+    core::Node x;
+    x.text = "x fact leaf child";
+    x.is_leaf = true;
+    x.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(x));  // 3
+
+    core::Node l;
+    l.text = "L fact leaf";
+    l.is_leaf = true;
+    l.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(l));  // 4
+
+    for (std::size_t i = 5; i <= 10; ++i) {
+        core::Node leaf;
+        leaf.text = "leaf " + std::to_string(i);
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({0.0F, 1.0F});
+        t.add_node(std::move(leaf));
+    }
+
+    t.node(0).child_ids = {1, 5, 6, 7, 8, 9, 10};
+    t.node(1).child_ids = {2, 3};
+    t.node(2).child_ids = {4};
+
+    t.set_root(0);
+    return t;
+}
+
+// G4f LLM-path P-capacity-gate arena: P(0) with SEVEN children (at the cap) —
+// C1(1), C2(2), C3(3), C4(4) internal plus three leaves (5..7). C2 holds FOUR
+// leaf children (8..11) — |S| = 4 < k_min routes the step-3 regroup to the LLM
+// path. With the sibling losses hand-set to 0.5/3.0/0.5/0.5 the median is 0.5
+// (threshold 1.5) and C2 is the ONLY loss anomaly. The scripted 2-group cluster
+// (both non-singleton) would append ONE new sibling of C2 under P — pushing P
+// from 7 to 8 children — so the P-capacity gate defers with the tree untouched.
+core::Tree make_llm_p_gate_tree() {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));  // 0
+
+    core::Node c1;
+    c1.text = "c1 summary fixture";
+    c1.is_leaf = false;
+    c1.own_embedding = make_emb({1.0F, 1.0F});
+    t.add_node(std::move(c1));  // 1
+
+    core::Node c2;
+    c2.text = "C2 summary fixture";
+    c2.is_leaf = false;
+    c2.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(c2));  // 2
+
+    core::Node c3;
+    c3.text = "c3 summary fixture";
+    c3.is_leaf = false;
+    c3.own_embedding = make_emb({-1.0F, 1.0F});
+    t.add_node(std::move(c3));  // 3
+
+    core::Node c4;
+    c4.text = "c4 summary fixture";
+    c4.is_leaf = false;
+    c4.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(c4));  // 4
+
+    for (std::size_t i = 5; i <= 7; ++i) {
+        core::Node leaf;
+        leaf.text = "leaf " + std::to_string(i);
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({0.0F, 1.0F});
+        t.add_node(std::move(leaf));
+    }
+
+    core::Node a;
+    a.text = "a fact alpha";
+    a.is_leaf = true;
+    a.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(a));  // 8
+    core::Node b;
+    b.text = "b fact beta";
+    b.is_leaf = true;
+    b.own_embedding = make_emb({0.0F, 1.0F});
+    t.add_node(std::move(b));  // 9
+    core::Node c;
+    c.text = "c fact gamma";
+    c.is_leaf = true;
+    c.own_embedding = make_emb({0.7F, 0.7F});
+    t.add_node(std::move(c));  // 10
+    core::Node d;
+    d.text = "d fact delta";
+    d.is_leaf = true;
+    d.own_embedding = make_emb({0.3F, 0.3F});
+    t.add_node(std::move(d));  // 11
+    core::Node c1a;
+    c1a.text = "c1 fact alpha";
+    c1a.is_leaf = true;
+    c1a.own_embedding = make_emb({0.5F, 0.5F});
+    t.add_node(std::move(c1a));  // 12
+    core::Node c3a;
+    c3a.text = "c3 fact alpha";
+    c3a.is_leaf = true;
+    c3a.own_embedding = make_emb({-0.5F, -0.5F});
+    t.add_node(std::move(c3a));  // 13
+    core::Node c4a;
+    c4a.text = "c4 fact alpha";
+    c4a.is_leaf = true;
+    c4a.own_embedding = make_emb({0.5F, 0.5F});
+    t.add_node(std::move(c4a));  // 14
+
+    t.node(0).child_ids = {1, 2, 3, 4, 5, 6, 7};
+    t.node(1).child_ids = {12};
+    t.node(2).child_ids = {8, 9, 10, 11};
+    t.node(3).child_ids = {13};
+    t.node(4).child_ids = {14};
+
+    t.set_root(0);
+    return t;
+}
+
+// G3c merge-loop arena: P(8) with EIGHT leaf children (0..7) whose embeddings are
+// the 8-dim standard basis vectors — pairwise cosine 0, so Leiden yields eight
+// singletons and the merge loop folds the first pair ({0,1}) into the ONE
+// 2-member group, leaving P at arity 7 (the group + six singletons). The leaves
+// are the first arena ids so leaves_covered_exactly_once applies.
+core::Tree make_merge_loop_tree() {
+    core::Tree t;
+    for (std::size_t i = 0; i < 8; ++i) {
+        core::Node leaf;
+        leaf.text = "m" + std::to_string(i);
+        leaf.is_leaf = true;
+        std::vector<float> v(8, 0.0F);
+        v[i] = 1.0F;
+        leaf.own_embedding = make_emb(std::move(v));
+        t.add_node(std::move(leaf));
+    }
+
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F});
+    t.add_node(std::move(p));  // 8
+
+    t.node(8).child_ids = {0, 1, 2, 3, 4, 5, 6, 7};
+    t.set_root(8);
+    return t;
+}
+
+// G3d repack arena: P(32) with THIRTY-TWO leaf children (0..31) in eight tight
+// 4-member clusters (cluster c at angle c·45°, members ±1.5° apart). Leiden
+// yields the eight clusters; no pair of 4-member groups merges under cap 7
+// (4+4 = 8 > 7), so the terminal sequential repack flattens 0..31 and refills
+// five bins of capacity 7: (7,7,7,7,4) — five new group nodes. The leaves are
+// the first arena ids so leaves_covered_exactly_once applies.
+core::Tree make_repack_tree() {
+    core::Tree t;
+    constexpr double kPi = 3.14159265358979323846;
+    for (std::size_t c = 0; c < 8; ++c) {
+        const double theta_c = static_cast<double>(c) * 45.0 * kPi / 180.0;
+        for (std::size_t k = 0; k < 4; ++k) {
+            const double delta = (static_cast<double>(k) - 1.5) * 1.5 * kPi / 180.0;
+            const double theta = theta_c + delta;
+            core::Node leaf;
+            leaf.text = "c" + std::to_string(c) + "m" + std::to_string(k);
+            leaf.is_leaf = true;
+            leaf.own_embedding =
+                make_emb({static_cast<float>(std::cos(theta)),
+                          static_cast<float>(std::sin(theta))});
+            t.add_node(std::move(leaf));
+        }
+    }
+
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));  // 32
+
+    std::vector<core::NodeId> children;
+    children.reserve(32);
+    for (std::size_t i = 0; i < 32; ++i) {
+        children.push_back(static_cast<core::NodeId>(i));
+    }
+    t.node(32).child_ids = children;
+    t.set_root(32);
+    return t;
+}
+
+// G3e infeasible-packing arena: P(50) with FIFTY leaf children (0..49) — m = 50
+// > 49 = arity_cap², so no ≤7-group partition can hold them; the helper's best
+// effort (the repack's ceil(50/7) = 8 bins) still exceeds the cap and the
+// call-site guard defers with the tree untouched. The leaves are the first arena
+// ids so leaves_covered_exactly_once applies.
+core::Tree make_infeasible_tree() {
+    core::Tree t;
+    for (std::size_t i = 0; i < 50; ++i) {
+        core::Node leaf;
+        leaf.text = "leaf " + std::to_string(i);
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({static_cast<float>(i + 1), 0.0F});
+        t.add_node(std::move(leaf));
+    }
+
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));  // 50
+
+    std::vector<core::NodeId> children;
+    children.reserve(50);
+    for (std::size_t i = 0; i < 50; ++i) {
+        children.push_back(static_cast<core::NodeId>(i));
+    }
+    t.node(50).child_ids = children;
+    t.set_root(50);
+    return t;
+}
+
 // -----------------------------------------------------------------------------------
 // G1 — needs_maintenance gate (ADR-0006 §3): a pure predicate over stored state —
 // node.loss > lambda_loss · cal.loss_baseline OR ||node.fidelity|| >
@@ -654,6 +983,40 @@ void run_g1_needs_maintenance_gate() {
         }
         CHECK(!result, "empty fidelity contributes norm 0: never gated", "g1-empty");
         CHECK(!threw, "an empty fidelity must not throw", "g1-empty");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// G1b — needs_maintenance arity leg (ADR-0004 §2b): an internal node holding more
+// than opts.arity_cap children is ALWAYS due, even with healthy metric legs; a
+// node at exactly the cap is not; a leaf (empty child_ids) is never gated.
+// -----------------------------------------------------------------------------------
+void run_needs_maintenance_arity_leg() {
+    const core::Calibration cal;  // loss_baseline = 1, fidelity_baseline = 1
+    const maintain::MaintainOptions opts;  // lambda_loss = 2, lambda_fid = 2, arity_cap = 7
+
+    // 8 children with healthy metrics: only the arity leg can fire.
+    {
+        core::Node n;
+        n.child_ids = {1, 2, 3, 4, 5, 6, 7, 8};
+        CHECK(maintain::needs_maintenance(n, cal, opts),
+              "8 children with healthy metrics must breach the arity leg", "g1b-arity");
+    }
+
+    // Exactly 7 children (at the cap): 7 > 7 is false, metrics healthy.
+    {
+        core::Node n;
+        n.child_ids = {1, 2, 3, 4, 5, 6, 7};
+        CHECK(!maintain::needs_maintenance(n, cal, opts),
+              "7 children (at the cap) must not breach the arity leg", "g1b-at-cap");
+    }
+
+    // A leaf: empty child_ids (0 > 7 is false), metrics healthy.
+    {
+        core::Node n;
+        n.is_leaf = true;
+        CHECK(!maintain::needs_maintenance(n, cal, opts),
+              "a leaf (0 children) must not breach the arity leg", "g1b-leaf");
     }
 }
 
@@ -737,27 +1100,184 @@ void run_g2b_flatten_skipped() {
 }
 
 // -----------------------------------------------------------------------------------
-// G3 — step 2 arity deferral: more than 7 children needs the Leiden regroup path
-// (slice 4f), so this slice reports {deferred = true} with NO structural change
-// and NO LLM calls.
+// G2c — the flatten gate (ADR-0004 §2b): a depth-anomaly breacher whose parent P
+// is AT the arity cap is NOT promoted — appending G* would breach the cap — so
+// the machine falls through to step 2 (7 not > 7: no-op), step 3 (no loss
+// anomaly: no candidate) and lands on step 4's RC2 floor (0), which both
+// attempts fail. The essential assertions: no promotion happened and P's arity
+// stays at 7.
 // -----------------------------------------------------------------------------------
-void run_g3_arity_deferred() {
-    core::Tree tree = make_arity_tree();
-    const std::vector<core::NodeId> before = tree.node(0).child_ids;
+void run_flatten_gate() {
+    core::Tree tree = make_flatten_gate_tree();
+    core::compute_fidelity_loss(tree, 2);   // canonical state, as in production
+    core::compute_subtree_depths(tree);     // depths DP-fresh: C2=2, G=1, leaves=0
     FakeEmbedder emb(2);
-    FakeLLM llm({});
+    FakeLLM llm({"d1", "d2"});
 
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.deferred, "arity > 7 must defer the regroup", "g3-defer");
-    CHECK(!res.regrouped, "nothing may be regrouped in this slice", "g3-defer");
+    CHECK(!res.flattened, "the at-cap P must NOT promote the breacher", "g2c-gate");
+    CHECK(!res.regrouped && !res.deferred, "no regroup/defer flag may fire", "g2c-gate");
+    CHECK(res.restructure_needed,
+          "the flow must fall through to RC2 and fail both attempts", "g2c-rc2");
+    CHECK(!res.truncated, "the failing drafts must be in-budget, not truncated", "g2c-rc2");
+    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 5, 6, 7, 8, 9, 10}),
+          "P's arity must stay at 7 (no promotion, no breach)", "g2c-unchanged");
+    CHECK(tree.node(1).child_ids == std::vector<core::NodeId>({2, 3}),
+          "C2's children must be untouched (G* not promoted)", "g2c-unchanged");
+    CHECK(llm.call_count() == 2, "exactly two RC2 summarize attempts", "g2c-calls");
+}
+
+// -----------------------------------------------------------------------------------
+// G3 — step 2 arity regroup (ADR-0004 §2b): more than 7 children is repaired by
+// the deterministic Leiden regroup — cluster_children_into_groups bounds BOTH the
+// group count and every group's size by the cap, then the groups are materialized
+// UNIFORMLY under P: singleton members stay direct children, every ≥2-member
+// group becomes a NEW group node. The 8 collinear leaves cluster into one
+// 7-member group {1,3,4,5,6,7,8} (the bisection peels {2} off) plus the singleton
+// {2}: P ends at arity 2 with the new group node 9 first, then the singleton.
+// -----------------------------------------------------------------------------------
+void run_g3_arity_regrouped() {
+    core::Tree tree = make_arity_tree();
+    FakeEmbedder emb(2);
+    FakeLLM llm({"d9", "dP"});
+
+    const maintain::MaintainResult res =
+        maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
+
+    CHECK(res.regrouped, "arity > 7 must fire the deterministic regroup", "g3-regroup");
+    CHECK(!res.deferred, "the regroup must not defer (m = 8 <= 49 = cap²)", "g3-regroup");
     CHECK(!res.flattened && !res.truncated && !res.restructure_needed,
-          "no other flag may fire alongside the deferral", "g3-defer");
-    CHECK(tree.node(0).child_ids == before,
-          "a deferred pass must leave the child set identical", "g3-unchanged");
-    CHECK(llm.call_count() == 0, "the deferral must not call the LLM", "g3-llm");
-    CHECK(llm.remaining() == 0, "the empty script must remain untouched", "g3-llm");
+          "no other flag may fire alongside the regroup", "g3-regroup");
+
+    const core::NodeId root = tree.root();
+    CHECK(tree.node(root).child_ids == std::vector<core::NodeId>({9, 2}),
+          "P must hold the new group node then the singleton (arity 2)", "g3-materialize");
+    CHECK(tree.node(root).child_ids.size() == 2,
+          "P's arity must be the group count 2 (<= 7)", "g3-materialize");
+    CHECK(!tree.node(9).is_leaf, "the group node must be internal", "g3-materialize");
+    CHECK(tree.node(9).child_ids == std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+          "the group node must fold the 7-member group", "g3-materialize");
+    CHECK(tree.node(9).text == "d9", "the group node must carry its fresh draft",
+          "g3-materialize");
+    CHECK(tree.node(2).is_leaf, "the singleton member must stay a direct leaf child",
+          "g3-materialize");
+    CHECK(tree.node(root).text == "dP", "P must carry its fresh draft", "g3-materialize");
+    CHECK(node_count(tree) == 10, "8 leaves + group + root = 10 nodes", "g3-materialize");
+
+    CHECK(all_leaves_reachable(tree, 8), "all 8 leaves must be reachable from the root",
+          "g3-invariants");
+    CHECK(no_orphan(tree), "no node may be orphaned", "g3-invariants");
+    CHECK(llm.call_count() == 2, "summarize the group node then P = 2 calls", "g3-calls");
+
+    // Determinism: the same call on a fresh arena must reproduce the identical shape.
+    core::Tree tree2 = make_arity_tree();
+    FakeEmbedder emb2(2);
+    FakeLLM llm2({"d9", "dP"});
+    (void)maintain::maintain_subtree(tree2, emb2, llm2, maintain::MaintainOptions{}, 0, {});
+    CHECK(snapshot_equal(snapshot_tree(tree, 10), snapshot_tree(tree2, 10)),
+          "a second identical call must reproduce the identical arena", "g3-determinism");
+}
+
+// -----------------------------------------------------------------------------------
+// G3c — step 2 merge loop (helper path (a)): eight well-separated members (8-dim
+// basis vectors, pairwise cosine 0) make Leiden yield eight singletons; the merge
+// loop folds the first pair ({0,1}) into the ONE 2-member group, leaving P at
+// arity 7 (the group + six singletons).
+// -----------------------------------------------------------------------------------
+void run_step2_merge_loop() {
+    core::Tree tree = make_merge_loop_tree();
+    core::compute_fidelity_loss(tree, 8);
+    FakeEmbedder emb(8);
+    FakeLLM llm({"d9", "dP"});
+
+    const maintain::MaintainResult res =
+        maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 8, {});
+
+    CHECK(res.regrouped, "the arity breach must fire the deterministic regroup", "merge");
+    CHECK(!res.deferred, "the regroup must not defer", "merge");
+    CHECK(tree.node(8).child_ids == std::vector<core::NodeId>({9, 2, 3, 4, 5, 6, 7}),
+          "P must hold the merged group then the six singletons (arity 7)", "merge");
+    CHECK(tree.node(8).child_ids.size() == 7,
+          "P's arity must be exactly 7 after the merge", "merge");
+    CHECK(tree.node(9).child_ids == std::vector<core::NodeId>({0, 1}),
+          "the merge loop must fold exactly the first pair {0,1}", "merge");
+    CHECK(node_count(tree) == 10, "8 leaves + group + root = 10 nodes", "merge");
+    CHECK(all_leaves_reachable(tree, 8), "all 8 leaves must be reachable", "merge");
+    CHECK(leaves_covered_exactly_once(tree, 8), "each leaf must be covered exactly once",
+          "merge");
+    CHECK(no_orphan(tree), "no node may be orphaned", "merge");
+    CHECK(llm.call_count() == 2, "summarize the group node then P = 2 calls", "merge");
+}
+
+// -----------------------------------------------------------------------------------
+// G3d — step 2 terminal sequential repack (helper path (b)): thirty-two members in
+// eight tight 4-member clusters. Leiden yields the eight clusters; no pair of
+// 4-member groups merges under cap 7 (4+4 = 8 > 7), the split is a no-op, and the
+// terminal repack flattens 0..31 and refills five bins of capacity 7:
+// (7,7,7,7,4) — five new group nodes. (Observed pre-repack shape: the eight
+// 4-member clusters in id order; the repack's flatten order is (group id, member
+// id), so the bins come out as [0..6], [7..13], [14..20], [21..27], [28..31].)
+// -----------------------------------------------------------------------------------
+void run_step2_repack_stuck_shape() {
+    core::Tree tree = make_repack_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    FakeLLM llm({});
+
+    const maintain::MaintainResult res =
+        maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 32, {});
+
+    CHECK(res.regrouped, "the arity breach must fire the deterministic regroup", "repack");
+    CHECK(!res.deferred, "the regroup must not defer (m = 32 <= 49 = cap²)", "repack");
+    CHECK(tree.node(32).child_ids == std::vector<core::NodeId>({33, 34, 35, 36, 37}),
+          "P must hold the five new group nodes in creation order", "repack");
+    CHECK(tree.node(32).child_ids.size() == 5,
+          "P's arity must be the 5 repack bins (<= 7)", "repack");
+    CHECK(tree.node(33).child_ids == std::vector<core::NodeId>({0, 1, 2, 3, 4, 5, 6}),
+          "bin 0 must hold 7 members", "repack");
+    CHECK(tree.node(34).child_ids == std::vector<core::NodeId>({7, 8, 9, 10, 11, 12, 13}),
+          "bin 1 must hold 7 members", "repack");
+    CHECK(tree.node(35).child_ids == std::vector<core::NodeId>({14, 15, 16, 17, 18, 19, 20}),
+          "bin 2 must hold 7 members", "repack");
+    CHECK(tree.node(36).child_ids == std::vector<core::NodeId>({21, 22, 23, 24, 25, 26, 27}),
+          "bin 3 must hold 7 members", "repack");
+    CHECK(tree.node(37).child_ids == std::vector<core::NodeId>({28, 29, 30, 31}),
+          "bin 4 must hold the remaining 4 members", "repack");
+    CHECK(node_count(tree) == 38, "32 leaves + 5 group nodes + root = 38 nodes", "repack");
+    CHECK(all_leaves_reachable(tree, 32), "all 32 leaves must be reachable", "repack");
+    CHECK(leaves_covered_exactly_once(tree, 32), "each leaf must be covered exactly once",
+          "repack");
+    CHECK(no_orphan(tree), "no node may be orphaned", "repack");
+    CHECK(llm.call_count() == 6, "summarize the 5 group nodes then P = 6 calls", "repack");
+}
+
+// -----------------------------------------------------------------------------------
+// G3e — step 2 infeasible-packing deferral (helper path (c)): fifty members (m =
+// 50 > 49 = arity_cap²) cannot fit in ≤ 7 groups of ≤ 7 members, so the helper's
+// best effort (the repack's ceil(50/7) = 8 bins) still exceeds the cap and the
+// call-site guard defers with the tree untouched and no LLM calls.
+// -----------------------------------------------------------------------------------
+void run_step2_infeasible_deferred() {
+    core::Tree tree = make_infeasible_tree();
+    core::compute_fidelity_loss(tree, 2);
+    const TreeSnapshot before = snapshot_tree(tree, 51);
+    FakeEmbedder emb(2);
+    FakeLLM llm({});
+
+    const maintain::MaintainResult res =
+        maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 50, {});
+
+    CHECK(res.deferred, "m = 50 > 49 = cap² must defer the regroup", "infeasible");
+    CHECK(!res.regrouped && !res.flattened && !res.truncated && !res.restructure_needed,
+          "no other flag may fire alongside the deferral", "infeasible");
+    CHECK(llm.call_count() == 0, "the deferral must not call the LLM", "infeasible");
+    CHECK(snapshot_equal(before, snapshot_tree(tree, 51)),
+          "the deferred pass must leave the arena's shape and texts untouched",
+          "infeasible");
+    CHECK(throws_out_of_range([&] { (void)tree.node(51); }),
+          "the arena must not grow past the 51 fixture nodes", "infeasible");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1054,14 +1574,14 @@ void run_g4b_flag_triggers_regroup() {
 }
 
 // -----------------------------------------------------------------------------------
-// G4c — the k_min deferral (step 3): C2 carries FIVE leaf children (|S| = 5 ≥
-// k_min), so even though the loss anomaly fires, the regroup is deferred to the
-// Leiden path (slice 4f): {deferred = true}, no LLM call, no structural change.
-// (The sibling losses are the G4 0.5 baseline with C2's 3.0 anomaly — with all
-// three at 0.5 the numeric leg could not fire and the machine would fall through
-// to step 4 instead of deferring.)
+// G4c — the k_min regroup (step 3, |S| ≥ k_min): C2 carries FIVE leaf children
+// (|S| = 5 ≥ k_min), so the loss anomaly routes to the deterministic Leiden
+// regroup — cluster_children_into_groups + uniform materialization UNDER C_k (NOT
+// the re-purpose shape): C_k.child_ids becomes [new group node ids] in helper
+// order; P is NOT touched. The 5 leaves cluster into {4,8} and {5,6,7}: two new
+// group nodes 11 and 12 under C2, C2's arity 2, P's child set unchanged.
 // -----------------------------------------------------------------------------------
-void run_g4c_kmin_deferred() {
+void run_g4c_kmin_regrouped() {
     core::Tree tree = make_g4c_tree();
     core::compute_fidelity_loss(tree, 2);  // canonical DP state, as in production
     // The step-3 gate reads stored child losses BEFORE any summarize; C2 is the
@@ -1069,22 +1589,41 @@ void run_g4c_kmin_deferred() {
     tree.node(1).loss = 0.5F;
     tree.node(2).loss = 3.0F;
     tree.node(3).loss = 0.5F;
-    const TreeSnapshot before = snapshot_tree(tree, 11);
     FakeEmbedder emb(2);
-    FakeLLM llm({});
+    FakeLLM llm({"d1", "d2", "d3", "d4", "d5", "d6"});
 
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.deferred, "|S| = 5 >= k_min must defer the regroup to Leiden", "g4c-defer");
-    CHECK(!res.regrouped && !res.flattened && !res.truncated && !res.restructure_needed,
-          "no other flag may fire alongside the deferral", "g4c-defer");
-    CHECK(llm.call_count() == 0, "the k_min deferral must not call the LLM", "g4c-llm");
-    CHECK(snapshot_equal(before, snapshot_tree(tree, 11)),
-          "the deferred pass must leave the arena's shape and texts untouched",
-          "g4c-unchanged");
-    CHECK(throws_out_of_range([&] { (void)tree.node(11); }),
-          "the arena must not grow past the 11 fixture nodes", "g4c-unchanged");
+    CHECK(res.regrouped, "|S| = 5 >= k_min must fire the deterministic regroup",
+          "g4c-regroup");
+    CHECK(!res.deferred, "the regroup must not defer (m = 5 <= 49 = cap²)", "g4c-regroup");
+    CHECK(!res.flattened && !res.truncated && !res.restructure_needed,
+          "no other flag may fire alongside the regroup", "g4c-regroup");
+
+    // Uniform materialization UNDER C_k: P is untouched; C_k holds the two new
+    // group nodes (creation order), each with its fresh draft.
+    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3}),
+          "P's child set must be unchanged (no P-insertion on this path)", "g4c-p");
+    CHECK(tree.node(2).child_ids == std::vector<core::NodeId>({11, 12}),
+          "C_k's arity must be the group count 2 (<= 7)", "g4c-ck");
+    CHECK(tree.node(11).child_ids == std::vector<core::NodeId>({4, 8}),
+          "the first group node must fold {4,8}", "g4c-materialize");
+    CHECK(tree.node(11).text == "d1", "the first group node must carry its draft",
+          "g4c-materialize");
+    CHECK(tree.node(12).child_ids == std::vector<core::NodeId>({5, 6, 7}),
+          "the second group node must fold {5,6,7}", "g4c-materialize");
+    CHECK(tree.node(12).text == "d2", "the second group node must carry its draft",
+          "g4c-materialize");
+    CHECK(tree.node(2).text == "d3", "C_k must carry its fresh draft", "g4c-materialize");
+    CHECK(node_count(tree) == 13, "11 fixture nodes + 2 group nodes = 13",
+          "g4c-materialize");
+
+    CHECK(all_leaves_reachable(tree, 7), "all 7 leaves must be reachable from the root",
+          "g4c-invariants");
+    CHECK(no_orphan(tree), "no node may be orphaned", "g4c-invariants");
+    CHECK(llm.call_count() == 3, "summarize group 11, group 12, then C_k = 3 calls",
+          "g4c-calls");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1172,6 +1711,43 @@ void run_g4e_no_change_short_circuits() {
         CHECK(snapshot_equal(before, snapshot_tree(tree, 9)),
               "the short-circuit must leave the arena untouched", "g4e-singletons");
     }
+}
+
+// -----------------------------------------------------------------------------------
+// G4f — the LLM-path P-capacity gate (step 3, |S| < k_min): C2's FOUR children
+// route to the LLM clustering; the scripted 2-group cluster (both non-singleton)
+// would append ONE new sibling of C2 under P — pushing P from 7 to 8 children —
+// so the gate defers BEFORE any mutation: the arena is byte-identical and only
+// the clustering call happens.
+// -----------------------------------------------------------------------------------
+void run_llm_path_p_gate() {
+    core::Tree tree = make_llm_p_gate_tree();
+    core::compute_fidelity_loss(tree, 2);
+    // The step-3 gate reads stored child losses BEFORE any summarize; with the
+    // sibling losses 0.5/3.0/0.5/0.5 the median is 0.5 (threshold 1.5) and C2 is
+    // the ONLY loss anomaly.
+    tree.node(1).loss = 0.5F;
+    tree.node(2).loss = 3.0F;
+    tree.node(3).loss = 0.5F;
+    tree.node(4).loss = 0.5F;
+    const TreeSnapshot before = snapshot_tree(tree, 15);
+    FakeEmbedder emb(2);
+    FakeLLM llm({"Group 1: 8; 9\nGroup 2: 10; 11\n"});
+
+    const maintain::MaintainResult res =
+        maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
+
+    CHECK(res.deferred,
+          "a 2-group cluster at an at-cap P must defer (P would reach 8 children)",
+          "g4f-defer");
+    CHECK(!res.regrouped && !res.flattened && !res.truncated && !res.restructure_needed,
+          "no other flag may fire alongside the deferral", "g4f-defer");
+    CHECK(llm.call_count() == 1, "only the clustering call may happen", "g4f-calls");
+    CHECK(snapshot_equal(before, snapshot_tree(tree, 15)),
+          "the deferred pass must leave the arena's shape and texts untouched",
+          "g4f-unchanged");
+    CHECK(throws_out_of_range([&] { (void)tree.node(15); }),
+          "the arena must not grow past the 15 fixture nodes", "g4f-unchanged");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1345,18 +1921,24 @@ int main() {
     // PART 2 (regroup + sweep) appends below: groups G4/G4b/G4c/G4d/G4e/G6 register
     // their run_* calls here, in this same file.
     run_g1_needs_maintenance_gate();
+    run_needs_maintenance_arity_leg();
     run_g2_depth_anomaly_flatten();
     run_g2b_flatten_skipped();
-    run_g3_arity_deferred();
+    run_flatten_gate();
+    run_g3_arity_regrouped();
+    run_step2_merge_loop();
+    run_step2_repack_stuck_shape();
+    run_step2_infeasible_deferred();
     run_g5_rc2_floor_both_fail();
     run_g5b_truncation_counts_as_failure();
     run_g5c_success_in_one_call();
     run_g7_guards();
     run_g4_rc3_regroup_mechanics();
     run_g4b_flag_triggers_regroup();
-    run_g4c_kmin_deferred();
+    run_g4c_kmin_regrouped();
     run_g4d_cluster_failure_caught();
     run_g4e_no_change_short_circuits();
+    run_llm_path_p_gate();
     run_g6_sweep_flag_percolation();
     run_g6b_gate_skips_sweep();
     run_g6c_flag_overrides_gate();

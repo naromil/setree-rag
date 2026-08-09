@@ -13,6 +13,7 @@ build-release/
 # External tools
 .kilo/
 .opencode/
+.ruff_cache/
 
 # Archived session transcripts
 archive/

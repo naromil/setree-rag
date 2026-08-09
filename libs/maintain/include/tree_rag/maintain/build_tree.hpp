@@ -8,6 +8,7 @@
 #include "tree_rag/core/tree.hpp"
 #include "tree_rag/core/tree_node.hpp"
 #include "tree_rag/core/tree_store.hpp"
+#include "tree_rag/maintain/arity.hpp"
 #include "tree_rag/maintain/summarize_subtree.hpp"
 #include "tree_rag/maintain/target_llm.hpp"
 
@@ -28,7 +29,7 @@ struct BuildOptions {
     float resolution{1.0F};
     std::size_t min_comm_size{4};
     std::size_t k_neighbors{32};
-    std::size_t arity_cap{7};
+    std::size_t arity_cap{kDefaultArityCap};
     SummarizeOptions summarize;
 };
 

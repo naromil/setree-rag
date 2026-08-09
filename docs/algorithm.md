@@ -86,11 +86,11 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
 
 ## 4. Adding knowledge — `insert_leaf` (slice 4b, ADR-0004 §3a)
 
-`insert_leaf(tree, embedder, store, assertion_text) → InsertResult{new_node, affected_path}`:
+`insert_leaf(tree, embedder, store, assertion_text, InsertOptions{arity_cap = 7}) → InsertResult{new_node, affected_path}`:
 
 1. Embed the assertion once.
 2. **Empty tree** → auto-create an internal root whose birth embedding is the first leaf's embedding (honest zero fidelity at birth); the leaf attaches to it. Root-internal / leaves-leaf invariant holds from the first insert onward.
-3. **Placement — least-drift greedy descent**: from the root, at each frame P compute the marginal predicted drift of attaching at P vs descending into each internal child; if no internal child has strictly smaller marginal drift than P itself, P accepts; otherwise descend into the child with the smallest marginal drift. A parent whose children are all leaves always accepts.
+3. **Placement — least-drift greedy descent, capacity-aware**: from the root, at each frame P compute the marginal predicted drift of attaching at P vs descending into each internal child; if no internal child has strictly smaller marginal drift than P itself, P accepts; otherwise descend into the child with the smallest marginal drift. A frame already holding `arity_cap` children is FULL and never accepts — the descent is forced into its best internal child, and an all-leaf-children full frame is SPLIT: the new leaf is folded with the frame's `min(2, arity_cap − 1)` nearest children under a NEW internal node, so the fold node holds ≤ `arity_cap` children and inserts never breach the cap (ADR-0004 §2b).
 4. Attach the leaf (0/0 fidelity/loss), then whole-tree `compute_fidelity_loss` + `compute_subtree_depths`, then `store.save_tree`.
 
 `insert_leaf` is **deterministic and conflict-blind**: it takes the host-prepared atomic fact and never resolves semantic conflicts. Conflicts are reconciled during maintenance (re-clustering/re-summarization in the RC4 machine) — the ADR-0004 §1b amendment moved that responsibility from insertion time to maintenance time.
@@ -111,12 +111,12 @@ Maintenance is the AI-maintainer's job: re-summarize and, when summaries cannot 
 
 ### 5.1 Attention gate — `needs_maintenance`
 
-A node P is processed iff `loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the 30s-refreshed baselines, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
+A node P is processed iff `loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` OR the structural arity leg `child_ids.size() > arity_cap` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the 30s-refreshed baselines, ADR-0006). The arity leg is structural: an over-arity parent is ALWAYS due, so the sweep visits it and step 2 repairs it; it is inert for leaves (empty `child_ids`). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
 
 ### 5.2 Four triggers, one structural action per call, no recursion
 
 1. **Depth anomaly** — a child C_k with `subtree_depth(C_k) > median(sibling depths) + Δ` (Δ = 1; breacher = max depth, tie → lowest id): **flatten** — promote exactly ONE node (C_k's deepest grandchild) up to P. Skipped when C_k has fewer than 2 children (stranding guard — the arena has no node deletion).
-2. **Arity anomaly** — `|children(P)| > 7`: **defer** to re-clustering (Leiden, 4f machinery) — no incremental change (8 ≥ k_min = 5).
+2. **Arity anomaly** — `|children(P)| > 7`: **deterministic regroup** (no LLM, no deferral). P's children are re-clustered by the shared Leiden-based helper (`cluster_children_into_groups`: Leiden over the complete kNN graph at `resolution` → count-capping merge — pairs with combined size ≤ 7 only, max mean-cosine, deterministic ties → oversized-group split via `enforce_arity_cap` → terminal sequential repack: ≤ 7 groups of ≤ 7 members whenever m ≤ 49) and materialized uniformly under P: singletons stay direct children, every ≥2-member group becomes a new group node (mean birth embedding, text empty until summarized) — P's arity becomes the group count ≤ 7 by construction. Only an infeasible packing (m > 49 — degenerate-tree territory, cf. ADR-0014) defers; the next pass retries.
 3. **RC3 sibling anomaly / flag** — a child C_k with `loss(C_k) > 3 × median(sibling losses)` (local sibling median, not global baseline) or present in the sweep's flagged set: **regroup** C_k's children.
 4. **RC2 re-summary floor** — only when no structural trigger fired: two summarize attempts against `re_summary_floor(P) = 1.5 × median(‖fidelity(C_i)‖ over children)`; a truncated draft counts as a failed attempt; both fail → `restructure_needed = true`, percolating up the sweep.
 
@@ -126,7 +126,7 @@ Promote the deepest grandchild of the breaching child to P (removed from its par
 
 ### 5.4 Regroup
 
-Target: C_k's children S (a local depth-2 slice: P + children + grandchildren, ≤ 1 + 7 + 49 nodes — never the full leaf set). If |S| ≥ 5 → defer (Leiden territory). Else the LLM clusters S with a strict grammar (`Group <n>: <id>; <id>; ...` — exactly-once membership, ≤ 7 per group, numbers 1..G, temperature 0, max_tokens 512, one internal retry then a caught error → deferred, tree untouched). All-singletons or one-group-holds-all → no change. Materialization: the FIRST non-singleton group re-purposes C_k itself (C_k = first group ∪ singletons, singleton relative order preserved); every OTHER non-singleton group becomes a NEW internal sibling under P (mean-of-members birth embedding). Then summarize bottom-up (new nodes → C_k → P) + depth refresh. Result flag: `regrouped`.
+Target: C_k's children S (a local depth-2 slice: P + children + grandchildren, ≤ 1 + 7 + 49 nodes — never the full leaf set). If |S| ≥ 5 (k_min): the SAME deterministic Leiden-based helper as step 2 re-clusters S, materialized uniformly under C_k — no re-purpose shape, no P-insertion — so C_k.child_ids becomes [singleton members + new group node ids] in helper order and P is never touched (its summary stays valid). If |S| < 5: the LLM clusters S with a strict grammar (`Group <n>: <id>; <id>; ...` — exactly-once membership, ≤ 7 per group, numbers 1..G, temperature 0, max_tokens 512, one internal retry then a caught error → deferred, tree untouched), and the P-capacity gate defers the materialization when the regroup's new siblings of C_k would push P past the cap (the next pass's step 2 repairs P's arity first). Both paths short-circuit on all-singletons or one-group-holds-all (no change) and defer on an infeasible packing (m > arity_cap², degenerate-tree territory). LLM-path materialization: the FIRST non-singleton group re-purposes C_k itself (C_k = first group ∪ singletons, singleton relative order preserved); every OTHER non-singleton group becomes a NEW internal sibling under P (mean-of-members birth embedding). Then summarize bottom-up (new nodes → C_k → P; the deterministic path skips P) + depth refresh. Result flag: `regrouped`.
 
 **Debated decisions:**
 - **Scope** (4d Q4): full-leaf processing vs a local depth-2 slice. Chosen: depth-2 (cheap; combined with insert_leaf it can express every tree shape; balance as trend).
@@ -226,7 +226,7 @@ Only τ, β, α₁ need empirical tuning once the system runs on a real knowledg
 1. **Every-leaf-represented antichain**: every root-to-leaf path has exactly one selected node in every non-empty tree cut (valid even under budget exhaustion via frame collapse).
 2. **Parent-Summary Size Constraint**: `estimate_tokens(summary(P)) ≤ Σ estimate_tokens(child_i.text)` — mechanically enforced (ADR-0012); the hierarchy is budget-monotone.
 3. **Online invariant**: the target LLM is never invoked at query time (ADR-0002 §6) — enforced structurally by the dependency-free core / offline maintain seam (ADR-0007).
-4. **Arity ≤ 7** for every internal node (build + maintenance), keeping the cut's arity multiplier bounded.
+4. **Arity ≤ 7** for every internal node (build + maintenance + insert), keeping the cut's arity multiplier bounded. Enforced by `enforce_arity_cap` at build (incl. `merge_small_communities`), by the step-2 arity repair and the step-3 regroup at maintenance, and by capacity-aware descent + split at insert. Documented exceptions: (i) the build's degenerate last-resort root (ADR-0014 §5) — unchanged; (ii) maintenance defers an infeasible packing (m > arity_cap²) and retries the next pass; (iii) a pre-existing breach survives store load verbatim and is repaired by the next maintenance pass.
 5. **Determinism**: identical inputs (leaves, embedder, deterministic drafts) → identical trees; identical (tree, prompt) → identical cut.
 6. **Latency**: query path P50 ≤ 100ms, P99 ≤ 1000ms, hard cap 1000ms.
 7. **No partial mutation**: any throwing maintenance operation leaves the tree untouched.

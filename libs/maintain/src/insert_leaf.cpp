@@ -1,5 +1,6 @@
 #include "tree_rag/maintain/insert_leaf.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -115,6 +116,25 @@ float marginal_attach_norm(const tree_rag::core::Tree& tree,
     return std::sqrt(norm_sq);
 }
 
+// The outcome of one descent: the accepting frame, plus whether that frame is
+// FULL (child_ids.size() >= arity_cap) with NO internal child to descend into —
+// in which case insert_leaf must SPLIT the frame (fold its min(2, arity_cap − 1)
+// nearest children together with the new leaf under a new internal node) instead
+// of attaching.
+struct DescentResult {
+    tree_rag::core::NodeId frame;
+    bool split_needed{false};
+};
+
+// One candidate child of a split frame ranked by its (squared) distance to the
+// incoming leaf's embedding: sorting by (distance, id) ranks all children, and
+// the split takes the first m = min(2, arity_cap − 1) — the deterministic split
+// basis with ties broken to the lower id (ADR-0004 §2b).
+struct SplitCandidate {
+    tree_rag::core::NodeId id;
+    float distance_sq;
+};
+
 // Top-down greedy descent (P2/D1/S1) from the root. At each internal frame P the cost
 // of attaching `new_emb` there is compared (strictly) against descending into the
 // internal child with the smallest marginal cost:
@@ -122,11 +142,16 @@ float marginal_attach_norm(const tree_rag::core::Tree& tree,
 //   delta_descend(C)     = ||fidelity'(C)|| − ||fidelity(C)||   (C an internal child)
 // P accepts the leaf iff it has no internal child C with delta_descend(C) <
 // delta_attach(P); an all-leaf-children parent therefore always accepts (leaves have
-// no children to descend into). `descent_path` is filled with the visited frames,
-// root first — its reverse is the affected ancestor chain [accepting_parent ... root].
-tree_rag::core::NodeId descend_to_accepting_frame(
+// no children to descend into) — UNLESS P is FULL (child_ids.size() >= arity_cap):
+// a full frame never accepts (the branching-factor cap, ADR-0004 §2b, must hold
+// after the insertion too), so the descent is FORCED into the best internal child,
+// and a full all-leaf-children frame reports split_needed instead. `descent_path`
+// is filled with the visited frames, root first — its reverse is the affected
+// ancestor chain [accepting_parent ... root].
+DescentResult descend_to_accepting_frame(
     const tree_rag::core::Tree& tree, std::size_t d_emb,
-    const std::vector<float>& new_emb, std::vector<tree_rag::core::NodeId>& descent_path) {
+    const std::vector<float>& new_emb, std::size_t arity_cap,
+    std::vector<tree_rag::core::NodeId>& descent_path) {
     descent_path.clear();
     tree_rag::core::NodeId frame = tree.root();
     descent_path.push_back(frame);
@@ -163,9 +188,16 @@ tree_rag::core::NodeId descend_to_accepting_frame(
             }
         }
 
-        // S1 (STRICT): accept here unless some internal child strictly lowers the cost.
-        if (!have_internal_child || !(best_delta < delta_attach)) {
-            return frame;
+        // S1 (STRICT): accept here unless some internal child strictly lowers the
+        // cost — but a FULL frame never accepts: the cap must hold after the
+        // insertion, so an over-full frame is forced to descend into its best
+        // internal child, and a full all-leaf-children frame is split by the caller.
+        const bool is_full = frame_node.child_ids.size() >= arity_cap;
+        if (!is_full && (!have_internal_child || !(best_delta < delta_attach))) {
+            return DescentResult{frame, /*split_needed=*/false};
+        }
+        if (!have_internal_child) {
+            return DescentResult{frame, /*split_needed=*/true};
         }
 
         // Cycle guard: in a malformed cyclic tree a child pointer could point back
@@ -187,10 +219,16 @@ tree_rag::core::NodeId descend_to_accepting_frame(
 InsertResult insert_leaf(tree_rag::core::Tree& tree,
                          const tree_rag::core::Embedder& embedder,
                          tree_rag::core::TreeStore& store,
-                         std::string_view assertion_text) {
+                         std::string_view assertion_text,
+                         InsertOptions options) {
     // Guard clauses, before any embedding or tree mutation.
     if (is_blank(assertion_text)) {
         throw std::invalid_argument("insert_leaf: assertion_text must be non-blank");
+    }
+    if (options.arity_cap < 2) {
+        throw std::invalid_argument("insert_leaf: options.arity_cap must be >= 2 "
+                                    "(a cap of 1 makes the split undefined: a full "
+                                    "frame would hold a single child)");
     }
     const std::size_t d_emb = embedder.dim();
     if (d_emb == 0) {
@@ -224,14 +262,20 @@ InsertResult insert_leaf(tree_rag::core::Tree& tree,
     // Choose the accepting frame (the root itself on a first insert). Record the
     // descent path root-first; its reverse is the affected ancestor chain.
     std::vector<tree_rag::core::NodeId> descent_path;
-    const tree_rag::core::NodeId accepting_parent =
-        was_empty ? tree.root()
-                  : descend_to_accepting_frame(tree, d_emb, emb, descent_path);
+    tree_rag::core::NodeId accepting_parent = tree.root();
+    bool split_needed = false;
+    if (!was_empty) {
+        const DescentResult descent = descend_to_accepting_frame(
+            tree, d_emb, emb, options.arity_cap, descent_path);
+        accepting_parent = descent.frame;
+        split_needed = descent.split_needed;
+    }
     if (descent_path.empty()) {
         descent_path.push_back(accepting_parent);
     }
 
-    // Attach the new leaf as a child of the accepting internal frame.
+    // Create the new leaf node (its own_embedding is the boundary-embedded
+    // vector; a fresh leaf carries zero fidelity/loss by the DP's definition).
     tree_rag::core::Node leaf;
     leaf.text = std::string(assertion_text);
     leaf.is_leaf = true;
@@ -241,7 +285,101 @@ InsertResult insert_leaf(tree_rag::core::Tree& tree,
     const tree_rag::core::NodeId leaf_id =
         static_cast<tree_rag::core::NodeId>(next_free_id(tree));
     tree.add_node(std::move(leaf));
-    tree.node(accepting_parent).child_ids.push_back(leaf_id);
+
+    if (split_needed) {
+        // The accepting frame is FULL (child_ids.size() >= arity_cap) with no
+        // internal child to descend into — a direct attach would breach the
+        // branching-factor cap (ADR-0004 §2b), so split it deterministically:
+        // fold the new leaf together with the frame's m = min(2, arity_cap − 1)
+        // NEAREST children (L2 distance on own_embeddings; ties → lower id)
+        // under a NEW internal node N, so |N| = m + 1 ≤ arity_cap for EVERY
+        // legal cap (m = 2 for cap ≥ 3 — the standard shape; m = 1 for cap = 2 —
+        // the minimal split, where folding two would already breach the cap).
+        // N.text stays "" — no LLM in insert_leaf (mirrors the birth root and
+        // the regroup birth nodes); N's birth own_embedding is the component-wise
+        // mean of {the m moved children, new leaf} (the mean_embedding
+        // convention).
+        const std::vector<tree_rag::core::NodeId> frame_children =
+            tree.children(accepting_parent);
+        // A full frame holds >= arity_cap >= 2 children (the boundary guard), so
+        // at least one nearest child is always well-defined.
+
+        // Rank every child by squared L2 distance to the new leaf's embedding
+        // (monotonic with L2 — ranks identically); sorting by (distance, id)
+        // makes the m nearest fully deterministic.
+        std::vector<SplitCandidate> ranked;
+        ranked.reserve(frame_children.size());
+        for (const tree_rag::core::NodeId child_id : frame_children) {
+            const tree_rag::core::Node& child = tree.node(child_id);
+            require_own_embedding(child, d_emb, "split child");
+            float distance_sq = 0.0F;
+            for (std::size_t k = 0; k < d_emb; ++k) {
+                const float diff = child.own_embedding.values[k] - emb[k];
+                distance_sq += diff * diff;
+            }
+            ranked.push_back(SplitCandidate{child_id, distance_sq});
+        }
+        std::sort(ranked.begin(), ranked.end(),
+                  [](const SplitCandidate& a, const SplitCandidate& b) {
+                      if (a.distance_sq != b.distance_sq) {
+                          return a.distance_sq < b.distance_sq;
+                      }
+                      return a.id < b.id;
+                  });
+
+        // m = min(2, arity_cap − 1): the most children N can absorb without
+        // breaching the cap (|N| = m + 1 ≤ arity_cap). For cap ≥ 3, m = 2 — the
+        // exact historical shape; cap = 2 → m = 1.
+        const std::size_t m =
+            std::min(static_cast<std::size_t>(2), options.arity_cap - 1);
+
+        // Birth embedding of N: component-wise mean of {the m nearest, new}.
+        std::vector<float> mean(d_emb, 0.0F);
+        for (std::size_t i = 0; i < m; ++i) {
+            const tree_rag::core::Node& child = tree.node(ranked[i].id);
+            for (std::size_t k = 0; k < d_emb; ++k) {
+                mean[k] += child.own_embedding.values[k];
+            }
+        }
+        for (std::size_t k = 0; k < d_emb; ++k) {
+            mean[k] = (mean[k] + emb[k]) / static_cast<float>(m + 1);
+        }
+
+        tree_rag::core::Node group;
+        group.text = "";
+        group.is_leaf = false;
+        group.own_embedding = tree_rag::core::Embedding{std::move(mean)};
+        group.child_ids.reserve(m + 1);
+        for (std::size_t i = 0; i < m; ++i) {
+            group.child_ids.push_back(ranked[i].id);
+        }
+        group.child_ids.push_back(leaf_id);
+        const tree_rag::core::NodeId group_id =
+            static_cast<tree_rag::core::NodeId>(next_free_id(tree));
+        tree.add_node(std::move(group));
+
+        // P drops the m folded children (the remaining keep their order) and
+        // appends N — P's arity k becomes k − m + 1: k = cap → cap − m + 1 ≤ cap
+        // (cap ≥ 3 → cap − 1; cap = 2 → 2), so the split never breaches; a
+        // prior breach k > cap repairs one step at a time (k = 8, cap = 7,
+        // m = 2 → 7).
+        std::vector<tree_rag::core::NodeId>& parent_children =
+            tree.node(accepting_parent).child_ids;
+        for (std::size_t i = 0; i < m; ++i) {
+            parent_children.erase(
+                std::remove(parent_children.begin(), parent_children.end(), ranked[i].id),
+                parent_children.end());
+        }
+        parent_children.push_back(group_id);
+
+        // The new leaf's parent is now N: the affected chain is [N, P, ...root]
+        // — the descent path (root-first) reversed, with N prepended at the head.
+        descent_path.push_back(group_id);
+    } else {
+        // Attach the new leaf as a direct child of the accepting internal frame
+        // (which is not full: child_ids.size() < arity_cap by the descent).
+        tree.node(accepting_parent).child_ids.push_back(leaf_id);
+    }
 
     // Propagate fidelity/loss to the root (PD1) via the canonical WHOLE-TREE
     // recompute (core::compute_fidelity_loss), not a path-local recompute. The tree
