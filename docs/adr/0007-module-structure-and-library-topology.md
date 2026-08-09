@@ -127,3 +127,15 @@ ADR-0004 §1b originally placed "synthesize a nuanced assertion / temporal marke
 - ADR-0002 §6: online invariant — structurally enforced here.
 - ADR-0004 §1b: leaf granularity / refuting facts — amended here (conflict resolution).
 - MCP (Model Context Protocol): the wrapper protocol for `tree_rag_mcp`.
+
+## Amendment (B4/B6): MCP tool surface — five registered tools
+
+Date: 2026-08-08
+
+The MCP tool surface registered by `apps/mcp-server` is extended from two names to five, in registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`. This supersedes the two-tool framing in Decision 2 ("exposing the retrieval as a tool") and in Decision 4's topology listing (`mcp/ → tree_rag_mcp (MCP server: retrieve + trigger_maintain tools)`); the original decision text is unchanged.
+
+1. **Apps remain the sole wiring points** (Consequence 3, unchanged). Registration happens ONLY in `apps/mcp-server` (`register_default_tools`), never in the protocol library.
+2. **`insert(assertion)`** is the deterministic single-assertion intake tool — no Target LLM needed (ADR-0007 §9 intake-α; ADR-0004 §3a).
+3. **`build(assertions[])`** requires the Target LLM: the same `--llm-base-url` gate as `trigger_maintain`, applied unconditionally — retrieve/insert/stats stay LLM-free. Independently of the LLM gate, the handler rejects `assertions.size() < 2` at the boundary with a pinned `isError` (`build: assertions must contain at least 2 assertions`); a single-assertion build would create a leaf root that `insert` cannot grow and `trigger_maintain` never visits (its gate is metric-only — such a root has loss 0 and empty fidelity). Build refuses a non-empty tree; a fresh `kb.db` is populated via `build`/`insert`, with no pre-existing tree required.
+4. **`stats()`** is read-only: structural tallies plus the stored calibration baselines.
+5. **ε wiring parity.** The `build` handler computes the summarizer ε identically to `trigger_maintain` at the MCP-handler level — ε = α₁ · fidelity_baseline from the live in-memory calibration (ADR-0006 §2a; slice B6 amendment, ADR-0006:214).

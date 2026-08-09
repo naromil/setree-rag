@@ -89,7 +89,7 @@ _Avoid_: query, question (question implies a narrower class than what the system
 ### Protocol (MCP)
 
 **MCP tool**:
-One callable operation the server exposes to an MCP client (the Model Context Protocol's tool surface). The v0 tool set is locked to two: `retrieve(prompt, budget?) → context` and `trigger_maintain() → summary`. Tool registration happens ONLY in the app (`apps/mcp-server`), never in the protocol library — apps are the sole wiring points (ADR-0007). A tool call whose arguments pass the dispatch schema checks but fail the handler's semantic checks (empty prompt, budget < 1) returns an `isError` tool result, not a protocol error.
+One callable operation the server exposes to an MCP client (the Model Context Protocol's tool surface). The v0 tool set is five, registered in order: `retrieve(prompt, budget?) → context`; `trigger_maintain() → maintenance summary` (the "maintain" operation); `insert(assertion) → single-assertion insert` (no LLM needed); `build(assertions[]) → full tree build` (requires the Target LLM); `stats() → read-only tree/calibration summary`. Tool registration happens ONLY in the app (`apps/mcp-server`), never in the protocol library — apps are the sole wiring points (ADR-0007). A tool call whose arguments pass the dispatch schema checks but fail the handler's semantic checks (empty prompt, budget < 1) returns an `isError` tool result, not a protocol error.
 _Avoid_: command, endpoint, plugin.
 
 **JSON-RPC 2.0**:

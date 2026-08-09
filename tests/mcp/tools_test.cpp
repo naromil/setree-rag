@@ -29,9 +29,12 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -95,14 +98,21 @@ struct FakeEmbedder : core::Embedder {
 // A scripted TargetLLM: call i returns script[i]; a call past the end of the script
 // degrades to the short default draft "ok". Every request is captured so tests can
 // assert prompt content (the ε-gate discriminator test reads the anchor block from
-// the user message).
+// the user message). `throw_on_call` scripts a mid-build failure: call i ==
+// throw_on_call throws std::runtime_error (the dispatch layer's documented
+// allowlist maps it to an isError tool result — the build-failure atomicity test).
 class FakeLLM : public maintain::TargetLLM {
    public:
-    explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
+    explicit FakeLLM(std::vector<std::string> script,
+                     std::optional<std::size_t> throw_on_call = std::nullopt)
+        : script_(std::move(script)), throw_on_call_(throw_on_call) {}
 
     maintain::ChatResult complete(const maintain::ChatParams& params) const override {
         requests_.push_back(params);
         const std::size_t i = call_count_++;
+        if (throw_on_call_.has_value() && i == *throw_on_call_) {
+            throw std::runtime_error("fake llm failure");
+        }
         maintain::ChatResult result;
         result.content = (i < script_.size()) ? script_[i] : std::string("ok");
         return result;
@@ -111,10 +121,59 @@ class FakeLLM : public maintain::TargetLLM {
     std::size_t call_count() const { return call_count_; }
     const std::vector<maintain::ChatParams>& requests() const { return requests_; }
 
+    // How many scripted responses remain unconsumed (0 once the script is spent).
+    std::size_t remaining() const {
+        return (call_count_ < script_.size()) ? script_.size() - call_count_ : 0;
+    }
+
    private:
     std::vector<std::string> script_;
+    std::optional<std::size_t> throw_on_call_;
     mutable std::size_t call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
+};
+
+// The maintain-test deterministic embedder (tests/maintain/build_tree_test.cpp
+// pattern, ported for the build tests): explicit `overrides` map, otherwise a
+// deterministic FNV-1a-hash-seeded vector in [-1, 1) per text — distinct
+// assertions NEVER collapse to identical embeddings (the zero-vector FakeEmbedder
+// would make every build leaf identical -> degenerate Leiden communities).
+// `embed_count()` exposes how many texts the pipeline embedded.
+class FnvFakeEmbedder : public core::Embedder {
+   public:
+    explicit FnvFakeEmbedder(std::size_t dim = kDim) : dim_(dim) {}
+
+    std::size_t dim() const override { return dim_; }
+
+    std::vector<float> embed(std::string_view text) const override {
+        ++embed_count_;
+        const std::string key(text);
+        const auto it = overrides.find(key);
+        if (it != overrides.end()) {
+            return it->second;
+        }
+        std::uint64_t h = 1469598103934665603ULL;
+        for (const char c : key) {
+            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
+            h *= 1099511628211ULL;
+        }
+        std::vector<float> v(dim_, 0.0F);
+        for (std::size_t i = 0; i < dim_; ++i) {
+            h = h * 6364136223846793005ULL + 1442695040888963407ULL;
+            const std::uint64_t lane = (h >> 33) % 2000;
+            v[i] = static_cast<float>(static_cast<int>(lane) - 1000) / 1000.0F;
+        }
+        return v;
+    }
+
+    std::size_t embed_count() const { return embed_count_; }
+
+    // text -> exact embedding (mirrors the maintain-test override map).
+    std::map<std::string, std::vector<float>> overrides;
+
+   private:
+    std::size_t dim_;
+    mutable std::size_t embed_count_{0};
 };
 
 // A unique temp db path under the system temp dir; removed on destruction (mirrors
@@ -359,6 +418,192 @@ const core::Calibration kRetrieveCal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss=*/1.0F,
                                      /*fidelity=*/1.0F};
 const core::Calibration kStaleCal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss=*/100.0F,
                                   /*fidelity=*/100.0F};
+
+// -----------------------------------------------------------------------------------
+// Phase-2 harness helpers: pinned-text parsing + arena invariants
+// -----------------------------------------------------------------------------------
+
+// The unsigned value of a "key=NNN" field in a tool text (the build/stats result
+// formats are pinned contract). A missing field is a CHECK failure (the impl text
+// changed) and yields 0 so the run continues.
+std::size_t parse_number_field(const std::string& text, const std::string& key,
+                               const char* tag) {
+    const std::string needle = key + "=";
+    const std::size_t pos = text.find(needle);
+    if (pos == std::string::npos) {
+        CHECK(false, "tool text must carry the field", tag);
+        return 0;
+    }
+    return std::stoul(text.substr(pos + needle.size()));
+}
+
+// The four fields of the pinned build result text
+// ("build complete: nodes=N leaves=L root=R depth=D").
+struct BuildSummary {
+    std::size_t nodes{0};
+    std::size_t leaves{0};
+    std::size_t root{0};
+    std::size_t depth{0};
+};
+
+BuildSummary parse_build_summary(const std::string& text, const char* tag) {
+    BuildSummary s;
+    s.nodes = parse_number_field(text, "nodes", tag);
+    s.leaves = parse_number_field(text, "leaves", tag);
+    s.root = parse_number_field(text, "root", tag);
+    s.depth = parse_number_field(text, "depth", tag);
+    return s;
+}
+
+// The root_text segment of a stats text ("" for the insert birth root — the
+// segment between "root_text=" and " max_arity=").
+std::string stats_root_text(const std::string& text, const char* tag) {
+    const std::string key = "root_text=";
+    const std::string end_key = " max_arity=";
+    const std::size_t pos = text.find(key);
+    if (pos == std::string::npos) {
+        CHECK(false, "stats text must carry root_text", tag);
+        return std::string();
+    }
+    const std::size_t end = text.find(end_key, pos);
+    if (end == std::string::npos) {
+        CHECK(false, "stats text must carry max_arity after root_text", tag);
+        return std::string();
+    }
+    return text.substr(pos + key.size(), end - (pos + key.size()));
+}
+
+// True when the "affected_path=[...]" segment of an insert result text ends with
+// `expected_last` — the root id, because affected_path is [accepting_parent, ...,
+// root] joined first-to-last.
+bool affected_path_ends_with(const std::string& text, const std::string& expected_last,
+                             const char* tag) {
+    const std::string key = "affected_path=[";
+    const std::size_t start = text.find(key);
+    if (start == std::string::npos) {
+        CHECK(false, "insert result must carry affected_path", tag);
+        return false;
+    }
+    const std::size_t close = text.find(']', start);
+    if (close == std::string::npos) {
+        CHECK(false, "affected_path must be closed by ']'", tag);
+        return false;
+    }
+    std::string path = text.substr(start + key.size(), close - (start + key.size()));
+    const std::size_t last_comma = path.rfind(", ");
+    const std::string last =
+        (last_comma == std::string::npos) ? path : path.substr(last_comma + 2);
+    return last == expected_last;
+}
+
+// The arena-size probe (tests/maintain pattern): Tree exposes no size(), so probe
+// ids until node() throws out_of_range (its documented contract).
+std::size_t node_count(const core::Tree& t) {
+    std::size_t n = 0;
+    while (true) {
+        try {
+            (void)t.node(static_cast<core::NodeId>(n));
+            ++n;
+        } catch (const std::out_of_range&) {
+            break;
+        }
+    }
+    return n;
+}
+
+// The set of nodes reachable from the root by child_id traversal.
+std::vector<bool> reachable_from_root(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::vector<bool> seen(n, false);
+    std::vector<core::NodeId> stack{t.root()};
+    while (!stack.empty()) {
+        const core::NodeId id = stack.back();
+        stack.pop_back();
+        const std::size_t idx = static_cast<std::size_t>(id);
+        if (idx >= n || seen[idx]) {
+            continue;
+        }
+        seen[idx] = true;
+        for (const core::NodeId child : t.node(id).child_ids) {
+            stack.push_back(child);
+        }
+    }
+    return seen;
+}
+
+// True when exactly `leaf_count` leaf nodes are reachable from the root (a built
+// arena's only leaves are the input leaves, so this proves every input leaf is
+// reachable and no other leaf exists).
+bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+    const std::vector<bool> seen = reachable_from_root(t);
+    std::size_t leaves_seen = 0;
+    for (std::size_t i = 0; i < seen.size(); ++i) {
+        if (seen[i] && t.node(static_cast<core::NodeId>(i)).is_leaf) {
+            ++leaves_seen;
+        }
+    }
+    return leaves_seen == leaf_count;
+}
+
+// True when every non-root node appears in exactly one parent's child list
+// (total child references == node_count - 1): no orphaned, no double-parented
+// nodes.
+bool no_orphan(const core::Tree& t) {
+    const std::size_t n = node_count(t);
+    std::size_t total_children = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        total_children += t.node(static_cast<core::NodeId>(i)).child_ids.size();
+    }
+    return total_children == n - 1;
+}
+
+// True when every input leaf (arena ids 0..leaf_count-1) appears in exactly one
+// parent's child list.
+bool leaves_covered_exactly_once(const core::Tree& t, std::size_t leaf_count) {
+    const std::size_t n = node_count(t);
+    std::size_t references = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        for (const core::NodeId child : t.node(static_cast<core::NodeId>(i)).child_ids) {
+            if (static_cast<std::size_t>(child) < leaf_count) {
+                ++references;
+            }
+        }
+    }
+    return references == leaf_count;
+}
+
+// -----------------------------------------------------------------------------------
+// Phase-2 fixture: a server on a FRESH empty store with an EMPTY in-memory tree
+// -----------------------------------------------------------------------------------
+
+// The state insert's birth path and build's replace-only-empty-store guard need:
+// a server whose store holds NO tree and whose in-memory tree is the empty arena
+// (unlike ServerFixture, which pre-saves the skewed fixture tree). Templated on
+// the embedder so the insert tests keep the zero-vector FakeEmbedder while the
+// build tests use the FNV-seeded FnvFakeEmbedder.
+template <typename EmbedderT>
+struct EmptyStoreFixture {
+    TempDb db;
+    store::SqliteTreeStore store;
+    core::Tree tree;  // default-constructed: the empty arena
+    EmbedderT embedder;
+    core::Calibration calib;
+    std::optional<FakeLLM> llm;
+    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
+    mcp::McpServer server;
+
+    EmptyStoreFixture(bool engage_llm, std::vector<std::string> script,
+                      std::optional<std::size_t> throw_on_call = std::nullopt)
+        : store(db.path), calib(kRetrieveCal),
+          server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"}) {
+        if (engage_llm) {
+            llm.emplace(std::move(script), throw_on_call);
+            llm_ref.emplace(*llm);
+        }
+        tree_rag::app::register_default_tools(server, tree, embedder, store, llm_ref,
+                                              calib, /*default_budget=*/4096);
+    }
+};
 
 // -----------------------------------------------------------------------------------
 // (a) retrieve: happy path + budget honoring
@@ -616,6 +861,602 @@ void run_trigger_maintain_extra_arguments_ignored() {
           "the pass must still process the gated nodes", "maintain extra arg");
 }
 
+// -----------------------------------------------------------------------------------
+// (Phase 2) tools/list: the five-tool surface pin
+// -----------------------------------------------------------------------------------
+
+void run_tools_list_surface() {
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const nlohmann::json response = send(
+        fx.server, R"({"jsonrpc":"2.0","id":20,"method":"tools/list"})",
+        "tools/list surface");
+    CHECK(!response.contains("error") && response["result"]["tools"].is_array(),
+          "tools/list must return the tools array", "tools/list surface");
+    const nlohmann::json& tools = response["result"]["tools"];
+    CHECK(tools.size() == 5, "exactly the five v0 tools must be registered",
+          "tools/list surface");
+    CHECK(tools[0]["name"] == "retrieve" && tools[1]["name"] == "trigger_maintain" &&
+              tools[2]["name"] == "insert" && tools[3]["name"] == "build" &&
+              tools[4]["name"] == "stats",
+          "the five tools must be listed in the locked registration order",
+          "tools/list surface");
+
+    const nlohmann::json& insert_schema = tools[2]["inputSchema"];
+    CHECK(insert_schema["type"] == "object" &&
+              insert_schema["properties"]["assertion"]["type"] == "string" &&
+              insert_schema["required"] == nlohmann::json::array({"assertion"}),
+          "insert schema: required string assertion", "tools/list surface");
+    const nlohmann::json& build_schema = tools[3]["inputSchema"];
+    CHECK(build_schema["type"] == "object" &&
+              build_schema["properties"]["assertions"]["type"] == "array" &&
+              build_schema["properties"]["assertions"]["minItems"] == 1 &&
+              build_schema["required"] == nlohmann::json::array({"assertions"}),
+          "build schema: required assertions array with minItems 1",
+          "tools/list surface");
+    const nlohmann::json& stats_schema = tools[4]["inputSchema"];
+    CHECK(stats_schema["type"] == "object" && stats_schema["properties"].empty() &&
+              !stats_schema.contains("required"),
+          "stats schema: no parameters", "tools/list surface");
+}
+
+// -----------------------------------------------------------------------------------
+// (Phase 2) insert: empty-tree birth, second insert, persistence round-trip,
+// single-leaf-root refusal
+// -----------------------------------------------------------------------------------
+
+void run_insert_into_empty_tree() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+
+    // First insert on the fresh store: the birth root (id 0) is the affected chain.
+    const nlohmann::json first = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"alpha assertion: the token rotates"}}})",
+        "insert first");
+    CHECK(!first.contains("error") && !is_tool_error(first),
+          "the first insert into an empty tree must succeed", "insert first");
+    const std::string first_text = tool_text(first);
+    CHECK(first_text.find("inserted: id=") == 0,
+          "the insert result must start with the pinned prefix", "insert first");
+    CHECK(first_text.find("affected_path=[0]") != std::string::npos,
+          "the first insert's affected chain must be the birth root (id 0)",
+          "insert first");
+    CHECK(!fx.tree.empty() && fx.tree.root() == 0 && !fx.tree.node(0).is_leaf,
+          "the tree must hold the internal birth root after the first insert",
+          "insert first");
+
+    // A second insert into the non-empty tree succeeds and its affected chain
+    // ends at the root.
+    const nlohmann::json second = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"beta assertion: the socket binds"}}})",
+        "insert second");
+    CHECK(!second.contains("error") && !is_tool_error(second),
+          "a second insert into the non-empty tree must succeed", "insert second");
+    const std::string second_text = tool_text(second);
+    CHECK(second_text.find("inserted: id=") == 0,
+          "the second insert must carry the pinned prefix too", "insert second");
+    CHECK(affected_path_ends_with(second_text, std::to_string(fx.tree.root()),
+                                  "insert second"),
+          "the second insert's affected chain must end at the root", "insert second");
+    CHECK(node_count(fx.tree) == 3,
+          "two inserts must leave the root plus two leaves", "insert second");
+
+    // A blank assertion is a handler-level isError (the insert boundary reject).
+    const nlohmann::json blank = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"   "}}})",
+        "insert blank");
+    CHECK(!blank.contains("error") && is_tool_error(blank),
+          "a blank assertion must be an isError result", "insert blank");
+    CHECK(tool_text(blank).find("assertion must not be blank") != std::string::npos,
+          "the isError text must explain the blank-assertion rejection",
+          "insert blank");
+}
+
+void run_insert_persistence_round_trip() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree;
+        FakeEmbedder embedder;
+        core::Calibration calib = kRetrieveCal;
+        // A disengaged optional that OUTLIVES the server: register_default_tools
+        // captures the optional by reference, so a temporary would dangle.
+        const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
+        mcp::McpServer server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"});
+        tree_rag::app::register_default_tools(server, tree, embedder, store, no_llm,
+                                              calib, /*default_budget=*/4096);
+
+        const nlohmann::json a = send(
+            server,
+            R"({"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"persisted alpha"}}})",
+            "insert persist 1");
+        CHECK(!is_tool_error(a), "first insert must succeed", "insert persist 1");
+        const nlohmann::json b = send(
+            server,
+            R"({"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"persisted beta"}}})",
+            "insert persist 2");
+        CHECK(!is_tool_error(b), "second insert must succeed", "insert persist 2");
+    }  // server + store destroyed
+
+    // A FRESH store connection on the same db file must see exactly the inserted
+    // arena: root + two leaves, texts intact.
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 3 && loaded.root() == 0,
+          "root plus two leaves must round-trip after the server is gone",
+          "insert persist reopen");
+    CHECK(loaded.node(0).text.empty() && !loaded.node(0).is_leaf,
+          "the birth root must round-trip with its empty text",
+          "insert persist reopen");
+    bool saw_alpha = false;
+    bool saw_beta = false;
+    for (std::size_t i = 1; i < 3; ++i) {
+        const std::string& text = loaded.node(static_cast<core::NodeId>(i)).text;
+        saw_alpha = saw_alpha || text == "persisted alpha";
+        saw_beta = saw_beta || text == "persisted beta";
+    }
+    CHECK(saw_alpha && saw_beta,
+          "both inserted leaf texts must round-trip", "insert persist reopen");
+}
+
+void run_insert_leaf_root_refusal() {
+    // The single-leaf build shape (a leaf root) is a malformed maintenance tree:
+    // construct it directly, save it, then insert must refuse with a friendly
+    // isError — never a raw logic_error escaping the dispatch layer.
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    core::Tree tree;
+    core::Node solo;
+    solo.text = "solo fact";
+    solo.is_leaf = true;
+    solo.own_embedding = make_emb({1.0F, 0.0F});
+    tree.add_node(std::move(solo));  // id 0
+    tree.set_root(0);
+    core::compute_fidelity_loss(tree, kDim);
+    core::compute_subtree_depths(tree);
+    store.save_tree(tree);
+
+    FakeEmbedder embedder;
+    core::Calibration calib = kRetrieveCal;
+    // Disengaged optional that OUTLIVES the server (see run_insert_persistence_round_trip).
+    const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
+    mcp::McpServer server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"});
+    tree_rag::app::register_default_tools(server, tree, embedder, store, no_llm,
+                                          calib, /*default_budget=*/4096);
+
+    const nlohmann::json response = send(
+        server,
+        R"({"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"another fact"}}})",
+        "insert leaf root");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "insert below a leaf root must be a friendly isError, not a crash",
+          "insert leaf root");
+    const std::string text = tool_text(response);
+    CHECK(text.find("tree root is a leaf") != std::string::npos &&
+              text.find("id=0") != std::string::npos,
+          "the refusal must name the leaf root and its id", "insert leaf root");
+    store::SqliteTreeStore reader(db.path);
+    CHECK(node_count(reader.load_tree()) == 1,
+          "the refusal must not touch the persisted tree", "insert leaf root");
+}
+
+// -----------------------------------------------------------------------------------
+// (Phase 2) build: success (distinct embeddings, structural invariants), refusal,
+// no-LLM, boundary guards, failure atomicity
+// -----------------------------------------------------------------------------------
+
+void run_build_success() {
+    // Six distinct assertion texts: the FNV-seeded embedder gives every text its
+    // own coordinates, so Leiden sees a genuinely structured similarity graph (the
+    // zero-vector fake would collapse every leaf onto one point).
+    const std::vector<std::string> assertions = {
+        "alpha assertion: the token rotates",
+        "beta assertion: the socket binds",
+        "gamma assertion: the cache warms",
+        "delta assertion: the ledger settles",
+        "epsilon assertion: the queue drains",
+        "zeta assertion: the mirror reflects",
+    };
+    // One distinct draft per internal node. A 6-leaf build never needs more than 8
+    // drafts: level-1 communities <= 6, plus at most one final root.
+    std::vector<std::string> script;
+    for (std::size_t i = 1; i <= 8; ++i) {
+        script.push_back("draft " + std::to_string(i));
+    }
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, std::move(script));
+
+    std::string line =
+        R"({"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"build","arguments":{"assertions":[)";
+    for (std::size_t i = 0; i < assertions.size(); ++i) {
+        if (i > 0) {
+            line += ",";
+        }
+        line += "\"" + assertions[i] + "\"";
+    }
+    line += "]}}}";
+
+    const nlohmann::json response = send(fx.server, line, "build success");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "a fresh-store build must succeed", "build success");
+    const std::string text = tool_text(response);
+    CHECK(text.find("build complete: ") == 0,
+          "the build result must start with the pinned prefix", "build success");
+
+    const BuildSummary summary = parse_build_summary(text, "build success");
+    CHECK(summary.leaves == assertions.size(),
+          "every input assertion must become a leaf", "build success");
+    CHECK(summary.nodes >= summary.leaves + 1,
+          "the arena must hold the leaves plus at least one internal node",
+          "build success");
+    const std::size_t internal = summary.nodes - summary.leaves;
+
+    // Structural invariants over the live in-memory arena (the built tree must
+    // have replaced the empty one).
+    CHECK(node_count(fx.tree) == summary.nodes,
+          "the reported node count must match the arena", "build success");
+    std::size_t arena_leaves = 0;
+    for (std::size_t i = 0; i < summary.nodes; ++i) {
+        arena_leaves += fx.tree.node(static_cast<core::NodeId>(i)).is_leaf ? 1U : 0U;
+    }
+    CHECK(arena_leaves == summary.leaves,
+          "the reported leaf count must match the arena", "build success");
+    CHECK(all_leaves_reachable(fx.tree, assertions.size()),
+          "all input leaves must be reachable from the root", "build success");
+    CHECK(no_orphan(fx.tree),
+          "every non-root node must have exactly one parent", "build success");
+    CHECK(leaves_covered_exactly_once(fx.tree, assertions.size()),
+          "each input leaf must be covered exactly once", "build success");
+    bool saw_all_texts = true;
+    for (const std::string& expected : assertions) {
+        bool found = false;
+        for (std::size_t i = 0; i < assertions.size(); ++i) {
+            if (fx.tree.node(static_cast<core::NodeId>(i)).text == expected) {
+                found = true;
+            }
+        }
+        saw_all_texts = saw_all_texts && found;
+    }
+    CHECK(saw_all_texts, "every input text must be a leaf text", "build success");
+    CHECK(fx.tree.node(static_cast<core::NodeId>(summary.root)).id == summary.root &&
+              fx.tree.node(static_cast<core::NodeId>(summary.root)).subtree_depth ==
+                  summary.depth,
+          "the reported root id and depth must match the arena", "build success");
+
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == internal,
+          "every internal node must cost exactly one complete() call",
+          "build success");
+    CHECK(fx.llm->remaining() == 8 - internal,
+          "the script must cover every draft (no 'ok' fallback used)",
+          "build success");
+
+    // The build persisted inside: a fresh connection sees the same arena.
+    store::SqliteTreeStore reader(fx.db.path);
+    CHECK(node_count(reader.load_tree()) == summary.nodes,
+          "the built arena must round-trip to a fresh store connection",
+          "build success");
+}
+
+void run_build_refuses_nonempty() {
+    // Guard 2 fires on the 8-node fixture tree BEFORE build_tree runs, so the
+    // engaged LLM must never be consulted.
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/true, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["x"]}}})",
+        "build nonempty");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "build on a non-empty tree must be an isError refusal", "build nonempty");
+    const std::string text = tool_text(response);
+    CHECK(text.find("not empty") != std::string::npos &&
+              text.find("8 nodes") != std::string::npos,
+          "the refusal must name the occupied arena size", "build nonempty");
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
+          "the non-empty guard must fire before any LLM call", "build nonempty");
+}
+
+void run_build_no_llm() {
+    // Guard 1: build without an LLM reuses trigger_maintain's pinned no-LLM
+    // message — assert the two texts are byte-identical.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    const nlohmann::json build_response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["x"]}}})",
+        "build no llm");
+    CHECK(!build_response.contains("error") && is_tool_error(build_response),
+          "build without an LLM must be an isError result", "build no llm");
+    const std::string build_text = tool_text(build_response);
+    const nlohmann::json maintain_response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"trigger_maintain","arguments":{}}})",
+        "build no llm");
+    const std::string maintain_text = tool_text(maintain_response);
+    CHECK(build_text == maintain_text,
+          "build's no-LLM message must equal trigger_maintain's", "build no llm");
+    CHECK(build_text == "TargetLLM not configured — start server with --llm-base-url",
+          "the no-LLM text must be the exact pinned kTargetLlmNotConfigured message",
+          "build no llm");
+}
+
+void run_build_empty_array() {
+    // minItems: 1 is advisory at dispatch — the handler owns the boundary reject.
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"build","arguments":{"assertions":[]}}})",
+        "build empty array");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "an empty assertions array must be an isError result", "build empty array");
+    CHECK(tool_text(response) == "build: assertions must not be empty",
+          "the empty-array text must be the pinned boundary reject",
+          "build empty array");
+}
+
+void run_build_single_assertion() {
+    // Guard 4: a 1-assertion build is an unrecoverable dead end (a leaf root) —
+    // rejected at the boundary with the LLM-independent size message, before any
+    // LLM call.
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["only"]}}})",
+        "build single");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a 1-assertion build must be an isError result", "build single");
+    CHECK(tool_text(response) ==
+              "build: assertions must contain at least 2 assertions",
+          "the single-assertion text must be the pinned boundary reject",
+          "build single");
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
+          "the size guard must fire before any LLM call", "build single");
+
+    // Guard-order pair: on a NON-empty tree the guard-2 message wins over the size
+    // guard — the refusal names the occupied arena, never the assertion count.
+    ServerFixture gx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/true, {});
+    const nlohmann::json nonempty = send(
+        gx.server,
+        R"({"jsonrpc":"2.0","id":45,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["only"]}}})",
+        "build single nonempty");
+    CHECK(!nonempty.contains("error") && is_tool_error(nonempty),
+          "a 1-assertion build on a non-empty tree must still be refused",
+          "build single nonempty");
+    const std::string nonempty_text = tool_text(nonempty);
+    CHECK(nonempty_text.find("build: tree is not empty") != std::string::npos &&
+              nonempty_text.find("must contain at least 2") == std::string::npos,
+          "guard 2 (non-empty tree) must fire before the size guard",
+          "build single nonempty");
+    CHECK(gx.llm.has_value() && gx.llm->call_count() == 0,
+          "the non-empty guard must fire before any LLM call",
+          "build single nonempty");
+}
+
+void run_build_non_string_elements() {
+    // Guard 5: nlohmann's type_error is not in the dispatch allowlist — a
+    // non-string element must be a per-index isError, never an escaping -32603
+    // (two elements, so the size guard fires only after the type checks).
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    const nlohmann::json number_response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"build","arguments":{"assertions":[42,"ok"]}}})",
+        "build int element");
+    CHECK(!number_response.contains("error") && is_tool_error(number_response),
+          "a non-string element must be an isError result, not -32603",
+          "build int element");
+    CHECK(tool_text(number_response) == "build: assertions[0] must be a string",
+          "the per-index reject must name index 0", "build int element");
+
+    const nlohmann::json null_response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"build","arguments":{"assertions":[null,"x"]}}})",
+        "build null element");
+    CHECK(!null_response.contains("error") && is_tool_error(null_response) &&
+              tool_text(null_response) == "build: assertions[0] must be a string",
+          "a null element must hit the same per-index string reject",
+          "build null element");
+}
+
+void run_build_blank_entry() {
+    // Guard 6: blank entries (build_tree would throw invalid_argument) are
+    // rejected per-index at the handler boundary.
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["  ", "ok"]}}})",
+        "build blank entry");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a blank element must be an isError result", "build blank entry");
+    CHECK(tool_text(response) == "build: assertions[0] must not be blank",
+          "the per-index blank reject must name index 0", "build blank entry");
+}
+
+void run_build_failure_atomicity() {
+    // Variant 1 — a THROWING LLM mid-build on a fresh empty store: the throw maps
+    // to an isError tool result, the in-memory tree stays the pre-build empty
+    // state, and nothing is persisted (build_tree saves only at the very end).
+    {
+        EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {},
+                                              /*throw_on_call=*/0);
+        const nlohmann::json response = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["alpha","beta","gamma","delta"]}}})",
+            "build throw");
+        CHECK(!response.contains("error") && is_tool_error(response),
+              "a mid-build LLM throw must surface as an isError tool result",
+              "build throw");
+        CHECK(tool_text(response) == "fake llm failure",
+              "the isError text must carry the thrown message", "build throw");
+        CHECK(fx.embedder.embed_count() > 0,
+              "the build must have started (leaves embedded) before the throw",
+              "build throw");
+
+        // In-memory tree untouched: still the pre-build empty state.
+        const nlohmann::json stats = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+            "build throw");
+        CHECK(!is_tool_error(stats) &&
+                  tool_text(stats).find("empty tree: 0 nodes") != std::string::npos,
+              "the in-memory tree must still be the pre-build empty state",
+              "build throw");
+
+        // Store untouched: nothing was persisted.
+        store::SqliteTreeStore reader(fx.db.path);
+        bool threw = false;
+        try {
+            (void)reader.load_tree();
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "the failed build must persist nothing (load_tree still throws)",
+              "build throw");
+    }
+
+    // Variant 2 — a PRE-POPULATED store with an empty in-memory tree: the failed
+    // build must leave the previous persisted content fully readable.
+    {
+        const TempDb db;
+        {
+            store::SqliteTreeStore store(db.path);
+            core::Tree pre;
+            core::Node r;
+            r.text = "R";
+            r.is_leaf = false;
+            r.own_embedding = make_emb({0.5F, 0.5F});
+            pre.add_node(std::move(r));  // id 0
+            core::Node l1;
+            l1.text = "L1 fact";
+            l1.is_leaf = true;
+            l1.own_embedding = make_emb({1.0F, 0.0F});
+            pre.add_node(std::move(l1));  // id 1
+            core::Node l2;
+            l2.text = "L2 fact";
+            l2.is_leaf = true;
+            l2.own_embedding = make_emb({0.0F, 1.0F});
+            pre.add_node(std::move(l2));  // id 2
+            pre.node(0).child_ids = {1, 2};
+            pre.set_root(0);
+            core::compute_fidelity_loss(pre, kDim);
+            core::compute_subtree_depths(pre);
+            store.save_tree(pre);
+
+            core::Tree tree;  // EMPTY in-memory tree next to a populated store
+            FnvFakeEmbedder embedder;
+            core::Calibration calib = kRetrieveCal;
+            FakeLLM llm({}, /*throw_on_call=*/0);
+            // Engaged optional that OUTLIVES the server (the lambdas capture it by
+            // reference — see run_insert_persistence_round_trip).
+            const std::optional<std::reference_wrapper<const maintain::TargetLLM>>
+                llm_ref(llm);
+            mcp::McpServer server(
+                mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"});
+            tree_rag::app::register_default_tools(server, tree, embedder, store,
+                                                  llm_ref, calib,
+                                                  /*default_budget=*/4096);
+
+            const nlohmann::json response = send(
+                server,
+                R"({"jsonrpc":"2.0","id":37,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["alpha","beta","gamma","delta"]}}})",
+                "build throw keep");
+            CHECK(!response.contains("error") && is_tool_error(response),
+                  "the mid-build throw must surface as isError", "build throw keep");
+
+            const nlohmann::json stats = send(
+                server,
+                R"({"jsonrpc":"2.0","id":38,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+                "build throw keep");
+            CHECK(tool_text(stats).find("empty tree: 0 nodes") != std::string::npos,
+                  "the empty in-memory tree must survive the failed build",
+                  "build throw keep");
+        }
+        store::SqliteTreeStore reader(db.path);
+        const core::Tree loaded = reader.load_tree();
+        CHECK(node_count(loaded) == 3 && loaded.node(0).text == "R",
+              "the previous persisted content must survive the failed build",
+              "build throw keep");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (Phase 2) stats: empty tree, built tree, insert-only birth tree
+// -----------------------------------------------------------------------------------
+
+void run_stats_empty_tree() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":39,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "stats empty");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "stats on an empty tree must succeed", "stats empty");
+    const std::string text = tool_text(response);
+    CHECK(text.find("empty tree") != std::string::npos &&
+              text.find("0 nodes") != std::string::npos,
+          "the empty branch must report the zero counts", "stats empty");
+    CHECK(text.find("loss_baseline=1.000000") != std::string::npos &&
+              text.find("fidelity_baseline=1.000000") != std::string::npos,
+          "unsaved baselines must read as the (1.0, 1.0) defaults", "stats empty");
+}
+
+void run_stats_built_tree() {
+    std::vector<std::string> script;
+    for (std::size_t i = 1; i <= 8; ++i) {
+        script.push_back("draft " + std::to_string(i));
+    }
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, std::move(script));
+    const nlohmann::json build = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["alpha assertion: the token rotates","beta assertion: the socket binds","gamma assertion: the cache warms","delta assertion: the ledger settles"]}}})",
+        "stats built");
+    CHECK(!is_tool_error(build), "the build must succeed first", "stats built");
+    const BuildSummary summary = parse_build_summary(tool_text(build), "stats built");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "stats built");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "stats on the built tree must succeed", "stats built");
+    const std::string text = tool_text(response);
+    CHECK(parse_number_field(text, "nodes", "stats built") == summary.nodes &&
+              parse_number_field(text, "leaves", "stats built") == summary.leaves &&
+              parse_number_field(text, "root", "stats built") == summary.root &&
+              parse_number_field(text, "depth", "stats built") == summary.depth,
+          "stats must agree with the build result text", "stats built");
+    CHECK(parse_number_field(text, "internal", "stats built") ==
+              summary.nodes - summary.leaves,
+          "stats must report total = internal + leaves", "stats built");
+    CHECK(parse_number_field(text, "max_arity", "stats built") >= 1,
+          "stats must report a sane max arity", "stats built");
+}
+
+void run_stats_insert_only() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    const nlohmann::json inserted = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"first fact"}}})",
+        "stats insert only");
+    CHECK(!is_tool_error(inserted), "the insert must succeed first",
+          "stats insert only");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "stats insert only");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "stats on the birth tree must succeed", "stats insert only");
+    const std::string text = tool_text(response);
+    CHECK(parse_number_field(text, "nodes", "stats insert only") == 2 &&
+              parse_number_field(text, "leaves", "stats insert only") == 1 &&
+              parse_number_field(text, "internal", "stats insert only") == 1 &&
+              parse_number_field(text, "root", "stats insert only") == 0 &&
+              parse_number_field(text, "depth", "stats insert only") == 1,
+          "the birth tree must be one internal root plus one leaf",
+          "stats insert only");
+    CHECK(stats_root_text(text, "stats insert only").empty(),
+          "the birth root's empty text must be tolerated and reported",
+          "stats insert only");
+}
+
 }  // namespace
 
 int main() {
@@ -626,6 +1467,21 @@ int main() {
     run_trigger_maintain_engaged();
     run_trigger_maintain_epsilon_gate();
     run_trigger_maintain_extra_arguments_ignored();
+    run_tools_list_surface();
+    run_insert_into_empty_tree();
+    run_insert_persistence_round_trip();
+    run_insert_leaf_root_refusal();
+    run_build_success();
+    run_build_refuses_nonempty();
+    run_build_no_llm();
+    run_build_empty_array();
+    run_build_single_assertion();
+    run_build_non_string_elements();
+    run_build_blank_entry();
+    run_build_failure_atomicity();
+    run_stats_empty_tree();
+    run_stats_built_tree();
+    run_stats_insert_only();
 
     if (g_failures == 0) {
         std::printf("tree-rag-mcp-tools-test: ALL CHECKS PASSED\n");

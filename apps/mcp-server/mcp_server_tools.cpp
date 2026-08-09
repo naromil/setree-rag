@@ -1,16 +1,23 @@
 #include "mcp_server_tools.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "tree_rag/core/context.hpp"
 #include "tree_rag/core/query.hpp"
 #include "tree_rag/mcp/mcp_server.hpp"
+#include "tree_rag/maintain/build_tree.hpp"
+#include "tree_rag/maintain/insert_leaf.hpp"
 
 namespace core = tree_rag::core;
 namespace maintain = tree_rag::maintain;
@@ -42,11 +49,93 @@ const nlohmann::json kTriggerMaintainInputSchema = {
     {"additionalProperties", false},
 };
 
-// The pinned message for a trigger_maintain call with no engaged Target LLM. The
-// server deliberately boots without LLM config (retrieve works); this tool is the
-// one surface that needs it.
+// The insert tool's input schema — a single required atomic assertion.
+const nlohmann::json kInsertInputSchema = {
+    {"type", "object"},
+    {"properties",
+     {{"assertion",
+       {{"type", "string"},
+        {"description", "The atomic assertion to insert as a new leaf."}}}}},
+    {"required", {"assertion"}},
+    {"additionalProperties", false},
+};
+
+// The build tool's input schema. `assertions` carries `minItems: 1` but the
+// dispatch layer never enforces array-length bounds (minimum is advisory): the
+// handler owns the boundary reject.
+const nlohmann::json kBuildInputSchema = {
+    {"type", "object"},
+    {"properties",
+     {{"assertions",
+       {{"type", "array"},
+        {"items", {{"type", "string"}}},
+        {"minItems", 1},
+        {"description", "The atomic assertions to build the tree from."}}}}},
+    {"required", {"assertions"}},
+    {"additionalProperties", false},
+};
+
+// The stats tool's input schema — no parameters.
+const nlohmann::json kStatsInputSchema = {
+    {"type", "object"},
+    {"properties", nlohmann::json::object()},
+    {"additionalProperties", false},
+};
+
+// The pinned message for any tool call that needs the Target LLM when none is
+// engaged. The server deliberately boots without LLM config (retrieve works);
+// trigger_maintain and build are the surfaces that need it.
 constexpr const char* kTargetLlmNotConfigured =
     "TargetLLM not configured — start server with --llm-base-url";
+
+// Blank means empty or all-whitespace (std::isspace on every char) — the same
+// predicate insert_leaf and build_tree enforce internally (as invalid_argument),
+// surfaced here as a tool-level isError at the boundary.
+bool is_blank(std::string_view text) {
+    for (const char c : text) {
+        if (!std::isspace(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The arena hands out contiguous ids 0..N-1 (Tree::add_node) but Tree exposes no
+// size(); probe ids until node() throws out_of_range (its documented contract for
+// an out-of-bounds id). One pass yields the tallies stats reports and the build
+// guard's refusal count.
+struct ArenaTallies {
+    std::size_t nodes{0};
+    std::size_t leaves{0};
+    std::size_t max_arity{0};
+};
+
+ArenaTallies tally_arena(const core::Tree& tree) {
+    ArenaTallies tallies;
+    for (core::NodeId id = 0U;; ++id) {
+        try {
+            const core::Node& node = tree.node(id);
+            ++tallies.nodes;
+            tallies.leaves += node.is_leaf ? 1U : 0U;
+            tallies.max_arity = std::max(tallies.max_arity, node.child_ids.size());
+        } catch (const std::out_of_range&) {
+            return tallies;
+        }
+    }
+}
+
+// An ancestor chain ([accepting_parent, ..., root]) as "id1, id2, ..." ("" for an
+// empty chain).
+std::string join_ids(const std::vector<core::NodeId>& ids) {
+    std::string joined;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i > 0) {
+            joined += ", ";
+        }
+        joined += std::to_string(ids[i]);
+    }
+    return joined;
+}
 
 std::string describe_pass(const maintain::MaintainPassResult& pass) {
     return "maintenance pass complete: nodes_processed=" +
@@ -136,6 +225,144 @@ void register_default_tools(mcp::McpServer& server, core::Tree& tree,
             calib.loss_baseline = loss_baseline;
             calib.fidelity_baseline = fidelity_baseline;
             return mcp::McpToolResult{describe_pass(pass), /*is_error=*/false};
+        });
+
+    server.register_tool(
+        "insert", "Inserts a single atomic assertion into the knowledge tree as a new leaf.",
+        kInsertInputSchema,
+        [&tree, &embedder, &store](const nlohmann::json& arguments) -> mcp::McpToolResult {
+            const std::string assertion = arguments.at("assertion").get<std::string>();
+            if (is_blank(assertion)) {
+                return mcp::McpToolResult{"insert: assertion must not be blank",
+                                     /*is_error=*/true};
+            }
+            // A leaf root (the single-leaf build shape) is a malformed maintenance
+            // tree: insert_leaf would throw a raw logic_error at the descent. Shield
+            // the client with a friendly refusal instead.
+            if (!tree.empty()) {
+                const core::Node& root_node = tree.node(tree.root());
+                if (root_node.is_leaf) {
+                    return mcp::McpToolResult{
+                        "insert: tree root is a leaf (id=" + std::to_string(root_node.id) +
+                            ") — cannot insert below a leaf root (single-leaf build)",
+                        /*is_error=*/true};
+                }
+            }
+            // Deterministic, no-LLM insertion; persists inside.
+            const maintain::InsertResult result =
+                maintain::insert_leaf(tree, embedder, store, assertion);
+            return mcp::McpToolResult{"inserted: id=" + std::to_string(result.new_node) +
+                                          " affected_path=[" + join_ids(result.affected_path) +
+                                          "]",
+                                      /*is_error=*/false};
+        });
+
+    server.register_tool(
+        "build", "Builds a fresh knowledge tree from atomic assertions (only into an empty store).",
+        kBuildInputSchema,
+        [&tree, &embedder, &store, &llm, &calib, alpha_1](
+            const nlohmann::json& arguments) -> mcp::McpToolResult {
+            // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
+            // Target LLM for summarization (the 1-assertion shape build_tree could
+            // serve without it is closed by the size guard below, not this gate).
+            if (!llm.has_value()) {
+                return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
+            }
+            // Guard 2 — build replaces an empty store only.
+            if (!tree.empty()) {
+                return mcp::McpToolResult{
+                    "build: tree is not empty (" + std::to_string(tally_arena(tree).nodes) +
+                        " nodes) — build only replaces an empty store",
+                    /*is_error=*/true};
+            }
+            // Guard 3 — dispatch checks required-presence and top-level types only;
+            // the schema's minItems: 1 is advisory (same as retrieve's budget minimum).
+            const nlohmann::json& assertions = arguments.at("assertions");
+            if (assertions.empty()) {
+                return mcp::McpToolResult{"build: assertions must not be empty",
+                                     /*is_error=*/true};
+            }
+            // Guard 4 — a 1-assertion build is a dead end: the 1-leaf path yields a
+            // leaf root that insert cannot grow and trigger_maintain never visits
+            // (its needs_maintenance gate is metric-only), so reject at the boundary.
+            if (assertions.size() < 2) {
+                return mcp::McpToolResult{
+                    "build: assertions must contain at least 2 assertions",
+                    /*is_error=*/true};
+            }
+            // Guard 5 — per-element type: nlohmann's type_error is NOT in the dispatch
+            // allowlist and would escape as -32603 "Internal error"; reject per-index.
+            for (std::size_t i = 0; i < assertions.size(); ++i) {
+                if (!assertions[i].is_string()) {
+                    return mcp::McpToolResult{
+                        "build: assertions[" + std::to_string(i) + "] must be a string",
+                        /*is_error=*/true};
+                }
+            }
+            // Guard 6 — blank entries (build_tree would throw invalid_argument).
+            for (std::size_t i = 0; i < assertions.size(); ++i) {
+                if (is_blank(assertions[i].get<std::string>())) {
+                    return mcp::McpToolResult{
+                        "build: assertions[" + std::to_string(i) + "] must not be blank",
+                        /*is_error=*/true};
+                }
+            }
+
+            std::vector<maintain::LeafInput> leaves;
+            leaves.reserve(assertions.size());
+            for (const auto& item : assertions) {
+                leaves.push_back(maintain::LeafInput{item.get<std::string>()});
+            }
+
+            maintain::BuildOptions opts;
+            // ε = α₁ · fidelity_baseline (ADR-0006 §2a) — the same calibration wiring
+            // as trigger_maintain; the rest of BuildOptions stays at the ship defaults.
+            opts.summarize.epsilon = alpha_1 * calib.fidelity_baseline;
+
+            // build_tree clusters a LOCAL arena and persists it inside; on any throw
+            // neither `tree` nor `store` is touched. Adopt the arena only on success
+            // (plain value move; ids stay stable, so `result.root` remains valid).
+            maintain::BuildResult result =
+                maintain::build_tree(leaves, embedder, llm->get(), store, opts);
+            tree = std::move(result.tree);
+
+            const core::Node& root_node = tree.node(result.root);
+            const ArenaTallies tallies = tally_arena(tree);
+            return mcp::McpToolResult{
+                "build complete: nodes=" + std::to_string(tallies.nodes) + " leaves=" +
+                    std::to_string(tallies.leaves) + " root=" +
+                    std::to_string(result.root) + " depth=" +
+                    std::to_string(root_node.subtree_depth),
+                /*is_error=*/false};
+        });
+
+    server.register_tool(
+        "stats", "Reports structural statistics and calibration baselines for the knowledge tree.",
+        kStatsInputSchema,
+        [&tree, &store](const nlohmann::json&) -> mcp::McpToolResult {
+            // load_calibration_baselines never throws: with nothing ever saved it
+            // returns the (1.0, 1.0) defaults — report those gracefully.
+            const auto [loss_baseline, fidelity_baseline] =
+                store.load_calibration_baselines();
+            if (tree.empty()) {
+                return mcp::McpToolResult{
+                    "empty tree: 0 nodes, loss_baseline=" +
+                        std::to_string(loss_baseline) + ", fidelity_baseline=" +
+                        std::to_string(fidelity_baseline),
+                    /*is_error=*/false};
+            }
+            const core::Node& root_node = tree.node(tree.root());
+            const ArenaTallies tallies = tally_arena(tree);
+            return mcp::McpToolResult{
+                "stats: nodes=" + std::to_string(tallies.nodes) + " leaves=" +
+                    std::to_string(tallies.leaves) + " internal=" +
+                    std::to_string(tallies.nodes - tallies.leaves) + " root=" +
+                    std::to_string(root_node.id) + " depth=" +
+                    std::to_string(root_node.subtree_depth) + " root_text=" +
+                    root_node.text + " max_arity=" + std::to_string(tallies.max_arity) +
+                    " loss_baseline=" + std::to_string(loss_baseline) +
+                    " fidelity_baseline=" + std::to_string(fidelity_baseline),
+                /*is_error=*/false};
         });
 }
 

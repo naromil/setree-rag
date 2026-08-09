@@ -51,7 +51,7 @@ void print_usage(std::ostream& out) {
         << "  --vocab <path>       tokenizer vocab (default: env "
            "TREE_RAG_ALL_MINILM_VOCAB_PATH or the vendored asset)\n"
         << "  --llm-base-url <url> OpenAI-compatible chat-completions base URL; enables "
-           "trigger_maintain\n"
+           "(trigger_maintain, build)\n"
         << "  --llm-model <name>   model name sent to the LLM endpoint (default: "
            "endpoint default)\n"
         << "  --llm-api-key <key>  explicit API key override, for non-shell "
@@ -228,7 +228,8 @@ int main(int argc, char* argv[]) {
     if (opts.llm_base_url.empty() && (!opts.llm_model.empty() || !opts.llm_api_key.empty())) {
         std::fprintf(stderr,
                      "tree-rag-mcp-server: warning: --llm-model/--llm-api-key without "
-                     "--llm-base-url are ignored (trigger_maintain stays disabled)\n");
+                     "--llm-base-url are ignored (trigger_maintain, build stay "
+                     "disabled)\n");
     }
 
     // Config path: --config wins; TREE_RAG_CONFIG is the env fallback. An EMPTY

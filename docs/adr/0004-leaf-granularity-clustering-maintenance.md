@@ -175,6 +175,8 @@ The maintenance cadence of ADR-0004 §3b is concretized in the library as pure, 
 4. **`run_maintenance_pass` (5min cadence, also fired early).** Runs the RC4 maintenance over the in-memory tree with per-node error isolation: a `std::runtime_error` from one node (e.g. an LLM transport failure after the client's bounded retries) is counted into `errors` and the sweep continues — the failed node is never modified and is retried on the next pass. `std::logic_error` / `std::out_of_range` (corrupted arena) still propagate. The tree is persisted exactly once at the end (`TreeStore::save_tree`), so partial progress survives. Returns a `MaintainPassResult` with aggregate counts (nodes processed, flattened, regrouped, deferred, truncated, errors, restructure pending).
 5. **`trigger_maintain` (MCP tool surface).** The convenience entry for the MCP server's `trigger_maintain` tool: refreshes baselines first (fresh baselines drive the pass gates), then runs the pass with the refreshed calibration.
 
+**Amendment (2026-08-08, unconditional):** the MCP tool surface now also includes `insert`, `build`, and `stats` (full registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). The "convenience entry" wording in item 5 covers `trigger_maintain` only and is unchanged.
+
 ## Note (slice 4f): initial build pipeline — exact kNN + Leiden, build_tree
 
 The deterministic initial build (ADR-0004 §2) is implemented as `tree_rag::maintain::build_tree(leaves, embedder, llm, store, opts)`:

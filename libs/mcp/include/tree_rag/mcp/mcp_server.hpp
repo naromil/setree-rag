@@ -59,9 +59,9 @@ using McpToolHandler = std::function<McpToolResult(const nlohmann::json& argumen
 //
 // The server knows NOTHING about trees, embedders, stores, or LLMs — tools are
 // injected via register_tool as plain std::function handlers, so this library
-// depends on nlohmann-json only. The v0 tool surface (retrieve, trigger_maintain)
-// is registered by the app (`apps/mcp-server`, ADR-0007: apps are the only wiring
-// points) and tested against this same seam.
+// depends on nlohmann-json only. The v0 tool surface (retrieve, trigger_maintain,
+// insert, build, stats) is registered by the app (`apps/mcp-server`, ADR-0007:
+// apps are the only wiring points) and tested against this same seam.
 //
 // ## Protocol surface
 //

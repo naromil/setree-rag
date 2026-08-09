@@ -32,14 +32,21 @@ ctest --test-dir build          # 14 targets; the ONNX smoke skips (exit 77) if 
 ### MCP server quickstart
 
 ```sh
-# Serve retrieve + trigger_maintain over JSON-RPC 2.0 / stdio (add --llm-base-url to enable trigger_maintain):
+# Serve the five MCP tools over JSON-RPC 2.0 / stdio.
+# build (like trigger_maintain) requires the Target LLM — pass --llm-base-url:
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
-  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"what does the user work on?","budget":512}}}' \
-  | ./build/apps/mcp-server/tree-rag-mcp-server --db kb.db
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["the user works on TreeSE RAG","the user writes C++20"]}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stats"}}' \
+  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"what does the user work on?","budget":512}}}' \
+  '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"the user reads Hacker News"}}}' \
+  | ./build/apps/mcp-server/tree-rag-mcp-server --db kb.db --llm-base-url http://localhost:8080/v1
 ```
 
-Note: `kb.db` must already hold a tree — a fresh database loads as an empty tree and `retrieve` returns an empty context.
+Note: `kb.db` need not hold a pre-existing tree — a fresh database is populated via the `build` tool (which requires at least 2 assertions; a single-assertion `build` is refused, since such a tree could never grow) or via the first `insert`, which creates an internal root — further `insert` calls succeed. Until it holds a tree, `retrieve` returns an empty context.
+
+`--llm-base-url` must point at a live OpenAI-compatible chat-completions endpoint (e.g. llama-server, Ollama, vLLM, or a tiny local stub) — otherwise `build` (and `trigger_maintain`) return an `isError` tool result.
 
 ### Server config file (optional)
 
@@ -62,7 +69,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ```
 apps/playground/     demo executable
-apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain) to the concrete stack
+apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cut, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
@@ -86,4 +93,4 @@ tests/               zero-dependency test harnesses per target
 
 ## Status
 
-v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve` + `trigger_maintain`). Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.
+v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.

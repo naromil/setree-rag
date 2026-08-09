@@ -208,7 +208,8 @@ std::optional<std::string> McpServer::handle_initialize(const nlohmann::json& re
 
 std::optional<std::string> McpServer::handle_tools_list(const nlohmann::json& id) const {
     // Single page by design: the cursor (if any) is ignored and nextCursor is
-    // intentionally omitted — the v0 tool surface is two tools.
+    // intentionally omitted — the v0 tool surface is five tools (retrieve,
+    // trigger_maintain, insert, build, stats).
     nlohmann::json tools = nlohmann::json::array();
     for (const ToolDescriptor& tool : tools_) {
         tools.push_back({{"name", tool.name},
