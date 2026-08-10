@@ -221,7 +221,7 @@ ADR-0006 §2a left α₁ as an empirical placeholder with no shipped value. Slic
 
 Date: 2026-08-09
 
-The E15 benchmark harness (`apps/benchmark`, `tree-rag-benchmark`) now measures the conditions under which exact kNN becomes HNSW-mandatory (future-work item 15) on a per-size ladder over a real corpus (default ladder 100 → 50,000 sentences; default corpus Leipzig eng_news_2025_100K). This amendment records the measured trigger rule; no earlier decision text is rewritten.
+The E15 benchmark harness (`apps/benchmark`, `tree-rag-benchmark`) now measures the conditions under which exact kNN becomes HNSW-mandatory (future-work item 16) on a per-size ladder over a real corpus (default ladder 100 → 50,000 sentences; default corpus Leipzig eng_news_2025_100K). This amendment records the measured trigger rule; no earlier decision text is rewritten.
 
 1. **The HNSW trigger is now a measured rule with three clauses, evaluated per rung.** A rung is flagged when ANY clause holds:
    - `build_s > --build-budget` — exact-kNN build wall-time over budget (600 s default);
