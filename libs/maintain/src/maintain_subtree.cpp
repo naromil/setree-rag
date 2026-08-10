@@ -659,7 +659,9 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
     if (d_emb == 0) {
         throw std::logic_error("maintain_subtree: embedder.dim() must be positive");
     }
-    const SummarizeOptions summarize_opts{opts.epsilon, opts.k_anchor, opts.alpha};
+    const SummarizeOptions summarize_opts{.epsilon = opts.epsilon,
+                                          .k_anchor = opts.k_anchor,
+                                          .alpha = opts.alpha};
 
     // -----------------------------------------------------------------------
     // Step 1 — depth anomaly → flatten (ADR-0005 §4.1, ADR-0006 §3). A child

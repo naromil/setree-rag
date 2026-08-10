@@ -59,6 +59,11 @@ constexpr double kTol = 1e-4;
 // up to 3 anchors per child, α-gate 0.5.
 const maintain::SummarizeOptions kDefaultOpts{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F};
 
+// The soft output budget used by the (C1-cap) tests: far below the cap fixture's
+// raw Σ (~78 tokens) so the cap engages. Under the SOFT semantics the child count
+// is irrelevant — children are sent full whatever the cap.
+constexpr std::size_t kCapTokens = 20;
+
 // -----------------------------------------------------------------------------------
 // Test doubles
 // -----------------------------------------------------------------------------------
@@ -384,6 +389,42 @@ core::Tree make_size_tree() {
     t.add_node(std::move(c2));
 
     t.node(0).child_ids = {1, 2};
+
+    t.set_root(0);
+    return t;
+}
+
+// P(0) with three leaf children whose texts are long (each ~26 estimate tokens,
+// so the raw budget Σ ≈ 78): the soft-output-budget arena — a cap of kCapTokens
+// must engage, and every child must appear FULL in the prompt regardless.
+core::Tree make_cap_tree() {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));
+
+    core::Node c1;
+    c1.text = "alpha fact one alpha fact two alpha fact three alpha fact four "
+              "alpha fact five alpha fact six alpha fact seven";
+    c1.is_leaf = true;
+    c1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(c1));
+    core::Node c2;
+    c2.text = "beta fact one beta fact two beta fact three beta fact four "
+              "beta fact five beta fact six beta fact seven";
+    c2.is_leaf = true;
+    c2.own_embedding = make_emb({2.0F, 0.0F});
+    t.add_node(std::move(c2));
+    core::Node c3;
+    c3.text = "gamma fact one gamma fact two gamma fact three gamma fact four "
+              "gamma fact five gamma fact six gamma fact seven";
+    c3.is_leaf = true;
+    c3.own_embedding = make_emb({3.0F, 0.0F});
+    t.add_node(std::move(c3));
+
+    t.node(0).child_ids = {1, 2, 3};
 
     t.set_root(0);
     return t;
@@ -818,6 +859,313 @@ void run_truncation_determinism() {
           "two identical runs must agree on the truncated flag", "determinism");
 }
 
+// -----------------------------------------------------------------------------------
+// (7) Soft output budget (C1-cap; future-work item 12): opts.summary_token_cap is
+// an OUTPUT ask, not an input truncation. When the raw children total Σ exceeds
+// the cap, the children are still sent FULL, the Budget line keeps the raw Σ, and
+// only the output budget the model is asked for — system rule 5, the transport
+// bound — drops to the cap.
+// -----------------------------------------------------------------------------------
+void run_token_cap_engaged() {
+    // (a) cap < Σ: full child texts, raw-Σ Budget line, capped system rule.
+    {
+        core::Tree tree = make_cap_tree();
+        core::compute_fidelity_loss(tree, 2);
+        FakeEmbedder emb(2);
+        FakeLLM llm({"concise summary"});
+
+        const maintain::SummarizeResult res = maintain::summarize_subtree(
+            tree, emb, llm,
+            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
+                                       .summary_token_cap = kCapTokens},
+            0);
+
+        CHECK(llm.call_count() == 1,
+              "an in-budget draft needs exactly one call", "cap-a");
+        CHECK(!res.truncated,
+              "an in-budget draft against the capped output budget is never "
+              "truncated",
+              "cap-a");
+        CHECK(tree.node(0).text == "concise summary",
+              "P's summary must be the accepted draft", "cap-a");
+
+        const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
+                                  core::estimate_tokens(tree.node(2).text) +
+                                  core::estimate_tokens(tree.node(3).text);
+        CHECK(raw_m > kCapTokens,
+              "fixture sanity: the raw children total must exceed the cap",
+              "cap-a");
+        const std::string& user = llm.requests()[0].messages[1].content;
+        const std::string budget_line =
+            "Budget: children total \u2248 " + std::to_string(raw_m) +
+            " tokens; your summary must be \u2264 " + std::to_string(raw_m) +
+            " tokens.";
+        CHECK(contains(user, budget_line),
+              "the Budget line must keep the RAW children total, not the cap",
+              "cap-a");
+        for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2),
+                                            core::NodeId(3)}) {
+            CHECK(contains(user, tree.node(child_id).text),
+                  "every child's text must appear FULL — the cap never truncates "
+                  "inputs",
+                  "cap-a");
+        }
+        CHECK(contains(llm.requests()[0].messages[0].content,
+                       "no more than " + std::to_string(kCapTokens) + " tokens."),
+              "Rule 5's output rule must ask for the cap", "cap-a");
+        CHECK(llm.requests()[0].max_tokens == kCapTokens * 2 + 64,
+              "max_tokens must be the transport bound 2·cap + 64 over the capped "
+              "output budget",
+              "cap-a");
+    }
+
+    // The capped run's user content must be byte-identical to the uncapped run's:
+    // the cap is an OUTPUT ask, never an input filter.
+    {
+        core::Tree tree_capped = make_cap_tree();
+        core::Tree tree_uncapped = make_cap_tree();
+        core::compute_fidelity_loss(tree_capped, 2);
+        core::compute_fidelity_loss(tree_uncapped, 2);
+        FakeEmbedder emb_capped(2);
+        FakeEmbedder emb_uncapped(2);
+        FakeLLM llm_capped({"concise summary"});
+        FakeLLM llm_uncapped({"concise summary"});
+        (void)maintain::summarize_subtree(
+            tree_capped, emb_capped, llm_capped,
+            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
+                                       .summary_token_cap = kCapTokens},
+            0);
+        (void)maintain::summarize_subtree(tree_uncapped, emb_uncapped, llm_uncapped,
+                                          kDefaultOpts, 0);
+        CHECK(llm_capped.requests()[0].messages[1].content ==
+                  llm_uncapped.requests()[0].messages[1].content,
+              "the engaged cap must assemble the user content byte-identically to "
+              "the uncapped run",
+              "cap-a");
+        CHECK(llm_capped.requests()[0].messages[0].content !=
+                  llm_uncapped.requests()[0].messages[0].content,
+              "only the system rule's output budget differs when the cap engages",
+              "cap-a");
+    }
+
+    // (b) tiny cap (below the child count): still no input truncation — the soft
+    // semantics have no degenerate regime; the child count is irrelevant.
+    {
+        core::Tree tree = make_cap_tree();
+        core::compute_fidelity_loss(tree, 2);
+        FakeEmbedder emb(2);
+        FakeLLM llm({"ok"});
+
+        (void)maintain::summarize_subtree(
+            tree, emb, llm,
+            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
+                                       .summary_token_cap = 2},
+            0);
+
+        CHECK(llm.call_count() == 1,
+              "a tiny cap still needs exactly one in-budget call", "cap-tiny");
+        const std::string& user = llm.requests()[0].messages[1].content;
+        for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2),
+                                            core::NodeId(3)}) {
+            CHECK(contains(user, tree.node(child_id).text),
+                  "a cap below the child count must STILL send every child's text "
+                  "full",
+                  "cap-tiny");
+        }
+        CHECK(contains(llm.requests()[0].messages[0].content,
+                       "no more than 2 tokens."),
+              "Rule 5 must ask for the tiny cap", "cap-tiny");
+    }
+}
+
+// The exact pre-cap C1 user content for make_epsilon_tree under ε = 0.4: child 1's
+// line + its ε-gated anchor block, child 2's line (sub-ε: no anchors), then the
+// budget line over the raw M = 4 + 4 = 8 tokens ("cluster one fact" and "cluster
+// two fact" are 16 chars each). Pinned byte-for-byte by the cap-off and
+// cap-ceiling tests.
+std::string epsilon_expected_prompt() {
+    return "Child 1: cluster one fact\n"
+           "Anchors for child 1: L1 fact\n"
+           "Child 2: cluster two fact\n"
+           "Budget: children total \u2248 8 tokens; your summary must be \u2264 "
+           "8 tokens.\n";
+}
+
+// -----------------------------------------------------------------------------------
+// (8) Soft output budget off (C1-cap): opts.summary_token_cap = 0 must be
+// byte-identical to the pre-cap prompt — the full user content is pinned exactly
+// (child lines + ε-gated anchor block + budget line).
+// -----------------------------------------------------------------------------------
+void run_token_cap_off_byte_identical() {
+    // Ship-default pin: the field default is the shared 100-token constant; the
+    // explicit cap=0 below pins the OFF path (raw M as the output budget).
+    CHECK(maintain::kDefaultSummaryTokenCap == 100,
+          "the ship-default soft output budget must be 100 tokens", "cap-default");
+    CHECK(maintain::SummarizeOptions{}.summary_token_cap ==
+              maintain::kDefaultSummaryTokenCap,
+          "the field default must be the shared constant", "cap-default");
+
+    core::Tree tree = make_epsilon_tree();
+    // Hand-set fidelity — NO compute_fidelity_loss before the call.
+    tree.node(1).fidelity = {0.5F, 0.0F};  // C1: ||fidelity|| = 0.5 ≥ ε = 0.4 -> anchors
+    tree.node(3).fidelity = {0.1F, 0.0F};  // C2: ||fidelity|| = 0.1 < ε = 0.4 -> no walk
+    tree.node(2).fidelity = {0.0F, 0.0F};
+    tree.node(4).fidelity = {0.0F, 0.0F};
+    tree.node(0).fidelity = {0.0F, 0.0F};
+    FakeEmbedder emb(2);
+    FakeLLM llm({"accepted"});
+
+    const maintain::SummarizeResult res = maintain::summarize_subtree(
+        tree, emb, llm,
+        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F,
+                                   .summary_token_cap = 0},
+        0);
+
+    CHECK(llm.call_count() == 1,
+          "cap=0 must keep the pre-cap call count", "cap-off");
+    CHECK(!res.truncated,
+          "cap=0 must keep the pre-cap truncation behavior", "cap-off");
+    CHECK(llm.requests()[0].messages[1].content == epsilon_expected_prompt(),
+          "cap=0 must reproduce the pre-cap prompt byte-for-byte", "cap-off");
+    CHECK(contains(llm.requests()[0].messages[0].content, "no more than 8 tokens."),
+          "cap=0: Rule 5's limit must stay the raw M", "cap-off");
+}
+
+// -----------------------------------------------------------------------------------
+// (9) Soft output budget as a ceiling (C1-cap): when the raw Σ already fits the
+// cap, the prompt must be byte-identical to the uncapped run — the cap never
+// floors a small node up.
+// -----------------------------------------------------------------------------------
+void run_token_cap_ceiling() {
+    core::Tree tree = make_epsilon_tree();
+    // Hand-set fidelity — NO compute_fidelity_loss before the call.
+    tree.node(1).fidelity = {0.5F, 0.0F};
+    tree.node(3).fidelity = {0.1F, 0.0F};
+    tree.node(2).fidelity = {0.0F, 0.0F};
+    tree.node(4).fidelity = {0.0F, 0.0F};
+    tree.node(0).fidelity = {0.0F, 0.0F};
+    FakeEmbedder emb(2);
+    FakeLLM llm({"accepted"});
+
+    (void)maintain::summarize_subtree(
+        tree, emb, llm,
+        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F,
+                                   .summary_token_cap = 100},
+        0);
+
+    CHECK(llm.requests()[0].messages[1].content == epsilon_expected_prompt(),
+          "a cap above the raw Σ must leave the prompt byte-identical (a ceiling, "
+          "not a floor)",
+          "cap-ceiling");
+    CHECK(contains(llm.requests()[0].messages[1].content, tree.node(1).text),
+          "a small node's full child texts must pass through verbatim", "cap-ceiling");
+    CHECK(contains(llm.requests()[0].messages[0].content, "no more than 8 tokens."),
+          "a cap above the raw Σ must leave Rule 5 at the raw M (a ceiling, not a "
+          "floor)",
+          "cap-ceiling");
+    CHECK(llm.requests()[0].max_tokens == 8 * 2 + 64,
+          "a cap above the raw Σ must leave the transport bound at 2M + 64",
+          "cap-ceiling");
+}
+
+// -----------------------------------------------------------------------------------
+// (10) (E4) with the soft output budget engaged: drafts that FIT the raw children
+// total but EXCEED the cap are rejected against the capped budget — exactly one
+// corrective re-prompt naming the cap, then deterministic hard truncation to the
+// 4·cap + 3 char limit when the corrected draft is still over the cap.
+// -----------------------------------------------------------------------------------
+void run_token_cap_size_enforcement() {
+    core::Tree tree = make_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    // Both drafts exceed the 20-token cap (~34 and ~26 tokens) yet FIT the raw
+    // children total (~78 tokens) — the E4 machinery must key to the cap, not M.
+    const std::string first =
+        "this is an extremely long first draft that far exceeds the capped output "
+        "budget of twenty tokens while still fitting the raw children total";
+    const std::string second =
+        "still far too long and exceeding the capped output limit again and again "
+        "with many more words than allowed";
+    FakeLLM llm({first, second});
+
+    const maintain::SummarizeResult res = maintain::summarize_subtree(
+        tree, emb, llm,
+        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
+                                   .summary_token_cap = kCapTokens},
+        0);
+
+    CHECK(llm.call_count() == 2,
+          "a draft over the cap must trigger exactly one re-prompt", "cap-e4");
+    CHECK(res.truncated,
+          "two over-cap drafts must hard-truncate", "cap-e4");
+    CHECK(core::estimate_tokens(tree.node(0).text) <= kCapTokens,
+          "the truncated summary must fit the capped budget", "cap-e4");
+    CHECK(tree.node(0).text ==
+              "still far too long and exceeding the capped output limit again and "
+              "again with many",
+          "truncation must cut at the last boundary before 4·cap + 3 "
+          "(deterministic)",
+          "cap-e4");
+
+    const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
+                              core::estimate_tokens(tree.node(2).text) +
+                              core::estimate_tokens(tree.node(3).text);
+    CHECK(core::estimate_tokens(first) <= raw_m,
+          "fixture sanity: the first draft fits the RAW children total — the (E4) "
+          "fire is the cap's doing",
+          "cap-e4");
+    CHECK(core::estimate_tokens(second) <= raw_m,
+          "fixture sanity: the second draft fits the RAW children total — the (E4) "
+          "fire is the cap's doing",
+          "cap-e4");
+    const std::string correction =
+        "Your previous response was " + std::to_string(core::estimate_tokens(first)) +
+        " tokens; the limit is " + std::to_string(kCapTokens) +
+        ". Rewrite the summary so it is at most " + std::to_string(kCapTokens) +
+        " tokens, keeping the same coverage.";
+    CHECK(llm.requests().size() == 2, "two recorded requests", "cap-e4");
+    CHECK(contains(llm.requests()[1].messages[1].content, correction),
+          "the re-prompt must carry the E4 correction line naming the capped limit",
+          "cap-e4");
+    CHECK(contains(llm.requests()[1].messages[1].content, tree.node(1).text) &&
+              contains(llm.requests()[1].messages[1].content, tree.node(2).text) &&
+              contains(llm.requests()[1].messages[1].content, tree.node(3).text),
+          "the re-prompt must keep the same FULL child content", "cap-e4");
+}
+
+// -----------------------------------------------------------------------------------
+// (11) Soft output budget determinism (C1-cap): two identical capped runs assemble
+// byte-identical prompts and agree on every outcome.
+// -----------------------------------------------------------------------------------
+struct CapOutcome {
+    std::string user_content;
+    bool truncated;
+};
+
+CapOutcome run_token_cap_scenario() {
+    core::Tree tree = make_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    FakeLLM llm({"concise summary"});
+    const maintain::SummarizeResult res = maintain::summarize_subtree(
+        tree, emb, llm,
+        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
+                                   .summary_token_cap = kCapTokens},
+        0);
+    return {llm.requests()[0].messages[1].content, res.truncated};
+}
+
+void run_token_cap_determinism() {
+    const CapOutcome first = run_token_cap_scenario();
+    const CapOutcome second = run_token_cap_scenario();
+    CHECK(first.user_content == second.user_content,
+          "two identical capped runs must assemble byte-identical prompts",
+          "cap-determinism");
+    CHECK(first.truncated == second.truncated,
+          "two identical capped runs must agree on the truncated flag",
+          "cap-determinism");
+}
+
 }  // namespace
 
 int main() {
@@ -827,6 +1175,11 @@ int main() {
     run_size_enforcement();
     run_fail_fast();
     run_truncation_determinism();
+    run_token_cap_engaged();
+    run_token_cap_off_byte_identical();
+    run_token_cap_ceiling();
+    run_token_cap_size_enforcement();
+    run_token_cap_determinism();
 
     if (g_failures == 0) {
         std::printf("tree-rag-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");

@@ -106,11 +106,19 @@ maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const
             "prompt shape changed");
     }
 
-    // (E4) cap: 4·M−12 chars ⇒ estimate_tokens ≤ M−3 < M, so the draft always
-    // passes the budget check and the re-prompt never fires (a known e2e lesson:
-    // identical drafts would degenerate loss/fidelity; different child sets →
-    // different joined texts → different drafts).
-    const std::size_t cap = (m > 3) ? (4 * m - 12) : 0;
+    // (Soft output budget, mirroring summarize_subtree.cpp): the stub drafts to
+    // the same budget the summarizer asks for — the raw children total M, or
+    // `summary_token_cap_` when engaged (cap > 0) and smaller than M.
+    const std::size_t output_budget =
+        summary_token_cap_ > 0 && summary_token_cap_ < m ? summary_token_cap_ : m;
+
+    // (E4) cap: 4·output_budget−12 chars ⇒ estimate_tokens ≤ output_budget−3 <
+    // output_budget, so the draft always passes the budget check and the
+    // re-prompt never fires (a known e2e lesson: identical drafts would
+    // degenerate loss/fidelity; different child sets → different joined texts →
+    // different drafts).
+    const std::size_t cap = (output_budget > 3) ? (4 * output_budget - 12) : 0;
+    // Tiny budgets (≤ 3 tokens) cap at 0 and yield an empty draft; unreachable at the shipped kDefaultSummaryTokenCap = 100.
     if (joined.size() > cap) {
         joined.resize(cap);
     }

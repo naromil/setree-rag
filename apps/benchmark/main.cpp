@@ -43,6 +43,7 @@
 #include "tree_rag/embed/onnx_embedder.hpp"
 #include "tree_rag/maintain/build_tree.hpp"
 #include "tree_rag/maintain/openai_compatible_llm.hpp"
+#include "tree_rag/maintain/summarize_subtree.hpp"
 #include "tree_rag/maintain/target_llm.hpp"
 #include "tree_rag/store/sqlite_tree_store.hpp"
 
@@ -880,7 +881,10 @@ int main(int argc, char* argv[]) {
                                  : opts.llm_api_key;
             real_llm.emplace(std::move(config));
         }
-        bench::StubLlm stub_llm;
+        // The stub drafts to the ship-default soft output budget
+        // (kDefaultSummaryTokenCap), mirroring the summarizer's engagement rule,
+        // so the (E4) re-prompt never fires on benchmark builds.
+        bench::StubLlm stub_llm(tree_rag::maintain::kDefaultSummaryTokenCap);
         const maintain::TargetLLM& llm_impl =
             real_llm.has_value()
                 ? static_cast<const maintain::TargetLLM&>(*real_llm)

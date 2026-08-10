@@ -46,3 +46,13 @@ The draft is embedded BEFORE any tree mutation (dimension validated); only on su
 2. Maintenance cost is bounded at 2 LLM calls per summarize; the hard-truncate floor guarantees the invariant even against a non-compliant model.
 3. Deterministic drafts (temperature 0 + deterministic truncation) make tests reproducible and diffs meaningful.
 4. The truncated flag gives the RC4 machine a real signal for escalating to re-clustering.
+
+## Amendment (C1-cap): soft output budget — bounded-output variant of §2
+
+Date: 2026-08-10
+
+`SummarizeOptions` gained a soft OUTPUT budget knob, `summary_token_cap` (ship default `kDefaultSummaryTokenCap` = 100). It implements a bounded-output variant of §2's soft budget without changing the E4 contract: the summarizer is ASKED to produce a shorter summary when the children's raw total is large, while the delivery mechanics stay byte-identical when the cap is off or non-binding. No earlier decision text is rewritten.
+
+1. **Engagement rule — output_budget = min(M, cap).** When `summary_token_cap > 0` and smaller than the children's raw total M = Σ estimate_tokens(child_i.text), the cap replaces M as the output budget; with cap = 0 or cap ≥ M the output budget IS M — byte-identical to the pre-cap behavior.
+2. **Four keyed sites.** The output budget drives (i) system rule 5's length limit, (ii) the E4 draft-vs-budget comparison and its correction line, (iii) the hard-truncate floor (character limit 4·cap + 3), and (iv) the transport `max_tokens = 2·cap + 64`.
+3. **Inputs are never touched.** Children's texts are always sent FULL — the cap is an output ASK, not an input truncation — and the `Budget: children total ≈ M tokens` line keeps the raw M per Decision 2 item 1 (§2.1). The soft-budget prompt of §2, the one corrective re-prompt, the hard-truncate floor, and the ≤ 2 LLM-call bound are unchanged; only the number the model is asked to hit changes.

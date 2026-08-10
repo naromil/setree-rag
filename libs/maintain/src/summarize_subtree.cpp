@@ -139,7 +139,8 @@ void collect_anchors(const Tree& tree, NodeId child_id, std::size_t d_emb,
 // built from the top-k (Fb″) walk, and the budget line (M = Σ estimate_tokens of
 // the children, computed by the caller's guard pass). A child with no qualifying
 // descendants emits no anchor block; leaves appear ONLY as anchors (full subtrees
-// are never dumped).
+// are never dumped). `m` is the RAW children total — always: a soft output budget
+// (opts.summary_token_cap) never truncates inputs and never rewrites this line.
 std::string build_user_content(const Tree& tree, NodeId P, std::size_t d_emb,
                                const SummarizeOptions& opts, std::size_t m) {
     const Node& p = tree.node(P);
@@ -174,8 +175,9 @@ std::string build_user_content(const Tree& tree, NodeId P, std::size_t d_emb,
 
 // The system message: the 5 locked summarization rules. Structure locked by the
 // offset-aware template (ADR-0005 §3); wording is an internal constant. Rule 5's
-// token limit is filled with the concrete budget M.
-std::string build_system_prompt(std::size_t m) {
+// token limit is filled with the concrete OUTPUT budget (the raw children total
+// M, or opts.summary_token_cap when engaged and smaller).
+std::string build_system_prompt(std::size_t output_budget) {
     return "You are the tree-maintenance summarizer for a hierarchical knowledge "
            "base. Given the summaries of the children of one parent node — and, for "
            "some children, anchors naming concrete facts those children's summaries "
@@ -189,28 +191,29 @@ std::string build_system_prompt(std::size_t m) {
            "verbatim restatement.\n"
            "4. Invent no facts that are not supported by the given content.\n"
            "5. Length: the summary must be no more than " +
-           std::to_string(m) + " tokens.";
+           std::to_string(output_budget) + " tokens.";
 }
 
 // The (E4) correction line appended to the user message on the ONE re-prompt: the
-// previous draft measured X tokens against the M limit.
-std::string build_correction_line(std::size_t draft_tokens, std::size_t m) {
+// previous draft measured X tokens against the output budget.
+std::string build_correction_line(std::size_t draft_tokens, std::size_t output_budget) {
     return "Your previous response was " + std::to_string(draft_tokens) +
-           " tokens; the limit is " + std::to_string(m) +
-           ". Rewrite the summary so it is at most " + std::to_string(m) +
+           " tokens; the limit is " + std::to_string(output_budget) +
+           ". Rewrite the summary so it is at most " + std::to_string(output_budget) +
            " tokens, keeping the same coverage.";
 }
 
-// (E4) deterministic hard truncation, applied only when BOTH drafts exceed M: the
-// longest prefix of `draft` whose token estimate stays ≤ M, cut at the last
-// whitespace/sentence boundary before the limit (no ellipsis). estimate_tokens(p) =
-// max(1, p.size()/4) ≤ M holds exactly while p.size() ≤ 4·M + 3, so 4·M + 3 is the
-// hard character limit; the cut prefers the last boundary (whitespace or sentence
-// punctuation) strictly before it, falling back to the raw limit cut when the draft
-// has no boundary at all. Trailing whitespace left by a boundary cut is trimmed —
-// trimming never increases the token estimate.
-std::string hard_truncate(std::string_view draft, std::size_t m) {
-    const std::size_t hard_limit = 4 * m + 3;
+// (E4) deterministic hard truncation, applied only when BOTH drafts exceed the
+// output budget: the longest prefix of `draft` whose token estimate stays ≤
+// budget, cut at the last whitespace/sentence boundary before the limit (no
+// ellipsis). estimate_tokens(p) = max(1, p.size()/4) ≤ budget holds exactly while
+// p.size() ≤ 4·budget + 3, so 4·budget + 3 is the hard character limit; the cut
+// prefers the last boundary (whitespace or sentence punctuation) strictly before
+// it, falling back to the raw limit cut when the draft has no boundary at all.
+// Trailing whitespace left by a boundary cut is trimmed — trimming never
+// increases the token estimate.
+std::string hard_truncate(std::string_view draft, std::size_t budget) {
+    const std::size_t hard_limit = 4 * budget + 3;
     std::size_t cut = hard_limit;  // fallback: raw cut at the limit (mid-word)
     for (std::size_t i = 0; i < hard_limit; ++i) {
         const char c = draft[i];
@@ -275,32 +278,46 @@ SummarizeResult summarize_subtree(Tree& tree, const tree_rag::core::Embedder& em
         malformed("summarize_subtree: children token budget M is zero");
     }
 
+    // (C1-cap) Soft OUTPUT budget (future-work item 12): opts.summary_token_cap
+    // is an ASK, not an input truncation. Children are sent full and the budget
+    // line keeps the raw children total M (see build_user_content). When engaged
+    // (cap > 0) and smaller than M, the cap replaces M as the output budget the
+    // model is asked for — system rule 5, the (E4) draft-vs-budget comparison,
+    // the correction line, and the hard-truncate char limit 4·cap + 3 all key to
+    // it. With cap = 0 or cap ≥ M the output budget IS M: byte-identical to the
+    // uncapped behavior.
+    const std::size_t output_budget =
+        opts.summary_token_cap > 0 && opts.summary_token_cap < m ? opts.summary_token_cap
+                                                                 : m;
+
     // Context assembly (C1) — children summaries + ε-gated anchors ONLY. The anchor
     // walks validate every descendant they touch; all of this happens before any
     // LLM call, so a malformed tree throws with the tree unmutated.
     const std::string user_content = build_user_content(tree, P, d_emb, opts, m);
 
-    // (E4) Size enforcement with at most TWO LLM calls. max_tokens is a generous
-    // TRANSPORT bound — 2·M + 64, far above any plausible draft — so the transport
-    // never truncates before our own estimate check; the real ≤ M bound is enforced
-    // below with core::estimate_tokens, the shared measure of the Parent-Summary
-    // Size Constraint (PART 1). temperature 0.0: a deterministic maintenance rewrite.
+    // (E4) Size enforcement with at most TWO LLM calls, keyed to the OUTPUT
+    // budget. max_tokens is a generous TRANSPORT bound — 2·output_budget + 64,
+    // far above any plausible draft — so the transport never truncates before our
+    // own estimate check; the real ≤ output_budget bound is enforced below with
+    // core::estimate_tokens, the shared measure of the Parent-Summary Size
+    // Constraint (PART 1). temperature 0.0: a deterministic maintenance rewrite.
     ChatParams params;
     params.temperature = 0.0F;
-    params.max_tokens = m * 2 + 64;
-    params.messages = {ChatMessage{"system", build_system_prompt(m)},
+    params.max_tokens = output_budget * 2 + 64;
+    params.messages = {ChatMessage{"system", build_system_prompt(output_budget)},
                        ChatMessage{"user", user_content}};
 
     std::string draft = llm.complete(params).content;
     bool truncated = false;
-    if (tree_rag::core::estimate_tokens(draft) > m) {
+    if (tree_rag::core::estimate_tokens(draft) > output_budget) {
         // Re-prompt ONCE with the same child/anchor content plus the correction
         // line; never more than 2 LLM calls.
         params.messages[1].content =
-            user_content + "\n\n" + build_correction_line(tree_rag::core::estimate_tokens(draft), m);
+            user_content + "\n\n" +
+            build_correction_line(tree_rag::core::estimate_tokens(draft), output_budget);
         draft = llm.complete(params).content;
-        if (tree_rag::core::estimate_tokens(draft) > m) {
-            draft = hard_truncate(draft, m);
+        if (tree_rag::core::estimate_tokens(draft) > output_budget) {
+            draft = hard_truncate(draft, output_budget);
             truncated = true;
         }
     }

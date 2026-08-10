@@ -2,6 +2,7 @@
 
 #include <cstddef>
 
+#include "tree_rag/maintain/summarize_subtree.hpp"
 #include "tree_rag/maintain/target_llm.hpp"
 
 namespace tree_rag::bench {
@@ -9,10 +10,13 @@ namespace tree_rag::bench {
 // The deterministic TargetLLM stand-in for benchmark builds (slice E15). It is
 // content-faithful BY CONSTRUCTION: the draft is derived from the incoming
 // summarize prompt — the joined text portions of its "Child N: …" lines, capped
-// to 4·M−12 characters where M is the children token budget parsed from the
-// prompt's "Budget:" line. estimate_tokens(p) = max(1, size/4) ≤ M holds for
-// size ≤ 4M+3 (the summarize_subtree.cpp hard-truncate contract), so a 4M−12
-// cap yields ≤ M−3 tokens: the draft always passes the budget check and the
+// to 4·B−12 characters where B is the OUTPUT budget: the children token total M
+// parsed from the prompt's "Budget:" line, or `summary_token_cap` when that cap
+// is engaged (cap > 0) and smaller than M — the SAME engagement rule as
+// SummarizeOptions.summary_token_cap, so the stub drafts to exactly the budget
+// the summarizer asks for. estimate_tokens(p) = max(1, size/4) ≤ B holds for
+// size ≤ 4B+3 (the summarize_subtree.cpp hard-truncate contract), so a 4B−12
+// cap yields ≤ B−3 tokens: the draft always passes the budget check and the
 // (E4) re-prompt never fires. Different child sets produce different joined
 // texts, hence different drafts — no degenerate identical summaries.
 //
@@ -21,6 +25,11 @@ namespace tree_rag::bench {
 // guessing would silently corrupt every draft.
 class StubLlm final : public maintain::TargetLLM {
    public:
+    // Mirrors SummarizeOptions.summary_token_cap: ship default
+    // kDefaultSummaryTokenCap; 0 = off (the draft cap derives from raw M).
+    explicit StubLlm(std::size_t summary_token_cap = maintain::kDefaultSummaryTokenCap)
+        : summary_token_cap_(summary_token_cap) {}
+
     maintain::ChatResult complete(const maintain::ChatParams& params) const override;
 
     // Total calls made (llm_calls record; the per-rung CSV probe is CountingLlm,
@@ -28,6 +37,7 @@ class StubLlm final : public maintain::TargetLLM {
     std::size_t call_count() const { return call_count_; }
 
    private:
+    std::size_t summary_token_cap_;
     mutable std::size_t call_count_{0};
 };
 
