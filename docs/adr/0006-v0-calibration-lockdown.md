@@ -216,3 +216,18 @@ ADR-0006 §2a left α₁ as an empirical placeholder with no shipped value. Slic
 1. **Behavior change on pass 1 after boot.** With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last walk's medians. The ≤1 pass lag is KEPT deliberately: `trigger_maintain` refreshes the baselines internally first — the pass's own gates run on fresh medians, while ε carries the calibration from the previous reload.
 2. **α₁ remains an empirical placeholder in value.** 1.0 is the shipped default, overridable per deployment via config; the eventual calibration pass (ADR-0006 Consequence 1) can change it with no code change.
 3. **No maintain-library API change.** ε stays caller-supplied per `maintain_subtree.hpp` (the `MaintainOptions.epsilon` field); only the app-side handler computes the calibrated form.
+
+## Amendment (slice E15): the benchmark harness measures the HNSW trigger rule
+
+Date: 2026-08-09
+
+The E15 benchmark harness (`apps/benchmark`, `tree-rag-benchmark`) now measures the conditions under which exact kNN becomes HNSW-mandatory (future-work item 15) on a per-size ladder over a real corpus (default ladder 100 → 50,000 sentences; default corpus Leipzig eng_news_2025_100K). This amendment records the measured trigger rule; no earlier decision text is rewritten.
+
+1. **The HNSW trigger is now a measured rule with three clauses, evaluated per rung.** A rung is flagged when ANY clause holds:
+   - `build_s > --build-budget` — exact-kNN build wall-time over budget (600 s default);
+   - `t(n) ≥ 3.5 × t(n/2)` — superlinear total-time growth on consecutive doublings, evaluated only when both `n/2` and `n/4` are on the ladder (`t` = `total_s`; on the default ladder this is evaluable at n=2000 and n=50000);
+   - `peak_rss_mb > --mem-budget` — peak RSS over budget (12 GiB default; `0` = off).
+   The app reports the largest unflagged rung as the **exact-kNN ceiling**; once a rung is flagged, HNSW is mandatory from that size on.
+2. **Exact kNN remains the v0 algorithm until a rung is flagged.** No change to slice-4f clause 1: brute-force cosine similarity over L2-normalized embeddings, `O(n²·d)`, `k = 32`, similarity clamped at 0, ties to lowest NodeId.
+3. **The HNSW knob contract is unchanged** (slice-4f clause 2): `M = 16`, `ef_construction = 200`, `ef_search = 50`, `k = 32` — only the index becomes approximate; the neighborhood-size contract that shapes the tree is preserved exactly.
+4. **The E14 latency budget is measured per rung as well.** The harness reports `query_total` P50/P99 over held-out queries per size (PASS iff P50 ≤ 100 ms and P99 ≤ 1000 ms), turning the ADR-0005 §5 analytic budget into a measurement as corpora scale.

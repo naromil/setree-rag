@@ -25,9 +25,25 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 14 targets; the ONNX smoke skips (exit 77) if the model is absent
+ctest --test-dir build          # 15 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/tree-rag-playground
 ```
+
+### Benchmark quickstart
+
+```sh
+# fetch the benchmark corpus (Leipzig eng_news_2025_100K, ~11.4 MB — not committed)
+./scripts/fetch_benchmark_corpus.sh
+
+# benchmarks are timing measurements — build Release; Debug builds distort timings
+cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-release
+
+# the default run: full ladder 100 → 50,000 sentences, results into bench-out/
+./build-release/apps/benchmark/tree-rag-benchmark
+```
+
+The run prints a per-rung table plus the HNSW-mandatory decision line and writes `bench-out/results.csv` (one row per rung) next to one `tree_<n>.db` per size. Debug builds distort timings (sanitizers, no optimization) — measure on Release only. See [docs/benchmarks.md](docs/benchmarks.md) for the full reference.
 
 ### MCP server quickstart
 
@@ -70,6 +86,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 ```
 apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack
+apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cut, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
@@ -88,6 +105,7 @@ tests/               zero-dependency test harnesses per target
 - **CONTEXT.md** — canonical glossary (Tree Cut, Capable, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
+- **docs/benchmarks.md** — the E15/E14 benchmark harness: corpus, CLI reference, ladder semantics, outputs, memory.
 - **docs/adr/0001–0014** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
 - [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
 

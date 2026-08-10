@@ -1,0 +1,122 @@
+#include "stub_llm.hpp"
+
+#include <cctype>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+
+namespace tree_rag::bench {
+
+namespace {
+
+// The summarize prompt's per-child line shape (summarize_subtree.cpp
+// build_user_content): "Child <n>: <text>". Returns the <text> portion, or
+// nullopt when the line is not a child line.
+std::optional<std::string_view> child_text(std::string_view line) {
+    constexpr std::string_view kPrefix = "Child ";
+    if (line.size() < kPrefix.size() + 2 || line.substr(0, kPrefix.size()) != kPrefix) {
+        return std::nullopt;
+    }
+    std::size_t i = kPrefix.size();
+    while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) {
+        ++i;
+    }
+    if (i == kPrefix.size() || i + 1 >= line.size() || line[i] != ':' ||
+        line[i + 1] != ' ') {
+        return std::nullopt;
+    }
+    return line.substr(i + 2);
+}
+
+// The summarize prompt's closing line shape: "Budget: children total ≈ <M>
+// tokens; your summary must be ≤ <M> tokens." Returns the parsed M, or nullopt
+// when the line is not the budget line. A budget line that carries no number
+// throws — the prompt shape changed.
+std::optional<std::size_t> budget_m(std::string_view line) {
+    constexpr std::string_view kPrefix = "Budget: children total";
+    if (line.size() < kPrefix.size() || line.substr(0, kPrefix.size()) != kPrefix) {
+        return std::nullopt;
+    }
+    std::size_t i = kPrefix.size();
+    while (i < line.size() && !std::isdigit(static_cast<unsigned char>(line[i]))) {
+        ++i;
+    }
+    if (i == line.size()) {
+        throw std::logic_error(
+            "StubLlm: budget line carries no number — the summarize prompt shape changed");
+    }
+    std::size_t m = 0;
+    while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) {
+        m = m * 10 + static_cast<std::size_t>(line[i] - '0');
+        ++i;
+    }
+    return m;
+}
+
+}  // namespace
+
+maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const {
+    ++call_count_;
+
+    // Guard: the summarize prompt is exactly system + user (summarize_subtree.cpp);
+    // a missing user message means the prompt shape changed — fail loud instead
+    // of guessing at a draft.
+    if (params.messages.size() < 2) {
+        throw std::logic_error(
+            "StubLlm: expected a system+user prompt — the summarize prompt shape changed");
+    }
+    const std::string& user = params.messages[1].content;
+
+    std::size_t m = 0;
+    std::string joined;
+    bool saw_child = false;
+    std::size_t start = 0;
+    while (start <= user.size()) {
+        const std::size_t nl = user.find('\n', start);
+        std::string_view line(user.data() + start,
+                              (nl == std::string::npos ? user.size() : nl) - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        if (const std::optional<std::string_view> text = child_text(line);
+            text.has_value()) {
+            saw_child = true;
+            if (!joined.empty()) {
+                joined += ' ';
+            }
+            joined.append(*text);
+        } else if (const std::optional<std::size_t> budget = budget_m(line);
+                   budget.has_value()) {
+            m = *budget;
+        }
+        if (nl == std::string::npos) {
+            break;
+        }
+        start = nl + 1;
+    }
+    if (!saw_child) {
+        throw std::logic_error(
+            "StubLlm: prompt has no \"Child N: …\" line — the summarize prompt shape changed");
+    }
+    if (m == 0) {
+        throw std::logic_error(
+            "StubLlm: prompt has no \"Budget: children total ≈ M\" line — the summarize "
+            "prompt shape changed");
+    }
+
+    // (E4) cap: 4·M−12 chars ⇒ estimate_tokens ≤ M−3 < M, so the draft always
+    // passes the budget check and the re-prompt never fires (a known e2e lesson:
+    // identical drafts would degenerate loss/fidelity; different child sets →
+    // different joined texts → different drafts).
+    const std::size_t cap = (m > 3) ? (4 * m - 12) : 0;
+    if (joined.size() > cap) {
+        joined.resize(cap);
+    }
+    maintain::ChatResult result;
+    result.content = std::move(joined);
+    return result;
+}
+
+}  // namespace tree_rag::bench

@@ -31,12 +31,14 @@ function(tree_rag_configure_target target)
         $<$<CONFIG:Release>:-O3 -march=native>)
 endfunction()
 
+# Test discovery (Major #2): makes the self-contained assert-based test executor
+# reachable via `ctest` so it runs in CI. Must precede add_subdirectory(apps):
+# the benchmark app registers its ctest smoke target from apps/benchmark, and
+# add_test() calls before enable_testing() are silently dropped.
+enable_testing()
+
 # Libraries first, then apps (executables are the only wiring points),
 # then tests (registered with ctest).
 add_subdirectory(libs)
 add_subdirectory(apps)
-
-# Test discovery (Major #2): makes the self-contained assert-based test executor
-# reachable via `ctest` so it runs in CI.
-enable_testing()
 add_subdirectory(tests)
