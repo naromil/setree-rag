@@ -26,6 +26,11 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.84)
 pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
 
+# The Phase 2 ThreadPool (per-community batch jobs) uses std::thread/std::mutex
+# -> Threads. Tests that exercise it (tests/maintain/thread_pool_test.cpp) also
+# link Threads explicitly.
+find_package(Threads REQUIRED)
+
 add_library(tree_rag_maintain STATIC
     src/insert_leaf.cpp
     src/maintenance_pass.cpp
@@ -35,6 +40,7 @@ add_library(tree_rag_maintain STATIC
     src/maintain_subtree.cpp
     src/openai_compatible_llm.cpp
     src/summarize_subtree.cpp
+    src/thread_pool.cpp
 )
 
 target_include_directories(tree_rag_maintain PUBLIC
@@ -50,6 +56,7 @@ target_link_libraries(tree_rag_maintain PUBLIC
     tree_rag_core
     PkgConfig::CURL
     PkgConfig::NLOHMANN_JSON
+    Threads::Threads
 )
 
 tree_rag_configure_target(tree_rag_maintain)

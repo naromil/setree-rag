@@ -82,3 +82,14 @@ set_target_properties(tree_rag_maintain_build_tree_test PROPERTIES
     OUTPUT_NAME "tree-rag-maintain-build-tree-test")
 tree_rag_configure_target(tree_rag_maintain_build_tree_test)
 add_test(NAME tree_rag_maintain_build_tree_test COMMAND tree_rag_maintain_build_tree_test)
+
+# The Phase 2 ThreadPool test is a pure std::thread exercise of the lazy
+# worker pool — tree_rag_maintain + Threads only, no store, no LLM.
+add_executable(tree_rag_maintain_thread_pool_test thread_pool_test.cpp)
+target_link_libraries(tree_rag_maintain_thread_pool_test PRIVATE
+    tree_rag_maintain Threads::Threads)
+set_target_properties(tree_rag_maintain_thread_pool_test PROPERTIES
+    OUTPUT_NAME "tree-rag-maintain-thread-pool-test")
+tree_rag_configure_target(tree_rag_maintain_thread_pool_test)
+add_test(NAME tree_rag_maintain_thread_pool_test COMMAND
+    tree_rag_maintain_thread_pool_test)
