@@ -73,6 +73,13 @@ struct SummarizeResult {
 //
 // No persistence (P2): there is no TreeStore parameter — the caller persists.
 //
+// Implementation seam (Phase 2 split): summarize_subtree = summarize_draft — the
+// READ-ONLY guards + prompt assembly + at most two LLM calls + (E4) truncation +
+// final-draft embedding, declared in tree_rag/maintain/summarize_draft.hpp —
+// followed by commit_summarize(..., SummarizeDpScope::WholeTree), the post-success
+// mutation + canonical whole-tree DP. The observable behavior — exceptions,
+// messages, LLM call sequence, mutation order — is unchanged by the split.
+//
 // Contracts (fail fast, BEFORE any LLM call and before any mutation; on any throw
 // the tree is left unmutated):
 //   * P must exist; `Tree::node(P)` throws std::out_of_range (a std::logic_error

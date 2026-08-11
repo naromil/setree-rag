@@ -36,6 +36,7 @@
 #include "tree_rag/core/tokens.hpp"
 #include "tree_rag/core/tree.hpp"
 #include "tree_rag/core/tree_node.hpp"
+#include "tree_rag/maintain/summarize_draft.hpp"
 #include "tree_rag/maintain/summarize_subtree.hpp"
 #include "tree_rag/maintain/target_llm.hpp"
 
@@ -398,6 +399,42 @@ core::Tree make_size_tree() {
     t.add_node(std::move(c2));
 
     t.node(0).child_ids = {1, 2};
+
+    t.set_root(0);
+    return t;
+}
+
+// root(0) -> P(1) with two leaf children L1(2), L2(3): the Subtree-scope seam
+// arena. P is INTERNAL (not the root), so a Subtree commit has an ancestor whose
+// fidelity/loss must stay untouched; P's children are leaves, so the draft phase
+// needs no anchor walks.
+core::Tree make_commit_subtree_tree() {
+    core::Tree t;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(root));
+
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(p));
+
+    core::Node l1;
+    l1.text = "L1 fact";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({2.0F, 0.0F});
+    t.add_node(std::move(l1));
+    core::Node l2;
+    l2.text = "L2 fact";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({3.0F, 0.0F});
+    t.add_node(std::move(l2));
+
+    t.node(0).child_ids = {1};
+    t.node(1).child_ids = {2, 3};
 
     t.set_root(0);
     return t;
@@ -1175,6 +1212,227 @@ void run_token_cap_determinism() {
           "cap-determinism");
 }
 
+// -----------------------------------------------------------------------------------
+// (12) draft-vs-summarize parity (Phase 2 split): summarize_subtree on one fixture
+// and summarize_draft on an identical fixture (same scripted LLM) must agree on the
+// final text, the truncated flag, a BIT-EXACT final embedding, and the LLM call
+// sequence and count. summarize_draft must leave its tree unmutated.
+// -----------------------------------------------------------------------------------
+struct ParityOutcome {
+    maintain::SummarizeResult result;
+    maintain::SummarizeDraft draft;
+    std::string committed_text;
+    core::Embedding committed_embedding;
+    std::string draft_tree_text;  // P's text on the summarize_draft side (must be untouched)
+    bool draft_tree_dp_untouched;  // P + children fidelity/loss unchanged by the draft phase
+    std::size_t subtree_calls;
+    std::size_t draft_calls;
+    std::vector<maintain::ChatParams> subtree_requests;
+    std::vector<maintain::ChatParams> draft_requests;
+};
+
+bool requests_identical(const std::vector<maintain::ChatParams>& a,
+                        const std::vector<maintain::ChatParams>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].temperature != b[i].temperature || a[i].max_tokens != b[i].max_tokens ||
+            a[i].messages.size() != b[i].messages.size()) {
+            return false;
+        }
+        for (std::size_t j = 0; j < a[i].messages.size(); ++j) {
+            if (a[i].messages[j].role != b[i].messages[j].role ||
+                a[i].messages[j].content != b[i].messages[j].content) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+ParityOutcome run_draft_parity(const std::vector<std::string>& script) {
+    core::Tree subtree_tree = make_size_tree();
+    core::Tree draft_tree = make_size_tree();
+    core::compute_fidelity_loss(subtree_tree, 2);
+    core::compute_fidelity_loss(draft_tree, 2);
+    FakeEmbedder emb_subtree(2);
+    FakeEmbedder emb_draft(2);
+    FakeLLM llm_subtree(script);
+    FakeLLM llm_draft(script);
+
+    // Snapshot P's and both children's DP state before the draft phase so the
+    // non-mutation intent is explicit: the read-only phase must leave every
+    // fidelity/loss value bit-identical.
+    const std::vector<float> p_fidelity = draft_tree.node(0).fidelity;
+    const float p_loss = draft_tree.node(0).loss;
+    const std::vector<float> c1_fidelity = draft_tree.node(1).fidelity;
+    const float c1_loss = draft_tree.node(1).loss;
+    const std::vector<float> c2_fidelity = draft_tree.node(2).fidelity;
+    const float c2_loss = draft_tree.node(2).loss;
+
+    ParityOutcome out;
+    out.result = maintain::summarize_subtree(subtree_tree, emb_subtree, llm_subtree,
+                                             kDefaultOpts, 0);
+    out.draft = maintain::summarize_draft(draft_tree, emb_draft, llm_draft, kDefaultOpts,
+                                          0);
+    out.committed_text = subtree_tree.node(0).text;
+    out.committed_embedding = subtree_tree.node(0).own_embedding;
+    out.draft_tree_text = draft_tree.node(0).text;
+    out.draft_tree_dp_untouched =
+        draft_tree.node(0).fidelity == p_fidelity && draft_tree.node(0).loss == p_loss &&
+        draft_tree.node(1).fidelity == c1_fidelity && draft_tree.node(1).loss == c1_loss &&
+        draft_tree.node(2).fidelity == c2_fidelity && draft_tree.node(2).loss == c2_loss;
+    out.subtree_calls = llm_subtree.call_count();
+    out.draft_calls = llm_draft.call_count();
+    out.subtree_requests = llm_subtree.requests();
+    out.draft_requests = llm_draft.requests();
+    return out;
+}
+
+void run_draft_subtree_parity() {
+    // (a) In-budget draft: one call, no truncation.
+    {
+        const ParityOutcome out = run_draft_parity({"short ok"});
+        CHECK(out.draft.text == out.committed_text,
+              "draft text must equal the committed P.text", "parity-a");
+        CHECK(out.draft.truncated == out.result.truncated && !out.result.truncated,
+              "draft and summarize must agree on the truncated flag", "parity-a");
+        CHECK(out.draft.embedding == out.committed_embedding.values,
+              "draft embedding must equal P.own_embedding BIT-EXACTLY", "parity-a");
+        CHECK(out.subtree_calls == out.draft_calls && out.subtree_calls == 1,
+              "both paths must make exactly the same LLM calls", "parity-a");
+        CHECK(out.draft_tree_text == "P",
+              "summarize_draft must leave the tree unmutated", "parity-a");
+        CHECK(out.draft_tree_dp_untouched,
+              "summarize_draft must leave P's and every child's fidelity/loss "
+              "bit-identical",
+              "parity-a");
+        CHECK(requests_identical(out.subtree_requests, out.draft_requests),
+              "both paths must send byte-identical LLM requests", "parity-a");
+    }
+
+    // (b) Correction re-prompt: first draft over budget, second under.
+    {
+        const std::string first =
+            "this is a very long draft that definitely exceeds the token budget by a large margin";
+        const std::string second = "tight now";
+        const ParityOutcome out = run_draft_parity({first, second});
+        CHECK(out.draft.text == out.committed_text && out.committed_text == second,
+              "the corrected second draft must be the final text on both paths",
+              "parity-b");
+        CHECK(out.draft.truncated == out.result.truncated && !out.result.truncated,
+              "a corrected draft must not be truncated on either path", "parity-b");
+        CHECK(out.draft.embedding == out.committed_embedding.values,
+              "draft embedding must equal P.own_embedding BIT-EXACTLY", "parity-b");
+        CHECK(out.subtree_calls == out.draft_calls && out.subtree_calls == 2,
+              "both paths must make exactly the same two LLM calls", "parity-b");
+        CHECK(requests_identical(out.subtree_requests, out.draft_requests),
+              "both paths must send byte-identical LLM requests (correction line "
+              "included)",
+              "parity-b");
+    }
+
+    // (c) Hard truncation: both drafts over the budget.
+    {
+        const std::string first =
+            "way too long first draft with lots of words exceeding the budget entirely";
+        const std::string second = "still far too long and exceeding the limit again";
+        const ParityOutcome out = run_draft_parity({first, second});
+        CHECK(out.draft.text == out.committed_text && out.committed_text == "still far",
+              "the deterministic truncation must be identical on both paths",
+              "parity-c");
+        CHECK(out.draft.truncated == out.result.truncated && out.result.truncated,
+              "two oversized drafts must hard-truncate on both paths", "parity-c");
+        CHECK(out.draft.embedding == out.committed_embedding.values,
+              "draft embedding must equal P.own_embedding BIT-EXACTLY", "parity-c");
+        CHECK(out.subtree_calls == out.draft_calls && out.subtree_calls == 2,
+              "both paths must make exactly the same two LLM calls", "parity-c");
+        CHECK(requests_identical(out.subtree_requests, out.draft_requests),
+              "both paths must send byte-identical LLM requests", "parity-c");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (13) commit_summarize Subtree-scope seam (Phase 2 split): the commit writes
+// P.text + P.own_embedding from the draft, recomputes P's subtree bit-identically
+// to a whole-tree pass, leaves an ANCESTOR's fidelity/loss untouched (the
+// staleness contract), and rejects a wrong-size draft embedding with the original
+// logic_error message.
+// -----------------------------------------------------------------------------------
+void run_commit_subtree_scope() {
+    // Build the draft read-only over a DP-consistent fixture (P = 1 under root 0).
+    core::Tree draft_tree = make_commit_subtree_tree();
+    core::compute_fidelity_loss(draft_tree, 2);
+    FakeEmbedder emb(2);
+    emb.overrides["P summary"] = {1.25F, 0.5F};
+    FakeLLM llm({"P summary"});
+    const maintain::SummarizeDraft draft =
+        maintain::summarize_draft(draft_tree, emb, llm, kDefaultOpts, 1);
+    CHECK(draft.text == "P summary",
+          "the draft must be the scripted in-budget text", "subtree-seam");
+    CHECK(draft.embedding == std::vector<float>({1.25F, 0.5F}),
+          "the draft must carry the overridden embedding", "subtree-seam");
+
+    // Commit tree: the same fixture, but the ANCESTOR's fidelity/loss is a
+    // sentinel a Subtree-scope commit must leave untouched.
+    core::Tree tree = make_commit_subtree_tree();
+    tree.node(0).fidelity = {42.0F, -7.0F};
+    tree.node(0).loss = 123.5F;
+
+    maintain::SummarizeDraft to_commit = draft;  // copy: commit moves from it
+    maintain::commit_summarize(tree, core::NodeId(1), std::move(to_commit), 2,
+                               maintain::SummarizeDpScope::Subtree);
+
+    // (1) P's text + own_embedding written from the draft.
+    CHECK(tree.node(1).text == draft.text,
+          "P.text must be the draft's final text", "subtree-seam");
+    CHECK(tree.node(1).own_embedding.values == draft.embedding,
+          "P.own_embedding must be the draft's embedding, bit-exact", "subtree-seam");
+
+    // (2) P's subtree fidelity/loss bit-identical to an independent whole-tree
+    // pass over the same final state (same post-order recurrence, same floats).
+    core::Tree recomputed = make_commit_subtree_tree();
+    recomputed.node(1).text = draft.text;
+    recomputed.node(1).own_embedding = make_emb(draft.embedding);
+    core::compute_fidelity_loss(recomputed, 2);
+    for (const core::NodeId in_subtree : {core::NodeId(1), core::NodeId(2),
+                                          core::NodeId(3)}) {
+        CHECK(tree.node(in_subtree).fidelity == recomputed.node(in_subtree).fidelity,
+              "a Subtree commit must store the same fidelity as the whole-tree DP, "
+              "bit-for-bit",
+              "subtree-seam");
+        CHECK(tree.node(in_subtree).loss == recomputed.node(in_subtree).loss,
+              "a Subtree commit must store the same loss as the whole-tree DP, "
+              "bit-for-bit",
+              "subtree-seam");
+    }
+
+    // (3) The ancestor (root 0) is OUTSIDE P's subtree: its fidelity/loss must
+    // stay exactly the sentinel — stale by contract until a later pass.
+    CHECK(tree.node(0).fidelity == std::vector<float>({42.0F, -7.0F}),
+          "an ancestor's fidelity must be left untouched by a Subtree commit",
+          "subtree-seam");
+    CHECK(tree.node(0).loss == 123.5F,
+          "an ancestor's loss must be left untouched by a Subtree commit",
+          "subtree-seam");
+
+    // (4) A wrong-size draft embedding must throw the original logic_error
+    // message (the pre-split commit message, unchanged).
+    maintain::SummarizeDraft bad = draft;
+    bad.embedding = {1.0F, 2.0F, 3.0F};  // size 3 != d_emb 2
+    bool caught_original = false;
+    try {
+        maintain::commit_summarize(tree, core::NodeId(1), std::move(bad), 2,
+                                   maintain::SummarizeDpScope::Subtree);
+    } catch (const std::logic_error& error) {
+        caught_original = contains(error.what(), "embedder returned 3 floats but dim()=2");
+    }
+    CHECK(caught_original,
+          "a wrong-size draft embedding must throw the original logic_error message",
+          "subtree-seam");
+}
+
 }  // namespace
 
 int main() {
@@ -1189,6 +1447,8 @@ int main() {
     run_token_cap_ceiling();
     run_token_cap_size_enforcement();
     run_token_cap_determinism();
+    run_draft_subtree_parity();
+    run_commit_subtree_scope();
 
     if (g_failures == 0) {
         std::printf("tree-rag-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");

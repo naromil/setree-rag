@@ -39,6 +39,7 @@ add_library(tree_rag_maintain STATIC
     src/build_tree.cpp
     src/maintain_subtree.cpp
     src/openai_compatible_llm.cpp
+    src/summarize_draft.cpp
     src/summarize_subtree.cpp
     src/thread_pool.cpp
 )
