@@ -30,6 +30,37 @@ namespace tree_rag::core {
 //                               fidelity to empty and corrupt capability scoring)
 void compute_fidelity_loss(Tree& tree, std::size_t d_emb);
 
+// Post-order (children-before-parent) additive DP from ADR-0003 §3-§4, scoped to
+// the subtree rooted at `id`: exactly the recurrence of compute_fidelity_loss, but
+// the walk starts at `id` and never leaves its subtree. The subtree root's
+// `own_embedding` must be set like any other internal node's before this runs.
+// For id == tree.root() this is identical to compute_fidelity_loss — same float
+// operation order over the same nodes, bit-identical results.
+//
+// Every embedding is read from stored state (design decision (B)), exactly as in
+// compute_fidelity_loss; nodes outside the subtree are never read or written.
+// A subtree call's failures carry the whole-tree name in the message: the shared
+// walk prefixes every error with "compute_fidelity_loss:" regardless of which
+// entry point invoked it — except the d_emb == 0 guard, which throws
+// std::invalid_argument with the "compute_subtree_fidelity_loss:" prefix.
+//
+// @param tree  the arena to compute in place; fidelity/loss are filled on the
+//              subtree's nodes only
+// @param id    the subtree root; a nonexistent id throws std::out_of_range — there
+//              is NO empty-tree special case, the id lookup propagates as-is
+// @param d_emb the ambient embedder dimension; every own_embedding (and the
+//              resulting fidelity) must have exactly this many components
+//
+// @throws std::out_of_range   if `id` does not exist in the arena
+// @throws std::logic_error    if an internal node's own_embedding is unset (empty)
+//                             or has the wrong dimension, or if a child's
+//                             own_embedding dimension disagrees with d_emb — the
+//                             same failures compute_fidelity_loss raises, from the
+//                             shared post-order walk
+// @throws std::invalid_argument if d_emb == 0 (would silently degenerate every
+//                               fidelity to empty and corrupt capability scoring)
+void compute_subtree_fidelity_loss(Tree& tree, NodeId id, std::size_t d_emb);
+
 // Post-order (children-before-parent) whole-tree pass that fills every node's
 // `subtree_depth`: the max root-to-leaf path below the node, counted in edges.
 //   leaf     -> 0                          (a leaf has no children)

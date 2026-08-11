@@ -767,6 +767,158 @@ void run_compute_subtree_depths() {
     }
 }
 
+// -----------------------------------------------------------------------------------
+// (p) compute_subtree_fidelity_loss: the subtree-scoped DP must reproduce the
+// canonical whole-tree pass bit-exactly over P's subtree (and leave nodes outside
+// it untouched), the wrapper at the root must equal compute_fidelity_loss
+// bit-exactly, and the guard cases fail fast (nonexistent id -> std::out_of_range,
+// d_emb == 0 -> std::invalid_argument). The wrapper has no empty-tree special case:
+// the id lookup on an empty arena propagates std::out_of_range as-is.
+// -----------------------------------------------------------------------------------
+
+// A DP-consistent 8-node arena (2-dim embeddings) mirroring the maintain fixtures:
+//   root(0, {0,0}) -> A(1, {-10,0}) -> a1(2, {-9,0}), a2(3, {-11,0})
+//                     B(4, {10,0})  -> b1(5, {9,0}), b2(6, {11,0}), b3(7, {10,2})
+// Every node carries a set own_embedding so the stored-state DP (design decision
+// (B)) can run; B (id 4) is the non-root internal node with >= 2 children the
+// wrapper tests target.
+constexpr std::size_t kFidelityNodes = 8;
+
+core::Tree make_fidelity_tree() {
+    core::Tree t;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = core::Embedding{std::vector<float>{0.0F, 0.0F}};
+    t.add_node(std::move(root));
+
+    core::Node a;
+    a.text = "A";
+    a.is_leaf = false;
+    a.own_embedding = core::Embedding{std::vector<float>{-10.0F, 0.0F}};
+    t.add_node(std::move(a));
+    core::Node a1;
+    a1.text = "a1";
+    a1.is_leaf = true;
+    a1.own_embedding = core::Embedding{std::vector<float>{-9.0F, 0.0F}};
+    t.add_node(std::move(a1));
+    core::Node a2;
+    a2.text = "a2";
+    a2.is_leaf = true;
+    a2.own_embedding = core::Embedding{std::vector<float>{-11.0F, 0.0F}};
+    t.add_node(std::move(a2));
+
+    core::Node b;
+    b.text = "B";
+    b.is_leaf = false;
+    b.own_embedding = core::Embedding{std::vector<float>{10.0F, 0.0F}};
+    t.add_node(std::move(b));
+    core::Node b1;
+    b1.text = "b1";
+    b1.is_leaf = true;
+    b1.own_embedding = core::Embedding{std::vector<float>{9.0F, 0.0F}};
+    t.add_node(std::move(b1));
+    core::Node b2;
+    b2.text = "b2";
+    b2.is_leaf = true;
+    b2.own_embedding = core::Embedding{std::vector<float>{11.0F, 0.0F}};
+    t.add_node(std::move(b2));
+    core::Node b3;
+    b3.text = "b3";
+    b3.is_leaf = true;
+    b3.own_embedding = core::Embedding{std::vector<float>{10.0F, 2.0F}};
+    t.add_node(std::move(b3));
+
+    t.node(0).child_ids = {1, 4};
+    t.node(1).child_ids = {2, 3};
+    t.node(4).child_ids = {5, 6, 7};
+
+    t.set_root(0);
+    return t;
+}
+
+void run_compute_subtree_fidelity_loss() {
+    // (a) Subtree pass at a non-root internal node with >= 2 children (P = B, id 4):
+    //     after running the canonical whole-tree pass on both copies and then the
+    //     subtree pass on one, EVERY node must be bit-identical — B's subtree is
+    //     recomputed by the same recurrence in the same order, and nodes outside it
+    //     are untouched.
+    {
+        core::Tree whole = make_fidelity_tree();
+        core::Tree subtree = make_fidelity_tree();
+        core::compute_fidelity_loss(whole, 2);
+        core::compute_fidelity_loss(subtree, 2);
+        core::compute_subtree_fidelity_loss(subtree, /*P=*/4, 2);
+        for (core::NodeId i = 0; i < kFidelityNodes; ++i) {
+            CHECK(subtree.node(i).fidelity == whole.node(i).fidelity,
+                  "subtree pass must reproduce the whole-tree fidelity bit-exactly",
+                  ("subtree-fidelity [id=" + std::to_string(i) + "]").c_str());
+            CHECK(subtree.node(i).loss == whole.node(i).loss,
+                  "subtree pass must reproduce the whole-tree loss bit-exactly",
+                  ("subtree-fidelity [id=" + std::to_string(i) + "]").c_str());
+        }
+    }
+
+    // (b) The wrapper at the root must be bit-identical to compute_fidelity_loss
+    //     over the whole tree (same float operation order).
+    {
+        core::Tree whole = make_fidelity_tree();
+        core::Tree rooted = make_fidelity_tree();
+        core::compute_fidelity_loss(whole, 2);
+        core::compute_subtree_fidelity_loss(rooted, rooted.root(), 2);
+        for (core::NodeId i = 0; i < kFidelityNodes; ++i) {
+            CHECK(rooted.node(i).fidelity == whole.node(i).fidelity,
+                  "wrapper at root must equal compute_fidelity_loss bit-exactly "
+                  "(fidelity)",
+                  ("root-subtree-fidelity [id=" + std::to_string(i) + "]").c_str());
+            CHECK(rooted.node(i).loss == whole.node(i).loss,
+                  "wrapper at root must equal compute_fidelity_loss bit-exactly "
+                  "(loss)",
+                  ("root-subtree-fidelity [id=" + std::to_string(i) + "]").c_str());
+        }
+    }
+
+    // (c) A nonexistent id throws std::out_of_range — on a populated arena and on
+    //     an empty one (the wrapper has no empty-tree special case; the id lookup
+    //     propagates).
+    {
+        core::Tree tree = make_fidelity_tree();
+        bool threw = false;
+        try {
+            core::compute_subtree_fidelity_loss(tree, /*id=*/99, 2);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        CHECK(threw, "a nonexistent id must throw std::out_of_range",
+              "subtree-fidelity missing id");
+    }
+    {
+        core::Tree empty;
+        bool threw = false;
+        try {
+            core::compute_subtree_fidelity_loss(empty, 0, 2);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        CHECK(threw, "an empty arena must propagate std::out_of_range from the id "
+                     "lookup",
+              "subtree-fidelity empty tree");
+    }
+
+    // (d) d_emb == 0 throws std::invalid_argument (mirrors compute_fidelity_loss).
+    {
+        core::Tree tree = make_fidelity_tree();
+        bool threw = false;
+        try {
+            core::compute_subtree_fidelity_loss(tree, 4, 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw, "d_emb == 0 must throw std::invalid_argument",
+              "subtree-fidelity d_emb zero");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -786,6 +938,7 @@ int main() {
     run_retrieve_zero_budget();
     run_assemble_context_budget_guard();
     run_compute_subtree_depths();
+    run_compute_subtree_fidelity_loss();
 
     if (g_failures == 0) {
         std::printf("tree-rag-core-test: ALL CHECKS PASSED\n");

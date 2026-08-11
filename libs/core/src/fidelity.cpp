@@ -129,6 +129,17 @@ void compute_fidelity_loss(Tree& tree, std::size_t d_emb) {
     dp_walk(tree, tree.root(), d_emb);
 }
 
+void compute_subtree_fidelity_loss(Tree& tree, NodeId id, std::size_t d_emb) {
+    if (d_emb == 0) {
+        throw std::invalid_argument("compute_subtree_fidelity_loss: d_emb must be positive");
+    }
+    // No empty-tree special case: the walk resolves `id` through Tree::node, which
+    // throws std::out_of_range for a nonexistent id (propagated as-is, documented
+    // in the header). For id == tree.root() this is bit-identical to
+    // compute_fidelity_loss — dp_walk runs the same recurrence over the same nodes.
+    dp_walk(tree, id, d_emb);
+}
+
 void compute_subtree_depths(Tree& tree) {
     // An empty arena has no root to walk — nothing to compute.
     if (tree.empty()) {
