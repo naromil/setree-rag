@@ -57,10 +57,12 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
         config_error(path, "top level must be a JSON object");
     }
 
-    // Strict top level: only "calibration" and "default_budget" are known; a typo
-    // must fail the boot, not silently degrade every request.
+    // Strict top level: only "calibration", "default_budget", and
+    // "max_concurrency" are known; a typo must fail the boot, not silently
+    // degrade every request.
     for (auto it = doc.begin(); it != doc.end(); ++it) {
-        if (it.key() != "calibration" && it.key() != "default_budget") {
+        if (it.key() != "calibration" && it.key() != "default_budget" &&
+            it.key() != "max_concurrency") {
             config_error(path, "unknown key \"" + it.key() + "\"");
         }
     }
@@ -97,7 +99,7 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
 
     if (const auto budget_it = doc.find("default_budget"); budget_it != doc.end()) {
         // Integers only (the CLI parse is integer-only too); the range cap mirrors
-        // parse_budget (main.cpp): 1 <= budget <= size_t max. nlohmann types every
+        // parse_size (main.cpp): 1 <= budget <= size_t max. nlohmann types every
         // non-negative integer (0 included) as number_unsigned — and
         // is_number_integer() matches those too — so the unsigned branch MUST come
         // first: get<std::int64_t>() would wrap 2^63 (valid per the CLI cap) into a
@@ -123,6 +125,32 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
         }
     }
 
+    if (const auto concurrency_it = doc.find("max_concurrency");
+        concurrency_it != doc.end()) {
+        // Integers only (the CLI parse is integer-only too); 0 is VALID (auto =
+        // up to 256 in-flight calls) so there is no lower bound — negatives and
+        // non-integers are rejected. Same unsigned-first dispatch as
+        // default_budget: is_number_integer() also matches number_unsigned, so
+        // the unsigned branch MUST come first (get<std::int64_t>() would wrap
+        // 2^63 into a negative); the only range check is the size_t cap.
+        if (concurrency_it->is_number_unsigned()) {
+            const std::uint64_t value = concurrency_it->get<std::uint64_t>();
+            if (value >
+                static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                config_error(path, "max_concurrency is too large");
+            }
+            cfg.max_concurrency = static_cast<std::size_t>(value);
+        } else if (concurrency_it->is_number_integer()) {
+            const std::int64_t value = concurrency_it->get<std::int64_t>();
+            if (value < 0) {
+                config_error(path, "max_concurrency must be >= 0");
+            }
+            cfg.max_concurrency = static_cast<std::size_t>(value);
+        } else {
+            config_error(path, "max_concurrency must be an integer");
+        }
+    }
+
     return cfg;
 }
 
@@ -135,6 +163,9 @@ void apply_cli_overrides(ServerConfig& cfg, const CliOptions& cli) {
     }
     if (cli.default_budget.has_value()) {
         cfg.default_budget = *cli.default_budget;
+    }
+    if (cli.max_concurrency.has_value()) {
+        cfg.max_concurrency = *cli.max_concurrency;
     }
 }
 

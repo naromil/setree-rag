@@ -62,6 +62,10 @@ void print_usage(std::ostream& out) {
         << "  --tau <float>        capability tau (default: 0.5)\n"
         << "  --default-budget <n> retrieve token budget when the tool omits it "
            "(default: 4096, must be >= 1)\n"
+        << "  --max-concurrency <n>\n"
+        << "                       build-tree LLM in-flight calls per level "
+           "(default: 0 =\n"
+        << "                       auto = up to 256; 1 = serial; >= 2 = explicit cap)\n"
         << "  --config <path>      startup config JSON (default: env "
            "TREE_RAG_CONFIG; built-in defaults when neither is given)\n"
         << "  --help               show this usage text\n";
@@ -78,9 +82,11 @@ bool parse_float(std::string_view text, float& out) {
     return true;
 }
 
-bool parse_budget(std::string_view text, std::size_t& out) {
+// Parses a decimal size >= min_value (budget and max_concurrency share the
+// shape, hence the neutral name; mirrors the benchmark harness's parse_size).
+bool parse_size(std::string_view text, std::size_t min_value, std::size_t& out) {
     // Fail fast on a leading sign: strtoull("-1") succeeds as ULLONG_MAX without
-    // setting errno, silently becoming the max budget instead of a usage error.
+    // setting errno, silently becoming the max size instead of a usage error.
     if (text.empty() || text.front() == '-' || text.front() == '+') {
         return false;
     }
@@ -92,7 +98,7 @@ bool parse_budget(std::string_view text, std::size_t& out) {
     }
     const unsigned long long size_max =
         static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max());
-    if (value < 1 || value > size_max) {
+    if (value < static_cast<unsigned long long>(min_value) || value > size_max) {
         return false;
     }
     out = static_cast<std::size_t>(value);
@@ -178,11 +184,20 @@ CliParse parse_cli(int argc, char* argv[]) {
             const std::optional<std::string_view> value = value_of();
             std::size_t parsed_budget = 0;
             if (!value.has_value() ||
-                !parse_budget(*value, parsed_budget)) {
+                !parse_size(*value, /*min_value=*/1, parsed_budget)) {
                 parsed.valid = false;
                 return parsed;
             }
             parsed.options.default_budget = parsed_budget;
+        } else if (arg == "--max-concurrency") {
+            const std::optional<std::string_view> value = value_of();
+            std::size_t parsed_concurrency = 0;
+            if (!value.has_value() ||
+                !parse_size(*value, /*min_value=*/0, parsed_concurrency)) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.max_concurrency = parsed_concurrency;
         } else if (arg == "--config") {
             // --config <path> requires a NON-EMPTY value: `--config ""` is a parse
             // error (mirrors --db "" strictness).
@@ -297,7 +312,7 @@ int main(int argc, char* argv[]) {
         mcp::McpServer server(mcp::McpServerInfo{"tree-rag-mcp-server", TREE_RAG_VERSION});
         tree_rag::app::register_default_tools(server, tree, onnx_embedder, tree_store,
                                               llm_ref, calib, cfg.default_budget,
-                                              cfg.alpha_1);
+                                              cfg.alpha_1, cfg.max_concurrency);
         mcp::serve_stdio(server, std::cin, std::cout);
         return EXIT_SUCCESS;
     } catch (const std::exception& ex) {

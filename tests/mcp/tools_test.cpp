@@ -142,6 +142,46 @@ class FakeLLM : public maintain::TargetLLM {
     mutable std::mutex requests_mutex_;
 };
 
+// The text of the FIRST child from a summarizer user message (the "Child 1: "
+// line). The summarizer template always emits it for an internal parent, so the
+// fallback is unreachable in practice; it exists only to keep the reply total.
+std::string first_child_text(const maintain::ChatParams& params) {
+    const std::string needle = "Child 1: ";
+    const std::string& user = params.messages[1].content;
+    const std::size_t start = user.find(needle);
+    if (start == std::string::npos) {
+        return "summary";
+    }
+    const std::size_t begin = start + needle.size();
+    const std::size_t end = user.find('\n', begin);
+    return user.substr(begin, end - begin);
+}
+
+// A content-deterministic TargetLLM (the tests/maintain/build_tree_test.cpp
+// pattern, ported for the concurrency-parity build tests): the reply is a PURE
+// function of the user prompt — the first child's text is echoed back — so
+// identical prompts always produce identical drafts no matter when or on which
+// thread they run. Thread-safe exactly like FakeLLM (atomic call count +
+// mutex-guarded request log).
+class ContentFakeLLM : public maintain::TargetLLM {
+   public:
+    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        requests_.push_back(params);
+        ++call_count_;
+        maintain::ChatResult result;
+        result.content = first_child_text(params);
+        return result;
+    }
+
+    std::size_t call_count() const { return call_count_.load(); }
+
+   private:
+    mutable std::atomic<std::size_t> call_count_{0};
+    mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
+};
+
 // The maintain-test deterministic embedder (tests/maintain/build_tree_test.cpp
 // pattern, ported for the build tests): explicit `overrides` map, otherwise a
 // deterministic FNV-1a-hash-seeded vector in [-1, 1) per text — distinct
@@ -175,14 +215,17 @@ class FnvFakeEmbedder : public core::Embedder {
         return v;
     }
 
-    std::size_t embed_count() const { return embed_count_; }
+    std::size_t embed_count() const { return embed_count_.load(); }
 
     // text -> exact embedding (mirrors the maintain-test override map).
     std::map<std::string, std::vector<float>> overrides;
 
    private:
     std::size_t dim_;
-    mutable std::size_t embed_count_{0};
+    // The level-0 batch can embed the final draft from two threads (the
+    // max_concurrency=2 parity build), so the count must be atomic — a plain
+    // ++embed_count_ from two threads would be a data race (UB under TSan).
+    mutable std::atomic<std::size_t> embed_count_{0};
 };
 
 // A unique temp db path under the system temp dir; removed on destruction (mirrors
@@ -602,7 +645,8 @@ struct EmptyStoreFixture {
     mcp::McpServer server;
 
     EmptyStoreFixture(bool engage_llm, std::vector<std::string> script,
-                      std::optional<std::size_t> throw_on_call = std::nullopt)
+                      std::optional<std::size_t> throw_on_call = std::nullopt,
+                      std::size_t max_concurrency = 0)
         : store(db.path), calib(kRetrieveCal),
           server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"}) {
         if (engage_llm) {
@@ -610,7 +654,8 @@ struct EmptyStoreFixture {
             llm_ref.emplace(*llm);
         }
         tree_rag::app::register_default_tools(server, tree, embedder, store, llm_ref,
-                                              calib, /*default_budget=*/4096);
+                                              calib, /*default_budget=*/4096,
+                                              /*alpha_1=*/1.0F, max_concurrency);
     }
 };
 
@@ -1386,6 +1431,188 @@ void run_build_failure_atomicity() {
 }
 
 // -----------------------------------------------------------------------------------
+// (Phase 4) build: the max_concurrency knob (ADR-0015 §1) through the tool seam
+// -----------------------------------------------------------------------------------
+
+// The Phase-4 concurrency corpus (the maintain-test two_clusters pattern): six
+// a-leaves at [1,0] and six b-leaves at [0,1]. With the tool's SHIP-DEFAULT
+// BuildOptions (k_neighbors 32 >= 11 = the complete graph on positive-sim pairs,
+// min_comm_size 4, arity cap 7) Leiden recovers exactly TWO communities at level
+// 0 — the smallest corpus whose build engages the >1-community path. THE
+// ORDER-SCRIPTED DETERMINISM COUPLING: register_default_tools' DEFAULTED
+// max_concurrency = 0 means every existing call site that omits the knob takes
+// the PARALLEL path (0 = auto) whenever a level has >1 community — benign only
+// because the pre-existing 4/6-leaf corpora collapse to 1 community and stay
+// serial; any FUTURE order-scripted caller at >1 community must pass
+// max_concurrency = 1 explicitly.
+std::vector<std::string> make_two_cluster_assertions() {
+    std::vector<std::string> assertions;
+    for (int i = 1; i <= 6; ++i) {
+        assertions.push_back("a" + std::to_string(i));
+    }
+    for (int i = 1; i <= 6; ++i) {
+        assertions.push_back("b" + std::to_string(i));
+    }
+    return assertions;
+}
+
+// The override map for the two-cluster corpus: the leaf coordinates, plus the
+// scripted draft texts ("dA"/"dB"/"dRoot" and the content fake's first-child
+// echoes "a1"/"b1") — every text the pipeline embeds, exactly like the
+// maintain-test two_clusters case.
+void add_two_cluster_overrides(FnvFakeEmbedder& embedder) {
+    for (int i = 1; i <= 6; ++i) {
+        embedder.overrides["a" + std::to_string(i)] = {1.0F, 0.0F};
+        embedder.overrides["b" + std::to_string(i)] = {0.0F, 1.0F};
+    }
+    embedder.overrides["dA"] = {1.0F, 0.0F};
+    embedder.overrides["dB"] = {0.0F, 1.0F};
+    embedder.overrides["dRoot"] = {0.5F, 0.5F};
+}
+
+// The Phase-3 content-deterministic build through the TOOL seam: a server on a
+// fresh empty store with the FNV embedder, a ContentFakeLLM, and the given
+// max_concurrency. The content fake's drafts are pure functions of the prompts,
+// so the built arena is deterministic under ANY scheduling (the parity contract).
+struct ConcurrencyBuildFixture {
+    TempDb db;
+    store::SqliteTreeStore store;
+    core::Tree tree;  // default-constructed: the empty arena
+    FnvFakeEmbedder embedder;
+    core::Calibration calib;
+    ContentFakeLLM llm;
+    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
+    mcp::McpServer server;
+
+    explicit ConcurrencyBuildFixture(std::size_t max_concurrency)
+        : store(db.path), calib(kRetrieveCal),
+          server(mcp::McpServerInfo{"tree-rag-mcp-tools-test", "0.0.0"}) {
+        llm_ref.emplace(llm);
+        tree_rag::app::register_default_tools(server, tree, embedder, store, llm_ref,
+                                              calib, /*default_budget=*/4096,
+                                              /*alpha_1=*/1.0F, max_concurrency);
+    }
+};
+
+// The JSON-RPC tools/call line for a build of `assertions` (the run_build_success
+// pattern, factored for the multi-assertion concurrency tests).
+std::string build_call_line(const std::vector<std::string>& assertions, int id) {
+    std::string line = R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+                       R"(,"method":"tools/call","params":{"name":"build","arguments":{"assertions":[)";
+    for (std::size_t i = 0; i < assertions.size(); ++i) {
+        if (i > 0) {
+            line += ",";
+        }
+        line += "\"" + assertions[i] + "\"";
+    }
+    line += "]}}}";
+    return line;
+}
+
+// True when two arenas agree on the observable SURFACE (not "identical arenas"):
+// same size, same root, and per node the same text, leaf flag, child list, and
+// depth. Embedding/fidelity parity between builds is covered at the LIB level
+// (tests/maintain/build_tree_test.cpp) — this tool-seam check only pins the
+// fields a tools/call response can observe (the concurrency knob must never
+// change them).
+bool arenas_same_surface(const core::Tree& a, const core::Tree& b) {
+    const std::size_t n = node_count(a);
+    if (n != node_count(b) || a.root() != b.root()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node& na = a.node(static_cast<core::NodeId>(i));
+        const core::Node& nb = b.node(static_cast<core::NodeId>(i));
+        if (na.text != nb.text || na.is_leaf != nb.is_leaf ||
+            na.child_ids != nb.child_ids || na.subtree_depth != nb.subtree_depth) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void run_build_max_concurrency_serial() {
+    // The wiring discriminator: max_concurrency = 1 pins the SERIAL path, whose
+    // request order is deterministic (community 0, then community 1, then the
+    // root). With the ORDER-scripted fake the drafts therefore land on the
+    // pinned nodes (node 12 = the a-cluster gets "dA", node 13 = the b-cluster
+    // "dB", the root "dRoot"). If the knob were unwired (auto = 256), the
+    // level-0 batch would race and the drafts would land in arrival order
+    // instead — this test would fail with the wrong arena texts.
+    const std::vector<std::string> assertions = make_two_cluster_assertions();
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {"dA", "dB", "dRoot"},
+                                          /*throw_on_call=*/std::nullopt,
+                                          /*max_concurrency=*/1);
+    add_two_cluster_overrides(fx.embedder);
+
+    const nlohmann::json response = send(fx.server, build_call_line(assertions, 46),
+                                         "build mc serial");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "a 2-community serial build must succeed", "build mc serial");
+    const BuildSummary summary = parse_build_summary(tool_text(response), "build mc serial");
+    CHECK(summary.leaves == 12 && summary.nodes == 15 && summary.depth == 2,
+          "12 leaves + 2 level-1 parents + 1 root must be the 15-node shape",
+          "build mc serial");
+    // The two level-1 nodes exist ONLY if level 0 split into two communities —
+    // the structural proof that the serial path ran on a >1-community level.
+    CHECK(fx.tree.node(12).child_ids == std::vector<core::NodeId>({0, 1, 2, 3, 4, 5}),
+          "node 12 must hold the a-cluster leaves in order", "build mc serial");
+    CHECK(fx.tree.node(13).child_ids == std::vector<core::NodeId>({6, 7, 8, 9, 10, 11}),
+          "node 13 must hold the b-cluster leaves in order", "build mc serial");
+    CHECK(fx.tree.node(summary.root).child_ids == std::vector<core::NodeId>({12, 13}),
+          "the root must hold the two level-1 nodes in creation order",
+          "build mc serial");
+    CHECK(fx.tree.node(12).text == "dA" && fx.tree.node(13).text == "dB" &&
+              fx.tree.node(summary.root).text == "dRoot",
+          "the scripted drafts must land on the pinned nodes in serial order",
+          "build mc serial");
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 3 && fx.llm->remaining() == 0,
+          "the serial build must make exactly the 3 scripted calls, none more",
+          "build mc serial");
+}
+
+void run_build_max_concurrency_parity() {
+    // The Phase-3 parity contract THROUGH the tool seam: the same >1-community
+    // corpus built with max_concurrency = 1 and = 2 must leave identical arenas
+    // and identical LLM call counts (the content fake keeps every draft a pure
+    // function of its prompt, so scheduling cannot change the result).
+    const std::vector<std::string> assertions = make_two_cluster_assertions();
+    ConcurrencyBuildFixture serial(/*max_concurrency=*/1);
+    ConcurrencyBuildFixture capped(/*max_concurrency=*/2);
+    add_two_cluster_overrides(serial.embedder);
+    add_two_cluster_overrides(capped.embedder);
+
+    const nlohmann::json serial_response =
+        send(serial.server, build_call_line(assertions, 48), "build mc parity");
+    CHECK(!serial_response.contains("error") && !is_tool_error(serial_response),
+          "the serial build must succeed", "build mc parity");
+    const nlohmann::json capped_response =
+        send(capped.server, build_call_line(assertions, 49), "build mc parity");
+    CHECK(!capped_response.contains("error") && !is_tool_error(capped_response),
+          "the capped build must succeed", "build mc parity");
+
+    const BuildSummary serial_summary =
+        parse_build_summary(tool_text(serial_response), "build mc parity");
+    const BuildSummary capped_summary =
+        parse_build_summary(tool_text(capped_response), "build mc parity");
+    CHECK(serial_summary.nodes == capped_summary.nodes &&
+              serial_summary.leaves == capped_summary.leaves &&
+              serial_summary.root == capped_summary.root &&
+              serial_summary.depth == capped_summary.depth,
+          "serial and capped builds must report identical summaries",
+          "build mc parity");
+    CHECK(serial_summary.leaves == 12 && serial_summary.nodes == 15 &&
+              serial_summary.depth == 2,
+          "the 2-community shape must hold under concurrency", "build mc parity");
+    CHECK(serial.llm.call_count() == 3 && capped.llm.call_count() == 3,
+          "both builds must make exactly one call per internal node (3)",
+          "build mc parity");
+    CHECK(arenas_same_surface(serial.tree, capped.tree),
+          "the capped build must leave an arena identical to the serial build",
+          "build mc parity");
+}
+
+// -----------------------------------------------------------------------------------
 // (Phase 2) stats: empty tree, built tree, insert-only birth tree
 // -----------------------------------------------------------------------------------
 
@@ -1488,6 +1715,8 @@ int main() {
     run_build_non_string_elements();
     run_build_blank_entry();
     run_build_failure_atomicity();
+    run_build_max_concurrency_serial();
+    run_build_max_concurrency_parity();
     run_stats_empty_tree();
     run_stats_built_tree();
     run_stats_insert_only();

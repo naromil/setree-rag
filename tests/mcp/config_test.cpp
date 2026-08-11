@@ -120,7 +120,8 @@ void run_defaults_from_empty_object() {
     TempConfigFile file("{}");
     const app::ServerConfig cfg = app::load_config_file(file.path);
     CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.tau, 0.5F) &&
-              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096,
+              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096 &&
+              cfg.max_concurrency == 0,
           "{} must yield the built-in defaults", "empty object");
 }
 
@@ -130,7 +131,7 @@ void run_partial_calibration() {
     CHECK(floats_close(cfg.tau, 0.7F),
           "the present tau must be applied", "partial calibration");
     CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.alpha_1, 1.0F) &&
-              cfg.default_budget == 4096,
+              cfg.default_budget == 4096 && cfg.max_concurrency == 0,
           "absent siblings must keep the built-in defaults", "partial calibration");
 }
 
@@ -138,18 +139,33 @@ void run_empty_calibration_object() {
     TempConfigFile file(R"({"calibration": {}})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
     CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.tau, 0.5F) &&
-              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096,
+              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096 &&
+              cfg.max_concurrency == 0,
           "an empty calibration object must behave exactly like an absent one",
           "empty calibration");
 }
 
 void run_full_file() {
     TempConfigFile file(
-        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048})");
+        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 8})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
     CHECK(floats_close(cfg.beta, 2.5F) && floats_close(cfg.tau, 0.25F) &&
-              floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048,
-          "a full file must set all four fields", "full file");
+              floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048 &&
+              cfg.max_concurrency == 8,
+          "a full file must set all five fields", "full file");
+}
+
+// (b) max_concurrency: every valid value — 0 (auto), 1 (serial), >= 2 (cap) —
+// must parse and land in the config exactly.
+void run_max_concurrency_values() {
+    for (const std::size_t value : {std::size_t{0}, std::size_t{1}, std::size_t{5}}) {
+        TempConfigFile file("{\"max_concurrency\": " + std::to_string(value) + "}");
+        const app::ServerConfig cfg = app::load_config_file(file.path);
+        CHECK(cfg.max_concurrency == value,
+              "a valid max_concurrency must land in the config", "mc values");
+        CHECK(cfg.default_budget == 4096,
+              "absent siblings must keep the built-in defaults", "mc values");
+    }
 }
 
 // -----------------------------------------------------------------------------------
@@ -227,12 +243,33 @@ void run_budget_violations() {
           "a string budget must be rejected as the wrong type", "budget string");
 }
 
+void run_max_concurrency_violations() {
+    // Negative is rejected — 0 is the valid lower bound (auto), unlike
+    // default_budget's 1.
+    TempConfigFile negative(R"({"max_concurrency": -5})");
+    CHECK(throws_with([&] { (void)app::load_config_file(negative.path); }, ">= 0"),
+          "a negative max_concurrency must be rejected", "mc negative");
+    // Non-integers are rejected with the integer error, like default_budget.
+    TempConfigFile fractional(R"({"max_concurrency": 4.5})");
+    CHECK(throws_with([&] { (void)app::load_config_file(fractional.path); }, "integer"),
+          "a fractional max_concurrency is not an integer", "mc fractional");
+    TempConfigFile stringy(R"({"max_concurrency": "lots"})");
+    CHECK(throws_with([&] { (void)app::load_config_file(stringy.path); }, "integer"),
+          "a string max_concurrency must be rejected as the wrong type", "mc string");
+    // The strict top-level check must still catch a typo of the NEW key.
+    TempConfigFile typo(R"({"max_concurr": 2})");
+    CHECK(throws_with([&] { (void)app::load_config_file(typo.path); }, "unknown key"),
+          "a typo'd max_concurrency key must still be rejected", "mc typo key");
+    CHECK(throws_with([&] { (void)app::load_config_file(typo.path); }, "max_concurr"),
+          "the unknown-key error must name the offending key", "mc typo key");
+}
+
 void run_budget_unsigned_range() {
     // Values above INT64_MAX parse as nlohmann number_unsigned — and on 3.12.0
     // is_number_integer() matches them TOO, so the loader must dispatch on
     // is_number_unsigned() first: get<std::int64_t>() would wrap 2^63 (valid per
     // the CLI cap) to a negative and reject it with a misleading "at least 1".
-    // The cap mirrors parse_budget (main.cpp): accept 1 <= budget <= size_t max.
+    // The cap mirrors parse_size (main.cpp): accept 1 <= budget <= size_t max.
     TempConfigFile above_int64_max(R"({"default_budget": 9223372036854775808})");
     TempConfigFile at_size_max(R"({"default_budget": 18446744073709551615})");
 #if SIZE_MAX > INT64_MAX
@@ -245,7 +282,7 @@ void run_budget_unsigned_range() {
           "UINT64_MAX (== size_t max on LP64) must be accepted", "budget at SIZE_MAX");
 #else
     // 32-bit size_t: both values exceed the cap and must be rejected with the
-    // range error, exactly like parse_budget rejects them (never "at least 1").
+    // range error, exactly like parse_size rejects them (never "at least 1").
     CHECK(throws_with([&] { (void)app::load_config_file(above_int64_max.path); },
                       "too large"),
           "2^63 exceeds a 32-bit size_t: rejected like the CLI",
@@ -254,6 +291,38 @@ void run_budget_unsigned_range() {
                       "too large"),
           "UINT64_MAX exceeds a 32-bit size_t: rejected like the CLI",
           "budget at SIZE_MAX");
+#endif
+}
+
+void run_max_concurrency_unsigned_range() {
+    // The max_concurrency branch's unsigned-first dispatch, exercised above
+    // INT64_MAX: values above it parse as nlohmann number_unsigned — and on
+    // 3.12.0 is_number_integer() matches them TOO, so the loader must dispatch
+    // on is_number_unsigned() first: get<std::int64_t>() would wrap 2^63 (valid
+    // per the CLI cap) into a negative and reject it with a misleading
+    // "must be >= 0". The cap mirrors parse_size (main.cpp): accept
+    // 0 <= max_concurrency <= size_t max (0 = auto, the legal lower bound).
+    TempConfigFile above_int64_max(R"({"max_concurrency": 9223372036854775808})");
+    TempConfigFile at_size_max(R"({"max_concurrency": 18446744073709551615})");
+#if SIZE_MAX > INT64_MAX
+    // LP64: both values fit size_t, so both are accepted exactly like the CLI.
+    const app::ServerConfig cfg_above = app::load_config_file(above_int64_max.path);
+    CHECK(cfg_above.max_concurrency == 9223372036854775808ULL,
+          "2^63 (valid per the CLI cap) must be accepted", "mc above INT64_MAX");
+    const app::ServerConfig cfg_max = app::load_config_file(at_size_max.path);
+    CHECK(cfg_max.max_concurrency == std::numeric_limits<std::size_t>::max(),
+          "UINT64_MAX (== size_t max on LP64) must be accepted", "mc at SIZE_MAX");
+#else
+    // 32-bit size_t: both values exceed the cap and must be rejected with the
+    // range error, exactly like parse_size rejects them (never "must be >= 0").
+    CHECK(throws_with([&] { (void)app::load_config_file(above_int64_max.path); },
+                      "too large"),
+          "2^63 exceeds a 32-bit size_t: rejected like the CLI",
+          "mc above INT64_MAX");
+    CHECK(throws_with([&] { (void)app::load_config_file(at_size_max.path); },
+                      "too large"),
+          "UINT64_MAX exceeds a 32-bit size_t: rejected like the CLI",
+          "mc at SIZE_MAX");
 #endif
 }
 
@@ -273,7 +342,7 @@ void run_cli_wins_over_file() {
           "an absent CLI tau must leave the file value", "merge cli wins");
     CHECK(cfg.default_budget == 512,
           "an absent CLI budget must leave the file value", "merge cli wins");
-    CHECK(floats_close(cfg.alpha_1, 1.0F),
+    CHECK(floats_close(cfg.alpha_1, 1.0F) && cfg.max_concurrency == 0,
           "untouched defaults must survive the merge", "merge cli wins");
 }
 
@@ -293,12 +362,13 @@ void run_cli_budget_wins_over_file() {
 
 void run_file_only() {
     TempConfigFile file(
-        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048})");
+        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 6})");
     app::ServerConfig cfg = app::load_config_file(file.path);
     app::CliOptions cli;  // no config fields present
     app::apply_cli_overrides(cfg, cli);
     CHECK(floats_close(cfg.beta, 2.5F) && floats_close(cfg.tau, 0.25F) &&
-              floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048,
+              floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048 &&
+              cfg.max_concurrency == 6,
           "with no CLI fields the file values must stand", "merge file only");
 }
 
@@ -307,8 +377,35 @@ void run_defaults_only() {
     app::CliOptions cli;    // no file, no CLI fields
     app::apply_cli_overrides(cfg, cli);
     CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.tau, 0.5F) &&
-              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096,
+              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096 &&
+              cfg.max_concurrency == 0,
           "no file and no CLI must yield the built-in defaults", "merge defaults");
+}
+
+// (e) max_concurrency merge: CLI > file > defaults — including a PRESENT CLI 0,
+// which must beat a file value (0 is a legal auto setting, not "absent").
+void run_max_concurrency_merge() {
+    TempConfigFile file(R"({"max_concurrency": 4})");
+    app::ServerConfig cfg = app::load_config_file(file.path);
+
+    app::CliOptions cli_two;
+    cli_two.max_concurrency = 2;
+    app::apply_cli_overrides(cfg, cli_two);
+    CHECK(cfg.max_concurrency == 2,
+          "a CLI-present cap must win over the file", "merge mc cap");
+
+    app::ServerConfig cfg_zero = app::load_config_file(file.path);
+    app::CliOptions cli_zero;
+    cli_zero.max_concurrency = 0;  // present: auto, explicitly chosen
+    app::apply_cli_overrides(cfg_zero, cli_zero);
+    CHECK(cfg_zero.max_concurrency == 0,
+          "a present CLI 0 (auto) must beat the file value", "merge mc zero");
+
+    app::ServerConfig cfg_file_only = app::load_config_file(file.path);
+    app::CliOptions no_cli;  // absent -> the file value stands
+    app::apply_cli_overrides(cfg_file_only, no_cli);
+    CHECK(cfg_file_only.max_concurrency == 4,
+          "an absent CLI max_concurrency must leave the file value", "merge mc file");
 }
 
 }  // namespace
@@ -322,6 +419,7 @@ int main() {
     run_partial_calibration();
     run_empty_calibration_object();
     run_full_file();
+    run_max_concurrency_values();
 
     run_unknown_top_level_key();
     run_unknown_calibration_key();
@@ -331,10 +429,13 @@ int main() {
     run_nonfinite_float();
     run_negative_alpha1();
     run_budget_violations();
+    run_max_concurrency_violations();
     run_budget_unsigned_range();
+    run_max_concurrency_unsigned_range();
 
     run_cli_wins_over_file();
     run_cli_budget_wins_over_file();
+    run_max_concurrency_merge();
     run_file_only();
     run_defaults_only();
 

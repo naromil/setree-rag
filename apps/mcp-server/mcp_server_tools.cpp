@@ -154,7 +154,7 @@ void register_default_tools(mcp::McpServer& server, core::Tree& tree,
                             const core::Embedder& embedder, core::TreeStore& store,
                             const std::optional<std::reference_wrapper<const maintain::TargetLLM>>& llm,
                             core::Calibration& calib, std::size_t default_budget,
-                            float alpha_1) {
+                            float alpha_1, std::size_t max_concurrency) {
     server.register_tool(
         "retrieve", "Retrieves context for a prompt from the knowledge tree.",
         kRetrieveInputSchema,
@@ -260,7 +260,7 @@ void register_default_tools(mcp::McpServer& server, core::Tree& tree,
     server.register_tool(
         "build", "Builds a fresh knowledge tree from atomic assertions (only into an empty store).",
         kBuildInputSchema,
-        [&tree, &embedder, &store, &llm, &calib, alpha_1](
+        [&tree, &embedder, &store, &llm, &calib, alpha_1, max_concurrency](
             const nlohmann::json& arguments) -> mcp::McpToolResult {
             // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
             // Target LLM for summarization (the 1-assertion shape build_tree could
@@ -316,8 +316,12 @@ void register_default_tools(mcp::McpServer& server, core::Tree& tree,
 
             maintain::BuildOptions opts;
             // ε = α₁ · fidelity_baseline (ADR-0006 §2a) — the same calibration wiring
-            // as trigger_maintain; the rest of BuildOptions stays at the ship defaults.
+            // as trigger_maintain; max_concurrency (ADR-0015 §1) comes from the
+            // server config (0 = auto = up to 256 in-flight calls per level, 1 =
+            // serial, >= 2 = explicit cap). The rest of BuildOptions stays at the
+            // ship defaults.
             opts.summarize.epsilon = alpha_1 * calib.fidelity_baseline;
+            opts.max_concurrency = max_concurrency;
 
             // build_tree clusters a LOCAL arena and persists it inside; on any throw
             // neither `tree` nor `store` is touched. Adopt the arena only on success

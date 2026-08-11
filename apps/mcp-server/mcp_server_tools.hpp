@@ -61,10 +61,12 @@ namespace tree_rag::app {
 //     rejected regardless of the LLM; (5) any non-string element (nlohmann's
 //     type_error is not in the dispatch allowlist and would escape as -32603);
 //     (6) any blank element. BuildOptions ship defaults with summarize.epsilon =
-//     alpha_1 * fidelity_baseline (ADR-0006 §2a); on success the built arena
-//     replaces `tree` via a plain value move (ids stable, so result.root stays
-//     valid; build_tree builds a local arena, so on throw neither `tree` nor
-//     `store` is touched).
+//     alpha_1 * fidelity_baseline (ADR-0006 §2a) and max_concurrency from the
+//     server config (0 = auto = up to 256 in-flight calls per level, 1 = serial,
+//     >= 2 = explicit cap; ADR-0015 §1); on success the built arena replaces
+//     `tree` via a plain value move (ids stable, so result.root stays valid;
+//     build_tree builds a local arena, so on throw neither `tree` nor `store` is
+//     touched).
 //
 //   * stats() -> structural + calibration summary
 //     Read-only. Reports the arena's node/leaf/internal counts, root id, root
@@ -89,6 +91,7 @@ void register_default_tools(tree_rag::mcp::McpServer& server,
                             const std::optional<std::reference_wrapper<
                                 const tree_rag::maintain::TargetLLM>>& llm,
                             tree_rag::core::Calibration& calib, std::size_t default_budget,
-                            float alpha_1 = 1.0F);
+                            float alpha_1 = 1.0F,
+                            std::size_t max_concurrency = 0);
 
 }  // namespace tree_rag::app
