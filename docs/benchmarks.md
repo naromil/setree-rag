@@ -44,6 +44,9 @@ Options:
   --budget <n>         retrieve context budget in tokens (default: 4096)
   --build-budget <s>   build wall-time budget in seconds (default: 600)
   --mem-budget <MiB>   peak-RSS budget in MiB; 0 = off (default: 12288 = 12 GiB)
+  --max-concurrency <n>
+                       in-flight LLM summarization calls per build level (default: 0 =
+                       auto = up to 256; 1 = serial; >= 2 = explicit cap)
   --generate <n>       write n synthetic sentences to a temp corpus and benchmark that (smoke/CI)
   --smoke              tiny CI run: ladder 100,200; queries 10; repeat 5; --generate 300;
                        out = explicit --out or a temp dir, both removed at exit; prints reader
@@ -60,12 +63,17 @@ Notes:
 
 - The ladder must be **strictly ascending** — a non-ascending ladder is a parse error, not a sort (the pipeline processes rungs ascending and the superlinear rule depends on it). The run stops at the first rung that exceeds the corpus size, with a note.
 - `--llm-model` / `--llm-api-key` without `--llm-base-url` warn and are ignored (the deterministic stub stays engaged); the API key is never echoed in usage or errors.
+- `--max-concurrency` does not change the tree a rung builds: parallel summarize batches are tree-identical to serial (temperature-0 drafts, disjoint per-community subtrees) — only `build_s` moves.
 - Exit codes: `0` success; `1` usage error or fatal exception; `77` `--smoke` skip when the model asset is absent (ctest maps it to SKIP).
+
+## Build-path concurrency (`--max-concurrency`)
+
+`--max-concurrency <n>` controls how many LLM summarize calls the build runs in flight (T2: at 50k leaves, `build_s` = 3211.99 s is ~15003 serial round-trips — build time is dominated by LLM latency, not clustering). `0` = auto = up to 256 in-flight (the default — each call is HTTP-bound, ~1 CPU core); `1` = serial, byte-identical to the pre-concurrency path (the determinism oracle for comparison runs); `>= 2` = explicit cap. The knob targets the BUILD path only — `build_s` — and the maintenance sweep stays serial regardless. Parallel builds produce the same tree as serial builds (same arena ids, texts, embeddings, tree-shape columns; only timings vary), because summarize runs at temperature 0 and each level's communities are disjoint subtrees — so existing tree-shape expectations and the HNSW-mandatory decision are unaffected.
 
 ## Ladder semantics
 
 - **Cumulative prefixes.** Rung `n` uses the first `n` corpus lines as its leaf set — every larger rung reuses the smaller ones' prefix, so scaling is measured on nested corpora, not disjoint samples.
-- **Per-rung pipeline.** Each rung runs: embed pass over the `n` leaves (timed as `embed_s` — raw embedding throughput) → `maintain::build_tree` with ship-default `BuildOptions` into a **fresh** per-size store `tree_<n>.db` (timed as `build_s` — the pipeline, which re-embeds leaves internally; a stale store is removed first so old trees never leak into the timings or the arena) → arena tallies (`nodes`/`leaves`/`internal`/`depth`/`max_arity` plus `llm_calls`) → memory probes → latency loop → one CSV row.
+- **Per-rung pipeline.** Each rung runs: embed pass over the `n` leaves (timed as `embed_s` — raw embedding throughput) → `maintain::build_tree` with ship-default `BuildOptions` except `max_concurrency` (from `--max-concurrency`) into a **fresh** per-size store `tree_<n>.db` (timed as `build_s` — the pipeline, which re-embeds leaves internally; a stale store is removed first so old trees never leak into the timings or the arena) → arena tallies (`nodes`/`leaves`/`internal`/`depth`/`max_arity` plus `llm_calls`) → memory probes → latency loop → one CSV row.
 - **Held-out query pool.** The next `--queries` corpus lines beyond the last built size (on the default ladder over the full 100K corpus: lines 50,000–50,099) — the **same** pool for every rung, so the E14 latency verdicts are comparable across sizes. With no held-out lines left, the latency columns are 0.
 - **Cold first.** Per query, the first `--repeat` iteration is dropped as cache-warming; percentiles are nearest-rank over the remaining warm repeats. `query_total` = query embed + retrieve + context assembly per repeat; `retrieve_*` excludes the embed.
 - **The 12500 rung.** The superlinear clause compares `t(n)` against `t(n/2)` and `t(n/4)` (t = total_s); 12500 = 50000/4 is what makes the clause evaluable at the top rung (on the default ladder it is evaluable at n=2000 and n=50000). Without it the rule could never be checked at the largest size.
