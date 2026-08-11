@@ -74,6 +74,7 @@ struct CliOptions {
     std::size_t budget{kDefaultBudget};
     std::size_t build_budget_sec{kDefaultBuildBudgetSec};
     std::size_t mem_budget_mib{kDefaultMemBudgetMib};
+    std::size_t max_concurrency{0};  // 0 = auto = up to 256 in-flight LLM calls
     std::optional<std::size_t> generate;
     bool smoke{false};
     std::string llm_base_url;
@@ -104,6 +105,10 @@ void print_usage(std::ostream& out) {
         << "  --build-budget <s>   build wall-time budget in seconds (default: 600)\n"
         << "  --mem-budget <MiB>   peak-RSS budget in MiB; 0 = off (default: 12288 = "
            "12 GiB)\n"
+        << "  --max-concurrency <n>\n"
+        << "                       in-flight LLM summarization calls per build level "
+           "(default: 0 =\n"
+        << "                       auto = up to 256; 1 = serial; >= 2 = explicit cap)\n"
         << "  --generate <n>       write n synthetic sentences to a temp corpus and "
            "benchmark that (smoke/CI)\n"
         << "  --smoke              tiny CI run: ladder 100,200; queries 10; repeat 5; "
@@ -129,7 +134,7 @@ void print_usage(std::ostream& out) {
 
 // Parses a decimal size >= min_value. Fails fast on a leading sign: strtoull("-1")
 // succeeds as ULLONG_MAX without setting errno, silently becoming the max size
-// instead of a usage error (mirrors mcp-server's parse_budget).
+// instead of a usage error (mirrors mcp-server's parse_size).
 bool parse_size(std::string_view text, std::size_t min_value, std::size_t& out) {
     if (text.empty() || text.front() == '-' || text.front() == '+') {
         return false;
@@ -251,6 +256,14 @@ CliParse parse_cli(int argc, char* argv[]) {
             const std::optional<std::string_view> value = value_of();
             if (!value.has_value() ||
                 !parse_size(*value, 0, parsed.options.mem_budget_mib)) {
+                parsed.valid = false;
+                return parsed;
+            }
+        } else if (arg == "--max-concurrency") {
+            // 0 is legal: auto = up to 256 in-flight LLM calls per level.
+            const std::optional<std::string_view> value = value_of();
+            if (!value.has_value() ||
+                !parse_size(*value, 0, parsed.options.max_concurrency)) {
                 parsed.valid = false;
                 return parsed;
             }
@@ -489,9 +502,11 @@ RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
     const auto embed_end = Clock::now();
     r.embed_s = seconds_between(embed_start, embed_end);
 
-    // (c) maintain::build_tree with ship-default BuildOptions, persisting into a
-    // FRESH per-size store: remove-if-exists first, so a stale tree_<n>.db never
-    // leaks into the timings or the arena.
+    // (c) maintain::build_tree with ship-default BuildOptions except
+    // max_concurrency (--max-concurrency: 0 = auto = up to 256 in-flight LLM
+    // summarization calls per level, 1 = serial, >= 2 = explicit cap), persisting
+    // into a FRESH per-size store: remove-if-exists first, so a stale tree_<n>.db
+    // never leaks into the timings or the arena.
     const std::filesystem::path db_path =
         opts.out_dir / ("tree_" + std::to_string(n) + ".db");
     std::error_code ec;
@@ -508,10 +523,12 @@ RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
         leaves.push_back(maintain::LeafInput{corpus[i]});
     }
 
+    maintain::BuildOptions build_opts;
+    build_opts.max_concurrency = opts.max_concurrency;
     const std::size_t calls_before = llm.call_count();
     const auto build_start = Clock::now();
     const maintain::BuildResult build =
-        maintain::build_tree(leaves, embedder, llm, tree_store, maintain::BuildOptions{});
+        maintain::build_tree(leaves, embedder, llm, tree_store, build_opts);
     const auto build_end = Clock::now();
     r.build_s = seconds_between(build_start, build_end);
     r.llm_calls = llm.call_count() - calls_before;
