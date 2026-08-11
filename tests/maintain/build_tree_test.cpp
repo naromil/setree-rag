@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -145,6 +146,84 @@ class FakeLLM : public maintain::TargetLLM {
     mutable std::mutex requests_mutex_;
 };
 
+// The text of the FIRST child from a summarizer user message (the "Child 1: "
+// line). The (C1) template always emits it for an internal parent, so the
+// fallback is unreachable in practice; it exists only to keep the reply total.
+std::string first_child_text(const maintain::ChatParams& params) {
+    const std::string needle = "Child 1: ";
+    const std::string& user = params.messages[1].content;
+    const std::size_t start = user.find(needle);
+    if (start == std::string::npos) {
+        return "summary";
+    }
+    const std::size_t begin = start + needle.size();
+    const std::size_t end = user.find('\n', begin);
+    return user.substr(begin, end - begin);
+}
+
+// A content-deterministic TargetLLM (Phase 3 parity fakes): the reply is a
+// PURE function of the user prompt — the first child's text is echoed back —
+// so identical prompts always produce identical drafts no matter when or on
+// which thread they run. Thread-safe exactly like FakeLLM: atomic call count +
+// mutex-guarded request log (the Phase 1 pattern), so parallel builds can
+// share one instance.
+class ContentFakeLLM : public maintain::TargetLLM {
+   public:
+    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        requests_.push_back(params);
+        ++call_count_;
+        maintain::ChatResult result;
+        result.content = first_child_text(params);
+        return result;
+    }
+
+    std::size_t call_count() const { return call_count_.load(); }
+    // Copies of every request, in ARRIVAL order (nondeterministic under a
+    // parallel batch — never assert order on a concurrent build).
+    std::vector<maintain::ChatParams> requests() const {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        return requests_;
+    }
+
+   private:
+    mutable std::atomic<std::size_t> call_count_{0};
+    mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
+};
+
+// A content-deterministic TargetLLM that ALSO throws a distinctive
+// std::runtime_error when the user prompt contains `marker` — the Phase 3
+// failure-parity fake. Deterministic in BOTH serial and parallel runs: the
+// marker lives in exactly one community's prompt (a unique leaf text), so the
+// same community's job throws regardless of scheduling; the batch then
+// rethrows the lowest failing job index — the same type and message the serial
+// path's first failing community throws.
+class MarkerThrowLLM : public maintain::TargetLLM {
+   public:
+    explicit MarkerThrowLLM(std::string marker) : marker_(std::move(marker)) {}
+
+    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        requests_.push_back(params);
+        ++call_count_;
+        if (params.messages[1].content.find(marker_) != std::string::npos) {
+            throw std::runtime_error("marker-throw fake llm failure");
+        }
+        maintain::ChatResult result;
+        result.content = first_child_text(params);
+        return result;
+    }
+
+    std::size_t call_count() const { return call_count_.load(); }
+
+   private:
+    std::string marker_;
+    mutable std::atomic<std::size_t> call_count_{0};
+    mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
+};
+
 // A TreeStore that absorbs saves without persisting — the abstract-interface
 // test double for every case where persistence is not the thing under test.
 class NoopTreeStore : public core::TreeStore {
@@ -152,6 +231,24 @@ class NoopTreeStore : public core::TreeStore {
     void save_tree(const core::Tree&) override {}
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
+    }
+    void save_calibration_baselines(float, float) override {}
+    std::pair<float, float> load_calibration_baselines() const override {
+        return {1.0F, 1.0F};
+    }
+};
+
+// A TreeStore that FAILS LOUDLY on save — the Phase 3 failure-atomicity spy: a
+// FAILED build must never reach store.save_tree (it runs only after the level
+// loop), so if it does, this logic_error escapes where the LLM error was
+// expected and the parity CHECK fails with the spy's message.
+class SaveFailTreeStore : public core::TreeStore {
+   public:
+    void save_tree(const core::Tree&) override {
+        throw std::logic_error("SaveFailTreeStore: save_tree reached by a failed build");
+    }
+    core::Tree load_tree() const override {
+        throw std::runtime_error("SaveFailTreeStore: load_tree unsupported in this test");
     }
     void save_calibration_baselines(float, float) override {}
     std::pair<float, float> load_calibration_baselines() const override {
@@ -266,6 +363,101 @@ bool leaves_covered_exactly_once(const core::Tree& t, std::size_t leaf_count) {
         }
     }
     return references == leaf_count;
+}
+
+// -----------------------------------------------------------------------------------
+// Phase 3 parity harness: circle-corpus builders + BIT-EXACT arena comparison
+// -----------------------------------------------------------------------------------
+
+// The j-th cluster point on the unit circle (the 8-cluster corpus below).
+std::pair<float, float> circle_point(std::size_t j) {
+    const double ang = 2.0 * 3.14159265358979323846 * static_cast<double>(j) / 8.0;
+    return {static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang))};
+}
+
+// The Phase 3 parity corpus: 8 clusters x 5 leaves; every leaf of a cluster
+// shares ONE circle point, so Leiden deterministically recovers 8 communities
+// at level 0 (> 7 -> the parallel batch runs there), 4 at level 1, then a
+// single root over them — a >= 2-level build with a > 7-community level.
+std::vector<maintain::LeafInput> make_circle_corpus() {
+    std::vector<maintain::LeafInput> leaves;
+    leaves.reserve(40);
+    for (std::size_t j = 0; j < 8; ++j) {
+        for (std::size_t l = 0; l < 5; ++l) {
+            leaves.push_back(maintain::LeafInput{"L" + std::to_string(j * 10 + l)});
+        }
+    }
+    return leaves;
+}
+
+// One circle-corpus build at the given concurrency with FRESH fakes (so the
+// LLM call count is per-build). The content fake replies with a leaf text, so
+// every embedded text (leaves AND drafts) hits the override map.
+struct ParallelBuild {
+    maintain::BuildResult result;
+    std::size_t llm_calls{0};
+};
+
+ParallelBuild build_circle_tree(const std::vector<maintain::LeafInput>& leaves,
+                                std::size_t max_concurrency) {
+    FakeEmbedder emb(2);
+    for (std::size_t j = 0; j < 8; ++j) {
+        const auto [x, y] = circle_point(j);
+        for (std::size_t l = 0; l < 5; ++l) {
+            emb.overrides["L" + std::to_string(j * 10 + l)] = {x, y};
+        }
+    }
+    ContentFakeLLM llm;
+    maintain::BuildOptions opts;
+    opts.resolution = 1.0F;
+    opts.min_comm_size = 4;
+    opts.k_neighbors = 8;  // 4 intra-cluster + 2 per adjacent cluster
+    opts.arity_cap = 7;
+    opts.max_concurrency = max_concurrency;
+    NoopTreeStore store;
+
+    ParallelBuild out;
+    out.result = maintain::build_tree(leaves, emb, llm, store, opts);
+    out.llm_calls = llm.call_count();
+    return out;
+}
+
+// True when two float vectors are BIT-identical (raw bit patterns via
+// bit_cast): the parity contract demands byte-identical arena content, so any
+// -0.0/0.0 difference or reordering must FAIL loudly, not pass approximately.
+bool bit_exact_floats(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::bit_cast<std::uint32_t>(a[i]) != std::bit_cast<std::uint32_t>(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// True when two built arenas are IDENTICAL node-for-node: same size, same root,
+// and per node the same text, is_leaf, child_ids, subtree_depth, loss, and
+// BIT-EXACT own_embedding and fidelity (the Phase 3 serial-vs-parallel parity
+// contract — the parallel batch must leave a byte-identical arena).
+bool arenas_identical(const core::Tree& a, const core::Tree& b) {
+    const std::size_t n = node_count(a);
+    if (n != node_count(b) || a.root() != b.root()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node& na = a.node(static_cast<core::NodeId>(i));
+        const core::Node& nb = b.node(static_cast<core::NodeId>(i));
+        if (na.text != nb.text || na.is_leaf != nb.is_leaf ||
+            na.child_ids != nb.child_ids || na.subtree_depth != nb.subtree_depth ||
+            std::bit_cast<std::uint32_t>(na.loss) != std::bit_cast<std::uint32_t>(nb.loss) ||
+            !bit_exact_floats(na.own_embedding.values, nb.own_embedding.values) ||
+            !bit_exact_floats(na.fidelity, nb.fidelity)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Fail-fast assertions: a call that throws the expected exception type returns
@@ -423,6 +615,9 @@ void run_two_clusters_multi_level() {
         opts.min_comm_size = 4;
         opts.k_neighbors = 32;  // >= 11 -> complete graph on positive-sim pairs
         opts.arity_cap = 7;
+        // The FakeLLM script is ORDER-scripted (dA before dB): pin the serial
+        // path so the drafts land on the pinned nodes (Phase 3).
+        opts.max_concurrency = 1;
 
         const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
 
@@ -632,6 +827,119 @@ void run_guards() {
     }
 }
 
+// -----------------------------------------------------------------------------------
+// Phase 3 (1): serial-vs-parallel parity — the parallel batch must leave a
+// BYTE-IDENTICAL arena to the serial path (ADR-0015 §3). The circle corpus
+// takes the batch path at BOTH level 0 (8 communities > 7) and level 1
+// (4 communities > 1). Repeated iterations shake out scheduling nondeterminism.
+// -----------------------------------------------------------------------------------
+void run_parallel_parity() {
+    const std::vector<maintain::LeafInput> leaves = make_circle_corpus();
+
+    // The serial oracle (max_concurrency = 1 = the pre-concurrency path).
+    const ParallelBuild serial = build_circle_tree(leaves, /*max_concurrency=*/1);
+
+    // Structural pins proving the batch path ran: exactly 8 internal nodes
+    // whose children are all leaves (the 8 level-0 communities), and a build
+    // spanning at least 2 levels (8 level-1 nodes -> 4 -> root).
+    std::size_t parents_over_leaves = 0;
+    const std::size_t total = node_count(serial.result.tree);
+    for (std::size_t i = 0; i < total; ++i) {
+        const core::Node& n = serial.result.tree.node(static_cast<core::NodeId>(i));
+        bool all_leaf_children = !n.is_leaf && !n.child_ids.empty();
+        for (const core::NodeId child : n.child_ids) {
+            all_leaf_children = all_leaf_children &&
+                                serial.result.tree.node(child).is_leaf;
+        }
+        if (all_leaf_children) {
+            ++parents_over_leaves;
+        }
+    }
+    CHECK(parents_over_leaves == 8,
+          "level 0 must recover the 8 clusters (> 7 communities -> batch path)",
+          "parity");
+    CHECK(serial.result.tree.node(serial.result.root).subtree_depth >= 2,
+          "the build must span at least 2 levels", "parity");
+    // 8 level-0 drafts + 4 level-1 drafts + 1 root draft (each parent in the
+    // circle corpus is a 2-token in-budget reply -> exactly one call).
+    CHECK(serial.llm_calls == 13, "the serial oracle must make exactly 13 calls",
+          "parity");
+
+    // Every parallel config must reproduce the serial arena BIT-EXACTLY and
+    // make the same number of LLM calls; 5 iterations each shake out races.
+    const std::size_t serial_calls = serial.llm_calls;
+    for (const std::size_t concurrency : {std::size_t{2}, std::size_t{0}}) {
+        for (int iter = 0; iter < 5; ++iter) {
+            const ParallelBuild parallel = build_circle_tree(leaves, concurrency);
+            CHECK(arenas_identical(serial.result.tree, parallel.result.tree),
+                  "a parallel build must leave a byte-identical arena", "parity");
+            CHECK(parallel.llm_calls == serial_calls,
+                  "a parallel build must make the same number of LLM calls", "parity");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// Phase 3 (2): failure parity — a mid-build LLM throw must surface the SAME
+// exception type and message in serial and parallel builds, and a FAILED build
+// must never reach the store (save_tree runs only after the level loop). The
+// marker "L20" (cluster 2's leaf text) appears in exactly one community's
+// prompt, so the same job throws regardless of scheduling.
+// -----------------------------------------------------------------------------------
+std::string expect_marker_failure(std::size_t max_concurrency) {
+    const std::vector<maintain::LeafInput> leaves = make_circle_corpus();
+    FakeEmbedder emb(2);
+    for (std::size_t j = 0; j < 8; ++j) {
+        const auto [x, y] = circle_point(j);
+        for (std::size_t l = 0; l < 5; ++l) {
+            emb.overrides["L" + std::to_string(j * 10 + l)] = {x, y};
+        }
+    }
+    MarkerThrowLLM llm("L20");
+    maintain::BuildOptions opts;
+    opts.resolution = 1.0F;
+    opts.min_comm_size = 4;
+    opts.k_neighbors = 8;
+    opts.arity_cap = 7;
+    opts.max_concurrency = max_concurrency;
+    SaveFailTreeStore store;
+
+    try {
+        (void)maintain::build_tree(leaves, emb, llm, store, opts);
+    } catch (const std::runtime_error& e) {
+        return e.what();
+    } catch (const std::exception& e) {
+        // A NON-runtime_error escaping means persistence was reached (the save
+        // spy) or a different contract broke — both must fail the parity CHECK.
+        return std::string("unexpected exception type: ") + e.what();
+    }
+    return "";
+}
+
+void run_parallel_failure_parity() {
+    const std::string serial_message = expect_marker_failure(/*max_concurrency=*/1);
+    const std::string parallel_message = expect_marker_failure(/*max_concurrency=*/2);
+    CHECK(serial_message == "marker-throw fake llm failure",
+          "the serial build must surface the marker throw with its message",
+          "failure parity");
+    CHECK(parallel_message == serial_message,
+          "the parallel build must throw the same type and message", "failure parity");
+}
+
+// -----------------------------------------------------------------------------------
+// Phase 3 (3): explicit cap — max_concurrency = 4 with the content-deterministic
+// fake must reproduce the serial oracle BIT-EXACTLY with the same LLM call count.
+// -----------------------------------------------------------------------------------
+void run_parallel_cap_four() {
+    const std::vector<maintain::LeafInput> leaves = make_circle_corpus();
+    const ParallelBuild serial = build_circle_tree(leaves, /*max_concurrency=*/1);
+    const ParallelBuild capped = build_circle_tree(leaves, /*max_concurrency=*/4);
+    CHECK(arenas_identical(serial.result.tree, capped.result.tree),
+          "a capped parallel build must leave a byte-identical arena", "cap");
+    CHECK(capped.llm_calls == serial.llm_calls,
+          "a capped parallel build must make the same number of LLM calls", "cap");
+}
+
 }  // namespace
 
 int main() {
@@ -641,6 +949,9 @@ int main() {
     run_two_clusters_multi_level();
     run_arity_cap_twenty();
     run_guards();
+    run_parallel_parity();
+    run_parallel_failure_parity();
+    run_parallel_cap_four();
 
     if (g_failures == 0) {
         std::printf("tree-rag-maintain-build-tree-test: ALL CHECKS PASSED\n");

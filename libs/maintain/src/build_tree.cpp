@@ -12,6 +12,8 @@
 #include "tree_rag/core/embedding.hpp"
 #include "tree_rag/core/fidelity.hpp"
 #include "tree_rag/maintain/clustering.hpp"
+#include "tree_rag/maintain/summarize_draft.hpp"
+#include "tree_rag/maintain/thread_pool.hpp"
 
 namespace tree_rag::maintain {
 
@@ -189,6 +191,15 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
         embs.push_back(tree.node(id).own_embedding);
     }
 
+    // One worker pool per build_tree call, reused across ALL levels
+    // (ADR-0015 §2). 0 = auto = up to 256 in-flight summarization calls; the
+    // pool spawns workers LAZILY per batch, so a serial-only build (1 community
+    // per level, or opts.max_concurrency == 1) never spawns a thread. The pool
+    // lives for the whole function and joins its workers on scope exit.
+    constexpr std::size_t kAutoConcurrencyCap = 256;
+    ThreadPool pool(opts.max_concurrency == 0 ? kAutoConcurrencyCap
+                                              : opts.max_concurrency);
+
     // Cluster-summarize loop, hard-capped at 16 levels.
     constexpr std::size_t kMaxLevels = 16;
     NodeId root = 0;
@@ -218,18 +229,78 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
         }
 
         // b + c. One internal node per community (ascending id), summarized
-        // bottom-up in creation order.
+        // bottom-up in creation order. When a level has more than one
+        // community and concurrency is enabled, the level's summarizations
+        // run as ONE batch on the pool (ADR-0015 §2); the serial loop stays
+        // the determinism oracle — the batch must leave a byte-identical
+        // arena (same ids, texts, embeddings, fidelity/loss, depths).
         std::vector<NodeId> new_nodes;
         new_nodes.reserve(community_count);
-        for (std::size_t c = 0; c < community_count; ++c) {
-            std::vector<NodeId> child_ids;
-            for (std::size_t i = 0; i < node_count; ++i) {
-                if (part[i] == c) {
-                    child_ids.push_back(current[i]);
+        if (community_count > 1 && opts.max_concurrency > 1) {
+            // a + b. Pre-create EVERY parent on the build thread, ascending
+            // community order: the child lists and birth mean embeddings are
+            // computed exactly as the serial path computes them
+            // (mean_of_embeddings over the members' own_embeddings), the text
+            // is "", and add_node assigns the arena ids in the same order the
+            // serial path would (next_free_id probes the same contiguous
+            // arena, so the tracked next id stays exact). No set_root yet —
+            // the level root is fixed only after the batch joins.
+            std::size_t next_id = next_free_id(tree);
+            for (std::size_t c = 0; c < community_count; ++c) {
+                std::vector<NodeId> child_ids;
+                for (std::size_t i = 0; i < node_count; ++i) {
+                    if (part[i] == c) {
+                        child_ids.push_back(current[i]);
+                    }
                 }
+                std::vector<Embedding> child_embs;
+                child_embs.reserve(child_ids.size());
+                for (const NodeId child_id : child_ids) {
+                    child_embs.push_back(tree.node(child_id).own_embedding);
+                }
+                Node parent;
+                parent.text = "";
+                parent.is_leaf = false;
+                parent.own_embedding = mean_of_embeddings(child_embs);
+                parent.child_ids = std::move(child_ids);
+                new_nodes.push_back(static_cast<NodeId>(next_id));
+                tree.add_node(std::move(parent));
+                ++next_id;
             }
-            new_nodes.push_back(create_summarized_parent(tree, std::move(child_ids), embedder,
-                                                         llm, opts.summarize));
+
+            // c. One job per parent: the read-only draft + a Subtree-scope
+            // commit. Jobs are independent: communities partition this
+            // level's nodes, so each parent's subtree is disjoint — drafts
+            // read only their own subtree, commits write only their own arena
+            // slot plus their own subtree, and no add_node happens during the
+            // batch. On a job exception the batch DRAINS and rethrows the
+            // LOWEST job index's exception — the same type and message the
+            // serial path's first failing community would throw (fail-late vs
+            // serial fail-fast parity); it propagates out of build_tree, and
+            // nothing is persisted because save_tree runs only after the loop.
+            pool.run_batch(community_count, [&tree, &embedder, &llm, &opts,
+                                             &new_nodes, d_emb](std::size_t c) {
+                const NodeId parent_id = new_nodes[c];
+                SummarizeDraft draft =
+                    summarize_draft(tree, embedder, llm, opts.summarize, parent_id);
+                commit_summarize(tree, parent_id, std::move(draft), d_emb,
+                                 SummarizeDpScope::Subtree);
+            });
+
+            // d. The root state the serial path leaves behind after its last
+            // summarize: the last created parent.
+            tree.set_root(new_nodes.back());
+        } else {
+            for (std::size_t c = 0; c < community_count; ++c) {
+                std::vector<NodeId> child_ids;
+                for (std::size_t i = 0; i < node_count; ++i) {
+                    if (part[i] == c) {
+                        child_ids.push_back(current[i]);
+                    }
+                }
+                new_nodes.push_back(create_summarized_parent(tree, std::move(child_ids),
+                                                             embedder, llm, opts.summarize));
+            }
         }
 
         // d. 1 community -> that node is the root.

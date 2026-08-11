@@ -30,6 +30,12 @@ struct BuildOptions {
     std::size_t min_comm_size{4};
     std::size_t k_neighbors{32};
     std::size_t arity_cap{kDefaultArityCap};
+    // Maximum number of in-flight LLM summarization calls per level
+    // (ADR-0015 §1). 0 = auto = up to 256 in-flight calls; 1 = serial (the
+    // determinism oracle — byte-identical to the pre-concurrency path);
+    // >= 2 = an explicit in-flight cap. The parallel batch of step (c) below
+    // runs only when a level has > 1 community AND this is > 1.
+    std::size_t max_concurrency{0};
     SummarizeOptions summarize;
 };
 
@@ -54,11 +60,20 @@ struct BuildResult {
 //      are the community's member nodes (ascending) and whose birth
 //      own_embedding is the mean of the members' own_embeddings (dimension
 //      validated), text "".
-//   c. Summarize each new node bottom-up (creation order) via
-//      summarize_subtree. Because that routine's whole-tree fidelity DP walks
-//      from tree.root(), each new node is made the root of the partial arena
-//      just before its own summarize, so the DP reaches it (it has no parent
-//      yet); the final set_root happens at convergence.
+//   c. Summarize each new node bottom-up (creation order). When a level has
+//      > 1 community AND opts.max_concurrency > 1, ALL parents are first
+//      pre-created in community order (placeholder text "", birth mean
+//      embedding, arena ids assigned in the same order the serial path would
+//      assign them), then ONE job per parent runs summarize_draft +
+//      commit_summarize(..., SummarizeDpScope::Subtree) on the thread pool —
+//      jobs are independent because communities partition the level, so each
+//      parent's subtree is disjoint — and the level root is set to the last
+//      parent after the batch joins. Otherwise the serial path is unchanged:
+//      each node is summarized via summarize_subtree right after creation;
+//      because that routine's whole-tree fidelity DP walks from tree.root(),
+//      each new node is made the root of the partial arena just before its
+//      own summarize, so the DP reaches it (it has no parent yet); the final
+//      set_root happens at convergence.
 //   d. 1 community -> that node is the root. <= 7 communities -> a NEW root over
 //      all the new nodes (single summarize). > 7 -> the new nodes become the
 //      next level's current set (with their POST-SUMMARIZE own_embeddings) and
