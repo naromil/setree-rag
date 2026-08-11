@@ -21,6 +21,7 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -130,6 +132,7 @@ class FakeLLM : public maintain::TargetLLM {
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
     maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
         if (i < script_.size() && script_[i] == kThrowSentinel) {
@@ -140,8 +143,13 @@ class FakeLLM : public maintain::TargetLLM {
         return result;
     }
 
-    std::size_t call_count() const { return call_count_; }
-    const std::vector<maintain::ChatParams>& requests() const { return requests_; }
+    std::size_t call_count() const { return call_count_.load(); }
+    // Copies of every request, in call order, taken under the same lock that
+    // guards complete()'s push (by value: a copy is the safe surface).
+    std::vector<maintain::ChatParams> requests() const {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        return requests_;
+    }
 
     // How many scripted responses remain unconsumed (0 once the script is spent).
     std::size_t remaining() const {
@@ -150,8 +158,9 @@ class FakeLLM : public maintain::TargetLLM {
 
    private:
     std::vector<std::string> script_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
 };
 
 // A TreeStore that absorbs saves without persisting — the abstract-interface test

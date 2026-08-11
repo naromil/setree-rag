@@ -23,7 +23,7 @@
 # Dependencies found via pkg-config (verified on this system: `libcurl`, `nlohmann_json`
 # both present). No hard-coded include paths.
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.84)
 pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
 
 add_library(tree_rag_maintain STATIC

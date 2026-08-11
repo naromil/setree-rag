@@ -2,8 +2,6 @@
 
 #include <string>
 
-#include <curl/curl.h>
-
 #include "tree_rag/maintain/target_llm.hpp"
 
 namespace tree_rag::maintain {
@@ -32,9 +30,12 @@ struct OpenAiCompatibleLlmConfig {
 // Content-Type: application/json and (iff api_key is set) Authorization: Bearer <key>.
 //
 // Lifecycle: construct ONCE per maintenance pass and reuse the instance across all
-// subtree operations in that pass — the underlying libcurl easy handle (and thus the
-// HTTP connection) is kept alive for the object's lifetime, so repeated `complete()`
-// calls reuse the connection rather than reconnecting each time.
+// subtree operations in that pass. Connection reuse is per-thread: each thread that
+// calls `complete()` lazily creates its own libcurl easy handle on first use,
+// reuses it across calls on that thread, and frees it at thread exit. `complete()`
+// is safe to call concurrently from multiple threads; every call re-binds all
+// per-call options (URL, Authorization header, request body, write target), so no
+// state leaks between instances or threads.
 //
 // Retry policy (E2), bounded to transient failures only:
 //   * retries ONLY on CURLE_COULDNT_CONNECT, CURLE_OPERATION_TIMEDOUT, HTTP 5xx
@@ -43,8 +44,9 @@ struct OpenAiCompatibleLlmConfig {
 //   * after retries are exhausted: throw std::runtime_error with the last error
 // Callers see a single success-or-throw contract; no retry logic anywhere else.
 //
-// Errors: constructor throws std::invalid_argument on an empty base_url; `complete()`
-// throws std::runtime_error on transport/HTTP/parse failures.
+// Errors: constructor throws std::invalid_argument on an empty base_url, or
+// std::runtime_error if libcurl cannot create the constructing thread's easy
+// handle; `complete()` throws std::runtime_error on transport/HTTP/parse failures.
 class OpenAiCompatibleLlm final : public TargetLLM {
    public:
     explicit OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config);
@@ -56,9 +58,7 @@ class OpenAiCompatibleLlm final : public TargetLLM {
     ChatResult complete(const ChatParams& params) const override;
 
    private:
-    mutable std::string response_body_;  // scratch buffer fed by curl's write callback
-    OpenAiCompatibleLlmConfig config_;
-    CURL* handle_;
+    OpenAiCompatibleLlmConfig config_;  // read-only after construction
 };
 
 }  // namespace tree_rag::maintain

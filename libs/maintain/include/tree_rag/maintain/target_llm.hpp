@@ -37,7 +37,8 @@ struct ChatResult {
 // round-trip returning the full assistant text.
 //
 // Implementations are constructed once per maintenance pass and reused across all
-// subtree operations in that pass (connection/socket reuse).
+// subtree operations in that pass (connection/socket reuse). Implementations are
+// safe for concurrent use: a single instance may be shared by multiple threads.
 class TargetLLM {
    public:
     virtual ~TargetLLM() = default;
@@ -45,9 +46,12 @@ class TargetLLM {
     TargetLLM(const TargetLLM&) = delete;
     TargetLLM& operator=(const TargetLLM&) = delete;
 
-    // Performs one chat-completions round-trip. Success-or-throw contract: on
-    // success returns the assistant content; on failure throws (never returns a
-    // partially-satisfied result) — retry policy lives entirely inside the impl.
+    // Performs one chat-completions round-trip. Thread-safety contract: concurrent
+    // calls from multiple threads are supported, and each implementation must
+    // guarantee thread safety of `complete()` (no other methods are promised).
+    // Success-or-throw contract: on success returns the assistant content; on
+    // failure throws (never returns a partially-satisfied result) — retry policy
+    // lives entirely inside the impl.
     virtual ChatResult complete(const ChatParams&) const = 0;
 };
 

@@ -17,6 +17,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -76,7 +77,10 @@ struct MockResponse {
 class MockServer {
    public:
     // Binds + listens NOW (so port() is valid and no accept race), then serves one
-    // connection per entry in `responses` (in order) on a background thread.
+    // connection per entry in `responses` (in order) on a background thread. Each
+    // accepted connection is handled on its own thread, so several clients can be
+    // in flight simultaneously; every handler thread is joined before the
+    // destructor returns.
     explicit MockServer(std::vector<MockResponse> responses);
     ~MockServer();
 
@@ -91,6 +95,7 @@ class MockServer {
 
    private:
     void serve_loop();
+    void handle_connection(int conn, const MockResponse& response);
 
     int listen_fd_{-1};
     int port_{0};
@@ -278,44 +283,84 @@ std::vector<CapturedRequest> MockServer::wait_for_requests(std::size_t n) {
 }
 
 void MockServer::serve_loop() {
+    std::vector<std::thread> handlers;
+    handlers.reserve(responses_.size());
     for (std::size_t i = 0; i < responses_.size(); ++i) {
         // Poll for an incoming connection with a short tick so destructor's
         // stop_ flag is honored promptly. A poll timeout (pr==0) is NOT a failure:
         // it just means no connection has arrived yet, so keep waiting.
         while (true) {
             if (stop_.load()) {
-                return;
+                break;
             }
             pollfd pfd{listen_fd_, POLLIN, 0};
             const int pr = ::poll(&pfd, 1, 50);
             if (pr < 0 && errno == EINTR) {
                 continue;
             }
-            if (pr < 0 || (pfd.revents & POLLERR) || (pfd.revents & POLLHUP)) {
-                return;  // listen socket is gone (stopped)
+            if (pr < 0 || (pfd.revents & POLLERR) || (pfd.revents & POLLHUP) ||
+                (pfd.revents & POLLNVAL)) {
+                break;  // listen socket is gone (stopped)
             }
             if (pr > 0 && (pfd.revents & POLLIN)) {
                 break;  // connection ready to accept
             }
+        }
+        if (stop_.load()) {
+            break;  // destructor asked to stop: serve no more connections
         }
 
         sockaddr_in peer{};
         socklen_t peer_len = sizeof(peer);
         int conn = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &peer_len);
         if (conn < 0) {
-            return;
+            break;  // listen socket is gone (stopped)
         }
 
-        CapturedRequest req;
-        const bool parsed = mock::read_request(conn, req);
-        if (parsed) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            requests_.push_back(std::move(req));
-            captured_.notify_all();
-        }
-        (void)mock::send_all(conn, mock::build_response(responses_[i]));
-        mock::close_fd(conn);
+        // Serve each connection on its own handler thread so concurrent clients
+        // never block each other. Response `i` goes to the i-th ACCEPTED connection
+        // (not the i-th request), preserving the sequential script semantics of the
+        // single-threaded loop for the retry tests. The handler body is
+        // exception-proofed: read_request can throw on a malformed request
+        // (std::stoul), and an uncaught exception in a std::thread would call
+        // std::terminate.
+        handlers.emplace_back([this, conn, response = responses_[i]] {
+            try {
+                handle_connection(conn, response);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "mock server: connection handler failed: %s\n",
+                             e.what());
+                int fd = conn;  // lambda captures are const; close_fd needs int&
+                mock::close_fd(fd);
+            }
+        });
     }
+
+    // All responses served (or the server stopped): wait for every in-flight
+    // handler, so the destructor can tear down with no detached threads.
+    for (std::thread& handler : handlers) {
+        handler.join();
+    }
+}
+
+void MockServer::handle_connection(int conn, const MockResponse& response) {
+    // A half-open peer (connected but never sending) must not hang the
+    // destructor, which joins every handler thread: bound recv/send so a
+    // stalled connection is dropped after kIoTimeout instead of blocking
+    // forever. Well-behaved clients are unaffected (they send promptly).
+    const timeval kIoTimeout{5, 0};
+    (void)::setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &kIoTimeout, sizeof(kIoTimeout));
+    (void)::setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &kIoTimeout, sizeof(kIoTimeout));
+
+    CapturedRequest req;
+    const bool parsed = mock::read_request(conn, req);
+    if (parsed) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        requests_.push_back(std::move(req));
+        captured_.notify_all();
+    }
+    (void)mock::send_all(conn, mock::build_response(response));
+    mock::close_fd(conn);
 }
 
 // --- Test helpers -------------------------------------------------------------------
@@ -555,6 +600,155 @@ void run_connection_refused_retries_then_throws() {
           "error message must describe the failure", "conn-refused");
 }
 
+// Runs `calls_per_thread` complete() calls on `worker_count` threads and reports
+// any exception that escapes. `call(i)` is invoked once per iteration with the
+// per-thread call index, so a worker can alternate between callables on EVERY
+// call — the shared per-thread curl handle is exercised across both instances.
+// Callers then assert on the captured requests.
+void run_workers(std::size_t worker_count, std::size_t calls_per_thread,
+                 const std::function<maintain::ChatResult(std::size_t)>& call,
+                 std::atomic<int>& failures, const char* tag) {
+    std::vector<std::thread> workers;
+    workers.reserve(worker_count);
+    for (std::size_t w = 0; w < worker_count; ++w) {
+        workers.emplace_back([&] {
+            for (std::size_t i = 0; i < calls_per_thread; ++i) {
+                try {
+                    (void)call(i);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "  %s worker call failed: %s\n", tag, e.what());
+                    failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (std::thread& worker : workers) {
+        worker.join();
+    }
+}
+
+void run_concurrent_complete_many_threads() {
+    // One instance, 8 threads x 25 calls = 200 concurrent calls against one server.
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kCallsPerThread = 25;
+    std::vector<MockResponse> responses;
+    responses.reserve(kThreads * kCallsPerThread);
+    for (std::size_t i = 0; i < kThreads * kCallsPerThread; ++i) {
+        responses.push_back(ok_response("concurrent-" + std::to_string(i)));
+    }
+    MockServer server(std::move(responses));
+    maintain::OpenAiCompatibleLlmConfig base;
+    base.api_key = "concurrent-key";
+    base.model = "concurrent-model";
+    base.max_retries = 1;
+    base.timeout_s = 30;
+    maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+
+    std::atomic<int> failures{0};
+    run_workers(kThreads, kCallsPerThread,
+                [&](std::size_t) { return llm.complete(sample_params()); }, failures,
+                "concurrent");
+    CHECK(failures.load() == 0,
+          "all 200 concurrent complete() calls must succeed", "concurrent");
+
+    const std::vector<CapturedRequest> reqs = server.wait_for_requests(200);
+    CHECK(reqs.size() == 200, "server must capture all 200 concurrent requests",
+          "concurrent");
+    for (const CapturedRequest& req : reqs) {
+        CHECK(req.method == "POST", "concurrent request method must be POST",
+              "concurrent");
+        CHECK(req.path == "/v1/chat/completions",
+              "concurrent request path must be {base_url}/chat/completions",
+              "concurrent");
+        CHECK(req.authorization == "Bearer concurrent-key",
+              "concurrent requests must carry the instance's Authorization header",
+              "concurrent");
+        const json_ns::json body = json_ns::json::parse(req.body);
+        CHECK(body["model"] == "concurrent-model",
+              "concurrent requests must carry the instance's model field",
+              "concurrent");
+    }
+}
+
+void run_concurrent_instances_no_leak() {
+    // Two instances with DIFFERENT configs hammered concurrently, each worker
+    // ALTERNATING instances on every call (i % 2): the same thread's shared
+    // per-thread curl handle is rebound between the two instances back-to-back.
+    // Every request captured on server A must still carry A's key/model and
+    // every request on server B must carry B's — a "set options once, never
+    // rebind" regression on the shared handle would leak the previous
+    // instance's Authorization/model into the next call and fail here.
+    //
+    // 2 * kThreadsPerInstance workers x kCallsPerThread alternating calls land
+    // exactly kTotal requests on EACH server (half the calls go to A, half to
+    // B) — the same 4-threads-x-10-calls-per-instance traffic as before.
+    constexpr std::size_t kThreadsPerInstance = 4;
+    constexpr std::size_t kCallsPerThread = 10;
+    constexpr std::size_t kTotal = kThreadsPerInstance * kCallsPerThread;
+
+    std::vector<MockResponse> responses_a;
+    std::vector<MockResponse> responses_b;
+    responses_a.reserve(kTotal);
+    responses_b.reserve(kTotal);
+    for (std::size_t i = 0; i < kTotal; ++i) {
+        responses_a.push_back(ok_response("a-" + std::to_string(i)));
+        responses_b.push_back(ok_response("b-" + std::to_string(i)));
+    }
+    MockServer server_a(std::move(responses_a));
+    MockServer server_b(std::move(responses_b));
+
+    maintain::OpenAiCompatibleLlmConfig cfg_a;
+    cfg_a.api_key = "key-A";
+    cfg_a.model = "model-a";
+    cfg_a.max_retries = 1;
+    cfg_a.timeout_s = 30;
+    maintain::OpenAiCompatibleLlm llm_a(client_config(server_a, cfg_a));
+
+    maintain::OpenAiCompatibleLlmConfig cfg_b;
+    cfg_b.api_key = "key-B";
+    cfg_b.model = "model-b";
+    cfg_b.max_retries = 1;
+    cfg_b.timeout_s = 30;
+    maintain::OpenAiCompatibleLlm llm_b(client_config(server_b, cfg_b));
+
+    std::atomic<int> failures{0};
+    run_workers(2 * kThreadsPerInstance, kCallsPerThread,
+                [&](std::size_t i) {
+                    return (i % 2 == 0) ? llm_a.complete(sample_params())
+                                        : llm_b.complete(sample_params());
+                },
+                failures, "cross-instance");
+    CHECK(failures.load() == 0,
+          "all concurrent complete() calls on both instances must succeed",
+          "cross-instance");
+
+    const std::vector<CapturedRequest> reqs_a = server_a.wait_for_requests(kTotal);
+    CHECK(reqs_a.size() == kTotal, "server A must capture all its requests",
+          "cross-instance");
+    for (const CapturedRequest& req : reqs_a) {
+        CHECK(req.authorization == "Bearer key-A",
+              "server A must see exactly key-A's Authorization header",
+              "cross-instance");
+        const json_ns::json body = json_ns::json::parse(req.body);
+        CHECK(body["model"] == "model-a",
+              "server A must see exactly model-a in the request body",
+              "cross-instance");
+    }
+
+    const std::vector<CapturedRequest> reqs_b = server_b.wait_for_requests(kTotal);
+    CHECK(reqs_b.size() == kTotal, "server B must capture all its requests",
+          "cross-instance");
+    for (const CapturedRequest& req : reqs_b) {
+        CHECK(req.authorization == "Bearer key-B",
+              "server B must see exactly key-B's Authorization header",
+              "cross-instance");
+        const json_ns::json body = json_ns::json::parse(req.body);
+        CHECK(body["model"] == "model-b",
+              "server B must see exactly model-b in the request body",
+              "cross-instance");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -566,6 +760,8 @@ int main() {
     run_5xx_exhausts_retries_throws();
     run_malformed_json_throws_no_retry();
     run_connection_refused_retries_then_throws();
+    run_concurrent_complete_many_threads();
+    run_concurrent_instances_no_leak();
 
     if (g_failures == 0) {
         std::printf("tree-rag-maintain-test: ALL CHECKS PASSED\n");

@@ -25,6 +25,7 @@
 // {L1, L2, C2}, and a budget-2 call (which cannot hold L1+L2+C2 at 3 tokens)
 // collapses the root frame to {P}.
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -33,6 +34,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -108,6 +110,7 @@ class FakeLLM : public maintain::TargetLLM {
         : script_(std::move(script)), throw_on_call_(throw_on_call) {}
 
     maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
         if (throw_on_call_.has_value() && i == *throw_on_call_) {
@@ -118,8 +121,13 @@ class FakeLLM : public maintain::TargetLLM {
         return result;
     }
 
-    std::size_t call_count() const { return call_count_; }
-    const std::vector<maintain::ChatParams>& requests() const { return requests_; }
+    std::size_t call_count() const { return call_count_.load(); }
+    // Copies of every request, in call order, taken under the same lock that
+    // guards complete()'s push (by value: a copy is the safe surface).
+    std::vector<maintain::ChatParams> requests() const {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        return requests_;
+    }
 
     // How many scripted responses remain unconsumed (0 once the script is spent).
     std::size_t remaining() const {
@@ -129,8 +137,9 @@ class FakeLLM : public maintain::TargetLLM {
    private:
     std::vector<std::string> script_;
     std::optional<std::size_t> throw_on_call_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
 };
 
 // The maintain-test deterministic embedder (tests/maintain/build_tree_test.cpp
@@ -804,7 +813,7 @@ void run_trigger_maintain_epsilon_gate() {
               "P's RC2 must succeed on draft 1 (floor 1.5·5 = 7.5 > recomputed "
               "‖fid(P)‖ ≈ 0.707)",
               "maintain epsilon");
-        const std::string& user = fx.llm->requests()[0].messages[1].content;
+        const std::string user = fx.llm->requests()[0].messages[1].content;
         CHECK(user.find("Anchors for child 1: L1 fact; L2 fact") != std::string::npos,
               "ε = 1.0 must qualify A and emit its anchors in id-tie-break order",
               "maintain epsilon");
@@ -835,7 +844,7 @@ void run_trigger_maintain_epsilon_gate() {
               "maintain epsilon stale");
         CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
               "P's RC2 must still succeed on draft 1", "maintain epsilon stale");
-        const std::string& user = fx.llm->requests()[0].messages[1].content;
+        const std::string user = fx.llm->requests()[0].messages[1].content;
         CHECK(user.find("Anchors for child") == std::string::npos,
               "ε = 100.0 must gate A and B out: no anchor block in the draft prompt",
               "maintain epsilon stale");

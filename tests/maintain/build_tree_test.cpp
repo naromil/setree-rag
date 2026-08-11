@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -94,15 +96,16 @@ class FakeEmbedder : public core::Embedder {
         return v;
     }
 
-    std::size_t embed_count() const { return embed_count_; }
+    std::size_t embed_count() const { return embed_count_.load(); }
 
     // text -> exact embedding. An override MAY return a wrong-size vector; that is the
-    // embedder-contract corruption the fail-fast tests rely on.
+    // embedder-contract corruption the fail-fast tests rely on. Not safe to mutate
+    // concurrently: embed() reads this map without a lock.
     std::map<std::string, std::vector<float>> overrides;
 
    private:
     std::size_t dim_;
-    mutable std::size_t embed_count_{0};
+    mutable std::atomic<std::size_t> embed_count_{0};
 };
 
 // A scripted TargetLLM: call i returns script[i]; a call past the end of the
@@ -114,6 +117,7 @@ class FakeLLM : public maintain::TargetLLM {
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
     maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
         maintain::ChatResult result;
@@ -121,8 +125,13 @@ class FakeLLM : public maintain::TargetLLM {
         return result;
     }
 
-    std::size_t call_count() const { return call_count_; }
-    const std::vector<maintain::ChatParams>& requests() const { return requests_; }
+    std::size_t call_count() const { return call_count_.load(); }
+    // Copies of every request, in call order, taken under the same lock that
+    // guards complete()'s push (by value: a copy is the safe surface).
+    std::vector<maintain::ChatParams> requests() const {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        return requests_;
+    }
 
     // How many scripted responses remain unconsumed (0 once the script is spent).
     std::size_t remaining() const {
@@ -131,8 +140,9 @@ class FakeLLM : public maintain::TargetLLM {
 
    private:
     std::vector<std::string> script_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
 };
 
 // A TreeStore that absorbs saves without persisting — the abstract-interface

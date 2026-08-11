@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <thread>
 #include <vector>
 
 #include "tree_rag/embed/onnx_embedder.hpp"
@@ -35,33 +36,35 @@ bool eq(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) 
            std::equal(a.begin(), a.end(), b.begin());
 }
 
+struct GoldenCase {
+    const char* text;
+    std::vector<std::int32_t> expected;  // includes [CLS] .. [SEP]
+};
+
+// Golden expectations, shared by the serial golden test and the concurrent
+// thread-safety test below (each thread must reproduce these byte-identically).
+const std::vector<GoldenCase> kGoldenCases = {
+    // Lowercasing + punctuation splitting + specials.
+    {"Hello world! This is a test.",
+     {101, 7592, 2088, 999, 2023, 2003, 1037, 3231, 1012, 102}},
+    // WordPiece "##" continuation splitting.
+    {"unaffable", {101, 14477, 20961, 3468, 102}},
+    // Acronym "CRUD" splits via basic tokenizer into "cr" + "##ud".
+    {"Playing CRUD operations on the database",
+     {101, 2652, 13675, 6784, 3136, 2006, 1996, 7809, 102}},
+    // CJK: tokenize_chinese_chars wraps each char; unknown -> [UNK] (100).
+    // 你->UNK, 好->UNK, 世->known (1745), 界->UNK.
+    {"\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C",  // 你好世界
+     {101, 100, 100, 1745, 100, 102}},
+    {"the quick brown fox jumps over the lazy dog",
+     {101, 1996, 4248, 2829, 4419, 14523, 2058, 1996, 13971, 3899, 102}},
+    {"I love Python programming language",
+     {101, 1045, 2293, 18750, 4730, 2653, 102}},
+    {"what time is it?", {101, 2054, 2051, 2003, 2009, 1029, 102}},
+};
+
 void run_golden(const embed::WordPieceTokenizer& tok) {
-    struct Case {
-        const char* text;
-        std::vector<std::int32_t> expected;  // includes [CLS] .. [SEP]
-    };
-
-    const std::vector<Case> cases = {
-        // Lowercasing + punctuation splitting + specials.
-        {"Hello world! This is a test.",
-         {101, 7592, 2088, 999, 2023, 2003, 1037, 3231, 1012, 102}},
-        // WordPiece "##" continuation splitting.
-        {"unaffable", {101, 14477, 20961, 3468, 102}},
-        // Acronym "CRUD" splits via basic tokenizer into "cr" + "##ud".
-        {"Playing CRUD operations on the database",
-         {101, 2652, 13675, 6784, 3136, 2006, 1996, 7809, 102}},
-        // CJK: tokenize_chinese_chars wraps each char; unknown -> [UNK] (100).
-        // 你->UNK, 好->UNK, 世->known (1745), 界->UNK.
-        {"\xE4\xBD\xA0\xE5\xA5\xBD\xE4\xB8\x96\xE7\x95\x8C",  // 你好世界
-         {101, 100, 100, 1745, 100, 102}},
-        {"the quick brown fox jumps over the lazy dog",
-         {101, 1996, 4248, 2829, 4419, 14523, 2058, 1996, 13971, 3899, 102}},
-        {"I love Python programming language",
-         {101, 1045, 2293, 18750, 4730, 2653, 102}},
-        {"what time is it?", {101, 2054, 2051, 2003, 2009, 1029, 102}},
-    };
-
-    for (const Case& c : cases) {
+    for (const GoldenCase& c : kGoldenCases) {
         const std::vector<std::int32_t> got = tok.encode(c.text);
         std::fprintf(stderr, "  [%s] ids=%zu\n", c.text, got.size());
         CHECK(eq(got, c.expected), c.text);
@@ -92,6 +95,56 @@ void run_empty(const embed::WordPieceTokenizer& tok) {
     CHECK(eq(got, expected), "empty text -> [CLS] [SEP]");
 }
 
+// Concurrent thread-safety check: kThreads threads each encode every golden text
+// kIterations times and every result must be byte-identical to the serial golden
+// ids computed once up front. encode() is const over the immutable vocab_, so a
+// mismatch means hidden mutable state or a data race.
+void run_concurrent(const embed::WordPieceTokenizer& tok) {
+    constexpr std::size_t kThreads = 8;
+    constexpr std::size_t kIterations = 50;
+
+    // Serial golden ids, computed once on the main thread.
+    std::vector<std::vector<std::int32_t>> golden;
+    golden.reserve(kGoldenCases.size());
+    for (const GoldenCase& c : kGoldenCases) {
+        golden.push_back(tok.encode(c.text));
+    }
+
+    // One failure counter per thread (distinct memory slots, no atomics needed).
+    std::vector<int> thread_failures(kThreads, 0);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (std::size_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&tok, &golden, &thread_failures, t] {
+            int local_failures = 0;
+            for (std::size_t it = 0; it < kIterations; ++it) {
+                for (std::size_t i = 0; i < kGoldenCases.size(); ++i) {
+                    const std::vector<std::int32_t> got = tok.encode(kGoldenCases[i].text);
+                    if (!eq(got, golden[i])) {
+                        ++local_failures;
+                        std::fprintf(stderr,
+                                     "  FAIL: thread %zu iter %zu text [%s] differs from "
+                                     "serial golden\n",
+                                     t, it, kGoldenCases[i].text);
+                    }
+                }
+            }
+            thread_failures[t] = local_failures;  // own slot, no data race
+        });
+    }
+    for (std::thread& th : threads) {
+        th.join();
+    }
+
+    int failures = 0;
+    for (const int f : thread_failures) {
+        failures += f;
+    }
+    CHECK(failures == 0, "all concurrent encodes match the serial golden ids");
+    std::fprintf(stderr, "  %zu threads x %zu iterations: %d mismatches\n", kThreads,
+                 kIterations, failures);
+}
+
 }  // namespace
 
 int main() {
@@ -108,6 +161,8 @@ int main() {
         run_truncation(tok);
         std::fprintf(stderr, "-- empty --\n");
         run_empty(tok);
+        std::fprintf(stderr, "-- concurrent encode (thread safety) --\n");
+        run_concurrent(tok);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;

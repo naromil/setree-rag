@@ -7,12 +7,14 @@
 // sanity check (near duplicates more similar than unrelated text). The golden
 // tokenization itself is covered (unconditionally) by wordpiece_test.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tree_rag/embed/onnx_embedder.hpp"
@@ -98,6 +100,60 @@ int main() {
         if (!(sim_dupe > sim_unrelated)) {
             std::fprintf(stderr, "FAIL: semantic ordering violated\n");
             return 1;
+        }
+
+        // Concurrent thread-safety check: kThreads threads x kIterations embeddings
+        // of the fixed texts, every result bit-identical to the serial golden
+        // vectors computed above (same session, same inputs, same op order).
+        // embed() is const over an immutable tokenizer + shared session; each call
+        // builds fresh input tensors/run options and Session::Run is thread-safe.
+        // Bit-exact equality under concurrent Runs is the documented assumption; a
+        // future ORT release that is nondeterministic in parallel trips this check.
+        {
+            constexpr std::size_t kThreads = 4;
+            constexpr std::size_t kIterations = 10;
+
+            // One mismatch counter per thread (distinct slots, no atomics needed).
+            std::vector<int> thread_mismatches(kThreads, 0);
+            std::vector<std::thread> threads;
+            threads.reserve(kThreads);
+            for (std::size_t t = 0; t < kThreads; ++t) {
+                threads.emplace_back([&em, &texts, &vecs, &thread_mismatches, t] {
+                    int local_mismatches = 0;
+                    for (std::size_t it = 0; it < kIterations; ++it) {
+                        for (std::size_t i = 0; i < texts.size(); ++i) {
+                            const std::vector<float> got = em.embed(texts[i]);
+                            if (got.size() != vecs[i].size() ||
+                                !std::equal(got.begin(), got.end(), vecs[i].begin())) {
+                                ++local_mismatches;
+                                std::fprintf(stderr,
+                                             "  FAIL: thread %zu iter %zu text %zu differs "
+                                             "from serial golden\n",
+                                             t, it, i);
+                            }
+                        }
+                    }
+                    thread_mismatches[t] = local_mismatches;  // own slot, no data race
+                });
+            }
+            for (std::thread& th : threads) {
+                th.join();
+            }
+
+            int total_mismatches = 0;
+            for (const int m : thread_mismatches) {
+                total_mismatches += m;
+            }
+            if (total_mismatches != 0) {
+                std::fprintf(stderr,
+                             "FAIL: %d concurrent embeddings differed from serial golden\n",
+                             total_mismatches);
+                return 1;
+            }
+            std::fprintf(stderr,
+                         "concurrent: %zu threads x %zu embeddings, all bit-identical to "
+                         "serial golden\n",
+                         kThreads, kIterations);
         }
 
         std::fprintf(stderr, "onnx smoke test: all passed\n");

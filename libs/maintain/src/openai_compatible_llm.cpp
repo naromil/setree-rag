@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 
+#include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
 namespace tree_rag::maintain {
@@ -30,6 +31,37 @@ namespace {
 using json = nlohmann::json;
 
 constexpr long kBackoffMs[] = {250, 500, 1000};  // per retry number: 1st 250, 2nd 500, 3rd+ 1000
+
+// Per-thread libcurl easy handle: lazily created on the thread's first use, reused
+// across all complete() calls on that thread, and freed exactly once at thread
+// exit. This destructor is the ONLY place a handle is ever cleaned up — the class
+// owns no handle, so destroying an instance on one thread can't disturb another
+// thread's in-flight or future calls.
+struct ThreadLocalCurlContext {
+    CURL* handle{nullptr};
+    std::string response_body;  // scratch buffer fed by curl's write callback
+
+    ~ThreadLocalCurlContext() {
+        if (handle != nullptr) {
+            curl_easy_cleanup(handle);
+        }
+    }
+};
+
+// Returns the calling thread's curl context, creating its easy handle on first use
+// (Parse, Don't Validate: a returned context is guaranteed to carry a live handle,
+// so callers never re-check). Fail fast, fail loud: init failure throws immediately.
+ThreadLocalCurlContext& thread_curl_context() {
+    thread_local ThreadLocalCurlContext context;
+    if (context.handle == nullptr) {
+        context.handle = curl_easy_init();
+        if (context.handle == nullptr) {
+            throw std::runtime_error(
+                "OpenAiCompatibleLlm: curl_easy_init failed (no easy handle available)");
+        }
+    }
+    return context;
+}
 
 // curl write callback: appends every received chunk to the scratch response buffer.
 std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* userdata) {
@@ -143,29 +175,26 @@ json serialize_request(const ChatParams& params, const std::string& model) {
 }  // namespace
 
 OpenAiCompatibleLlm::OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config)
-    : config_(std::move(config)), handle_(nullptr) {
+    : config_(std::move(config)) {
     if (config_.base_url.empty()) {
         throw std::invalid_argument(
             "OpenAiCompatibleLlmConfig::base_url is required (e.g. "
             "\"http://localhost:8080/v1\")");
     }
-    handle_ = curl_easy_init();
-    if (handle_ == nullptr) {
-        throw std::runtime_error(
-            "OpenAiCompatibleLlm: curl_easy_init failed (no easy handle available)");
-    }
+    // Fail fast on curl init: create the constructing thread's handle NOW, so a
+    // broken curl environment surfaces at construction, not on the first call.
+    // (The constructing thread is the one that calls complete() first in serial
+    // usage; other threads lazily create their own on first use.)
+    (void)thread_curl_context();
 }
 
-OpenAiCompatibleLlm::~OpenAiCompatibleLlm() {
-    if (handle_ != nullptr) {
-        curl_easy_cleanup(handle_);
-    }
-}
+OpenAiCompatibleLlm::~OpenAiCompatibleLlm() = default;  // owns no curl handle; the
+                                                        // per-thread contexts clean
+                                                        // themselves up at thread exit
 
 ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
-    if (handle_ == nullptr) {
-        throw std::logic_error("OpenAiCompatibleLlm used after resource was freed");
-    }
+    ThreadLocalCurlContext& context = thread_curl_context();
+    CURL* const handle = context.handle;
 
     const std::string url = endpoint_url(config_.base_url);
     const std::string body = serialize_request(params, config_.model).dump();
@@ -183,27 +212,27 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
         headers.list = with_auth;
     }
 
-    curl_easy_setopt(handle_, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(handle_, CURLOPT_POST, 1L);
-    curl_easy_setopt(handle_, CURLOPT_COPYPOSTFIELDS, body.c_str());  // copied by libcurl
-    curl_easy_setopt(handle_, CURLOPT_HTTPHEADER, headers.list);
-    curl_easy_setopt(handle_, CURLOPT_TIMEOUT_MS, config_.timeout_s * 1000L);
-    curl_easy_setopt(handle_, CURLOPT_CONNECTTIMEOUT_MS, 10L * 1000L);
-    curl_easy_setopt(handle_, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(handle_, CURLOPT_WRITEFUNCTION, on_write);
-    curl_easy_setopt(handle_, CURLOPT_WRITEDATA, std::addressof(response_body_));
+    curl_easy_setopt(handle, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(handle, CURLOPT_POST, 1L);
+    curl_easy_setopt(handle, CURLOPT_COPYPOSTFIELDS, body.c_str());  // copied by libcurl
+    curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.list);
+    curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, config_.timeout_s * 1000L);
+    curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 10L * 1000L);
+    curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, on_write);
+    curl_easy_setopt(handle, CURLOPT_WRITEDATA, std::addressof(context.response_body));
 
     const int max_attempts = (config_.max_retries < 1) ? 1 : config_.max_retries;
     CURLcode result = CURLE_OK;
     long http_code = 0;
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
-        response_body_.clear();
-        result = curl_easy_perform(handle_);
+        context.response_body.clear();
+        result = curl_easy_perform(handle);
         http_code = 0;
-        (void)curl_easy_getinfo(handle_, CURLINFO_RESPONSE_CODE, &http_code);
+        (void)curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_code);
 
         if (result == CURLE_OK && http_code >= 200 && http_code < 300) {
-            return parse_response(response_body_);  // headers freed by the RAII guard
+            return parse_response(context.response_body);  // headers freed by the RAII guard
         }
 
         const bool last_attempt = (attempt == max_attempts);
@@ -213,7 +242,7 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
         }
 
         const std::string excerpt =
-            result == CURLE_OK ? response_body_ : std::string{};  // HTTP-level failure
+            result == CURLE_OK ? context.response_body : std::string{};  // HTTP-level failure
         throw std::runtime_error(
             "OpenAiCompatibleLlm::complete failed after " + std::to_string(attempt) +
             " attempt(s): " + describe_failure(result, http_code, excerpt));

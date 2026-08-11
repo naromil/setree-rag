@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 
 #include "tree_rag/maintain/summarize_subtree.hpp"
@@ -33,17 +34,18 @@ class StubLlm final : public maintain::TargetLLM {
     maintain::ChatResult complete(const maintain::ChatParams& params) const override;
 
     // Total calls made (llm_calls record; the per-rung CSV probe is CountingLlm,
-    // which wraps whichever impl — stub or real — is engaged).
-    std::size_t call_count() const { return call_count_; }
+    // which wraps whichever impl — stub or real — is engaged). The counter is
+    // atomic, so counts stay exact when build-path LLM concurrency lands.
+    std::size_t call_count() const { return call_count_.load(); }
 
    private:
     std::size_t summary_token_cap_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
 };
 
 // Counts every complete() round-trip of an underlying TargetLLM (stub or real)
 // — the benchmark's llm_calls probe, honest for both impls. The counter is
-// mutable + single-threaded: builds run on the main thread only.
+// atomic, so counts stay exact when build-path LLM concurrency lands.
 class CountingLlm final : public maintain::TargetLLM {
    public:
     explicit CountingLlm(const maintain::TargetLLM& inner) : inner_(inner) {}
@@ -53,11 +55,11 @@ class CountingLlm final : public maintain::TargetLLM {
         return inner_.complete(params);
     }
 
-    std::size_t call_count() const { return call_count_; }
+    std::size_t call_count() const { return call_count_.load(); }
 
    private:
     const maintain::TargetLLM& inner_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
 };
 
 }  // namespace tree_rag::bench

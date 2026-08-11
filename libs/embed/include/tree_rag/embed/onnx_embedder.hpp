@@ -40,6 +40,13 @@ std::filesystem::path default_all_minilm_model_path();
 // (CPU EP). Runs the WordPiece tokenizer, then the model forward pass, then
 // mean-pools over the non-pad tokens and L2-normalizes — exactly the
 // sentence-transformers pooling pipeline this model was trained with.
+//
+// THREAD SAFETY: embed() is safe to call concurrently from multiple threads.
+// Each call builds FRESH input tensors and RunOptions over the shared session
+// (ONNX Runtime documents Session::Run as thread-safe), and the tokenizer is
+// immutable after construction. The session is configured with
+// intra_op_num_threads = hardware_concurrency — many cores parallelize the ONNX
+// ops INSIDE one call; concurrency across calls is safe regardless of that knob.
 class OnnxEmbedder final : public tree_rag::core::Embedder {
    public:
     // Throws std::runtime_error if the model or vocab file is absent/unreadable.

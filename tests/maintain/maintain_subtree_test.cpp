@@ -14,6 +14,7 @@
 // fidelity), because every summarize ends with a whole-tree recompute that
 // overwrites them — post-call assertions verify DP mechanics, never hand-set values.
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -112,6 +114,7 @@ class FakeLLM : public maintain::TargetLLM {
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
     maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
         maintain::ChatResult result;
@@ -119,11 +122,12 @@ class FakeLLM : public maintain::TargetLLM {
         return result;
     }
 
-    std::size_t call_count() const { return call_count_; }
+    std::size_t call_count() const { return call_count_.load(); }
 
     // Copies of every request's messages, in call order (by value — the double
     // outlives the assertions, so a copy is the safe surface).
     std::vector<std::vector<maintain::ChatMessage>> requests() const {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
         std::vector<std::vector<maintain::ChatMessage>> copies;
         copies.reserve(requests_.size());
         for (const maintain::ChatParams& params : requests_) {
@@ -138,8 +142,9 @@ class FakeLLM : public maintain::TargetLLM {
 
    private:
     std::vector<std::string> script_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
 };
 
 // -----------------------------------------------------------------------------------

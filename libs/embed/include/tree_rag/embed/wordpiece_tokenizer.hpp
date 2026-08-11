@@ -16,7 +16,8 @@ namespace tree_rag::embed {
 //
 // Pure function of the vocab file + input text: given the same vocab and string
 // it always returns the same ids (Atomic Predictability). Runs in O(text + vocab)
-// for construction and O(text) per encode.
+// for construction and O(text) per encode. Immutable after construction: encode()
+// is const and thread-safe — concurrent reads only touch the read-only vocab_.
 class WordPieceTokenizer {
    public:
     // Special token IDs (constant for any BERT-uncased vocab, verified at load).

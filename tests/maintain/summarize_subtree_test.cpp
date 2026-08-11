@@ -15,6 +15,7 @@
 // would overwrite hand-set values, and post-call the summarize's own DP overwrites
 // them again).
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -120,6 +122,7 @@ class FakeLLM : public maintain::TargetLLM {
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
     maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
         if (i >= script_.size()) {
@@ -130,13 +133,19 @@ class FakeLLM : public maintain::TargetLLM {
         return result;
     }
 
-    std::size_t call_count() const { return call_count_; }
-    const std::vector<maintain::ChatParams>& requests() const { return requests_; }
+    std::size_t call_count() const { return call_count_.load(); }
+    // Copies of every request, in call order, taken under the same lock that
+    // guards complete()'s push (by value: a copy is the safe surface).
+    std::vector<maintain::ChatParams> requests() const {
+        std::lock_guard<std::mutex> lock(requests_mutex_);
+        return requests_;
+    }
 
    private:
     std::vector<std::string> script_;
-    mutable std::size_t call_count_{0};
+    mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
+    mutable std::mutex requests_mutex_;
 };
 
 // -----------------------------------------------------------------------------------
@@ -459,7 +468,7 @@ void run_basic_rewrite_reembed_dp() {
 
     // Request shape: one system + one user message, temperature 0, transport bound 2M+64.
     CHECK(llm.requests().size() == 1, "exactly one recorded request", "basic");
-    const maintain::ChatParams& req = llm.requests()[0];
+    const maintain::ChatParams req = llm.requests()[0];
     CHECK(req.messages.size() == 2 && req.messages[0].role == "system" &&
               req.messages[1].role == "user",
           "the request must carry one system + one user message", "basic");
@@ -535,7 +544,7 @@ void run_epsilon_gate() {
     CHECK(llm.call_count() == 1 && !res.truncated,
           "one in-budget call, no truncation", "epsilon");
 
-    const std::string& user = llm.requests()[0].messages[1].content;
+    const std::string user = llm.requests()[0].messages[1].content;
     CHECK(contains(user, "Child 1: " + tree.node(1).text) &&
               contains(user, "Child 2: " + tree.node(3).text),
           "both children must appear on their labeled lines", "epsilon");
@@ -585,7 +594,7 @@ void run_anchor_walk_alpha_gate() {
     CHECK(llm.call_count() == 1 && !res.truncated,
           "one in-budget call, no truncation", "alpha");
 
-    const std::string& user = llm.requests()[0].messages[1].content;
+    const std::string user = llm.requests()[0].messages[1].content;
     CHECK(contains(user, "Child 1: " + tree.node(1).text),
           "C's summary must be the single child line", "alpha");
     const std::string expected_anchors = "Anchors for child 1: " + tree.node(4).text +
@@ -895,7 +904,7 @@ void run_token_cap_engaged() {
         CHECK(raw_m > kCapTokens,
               "fixture sanity: the raw children total must exceed the cap",
               "cap-a");
-        const std::string& user = llm.requests()[0].messages[1].content;
+        const std::string user = llm.requests()[0].messages[1].content;
         const std::string budget_line =
             "Budget: children total \u2248 " + std::to_string(raw_m) +
             " tokens; your summary must be \u2264 " + std::to_string(raw_m) +
@@ -964,7 +973,7 @@ void run_token_cap_engaged() {
 
         CHECK(llm.call_count() == 1,
               "a tiny cap still needs exactly one in-budget call", "cap-tiny");
-        const std::string& user = llm.requests()[0].messages[1].content;
+        const std::string user = llm.requests()[0].messages[1].content;
         for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2),
                                             core::NodeId(3)}) {
             CHECK(contains(user, tree.node(child_id).text),
