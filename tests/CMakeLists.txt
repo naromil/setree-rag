@@ -26,3 +26,7 @@ add_subdirectory(maintain)
 # v0 tool-surface seam (tools_test.cpp, compiling the app's register_default_tools
 # directly into the test — ADR-0007 keeps tool wiring app-side).
 add_subdirectory(mcp)
+
+# Inspect tests: the tree-dump seam (inspect.cpp) compiled directly into the test,
+# mirroring the mcp tools/config seam pattern.
+add_subdirectory(inspect)

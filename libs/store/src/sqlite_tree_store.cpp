@@ -238,8 +238,14 @@ std::vector<NodeId> collect_all_ids(const Tree& tree) {
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
-SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path) : db_(nullptr) {
-    const int rc = sqlite3_open(db_path.c_str(), &db_);
+SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path, bool read_only)
+    : db_(nullptr) {
+    // Read-only opens use SQLITE_OPEN_READONLY (never creates the file) and skip
+    // the schema DDL; read-write opens create the file if needed and run the
+    // CREATE TABLE IF NOT EXISTS schema.
+    const int rc =
+        read_only ? sqlite3_open_v2(db_path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr)
+                  : sqlite3_open(db_path.c_str(), &db_);
     if (rc != SQLITE_OK) {
         std::string msg = db_ != nullptr ? sqlite3_errmsg(db_) : "failed to open database";
         if (db_ != nullptr) {
@@ -249,7 +255,9 @@ SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path) : db_(nullptr) {
         throw std::runtime_error("SqliteTreeStore: cannot open '" + db_path.string() + "': " +
                                  msg);
     }
-    create_schema();
+    if (!read_only) {
+        create_schema();
+    }
 }
 
 SqliteTreeStore::~SqliteTreeStore() {

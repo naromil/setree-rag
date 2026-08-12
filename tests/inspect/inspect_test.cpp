@@ -1,0 +1,862 @@
+// Inspect seam tests: the tree-dump formatters (inspect.cpp, compiled directly
+// into the test — see tests/inspect/CMakeLists.txt).
+//
+// Zero-dependency assert harness (mirrors tests/store/sqlite_tree_store_test.cpp):
+// CHECK macro + main returning failure. A known 8-node tree is saved via
+// SqliteTreeStore to a REAL temp file, reloaded, and every check exercises the
+// inspect seam on the reloaded tree (so on-disk serialization is genuinely
+// exercised, not just in-memory construction).
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+#include <sqlite3.h>
+
+#include "tree_rag/core/embedding.hpp"
+#include "tree_rag/core/tree.hpp"
+#include "tree_rag/core/tree_node.hpp"
+#include "tree_rag/store/sqlite_tree_store.hpp"
+
+#include "inspect.hpp"
+
+namespace core = tree_rag::core;
+namespace store = tree_rag::store;
+namespace inspect = tree_rag::inspect;
+
+namespace {
+
+int g_failures = 0;
+#define CHECK(cond, msg, tag)                                                           \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            ++g_failures;                                                               \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
+        }                                                                               \
+    } while (0)
+
+// A unique temp db path under the system temp dir; removed on destruction.
+struct TempDb {
+    std::filesystem::path path;
+    TempDb() {
+        const std::string name = "tree_rag_inspect_test_" +
+                                 std::to_string(static_cast<unsigned long long>(
+                                     ::getpid())) + "_" + std::to_string(g_serial++);
+        path = std::filesystem::temp_directory_path() / name;
+    }
+    ~TempDb() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+    static int g_serial;
+};
+int TempDb::g_serial = 0;
+
+core::Embedding make_emb(std::vector<float> values) {
+    core::Embedding e;
+    e.values = std::move(values);
+    return e;
+}
+
+// The canonical 8-node tree under test:
+//   root(0) -> alpha(1), beta(2); beta -> gamma(3), delta(4), epsilon(5), zeta(6);
+//   gamma -> eta(7). Loss/fidelity/subtree_depth/own_embedding per spec.
+core::Tree make_tree() {
+    core::Tree t;
+
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.loss = 1.5F;
+    root.fidelity = {0.9F, 0.1F};
+    root.subtree_depth = 3;
+    root.own_embedding = make_emb({0.5F, 0.25F});
+    t.add_node(std::move(root));  // id 0
+
+    core::Node alpha;
+    alpha.text = "alpha";
+    alpha.is_leaf = true;
+    alpha.loss = 0.2F;
+    alpha.fidelity = {0.8F};
+    alpha.subtree_depth = 0;
+    alpha.own_embedding = make_emb({0.1F});
+    t.add_node(std::move(alpha));  // id 1
+
+    core::Node beta;
+    beta.text = "beta";
+    beta.is_leaf = false;
+    beta.loss = 0.9F;
+    beta.fidelity = {0.7F, 0.2F, 0.1F};
+    beta.subtree_depth = 2;
+    beta.own_embedding = make_emb({0.3F, 0.6F});
+    t.add_node(std::move(beta));  // id 2
+
+    core::Node gamma;
+    gamma.text = "gamma";
+    gamma.is_leaf = false;
+    gamma.loss = 0.4F;
+    gamma.fidelity = {0.6F, 0.3F};
+    gamma.subtree_depth = 1;
+    gamma.own_embedding = make_emb({0.2F, 0.4F});
+    t.add_node(std::move(gamma));  // id 3
+
+    core::Node delta;
+    delta.text = "delta";
+    delta.is_leaf = true;
+    delta.loss = 0.4F;
+    delta.fidelity = {0.5F, 0.4F};
+    delta.subtree_depth = 0;
+    delta.own_embedding = make_emb({0.9F});
+    t.add_node(std::move(delta));  // id 4
+
+    core::Node epsilon;
+    epsilon.text = "epsilon";
+    epsilon.is_leaf = true;
+    epsilon.loss = 0.1F;
+    epsilon.fidelity = {0.9F, 0.1F};
+    epsilon.subtree_depth = 0;
+    epsilon.own_embedding = make_emb({0.7F});
+    t.add_node(std::move(epsilon));  // id 5
+
+    core::Node zeta;
+    zeta.text = "zeta";
+    zeta.is_leaf = true;
+    zeta.loss = 0.6F;
+    zeta.fidelity = {0.4F};
+    zeta.subtree_depth = 0;
+    zeta.own_embedding = make_emb({0.8F, 0.2F});
+    t.add_node(std::move(zeta));  // id 6
+
+    core::Node eta;
+    eta.text = "eta";
+    eta.is_leaf = true;
+    eta.loss = 0.3F;
+    eta.fidelity = {0.3F};
+    eta.subtree_depth = 0;
+    eta.own_embedding = make_emb({0.6F});
+    t.add_node(std::move(eta));  // id 7
+
+    t.node(0).child_ids = {1, 2};
+    t.node(2).child_ids = {3, 4, 5, 6};
+    t.node(3).child_ids = {7};
+
+    t.set_root(0);
+    return t;
+}
+
+// Saves the canonical tree (plus 1.0/1.0 calibration baselines) to a fresh
+// temp db and reloads it; every check group runs on the round-tripped tree.
+core::Tree load_saved_tree() {
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    store.save_tree(make_tree());
+    store.save_calibration_baselines(1.0F, 1.0F);
+    return store.load_tree();
+}
+
+std::vector<std::string> split_lines(const std::string& text) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const std::size_t end = text.find('\n', start);
+        if (end == std::string::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, end - start));
+        start = end + 1;
+    }
+    return lines;
+}
+
+std::vector<std::string> non_empty_lines(const std::string& text) {
+    std::vector<std::string> out;
+    for (const std::string& line : split_lines(text)) {
+        if (!line.empty()) {
+            out.push_back(line);
+        }
+    }
+    return out;
+}
+
+// Rows are dump/flat lines whose first non-space char is '[' (the two header
+// lines of format_dump never match).
+std::size_t row_count(const std::string& text) {
+    std::size_t count = 0;
+    for (const std::string& line : split_lines(text)) {
+        std::size_t first = 0;
+        while (first < line.size() && line[first] == ' ') {
+            ++first;
+        }
+        if (first < line.size() && line[first] == '[') {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::size_t leading_spaces(const std::string& line) {
+    std::size_t n = 0;
+    while (n < line.size() && line[n] == ' ') {
+        ++n;
+    }
+    return n;
+}
+
+// Depth indent (leading spaces) of the dump row containing `marker`.
+std::size_t indent_of_row(const std::string& text, const std::string& marker) {
+    for (const std::string& line : split_lines(text)) {
+        if (line.find(marker) != std::string::npos) {
+            return leading_spaces(line);
+        }
+    }
+    return static_cast<std::size_t>(-1);
+}
+
+void run_summary_counts() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+    CHECK(ins.node_count == 8, "node_count must be 8", "summary counts");
+    CHECK(ins.leaf_count == 5, "leaf_count must be 5 (1,4,5,6,7)", "summary counts");
+    CHECK(ins.internal_count == 3, "internal_count must be 3 (0,2,3)", "summary counts");
+    CHECK(ins.max_depth == 3, "max_depth must be 3 (0->2->3->7)", "summary counts");
+    CHECK(ins.max_arity == 4, "max_arity must be 4 (node 2)", "summary counts");
+    CHECK(ins.root_id == 0, "root_id must be 0", "summary counts");
+    CHECK(ins.defaults_in_effect, "1.0/1.0 baselines must mark defaults in effect",
+          "summary counts");
+    CHECK(ins.warnings.empty(), "no warnings expected on this tree", "summary counts");
+}
+
+void run_dump_format() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+    const std::string dump = inspect::format_dump(ins, 0);
+
+    CHECK(dump.find("tree root=0 nodes=8 leaves=5 internal=3 max_depth=3 "
+                    "max_arity=4") != std::string::npos,
+          "header line must carry the summary tallies", "dump format");
+    CHECK(dump.find("[0] INTERNAL loss=1.5 fid=0.905538 depth=0 arity=2 "
+                    "\"root\"") != std::string::npos,
+          "root row must render %.6g loss/fid and quoted text", "dump format");
+    CHECK(row_count(dump) == 8, "dump must contain one row per node (8 rows)",
+          "dump format");
+    CHECK(indent_of_row(dump, "[2] ") == 2, "depth-1 row indents 2 spaces",
+          "dump format");
+    CHECK(indent_of_row(dump, "[7] ") == 6, "depth-3 row indents 6 spaces",
+          "dump format");
+}
+
+void run_node_text() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    const std::string eta = inspect::format_node_text(ins, 7);
+    CHECK(eta.find("parent: 3") != std::string::npos,
+          "leaf eta must report its parent 3", "node text");
+    CHECK(eta.find("child_ids: none") != std::string::npos,
+          "leaf eta must report no children", "node text");
+    CHECK(eta.find("text: eta") != std::string::npos,
+          "leaf eta must report its text", "node text");
+
+    const std::string root = inspect::format_node_text(ins, 0);
+    CHECK(root.find("parent: none") != std::string::npos,
+          "root must report no parent", "node text");
+    CHECK(root.find("child_ids: 1 2") != std::string::npos,
+          "root must report children 1 and 2", "node text");
+    CHECK(root.find("embedding_dim: 2") != std::string::npos,
+          "root must report embedding dim 2", "node text");
+}
+
+void run_unknown_node_throws() {
+    const core::Tree loaded = load_saved_tree();
+    bool threw = false;
+    std::string message;
+    try {
+        (void)inspect::load_inspection(
+            loaded, 1.0F, 1.0F, std::optional<std::uint64_t>(999), true);
+    } catch (const std::invalid_argument& e) {
+        threw = true;
+        message = e.what();
+    }
+    CHECK(threw, "a wanted id outside the arena must throw std::invalid_argument",
+          "unknown node");
+    CHECK(message.find("unknown node id 999") != std::string::npos,
+          "throw message must name the unknown id", "unknown node");
+}
+
+void run_json_node_only() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    const nlohmann::json j = nlohmann::json::parse(
+        inspect::format_json(ins, false, std::optional<std::uint64_t>(3)));
+    CHECK(j["meta"]["loss_baseline"].get<double>() == 1.0,
+          "meta.loss_baseline must be 1.0", "json node-only");
+    CHECK(j["node"]["type"].get<std::string>() == "internal",
+          "gamma must be an internal node", "json node-only");
+    CHECK(j["node"]["parent"].get<std::uint64_t>() == std::uint64_t(2),
+          "gamma's parent must be 2", "json node-only");
+    CHECK(j["node"]["text"].get<std::string>() == "gamma",
+          "node-only output must be gamma", "json node-only");
+    CHECK(j["node"]["fidelity"].size() == 2,
+          "gamma's fidelity array must have 2 entries", "json node-only");
+    CHECK(j["node"]["embedding_dim"].get<std::size_t>() == 2,
+          "gamma's embedding_dim must be 2", "json node-only");
+    CHECK(!j["node"].contains("own_embedding"),
+          "node-only JSON must not expose own_embedding", "json node-only");
+}
+
+void run_json_all_nodes() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    {
+        const nlohmann::json j = nlohmann::json::parse(
+            inspect::format_json(ins, false, std::nullopt));
+        CHECK(j["nodes"].size() == 8, "all-nodes JSON must list 8 nodes",
+              "json all-nodes");
+        bool no_vectors = true;
+        for (const nlohmann::json& node : j["nodes"]) {
+            if (node.contains("fidelity") || node.contains("own_embedding")) {
+                no_vectors = false;
+            }
+        }
+        CHECK(no_vectors, "without --full-vectors no node carries vector keys",
+              "json all-nodes");
+        CHECK(j["nodes"][2]["text"].get<std::string>() == "beta",
+              "third node (pre-order index 2) must be beta", "json all-nodes");
+    }
+
+    {
+        const nlohmann::json j = nlohmann::json::parse(
+            inspect::format_json(ins, true, std::nullopt));
+        CHECK(j["nodes"][2]["fidelity"].size() == 3,
+              "beta's fidelity array must have 3 entries", "json full-vectors");
+        CHECK(j["nodes"][2]["own_embedding"].size() == 2,
+              "beta's own_embedding array must have 2 entries", "json full-vectors");
+        CHECK(std::fabs(j["nodes"][2]["own_embedding"][0].get<double>() - 0.3) < 1e-6,
+              "beta's own_embedding[0] must be ~0.3", "json full-vectors");
+        CHECK(std::fabs(j["nodes"][2]["own_embedding"][1].get<double>() - 0.6) < 1e-6,
+              "beta's own_embedding[1] must be ~0.6", "json full-vectors");
+    }
+}
+
+// Group — --full-vectors must emit the COMPLETE own_embedding vector, not the
+// 8-value head: a root with a 16-dim embedding survives the save/reload
+// round-trip and formats with all 16 entries.
+void run_full_vectors_full_dim() {
+    core::Tree t;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = true;
+    std::vector<float> values;
+    for (int i = 0; i < 16; ++i) {
+        values.push_back(static_cast<float>(i) * 0.25F);
+    }
+    root.own_embedding = make_emb(std::move(values));
+    t.add_node(std::move(root));  // id 0
+    t.set_root(0);
+
+    const TempDb db;
+    {
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(t);
+        writer.save_calibration_baselines(1.0F, 1.0F);
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+    const nlohmann::json j = nlohmann::json::parse(
+        inspect::format_json(ins, /*full_vectors=*/true, std::nullopt));
+
+    CHECK(j["nodes"].size() == 1, "full-dim tree must list its single node",
+          "full vectors full dim");
+    CHECK(j["nodes"][0]["embedding_dim"].get<std::size_t>() == 16,
+          "embedding_dim must be 16", "full vectors full dim");
+    CHECK(j["nodes"][0]["own_embedding"].size() == 16,
+          "own_embedding must emit all 16 values, not the 8-value head",
+          "full vectors full dim");
+    CHECK(std::fabs(j["nodes"][0]["own_embedding"][0].get<double>() - 0.0) < 1e-6,
+          "own_embedding[0] must be ~0.0", "full vectors full dim");
+    CHECK(std::fabs(j["nodes"][0]["own_embedding"][15].get<double>() - 3.75) < 1e-6,
+          "own_embedding[15] must be ~3.75", "full vectors full dim");
+}
+
+void run_flat_order() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    const std::vector<std::string> rows =
+        non_empty_lines(inspect::format_flat(ins, 0));
+    CHECK(rows.size() == 8, "flat output must have one line per node",
+          "flat order");
+    const core::NodeId kPreorder[] = {0, 1, 2, 3, 7, 4, 5, 6};
+    bool in_order = true;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i].find("[" + std::to_string(kPreorder[i]) + "] ") != 0) {
+            in_order = false;
+        }
+    }
+    CHECK(in_order, "flat rows must follow pre-order 0,1,2,3,7,4,5,6",
+          "flat order");
+}
+
+void run_top_loss() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    const std::vector<std::string> top3 =
+        non_empty_lines(inspect::format_top(ins, true, 3, 0));
+    CHECK(top3.size() == 4, "top-3 output must have header + 3 rows",
+          "top loss");
+    CHECK(top3[1].find("[0] INTERNAL loss=1.5") == 0,
+          "top by loss starts with root (1.5)", "top loss");
+    CHECK(top3[2].find("[2] INTERNAL loss=0.9") == 0,
+          "second row must be beta (0.9)", "top loss");
+    CHECK(top3[3].find("[6] LEAF loss=0.6") == 0,
+          "third row must be zeta (0.6)", "top loss");
+
+    const std::vector<std::string> top5 =
+        non_empty_lines(inspect::format_top(ins, true, 5, 0));
+    CHECK(top5.size() == 6, "top-5 output must have header + 5 rows",
+          "top loss");
+    CHECK(top5[4].find("[3] ") == 0 && top5[5].find("[4] ") == 0,
+          "0.4 tie must order gamma (3) before delta (4)", "top loss");
+}
+
+void run_empty_tree() {
+    const inspect::Inspection ins =
+        inspect::load_inspection(core::Tree(), 1.0F, 1.0F, std::nullopt, true);
+    CHECK(ins.node_count == 0, "empty tree must report 0 nodes", "empty tree");
+    CHECK(ins.warnings.empty(), "empty tree must produce no warnings", "empty tree");
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian blob helpers mirroring the store's serialization
+// (sqlite_tree_store.cpp): a u64 LE element count, then 4-byte LE IEEE-754
+// floats — used to hand-write node rows with raw sqlite3 (group B).
+// ---------------------------------------------------------------------------
+void append_u64_le(std::vector<unsigned char>& out, std::uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        out.push_back(static_cast<unsigned char>(v & 0xFFu));
+        v >>= 8;
+    }
+}
+
+void append_f32_le(std::vector<unsigned char>& out, float f) {
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<unsigned char>(bits & 0xFFu));
+        bits >>= 8;
+    }
+}
+
+std::vector<unsigned char> floats_blob(const std::vector<float>& floats) {
+    std::vector<unsigned char> out;
+    append_u64_le(out, static_cast<std::uint64_t>(floats.size()));
+    for (const float f : floats) {
+        append_f32_le(out, f);
+    }
+    return out;
+}
+
+std::string blob_hex(const std::vector<unsigned char>& bytes) {
+    static const char* kHex = "0123456789ABCDEF";
+    std::string out = "X'";
+    for (const unsigned char b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0Fu]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    out += "'";
+    return out;
+}
+
+// Minimal raw-sqlite3 writer that hand-builds corrupt dbs (group B) with the
+// store's exact schema; every SQLite failure throws instead of being ignored.
+class RawDb {
+   public:
+    explicit RawDb(const std::filesystem::path& path) : db_(nullptr) {
+        if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
+            const std::string detail =
+                db_ != nullptr ? sqlite3_errmsg(db_) : "open failed";
+            if (db_ != nullptr) {
+                sqlite3_close(db_);
+                db_ = nullptr;
+            }
+            throw std::runtime_error("RawDb: cannot open db: " + detail);
+        }
+    }
+    ~RawDb() {
+        if (db_ != nullptr) {
+            sqlite3_close(db_);
+        }
+    }
+    RawDb(const RawDb&) = delete;
+    RawDb& operator=(const RawDb&) = delete;
+
+    void exec(const char* sql) {
+        char* errmsg = nullptr;
+        if (sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg) != SQLITE_OK) {
+            const std::string detail = errmsg != nullptr ? errmsg : "unknown error";
+            if (errmsg != nullptr) {
+                sqlite3_free(errmsg);
+            }
+            throw std::runtime_error("RawDb exec: " + detail);
+        }
+    }
+
+   private:
+    sqlite3* db_;
+};
+
+// The store's on-disk schema, verbatim (sqlite_tree_store.cpp::create_schema).
+void create_store_schema(RawDb& db) {
+    db.exec(
+        "CREATE TABLE nodes("
+        "id INTEGER PRIMARY KEY, text TEXT NOT NULL, is_leaf INTEGER NOT NULL, "
+        "fidelity BLOB NOT NULL, loss REAL NOT NULL, subtree_depth INTEGER NOT NULL, "
+        "own_embedding BLOB NOT NULL);"
+        "CREATE TABLE edges(parent_id INTEGER NOT NULL, child_id INTEGER NOT NULL, "
+        "child_order INTEGER NOT NULL, PRIMARY KEY(parent_id, child_id));"
+        "CREATE TABLE root(node_id INTEGER NOT NULL);"
+        "CREATE TABLE calibration(key TEXT PRIMARY KEY, value REAL NOT NULL);");
+}
+
+void insert_node(RawDb& db, std::uint64_t id, const char* text, bool is_leaf,
+                 const std::vector<float>& fidelity, double loss,
+                 std::uint64_t subtree_depth, const std::vector<float>& own) {
+    std::string sql =
+        "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
+        "own_embedding) VALUES(" +
+        std::to_string(id) + ", '" + text + "', " + (is_leaf ? "1" : "0") + ", " +
+        blob_hex(floats_blob(fidelity)) + ", " + std::to_string(loss) + ", " +
+        std::to_string(subtree_depth) + ", " + blob_hex(floats_blob(own)) + ")";
+    db.exec(sql.c_str());
+}
+
+void insert_edge(RawDb& db, std::uint64_t parent_id, std::uint64_t child_id,
+                 std::uint64_t child_order) {
+    std::string sql = "INSERT INTO edges(parent_id, child_id, child_order) VALUES(" +
+                      std::to_string(parent_id) + ", " + std::to_string(child_id) +
+                      ", " + std::to_string(child_order) + ")";
+    db.exec(sql.c_str());
+}
+
+void insert_root(RawDb& db, std::uint64_t node_id) {
+    db.exec(("INSERT INTO root(node_id) VALUES(" + std::to_string(node_id) + ")").c_str());
+}
+
+// True when any warning contains `needle`.
+bool has_warning(const inspect::Inspection& ins, const std::string& needle) {
+    for (const std::string& warning : ins.warnings) {
+        if (warning.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The health-flag tree under test:
+//   root(0) internal loss 2.5 -> {1, 2}; node 1 internal fidelity {2.1, 0.1};
+//   node 2 internal with 9 leaf children {3..11}.
+core::Tree make_health_tree() {
+    core::Tree t;
+
+    core::Node n0;
+    n0.text = "root";
+    n0.is_leaf = false;
+    n0.loss = 2.5F;
+    t.add_node(std::move(n0));  // id 0
+
+    core::Node n1;
+    n1.text = "one";
+    n1.is_leaf = false;
+    n1.fidelity = {2.1F, 0.1F};
+    t.add_node(std::move(n1));  // id 1
+
+    core::Node n2;
+    n2.text = "two";
+    n2.is_leaf = false;
+    t.add_node(std::move(n2));  // id 2
+
+    for (int i = 3; i <= 11; ++i) {
+        core::Node leaf;
+        leaf.text = "leaf " + std::to_string(i);
+        leaf.is_leaf = true;
+        t.add_node(std::move(leaf));  // ids 3..11
+    }
+
+    t.node(0).child_ids = {1, 2};
+    std::vector<core::NodeId> nine;
+    for (int i = 3; i <= 11; ++i) {
+        nine.push_back(static_cast<core::NodeId>(i));
+    }
+    t.node(2).child_ids = nine;
+
+    t.set_root(0);
+    return t;
+}
+
+// Group A — health flags: loss/fidelity/arity warnings and the zero-baseline
+// no-NaN guard.
+void run_health_warnings() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(make_health_tree());
+        writer.save_calibration_baselines(1.0F, 1.0F);
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    const auto [loss_base, fid_base] = reader.load_calibration_baselines();
+
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, loss_base, fid_base, std::nullopt, true);
+    CHECK(ins.warnings.size() == 3,
+          "health tree must warn exactly 3 times (loss, fidelity, arity)",
+          "health warnings");
+    CHECK(ins.warnings[0] == "node 0 loss exceeds 2.0x loss baseline",
+          "node 0 loss 2.5 vs baseline 1.0 must warn", "health warnings");
+    CHECK(ins.warnings[1] == "node 1 fidelity exceeds 2.0x fidelity baseline",
+          "node 1 fidelity norm ~2.10 vs baseline 1.0 must warn", "health warnings");
+    CHECK(ins.warnings[2] == "node 2 arity exceeds 7",
+          "node 2 arity 9 must warn", "health warnings");
+    CHECK(ins.defaults_in_effect, "1.0/1.0 baselines must mark defaults in effect",
+          "health warnings");
+
+    const inspect::Inspection zero =
+        inspect::load_inspection(loaded, 0.0F, 0.0F, std::nullopt, true);
+    CHECK(!has_warning(zero, "loss exceeds"),
+          "zero loss baseline must suppress loss warnings (no NaN guard)",
+          "health warnings");
+    CHECK(!has_warning(zero, "fidelity exceeds"),
+          "zero fidelity baseline must suppress fidelity warnings (no NaN guard)",
+          "health warnings");
+    CHECK(!zero.defaults_in_effect, "0.0/0.0 baselines are not the defaults",
+          "health warnings");
+}
+
+// Group B1 — a hand-written cycle (0 -> 1 -> 0) must terminate with a warning.
+void run_cycle_detection() {
+    const TempDb db;
+    {
+        RawDb raw(db.path);
+        create_store_schema(raw);
+        insert_node(raw, 0, "a", true, {}, 0.0, 0, {});
+        insert_node(raw, 1, "b", true, {}, 0.0, 0, {});
+        insert_edge(raw, 0, 1, 0);
+        insert_edge(raw, 1, 0, 0);
+        insert_root(raw, 0);
+    }
+
+    store::SqliteTreeStore store(db.path);
+    const core::Tree loaded = store.load_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+    CHECK(ins.node_count == 2, "cycle walk must count both nodes and terminate",
+          "corrupt cycle");
+    CHECK(ins.warnings.size() == 1, "cycle db must warn exactly once",
+          "corrupt cycle");
+    CHECK(has_warning(ins, "[cycle] node 0 revisited"),
+          "back edge 1->0 must be flagged as a revisit", "corrupt cycle");
+}
+
+// Group B2 — a missing root row must still walk node 0 and say so.
+void run_missing_root_row() {
+    const TempDb db;
+    {
+        RawDb raw(db.path);
+        create_store_schema(raw);
+        insert_node(raw, 0, "a", true, {}, 0.0, 0, {});
+        insert_node(raw, 1, "b", true, {}, 0.0, 0, {});
+        insert_edge(raw, 0, 1, 0);
+        // deliberately no root row
+    }
+
+    store::SqliteTreeStore store(db.path);
+    const core::Tree loaded = store.load_tree();
+    const inspect::Inspection ins = inspect::load_inspection(
+        loaded, 1.0F, 1.0F, std::nullopt, /*root_row_present=*/false);
+    CHECK(ins.node_count == 2,
+          "missing root row must still walk node 0 and its child",
+          "corrupt missing root");
+    CHECK(has_warning(ins, "no root row; walking from node 0"),
+          "missing root row must be called out", "corrupt missing root");
+}
+
+// Group B3 — an edge to a missing node must throw std::out_of_range from the
+// walk, not walk on silently.
+void run_out_of_bounds_child() {
+    const TempDb db;
+    {
+        RawDb raw(db.path);
+        create_store_schema(raw);
+        insert_node(raw, 0, "a", true, {}, 0.0, 0, {});
+        insert_edge(raw, 0, 999, 0);
+        insert_root(raw, 0);
+    }
+
+    store::SqliteTreeStore store(db.path);
+    const core::Tree loaded = store.load_tree();
+    bool threw_out_of_range = false;
+    try {
+        (void)inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+    } catch (const std::out_of_range&) {
+        threw_out_of_range = true;
+    }
+    CHECK(threw_out_of_range,
+          "an edge to a missing node must throw std::out_of_range from the walk",
+          "corrupt oob child");
+}
+
+// Mutable argv array for parse_args: argv[0] is the program name (parse_args
+// starts at index 1); the remaining entries are the flags under test.
+struct Argv {
+    std::vector<std::string> storage;
+    std::vector<char*> argv;
+
+    explicit Argv(std::vector<std::string> args) {
+        storage.push_back("tree-rag-inspect");
+        storage.insert(storage.end(), args.begin(), args.end());
+        argv.reserve(storage.size());
+        for (std::string& s : storage) {
+            argv.push_back(s.data());
+        }
+    }
+
+    int argc() const { return static_cast<int>(argv.size()); }
+    char** ptr() { return argv.data(); }
+};
+
+bool throws_invalid_argument(std::vector<std::string> args) {
+    Argv argv(std::move(args));
+    try {
+        (void)inspect::parse_args(argv.argc(), argv.ptr());
+        return false;
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+}
+
+// Group C — parse_args unit cases and format_warnings.
+void run_parse_args() {
+    CHECK(throws_invalid_argument({}), "no --db must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", ""}),
+          "empty --db value must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--json", "--flat"}),
+          "--json + --flat must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--flat", "--top-loss", "2"}),
+          "--flat + --top-loss must throw", "parse args");
+    CHECK(throws_invalid_argument(
+              {"--db", "x.db", "--top-loss", "2", "--top-fidelity", "3"}),
+          "--top-loss + --top-fidelity must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--full-vectors"}),
+          "--full-vectors without --json must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--node", "3", "--full-vectors"}),
+          "--node + --full-vectors must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--node", "3", "--top-loss", "2"}),
+          "--node + --top-loss must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--top-loss", "0"}),
+          "--top-loss 0 must throw (min 1)", "parse args");
+    CHECK(throws_invalid_argument(
+              {"--db", "x.db", "--truncate", "99999999999999999999"}),
+          "--truncate overflow must throw (ERANGE)", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--bogus"}),
+          "unknown flag must throw", "parse args");
+
+    {
+        Argv argv({"--db", "x.db", "--json"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.json, "--json must parse with json=true", "parse args");
+    }
+    {
+        Argv argv({"--db", "x.db", "--node", "5", "--json", "--truncate", "0"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.node_id.has_value() && *opts.node_id == 5, "--node 5 must parse",
+              "parse args");
+        CHECK(opts.json, "--json must parse", "parse args");
+        CHECK(opts.truncate == 0, "--truncate 0 must parse (truncation disabled)",
+              "parse args");
+    }
+    {
+        Argv argv({"--db", "x.db", "--flat", "--truncate", "10"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.flat, "--flat must parse", "parse args");
+        CHECK(opts.truncate == 10, "--truncate 10 must parse", "parse args");
+    }
+    {
+        Argv argv({"--help"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.help, "--help must parse with help=true", "parse args");
+    }
+}
+
+void run_format_warnings() {
+    inspect::Inspection quiet;
+    CHECK(inspect::format_warnings(quiet).empty(),
+          "no warnings must format to empty output", "format warnings");
+
+    inspect::Inspection ins;
+    ins.warnings = {"node 0 loss exceeds 2.0x loss baseline",
+                    "node 2 arity exceeds 7"};
+    const std::string text = inspect::format_warnings(ins);
+    const std::vector<std::string> lines = non_empty_lines(text);
+    CHECK(lines.size() == 3,
+          "warnings block must be header + one line per warning",
+          "format warnings");
+    CHECK(lines[0] == "warnings:", "warnings block must open with 'warnings:'",
+          "format warnings");
+    CHECK(lines[1] == "  node 0 loss exceeds 2.0x loss baseline",
+          "each warning must be indented by two spaces", "format warnings");
+    CHECK(lines[2] == "  node 2 arity exceeds 7",
+          "each warning must be indented by two spaces", "format warnings");
+}
+
+}  // namespace
+
+int main() {
+    run_summary_counts();
+    run_dump_format();
+    run_node_text();
+    run_unknown_node_throws();
+    run_json_node_only();
+    run_json_all_nodes();
+    run_full_vectors_full_dim();
+    run_flat_order();
+    run_top_loss();
+    run_empty_tree();
+    run_health_warnings();
+    run_cycle_detection();
+    run_missing_root_row();
+    run_out_of_bounds_child();
+    run_parse_args();
+    run_format_warnings();
+
+    if (g_failures == 0) {
+        std::printf("tree-rag-inspect-test: ALL CHECKS PASSED\n");
+        return EXIT_SUCCESS;
+    }
+    std::fprintf(stderr, "tree-rag-inspect-test: %d CHECK(S) FAILED\n", g_failures);
+    return EXIT_FAILURE;
+}

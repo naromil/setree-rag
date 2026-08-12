@@ -313,6 +313,58 @@ void run_embedding_integrity() {
           "embedding integrity");
 }
 
+void run_read_only_open() {
+    // (a) A read-only open of a path that does not exist throws runtime_error
+    // and must NOT create the database file.
+    {
+        const TempDb db;
+        bool threw = false;
+        try {
+            store::SqliteTreeStore store(db.path, /*read_only=*/true);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "read-only open of a nonexistent path must throw runtime_error",
+              "read-only open");
+        CHECK(!std::filesystem::exists(db.path),
+              "read-only open must not create the database file", "read-only open");
+    }
+
+    // (b) A read-only store on an existing file loads the tree and the
+    // calibration baselines with identical values.
+    {
+        const TempDb db;
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(make_tree());
+        writer.save_calibration_baselines(0.60F, 0.40F);
+
+        store::SqliteTreeStore reader(db.path, /*read_only=*/true);
+        const core::Tree loaded = reader.load_tree();
+        CHECK(nodes_equal(make_tree(), loaded),
+              "read-only store must load the saved tree identically", "read-only open");
+        const auto [loss, fidelity] = reader.load_calibration_baselines();
+        CHECK(loss == 0.60F && fidelity == 0.40F,
+              "read-only store must load baselines identically", "read-only open");
+    }
+
+    // (c) save_tree on a read-only store throws runtime_error.
+    {
+        const TempDb db;
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(make_tree());
+
+        store::SqliteTreeStore reader(db.path, /*read_only=*/true);
+        bool threw = false;
+        try {
+            reader.save_tree(make_tree());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw, "save_tree on a read-only store must throw runtime_error",
+              "read-only open");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +373,7 @@ int main() {
     run_durability_across_connection();
     run_empty_throws();
     run_embedding_integrity();
+    run_read_only_open();
 
     if (g_failures == 0) {
         std::printf("tree-rag-store-test: ALL CHECKS PASSED\n");

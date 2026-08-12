@@ -99,3 +99,8 @@ _Avoid_: RPC, REST, WebSocket protocol.
 **stdio transport**:
 The MCP server's I/O channel: each JSON-RPC message is one newline-delimited line on stdin/stdout (CRLF tolerated, blank lines skipped, responses flushed per line). The transport is protocol-pure — the server library knows nothing about trees or LLMs.
 _Avoid_: HTTP transport, TCP socket, pipes (the transport term is "stdio").
+
+### Diagnostics
+
+**tree-rag-inspect**:
+A read-only diagnostics app that dumps tree shape, per-node properties, calibration baselines, and health diagnostics from a TreeSE SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store.

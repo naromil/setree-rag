@@ -38,6 +38,7 @@ All libraries are static; the namespace convention is `tree_rag::<lib>` (core us
 | `apps/mcp-server` | `tree-rag-mcp-server` | The MCP wiring app: binds embedder/store/LLM to the protocol layer via `register_default_tools` (the v0 tool surface: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). Startup config seam (slice B6): `config.{hpp,cpp}` loads the strict JSON calibration file (`load_config_file` + `apply_cli_overrides`, CLI > file > built-in defaults — ADR-0007 Decision 6) and wires α₁ into the trigger_maintain ε gate (ε = α₁ · fidelity_baseline, ADR-0006 §2a) | all libs |
 | `apps/playground` | `tree-rag-playground` | Smoke/demo executable | all libs |
 | `apps/benchmark` | `tree-rag-benchmark` | E15 benchmark harness: corpus reader (`corpus.{hpp,cpp}`), per-size scaling ladder over a fetched Leipzig corpus, per-rung latency proof (E14 verdict) and HNSW-mandatory decision; wires embedder + store + Target LLM (deterministic stub by default, `--llm-base-url` for the real one) to `core::retrieve`/`assemble_context` and `maintain::build_tree`; apps-sole wiring (ADR-0007 Consequence 3); exposes no MCP surface | all libs |
+| `apps/inspect` | `tree-rag-inspect` | Read-only DB inspector: dumps tree shape, per-node properties, calibration baselines and health diagnostics from an existing SQLite DB (no embedder/LLM); uses the SqliteTreeStore seam + a read-only pre-flight probe; never writes | core, store, nlohmann-json |
 
 **The seam:** `core` depends on nothing; `maintain` depends on `core` (never the reverse). A query-only consumer (a chat host doing only `retrieve`) links just the tiny online lib and physically cannot pull in the LLM/HNSW/Leiden machinery — the online invariant is a link-level guarantee, not a code-review catch.
 
@@ -102,9 +103,9 @@ SQLite, four tables (`nodes`, `edges`, `root`, `calibration`); little-endian blo
 
 ## 8. Testing
 
-15 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke and the benchmark smoke tests skip with exit 77 when the model asset is absent):
+17 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke and the benchmark smoke tests skip with exit 77 when the model asset is absent):
 
-core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree, mcp, mcp_tools, mcp_config, tree_rag_benchmark_smoke.
+core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree, maintain_thread_pool_test, mcp, mcp_tools, mcp_config, tree_rag_inspect_test, tree_rag_benchmark_smoke.
 
 ## 9. Deployment shapes (ADR-0007)
 

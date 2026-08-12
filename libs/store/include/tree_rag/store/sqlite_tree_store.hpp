@@ -20,9 +20,12 @@ namespace tree_rag::store {
 //   * calibration(key, value)                   — 'loss_baseline' / 'fidelity_baseline'.
 class SqliteTreeStore final : public tree_rag::core::TreeStore {
    public:
-    // Opens (creating if needed) the SQLite database at `db_path` and creates the
-    // schema. Throws std::runtime_error if the file cannot be opened.
-    explicit SqliteTreeStore(std::filesystem::path db_path);
+    // Opens the SQLite database at `db_path`. In read-write mode (the default)
+    // the file is created if needed and the schema is created; in read-only mode
+    // the file must already exist with its schema in place (SQLITE_OPEN_READONLY)
+    // and no DDL or write is ever issued. Throws std::runtime_error if the file
+    // cannot be opened.
+    explicit SqliteTreeStore(std::filesystem::path db_path, bool read_only = false);
     ~SqliteTreeStore() override;
 
     SqliteTreeStore(const SqliteTreeStore&) = delete;

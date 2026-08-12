@@ -3,3 +3,4 @@
 add_subdirectory(playground)
 add_subdirectory(mcp-server)
 add_subdirectory(benchmark)
+add_subdirectory(inspect)

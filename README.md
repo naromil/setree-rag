@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 15 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 17 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/tree-rag-playground
 ```
 
@@ -87,6 +87,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
+apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, calibration baselines, health diagnostics (never writes)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cut, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
