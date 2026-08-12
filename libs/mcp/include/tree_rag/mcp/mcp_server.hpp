@@ -66,10 +66,10 @@ using McpToolHandler = std::function<McpToolResult(const nlohmann::json& argumen
 // ## Protocol surface
 //
 // The server speaks EXACTLY one protocol version: "2025-06-18" (the MCP revision
-// the v0 tool surface is locked to). On `initialize` it responds with the client's
-// requested version only when that version is in the supported set — otherwise
-// -32602 Invalid params. Capabilities are `{"tools": {}}`: the entire v0 surface
-// is tool calls.
+// the v0 tool surface is locked to). On `initialize` it answers ANY string
+// protocolVersion with its own supported version, per the spec's negotiation —
+// only a missing or non-string protocolVersion is -32602 Invalid params.
+// Capabilities are `{"tools": {}}`: the entire v0 surface is tool calls.
 //
 // Built-in methods:
 //   * initialize            — protocolVersion negotiation + serverInfo handshake

@@ -159,14 +159,19 @@ void run_initialize_handshake() {
           "serverInfo must announce the configured name/version", "init");
     CHECK(init["id"] == 7, "the numeric request id must be echoed", "init");
 
-    // Version negotiation: an unsupported requested version is -32602.
-    const nlohmann::json bad_version = send(
+    // Version negotiation: an unsupported requested version is answered with the
+    // server's own supported version (the spec's negotiation — the client is
+    // expected to switch to it), never an error.
+    const nlohmann::json old_version = send(
         server,
         R"({"jsonrpc":"2.0","id":8,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})",
         "init unsupported version");
-    expect_error(bad_version, mcp::kInvalidParams, "Invalid params",
-                 "init unsupported version");
-    CHECK(bad_version["id"] == 8, "the id must be echoed on dispatch errors",
+    expect_result(old_version, "init unsupported version");
+    CHECK(old_version["result"]["protocolVersion"] == "2025-06-18",
+          "an unsupported requested version must be answered with the server's "
+          "supported version",
+          "init unsupported version");
+    CHECK(old_version["id"] == 8, "the id must be echoed on dispatch results",
           "init unsupported version");
 
     // A missing protocolVersion is not a negotiable initialize: -32602.

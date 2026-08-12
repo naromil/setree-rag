@@ -15,8 +15,9 @@ build-release/
 .opencode/
 .ruff_cache/
 
-# Archived session transcripts
+# User-specific files
 archive/
+tests/real-case/
 
 # Compiled outputs
 *.o

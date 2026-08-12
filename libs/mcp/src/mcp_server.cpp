@@ -187,16 +187,17 @@ std::optional<std::string> McpServer::handle_line(std::string_view line) {
 
 std::optional<std::string> McpServer::handle_initialize(const nlohmann::json& request,
                                                         const nlohmann::json& id) const {
-    // Version negotiation: the client's requested protocolVersion must be exactly
-    // the one version this server supports; anything else (including a missing or
-    // non-string field) is an invalid initialize request.
+    // Version negotiation per the MCP spec: the client requests a version; the
+    // server responds with the version IT supports. A missing or non-string
+    // protocolVersion is an invalid initialize request (-32602); any other
+    // requested version is answered with the server's own supported version —
+    // the client is expected to switch to it.
     const auto params = request.find("params");
     if (params == request.end() || !params->is_object()) {
         return error_line(kInvalidParams, kInvalidParamsMessage, id);
     }
     const auto requested = params->find("protocolVersion");
-    if (requested == params->end() || !requested->is_string() ||
-        requested->get<std::string>() != kSupportedProtocolVersion) {
+    if (requested == params->end() || !requested->is_string()) {
         return error_line(kInvalidParams, kInvalidParamsMessage, id);
     }
     return result_line(
