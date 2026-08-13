@@ -7,7 +7,7 @@
 #include <string_view>
 #include <utility>
 
-namespace tree_rag::bench {
+namespace setr::bench {
 
 namespace {
 
@@ -23,8 +23,7 @@ std::optional<std::string_view> child_text(std::string_view line) {
     while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) {
         ++i;
     }
-    if (i == kPrefix.size() || i + 1 >= line.size() || line[i] != ':' ||
-        line[i + 1] != ' ') {
+    if (i == kPrefix.size() || i + 1 >= line.size() || line[i] != ':' || line[i + 1] != ' ') {
         return std::nullopt;
     }
     return line.substr(i + 2);
@@ -57,7 +56,7 @@ std::optional<std::size_t> budget_m(std::string_view line) {
 
 }  // namespace
 
-maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const {
+maintain::ChatResult StubLlm::complete(const maintain::ChatParams &params) const {
     ++call_count_;
 
     // Guard: the summarize prompt is exactly system + user (summarize_subtree.cpp);
@@ -67,7 +66,7 @@ maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const
         throw std::logic_error(
             "StubLlm: expected a system+user prompt — the summarize prompt shape changed");
     }
-    const std::string& user = params.messages[1].content;
+    const std::string &user = params.messages[1].content;
 
     std::size_t m = 0;
     std::string joined;
@@ -80,15 +79,13 @@ maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const
         if (!line.empty() && line.back() == '\r') {
             line.remove_suffix(1);
         }
-        if (const std::optional<std::string_view> text = child_text(line);
-            text.has_value()) {
+        if (const std::optional<std::string_view> text = child_text(line); text.has_value()) {
             saw_child = true;
             if (!joined.empty()) {
                 joined += ' ';
             }
             joined.append(*text);
-        } else if (const std::optional<std::size_t> budget = budget_m(line);
-                   budget.has_value()) {
+        } else if (const std::optional<std::size_t> budget = budget_m(line); budget.has_value()) {
             m = *budget;
         }
         if (nl == std::string::npos) {
@@ -118,7 +115,8 @@ maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const
     // degenerate loss/fidelity; different child sets → different joined texts →
     // different drafts).
     const std::size_t cap = (output_budget > 3) ? (4 * output_budget - 12) : 0;
-    // Tiny budgets (≤ 3 tokens) cap at 0 and yield an empty draft; unreachable at the shipped kDefaultSummaryTokenCap = 100.
+    // Tiny budgets (≤ 3 tokens) cap at 0 and yield an empty draft; unreachable at the shipped
+    // kDefaultSummaryTokenCap = 100.
     if (joined.size() > cap) {
         joined.resize(cap);
     }
@@ -127,4 +125,4 @@ maintain::ChatResult StubLlm::complete(const maintain::ChatParams& params) const
     return result;
 }
 
-}  // namespace tree_rag::bench
+}  // namespace setr::bench

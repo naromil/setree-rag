@@ -5,7 +5,7 @@
 #include <optional>
 #include <string>
 
-namespace tree_rag::app {
+namespace setr::app {
 
 // The MCP server's startup configuration (slice B6; ADR-0007 Decision 6, ADR-0006
 // §1 + §2a). Scope is deliberately MINIMAL — the static v0 placeholders plus the
@@ -27,7 +27,7 @@ namespace tree_rag::app {
 // Strictness: unknown keys fail the boot (top level AND inside calibration — a
 // typo must not silently degrade every request); non-finite floats, alpha_1 < 0,
 // and out-of-range budgets are rejected. Flag-vs-env empty semantics: `--config
-// ""` is a parse error (mirrors --db), while an EMPTY TREE_RAG_CONFIG env value
+// ""` is a parse error (mirrors --db), while an EMPTY SETR_CONFIG env value
 // means "not given".
 struct ServerConfig {
     float beta{1.0F};                  // capability loss-vs-direction weight (ADR-0006 §1)
@@ -51,7 +51,7 @@ struct CliOptions {
     std::filesystem::path vocab_path;
     std::string llm_base_url;
     std::string llm_model;
-    std::string llm_api_key;  // explicit override of TREE_RAG_LLM_API_KEY
+    std::string llm_api_key;  // explicit override of SETR_LLM_API_KEY
     std::filesystem::path config_path;
     bool config_given{false};
     std::optional<float> beta;
@@ -70,9 +70,9 @@ struct CliOptions {
 // max_concurrency < 0, non-integer, or beyond size_t (0 = auto is valid).
 // Everything is validated BEFORE returning: a partially-valid file never yields a
 // partial config.
-ServerConfig load_config_file(const std::filesystem::path& path);
+ServerConfig load_config_file(const std::filesystem::path &path);
 
 // CLI-present fields win over the file/defaults; absent fields are left untouched.
-void apply_cli_overrides(ServerConfig& cfg, const CliOptions& cli);
+void apply_cli_overrides(ServerConfig &cfg, const CliOptions &cli);
 
-}  // namespace tree_rag::app
+}  // namespace setr::app

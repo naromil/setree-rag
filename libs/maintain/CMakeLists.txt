@@ -1,4 +1,4 @@
-# tree_rag_maintain — the OFFLINE maintenance surface (ADR-0007 §3 §4). The TargetLLM
+# setr_maintain — the OFFLINE maintenance surface (ADR-0007 §3 §4). The TargetLLM
 # abstract interface + concrete local OpenAI-compatible REST client (slice 4a), the
 # deterministic insert_leaf maintenance API (slice 4b) — the no-LLM, pure-arithmetic
 # synchronous insertion path (ADR-0004 §3a, ADR-0007 §9) — the offset-aware
@@ -16,9 +16,9 @@
 # with per-node runtime-error isolation and a single end-of-pass save_tree (plus
 # the trigger_maintain convenience). The maintainers
 # depend only on core's abstract Embedder/TreeStore/TargetLLM interfaces (the
-# concrete store is injected by the caller), so just as tree_rag_store binds
+# concrete store is injected by the caller), so just as setr_store binds
 # libsqlite3, this library binds libcurl (transport) and nlohmann/json (wire format)
-# — the online/offline seam stays intact because tree_rag_core never links these.
+# — the online/offline seam stays intact because setr_core never links these.
 #
 # Dependencies found via pkg-config (verified on this system: `libcurl`, `nlohmann_json`
 # both present). No hard-coded include paths.
@@ -31,7 +31,7 @@ pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
 # link Threads explicitly.
 find_package(Threads REQUIRED)
 
-add_library(tree_rag_maintain STATIC
+add_library(setr_maintain STATIC
     src/insert_leaf.cpp
     src/maintenance_pass.cpp
     src/leiden.cpp
@@ -44,20 +44,20 @@ add_library(tree_rag_maintain STATIC
     src/thread_pool.cpp
 )
 
-target_include_directories(tree_rag_maintain PUBLIC
+target_include_directories(setr_maintain PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 # Links core (ADR-0007 §3 requires maintain -> core). The concrete store/embedder stay
 # OUT of maintain's link line on purpose: insert_leaf works against core's abstract
 # Embedder/TreeStore interfaces, and the caller injects the concrete SqliteTreeStore
-# (tree_rag_store) — so maintain remains free of libsqlite3/ONNX while the offline
+# (setr_store) — so maintain remains free of libsqlite3/ONNX while the offline
 # seam stays linker-enforced.
-target_link_libraries(tree_rag_maintain PUBLIC
-    tree_rag_core
+target_link_libraries(setr_maintain PUBLIC
+    setr_core
     PkgConfig::CURL
     PkgConfig::NLOHMANN_JSON
     Threads::Threads
 )
 
-tree_rag_configure_target(tree_rag_maintain)
+setr_configure_target(setr_maintain)

@@ -21,9 +21,9 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <condition_variable>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -36,21 +36,21 @@
 
 #include <nlohmann/json.hpp>
 
-#include "tree_rag/maintain/openai_compatible_llm.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
+#include "setr/maintain/openai_compatible_llm.hpp"
+#include "setr/maintain/target_llm.hpp"
 
-namespace maintain = tree_rag::maintain;
+namespace maintain = setr::maintain;
 namespace json_ns = nlohmann;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // --- In-process mock HTTP server ----------------------------------------------------
@@ -75,7 +75,7 @@ struct MockResponse {
 };
 
 class MockServer {
-   public:
+  public:
     // Binds + listens NOW (so port() is valid and no accept race), then serves one
     // connection per entry in `responses` (in order) on a background thread. Each
     // accepted connection is handled on its own thread, so several clients can be
@@ -84,8 +84,8 @@ class MockServer {
     explicit MockServer(std::vector<MockResponse> responses);
     ~MockServer();
 
-    MockServer(const MockServer&) = delete;
-    MockServer& operator=(const MockServer&) = delete;
+    MockServer(const MockServer &) = delete;
+    MockServer &operator=(const MockServer &) = delete;
 
     int port() const { return port_; }
 
@@ -93,9 +93,9 @@ class MockServer {
     // serve-thread -> test-thread memory barrier; every test reads captures only here.
     std::vector<CapturedRequest> wait_for_requests(std::size_t n);
 
-   private:
+  private:
     void serve_loop();
-    void handle_connection(int conn, const MockResponse& response);
+    void handle_connection(int conn, const MockResponse &response);
 
     int listen_fd_{-1};
     int port_{0};
@@ -109,19 +109,19 @@ class MockServer {
 
 namespace mock {
 
-[[noreturn]] void socket_error(const char* what) {
+[[noreturn]] void socket_error(const char *what) {
     throw std::runtime_error(std::string("mock server: ") + what + " (errno " +
                              std::to_string(errno) + ")");
 }
 
-void close_fd(int& fd) {
+void close_fd(int &fd) {
     if (fd >= 0) {
         ::close(fd);
         fd = -1;
     }
 }
 
-bool send_all(int fd, const std::string& data) {
+bool send_all(int fd, const std::string &data) {
     std::size_t sent = 0;
     while (sent < data.size()) {
         const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
@@ -133,7 +133,7 @@ bool send_all(int fd, const std::string& data) {
     return true;
 }
 
-std::string build_response(const MockResponse& r) {
+std::string build_response(const MockResponse &r) {
     std::string resp = "HTTP/1.1 " + std::to_string(r.status) + " " + r.reason + "\r\n";
     resp += "Content-Type: " + r.content_type + "\r\n";
     resp += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
@@ -144,12 +144,12 @@ std::string build_response(const MockResponse& r) {
 }
 
 // Lower-cases and returns the value of the header named `want` (or empty).
-std::string header_value(const std::string& headers, const std::string& want) {
+std::string header_value(const std::string &headers, const std::string &want) {
     std::size_t pos = 0;
     while (pos <= headers.size()) {
         const std::size_t eol = headers.find("\r\n", pos);
-        std::string line = headers.substr(
-            pos, (eol == std::string::npos ? headers.size() : eol) - pos);
+        std::string line =
+            headers.substr(pos, (eol == std::string::npos ? headers.size() : eol) - pos);
         const std::size_t colon = line.find(':');
         if (colon != std::string::npos) {
             const std::string name = line.substr(0, colon);
@@ -159,8 +159,7 @@ std::string header_value(const std::string& headers, const std::string& want) {
             }
             std::string lower_name;
             for (char c : name) {
-                lower_name += static_cast<char>(
-                    (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+                lower_name += static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
             }
             if (lower_name == want) {
                 return value;
@@ -176,7 +175,7 @@ std::string header_value(const std::string& headers, const std::string& want) {
 
 // Reads one full HTTP request off the socket, parsing it at the boundary. Returns
 // false (connection dropped / oversized) on any transport failure.
-bool read_request(int fd, CapturedRequest& out) {
+bool read_request(int fd, CapturedRequest &out) {
     const std::size_t kMaxRequest = 1u << 20;
     std::string raw;
     char buf[4096];
@@ -203,8 +202,7 @@ bool read_request(int fd, CapturedRequest& out) {
     // Request line: "METHOD SP TARGET SP HTTP/1.1".
     const std::size_t first_space = head.find(' ');
     const std::size_t second_space =
-        (first_space == std::string::npos) ? std::string::npos
-                                           : head.find(' ', first_space + 1);
+        (first_space == std::string::npos) ? std::string::npos : head.find(' ', first_space + 1);
     if (first_space == std::string::npos || second_space == std::string::npos) {
         return false;
     }
@@ -215,8 +213,7 @@ bool read_request(int fd, CapturedRequest& out) {
     const std::string content_length_str = header_value(headers_block, "content-length");
     std::size_t content_length = 0;
     if (!content_length_str.empty()) {
-        content_length = static_cast<std::size_t>(
-            std::stoul(content_length_str, nullptr, 10));
+        content_length = static_cast<std::size_t>(std::stoul(content_length_str, nullptr, 10));
     }
     if (!header_value(headers_block, "expect").empty()) {
         (void)send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
@@ -236,8 +233,7 @@ bool read_request(int fd, CapturedRequest& out) {
 
 }  // namespace mock
 
-MockServer::MockServer(std::vector<MockResponse> responses)
-    : responses_(std::move(responses)) {
+MockServer::MockServer(std::vector<MockResponse> responses) : responses_(std::move(responses)) {
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
         mock::socket_error("socket()");
@@ -248,12 +244,12 @@ MockServer::MockServer(std::vector<MockResponse> responses)
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int reuse = 1;
     (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
         mock::close_fd(listen_fd_);
         mock::socket_error("bind()");
     }
     socklen_t addr_len = sizeof(addr);
-    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &addr_len) < 0) {
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &addr_len) < 0) {
         mock::close_fd(listen_fd_);
         mock::socket_error("getsockname()");
     }
@@ -276,9 +272,7 @@ MockServer::~MockServer() {
 std::vector<CapturedRequest> MockServer::wait_for_requests(std::size_t n) {
     std::unique_lock<std::mutex> lock(mutex_);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    captured_.wait_until(lock, deadline, [&] {
-        return requests_.size() >= n || stop_.load();
-    });
+    captured_.wait_until(lock, deadline, [&] { return requests_.size() >= n || stop_.load(); });
     return requests_;
 }
 
@@ -312,7 +306,7 @@ void MockServer::serve_loop() {
 
         sockaddr_in peer{};
         socklen_t peer_len = sizeof(peer);
-        int conn = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+        int conn = ::accept(listen_fd_, reinterpret_cast<sockaddr *>(&peer), &peer_len);
         if (conn < 0) {
             break;  // listen socket is gone (stopped)
         }
@@ -327,9 +321,8 @@ void MockServer::serve_loop() {
         handlers.emplace_back([this, conn, response = responses_[i]] {
             try {
                 handle_connection(conn, response);
-            } catch (const std::exception& e) {
-                std::fprintf(stderr, "mock server: connection handler failed: %s\n",
-                             e.what());
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "mock server: connection handler failed: %s\n", e.what());
                 int fd = conn;  // lambda captures are const; close_fd needs int&
                 mock::close_fd(fd);
             }
@@ -338,12 +331,12 @@ void MockServer::serve_loop() {
 
     // All responses served (or the server stopped): wait for every in-flight
     // handler, so the destructor can tear down with no detached threads.
-    for (std::thread& handler : handlers) {
+    for (std::thread &handler : handlers) {
         handler.join();
     }
 }
 
-void MockServer::handle_connection(int conn, const MockResponse& response) {
+void MockServer::handle_connection(int conn, const MockResponse &response) {
     // A half-open peer (connected but never sending) must not hang the
     // destructor, which joins every handler thread: bound recv/send so a
     // stalled connection is dropped after kIoTimeout instead of blocking
@@ -376,12 +369,12 @@ int dead_port() {
     addr.sin_family = AF_INET;
     addr.sin_port = 0;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
         ::close(fd);
         return 0;
     }
     socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) < 0) {
+    if (::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) < 0) {
         ::close(fd);
         return 0;
     }
@@ -393,12 +386,10 @@ int dead_port() {
 MockResponse ok_response(std::string content) {
     MockResponse r;
     r.status = 200;
-    r.body =
-        "{\"id\":\"cmpl-test\",\"object\":\"chat.completion\",\"created\":0,"
-        "\"model\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-        "\"content\":\"" +
-        std::move(content) +
-        "\"},\"finish_reason\":\"stop\"}]}";
+    r.body = "{\"id\":\"cmpl-test\",\"object\":\"chat.completion\",\"created\":0,"
+             "\"model\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+             "\"content\":\"" +
+             std::move(content) + "\"},\"finish_reason\":\"stop\"}]}";
     return r;
 }
 
@@ -406,8 +397,7 @@ MockResponse error_response(int status, std::string reason, std::string message)
     MockResponse r;
     r.status = status;
     r.reason = std::move(reason);
-    r.body = "{\"error\":{\"message\":\"" + std::move(message) +
-             "\",\"type\":\"mock_error\"}}";
+    r.body = "{\"error\":{\"message\":\"" + std::move(message) + "\",\"type\":\"mock_error\"}}";
     return r;
 }
 
@@ -420,16 +410,16 @@ maintain::ChatParams sample_params() {
     return params;
 }
 
-maintain::OpenAiCompatibleLlmConfig client_config(const MockServer& server,
+maintain::OpenAiCompatibleLlmConfig client_config(const MockServer &server,
                                                   maintain::OpenAiCompatibleLlmConfig base) {
     base.base_url = "http://127.0.0.1:" + std::to_string(server.port()) + "/v1";
     return base;
 }
 
-bool throws_runtime_error(std::function<maintain::ChatResult()> call, std::string& message) {
+bool throws_runtime_error(std::function<maintain::ChatResult()> call, std::string &message) {
     try {
         (void)call();
-    } catch (const std::runtime_error& e) {
+    } catch (const std::runtime_error &e) {
         message = e.what();
         return true;
     }
@@ -445,7 +435,7 @@ void run_config_validation() {
         try {
             maintain::OpenAiCompatibleLlm llm(maintain::OpenAiCompatibleLlmConfig{});
             (void)llm;
-        } catch (const std::invalid_argument&) {
+        } catch (const std::invalid_argument &) {
             threw = true;
         }
         CHECK(threw, "empty base_url must throw std::invalid_argument", "config");
@@ -480,16 +470,15 @@ void run_golden_extract_and_request_shape() {
 
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
     CHECK(reqs.size() == 1, "exactly one request served", "golden");
-    const CapturedRequest& req = reqs[0];
+    const CapturedRequest &req = reqs[0];
     CHECK(req.method == "POST", "request method must be POST", "golden");
-    CHECK(req.path == "/v1/chat/completions",
-          "request path must be {base_url}/chat/completions", "golden");
+    CHECK(req.path == "/v1/chat/completions", "request path must be {base_url}/chat/completions",
+          "golden");
     CHECK(req.authorization == "Bearer secret-key",
           "non-empty api_key must send Authorization: Bearer <key>", "golden");
 
     const json_ns::json body = json_ns::json::parse(req.body);
-    CHECK(body["model"] == "qwen2.5-7b", "model field must carry the configured model",
-          "golden");
+    CHECK(body["model"] == "qwen2.5-7b", "model field must carry the configured model", "golden");
     CHECK(body["messages"][0]["role"] == "system" &&
               body["messages"][0]["content"] == "You are the offset-aware summarizer." &&
               body["messages"][1]["role"] == "user" &&
@@ -507,13 +496,12 @@ void run_no_auth_and_model_omitted() {
     maintain::OpenAiCompatibleLlm llm(client_config(server, base));
 
     const maintain::ChatResult res = llm.complete(sample_params());
-    CHECK(res.content == "ok", "complete() must still extract content without auth",
-          "no-auth");
+    CHECK(res.content == "ok", "complete() must still extract content without auth", "no-auth");
 
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
     CHECK(reqs.size() == 1, "exactly one request served", "no-auth");
-    CHECK(reqs[0].authorization.empty(),
-          "empty api_key must NOT send an Authorization header", "no-auth");
+    CHECK(reqs[0].authorization.empty(), "empty api_key must NOT send an Authorization header",
+          "no-auth");
     const json_ns::json body = json_ns::json::parse(reqs[0].body);
     CHECK(!body.contains("model"), "empty model must omit the model field", "no-auth");
 }
@@ -527,23 +515,22 @@ void run_http_400_throws_no_retry() {
     std::string message;
     CHECK(throws_runtime_error([&] { return llm.complete(sample_params()); }, message),
           "HTTP 400 must throw std::runtime_error", "4xx-no-retry");
-    CHECK(message.find("400") != std::string::npos,
-          "error must mention the HTTP status", "4xx-no-retry");
-    const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
-    CHECK(reqs.size() == 1, "HTTP 4xx is permanent: exactly one request, no retry",
+    CHECK(message.find("400") != std::string::npos, "error must mention the HTTP status",
           "4xx-no-retry");
+    const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
+    CHECK(reqs.size() == 1, "HTTP 4xx is permanent: exactly one request, no retry", "4xx-no-retry");
 }
 
 void run_5xx_retries_then_success() {
-    MockServer server({error_response(500, "Internal Server Error", "boom"),
-                       ok_response("recovered")});
+    MockServer server(
+        {error_response(500, "Internal Server Error", "boom"), ok_response("recovered")});
     maintain::OpenAiCompatibleLlmConfig base;
     base.max_retries = 3;
     maintain::OpenAiCompatibleLlm llm(client_config(server, base));
 
     const maintain::ChatResult res = llm.complete(sample_params());
-    CHECK(res.content == "recovered",
-          "5xx must retry (backoff) then succeed on the next attempt", "5xx-retry");
+    CHECK(res.content == "recovered", "5xx must retry (backoff) then succeed on the next attempt",
+          "5xx-retry");
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(2);
     CHECK(reqs.size() == 2, "5xx followed by 2xx => two requests total", "5xx-retry");
 }
@@ -558,13 +545,12 @@ void run_5xx_exhausts_retries_throws() {
 
     std::string message;
     CHECK(throws_runtime_error([&] { return llm.complete(sample_params()); }, message),
-          "persistent 5xx must throw std::runtime_error after retries exhausted",
+          "persistent 5xx must throw std::runtime_error after retries exhausted", "5xx-exhausted");
+    CHECK(message.find("3") != std::string::npos, "error must report the attempt count",
           "5xx-exhausted");
-    CHECK(message.find("3") != std::string::npos,
-          "error must report the attempt count", "5xx-exhausted");
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(3);
-    CHECK(reqs.size() == 3,
-          "three attempts total must be served for a persistent 5xx", "5xx-exhausted");
+    CHECK(reqs.size() == 3, "three attempts total must be served for a persistent 5xx",
+          "5xx-exhausted");
 }
 
 void run_malformed_json_throws_no_retry() {
@@ -580,8 +566,8 @@ void run_malformed_json_throws_no_retry() {
     CHECK(throws_runtime_error([&] { return llm.complete(sample_params()); }, message),
           "malformed response JSON must throw std::runtime_error", "malformed");
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
-    CHECK(reqs.size() == 1,
-          "malformed JSON is permanent: exactly one request, no retry", "malformed");
+    CHECK(reqs.size() == 1, "malformed JSON is permanent: exactly one request, no retry",
+          "malformed");
 }
 
 void run_connection_refused_retries_then_throws() {
@@ -594,10 +580,9 @@ void run_connection_refused_retries_then_throws() {
 
     std::string message;
     CHECK(throws_runtime_error([&] { return llm.complete(sample_params()); }, message),
-          "connection refused (CURLE_COULDNT_CONNECT) must retry then throw",
+          "connection refused (CURLE_COULDNT_CONNECT) must retry then throw", "conn-refused");
+    CHECK(message.find("attempt") != std::string::npos, "error message must describe the failure",
           "conn-refused");
-    CHECK(message.find("attempt") != std::string::npos,
-          "error message must describe the failure", "conn-refused");
 }
 
 // Runs `calls_per_thread` complete() calls on `worker_count` threads and reports
@@ -606,8 +591,8 @@ void run_connection_refused_retries_then_throws() {
 // call — the shared per-thread curl handle is exercised across both instances.
 // Callers then assert on the captured requests.
 void run_workers(std::size_t worker_count, std::size_t calls_per_thread,
-                 const std::function<maintain::ChatResult(std::size_t)>& call,
-                 std::atomic<int>& failures, const char* tag) {
+                 const std::function<maintain::ChatResult(std::size_t)> &call,
+                 std::atomic<int> &failures, const char *tag) {
     std::vector<std::thread> workers;
     workers.reserve(worker_count);
     for (std::size_t w = 0; w < worker_count; ++w) {
@@ -615,14 +600,14 @@ void run_workers(std::size_t worker_count, std::size_t calls_per_thread,
             for (std::size_t i = 0; i < calls_per_thread; ++i) {
                 try {
                     (void)call(i);
-                } catch (const std::exception& e) {
+                } catch (const std::exception &e) {
                     std::fprintf(stderr, "  %s worker call failed: %s\n", tag, e.what());
                     failures.fetch_add(1);
                 }
             }
         });
     }
-    for (std::thread& worker : workers) {
+    for (std::thread &worker : workers) {
         worker.join();
     }
 }
@@ -645,28 +630,22 @@ void run_concurrent_complete_many_threads() {
     maintain::OpenAiCompatibleLlm llm(client_config(server, base));
 
     std::atomic<int> failures{0};
-    run_workers(kThreads, kCallsPerThread,
-                [&](std::size_t) { return llm.complete(sample_params()); }, failures,
-                "concurrent");
-    CHECK(failures.load() == 0,
-          "all 200 concurrent complete() calls must succeed", "concurrent");
+    run_workers(
+        kThreads, kCallsPerThread, [&](std::size_t) { return llm.complete(sample_params()); },
+        failures, "concurrent");
+    CHECK(failures.load() == 0, "all 200 concurrent complete() calls must succeed", "concurrent");
 
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(200);
-    CHECK(reqs.size() == 200, "server must capture all 200 concurrent requests",
-          "concurrent");
-    for (const CapturedRequest& req : reqs) {
-        CHECK(req.method == "POST", "concurrent request method must be POST",
-              "concurrent");
+    CHECK(reqs.size() == 200, "server must capture all 200 concurrent requests", "concurrent");
+    for (const CapturedRequest &req : reqs) {
+        CHECK(req.method == "POST", "concurrent request method must be POST", "concurrent");
         CHECK(req.path == "/v1/chat/completions",
-              "concurrent request path must be {base_url}/chat/completions",
-              "concurrent");
+              "concurrent request path must be {base_url}/chat/completions", "concurrent");
         CHECK(req.authorization == "Bearer concurrent-key",
-              "concurrent requests must carry the instance's Authorization header",
-              "concurrent");
+              "concurrent requests must carry the instance's Authorization header", "concurrent");
         const json_ns::json body = json_ns::json::parse(req.body);
         CHECK(body["model"] == "concurrent-model",
-              "concurrent requests must carry the instance's model field",
-              "concurrent");
+              "concurrent requests must carry the instance's model field", "concurrent");
     }
 }
 
@@ -712,39 +691,32 @@ void run_concurrent_instances_no_leak() {
     maintain::OpenAiCompatibleLlm llm_b(client_config(server_b, cfg_b));
 
     std::atomic<int> failures{0};
-    run_workers(2 * kThreadsPerInstance, kCallsPerThread,
-                [&](std::size_t i) {
-                    return (i % 2 == 0) ? llm_a.complete(sample_params())
-                                        : llm_b.complete(sample_params());
-                },
-                failures, "cross-instance");
-    CHECK(failures.load() == 0,
-          "all concurrent complete() calls on both instances must succeed",
+    run_workers(
+        2 * kThreadsPerInstance, kCallsPerThread,
+        [&](std::size_t i) {
+            return (i % 2 == 0) ? llm_a.complete(sample_params()) : llm_b.complete(sample_params());
+        },
+        failures, "cross-instance");
+    CHECK(failures.load() == 0, "all concurrent complete() calls on both instances must succeed",
           "cross-instance");
 
     const std::vector<CapturedRequest> reqs_a = server_a.wait_for_requests(kTotal);
-    CHECK(reqs_a.size() == kTotal, "server A must capture all its requests",
-          "cross-instance");
-    for (const CapturedRequest& req : reqs_a) {
+    CHECK(reqs_a.size() == kTotal, "server A must capture all its requests", "cross-instance");
+    for (const CapturedRequest &req : reqs_a) {
         CHECK(req.authorization == "Bearer key-A",
-              "server A must see exactly key-A's Authorization header",
-              "cross-instance");
+              "server A must see exactly key-A's Authorization header", "cross-instance");
         const json_ns::json body = json_ns::json::parse(req.body);
-        CHECK(body["model"] == "model-a",
-              "server A must see exactly model-a in the request body",
+        CHECK(body["model"] == "model-a", "server A must see exactly model-a in the request body",
               "cross-instance");
     }
 
     const std::vector<CapturedRequest> reqs_b = server_b.wait_for_requests(kTotal);
-    CHECK(reqs_b.size() == kTotal, "server B must capture all its requests",
-          "cross-instance");
-    for (const CapturedRequest& req : reqs_b) {
+    CHECK(reqs_b.size() == kTotal, "server B must capture all its requests", "cross-instance");
+    for (const CapturedRequest &req : reqs_b) {
         CHECK(req.authorization == "Bearer key-B",
-              "server B must see exactly key-B's Authorization header",
-              "cross-instance");
+              "server B must see exactly key-B's Authorization header", "cross-instance");
         const json_ns::json body = json_ns::json::parse(req.body);
-        CHECK(body["model"] == "model-b",
-              "server B must see exactly model-b in the request body",
+        CHECK(body["model"] == "model-b", "server B must see exactly model-b in the request body",
               "cross-instance");
     }
 }
@@ -764,9 +736,9 @@ int main() {
     run_concurrent_instances_no_leak();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-test: %d CHECK(S) FAILED\n", g_failures);
+    std::fprintf(stderr, "setr-maintain-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

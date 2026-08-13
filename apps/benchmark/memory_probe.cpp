@@ -12,7 +12,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace tree_rag::bench {
+namespace setr::bench {
 
 namespace {
 
@@ -34,7 +34,7 @@ std::size_t read_vmrss_kib() {
         if (digits == std::string::npos) {
             throw std::runtime_error("VmRSS line carries no value: \"" + line + "\"");
         }
-        char* end = nullptr;
+        char *end = nullptr;
         const unsigned long long value = std::strtoull(line.c_str() + digits, &end, 10);
         if (end == line.c_str() + digits) {
             throw std::runtime_error("VmRSS value is not a number: \"" + line + "\"");
@@ -47,12 +47,11 @@ std::size_t read_vmrss_kib() {
     throw std::runtime_error("/proc/self/status has no VmRSS line");
 }
 
-std::optional<std::size_t> try_read_vmrss_kib(const char* metric) {
+std::optional<std::size_t> try_read_vmrss_kib(const char *metric) {
     try {
         return read_vmrss_kib();
-    } catch (const std::runtime_error& ex) {
-        std::fprintf(stderr, "tree-rag-benchmark: warning: %s excluded — %s\n", metric,
-                     ex.what());
+    } catch (const std::runtime_error &ex) {
+        std::fprintf(stderr, "setr-benchmark: warning: %s excluded — %s\n", metric, ex.what());
         return std::nullopt;
     }
 }
@@ -80,11 +79,10 @@ void PeakRssSampler::sample_loop() {
             while (rss > current &&
                    !peak_.compare_exchange_weak(current, rss, std::memory_order_relaxed)) {
             }
-        } catch (const std::runtime_error& ex) {
+        } catch (const std::runtime_error &ex) {
             // One-line warning naming the excluded metric; /proc does not heal
             // mid-run, so sampling ends (the peak stays 0 and is reported as such).
-            std::fprintf(stderr, "tree-rag-benchmark: warning: peak_rss_mb excluded — %s\n",
-                         ex.what());
+            std::fprintf(stderr, "setr-benchmark: warning: peak_rss_mb excluded — %s\n", ex.what());
             return;
         }
         std::this_thread::sleep_for(kSampleCadence);
@@ -93,7 +91,7 @@ void PeakRssSampler::sample_loop() {
 
 MachineInfo read_machine_info() {
     MachineInfo info;
-    struct utsname name {};
+    struct utsname name{};
     if (::uname(&name) == 0) {
         info.arch = name.machine;
     } else {
@@ -110,9 +108,8 @@ MachineInfo read_machine_info() {
             }
             const std::size_t digits = line.find_first_of("0123456789");
             if (digits != std::string::npos) {
-                char* end = nullptr;
-                const unsigned long long kib =
-                    std::strtoull(line.c_str() + digits, &end, 10);
+                char *end = nullptr;
+                const unsigned long long kib = std::strtoull(line.c_str() + digits, &end, 10);
                 if (end != line.c_str() + digits) {
                     std::ostringstream out;
                     out << std::fixed << std::setprecision(1)
@@ -129,4 +126,4 @@ MachineInfo read_machine_info() {
     return info;
 }
 
-}  // namespace tree_rag::bench
+}  // namespace setr::bench

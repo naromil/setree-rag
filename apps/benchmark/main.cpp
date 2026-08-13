@@ -1,4 +1,4 @@
-// tree-rag-benchmark — the E15 exact-kNN benchmark harness (slice E15). An
+// setr-benchmark — the E15 exact-kNN benchmark harness (slice E15). An
 // apps-side wiring point (ADR-0007 §4): binds the concrete OnnxEmbedder,
 // SqliteTreeStore, and the Target LLM (deterministic StubLlm by default;
 // OpenAiCompatibleLlm on --llm-base-url) to core::retrieve/assemble_context and
@@ -34,35 +34,35 @@
 
 #include "corpus.hpp"
 #include "memory_probe.hpp"
+#include "setr/core/capability.hpp"
+#include "setr/core/context.hpp"
+#include "setr/core/query.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/embed/onnx_embedder.hpp"
+#include "setr/maintain/build_tree.hpp"
+#include "setr/maintain/openai_compatible_llm.hpp"
+#include "setr/maintain/summarize_subtree.hpp"
+#include "setr/maintain/target_llm.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 #include "stub_llm.hpp"
-#include "tree_rag/core/capability.hpp"
-#include "tree_rag/core/context.hpp"
-#include "tree_rag/core/query.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/embed/onnx_embedder.hpp"
-#include "tree_rag/maintain/build_tree.hpp"
-#include "tree_rag/maintain/openai_compatible_llm.hpp"
-#include "tree_rag/maintain/summarize_subtree.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
-#include "tree_rag/store/sqlite_tree_store.hpp"
 
-namespace bench = tree_rag::bench;
-namespace core = tree_rag::core;
-namespace embed = tree_rag::embed;
-namespace maintain = tree_rag::maintain;
-namespace store = tree_rag::store;
+namespace bench = setr::bench;
+namespace core = setr::core;
+namespace embed = setr::embed;
+namespace maintain = setr::maintain;
+namespace store = setr::store;
 
 namespace {
 
-constexpr const char* kDefaultCorpusDir = "corpus/eng_news_2025_100K";
+constexpr const char *kDefaultCorpusDir = "corpus/eng_news_2025_100K";
 constexpr std::size_t kDefaultQueries = 100;
 constexpr std::size_t kDefaultRepeat = 30;
 constexpr std::size_t kDefaultBudget = 4096;
 constexpr std::size_t kDefaultBuildBudgetSec = 600;
 constexpr std::size_t kDefaultMemBudgetMib = 12 * 1024;  // 12 GiB; 0 = off
-constexpr std::array<std::size_t, 9> kDefaultLadder = {
-    100, 500, 1000, 2000, 5000, 10000, 12500, 25000, 50000};
+constexpr std::array<std::size_t, 9> kDefaultLadder = {100,   500,   1000,  2000, 5000,
+                                                       10000, 12500, 25000, 50000};
 
 struct CliOptions {
     std::filesystem::path corpus_dir{kDefaultCorpusDir};
@@ -88,8 +88,8 @@ struct CliParse {
     bool valid{true};
 };
 
-void print_usage(std::ostream& out) {
-    out << "Usage: tree-rag-benchmark [options]\n"
+void print_usage(std::ostream &out) {
+    out << "Usage: setr-benchmark [options]\n"
         << "\n"
         << "Options:\n"
         << "  --corpus-dir <dir>   directory of *.txt corpus files (default: "
@@ -127,7 +127,7 @@ void print_usage(std::ostream& out) {
            "endpoint default)\n"
         << "  --llm-api-key <key>  explicit API key override, for non-shell "
            "environments only\n"
-        << "                       (default: env TREE_RAG_LLM_API_KEY; never echoed "
+        << "                       (default: env SETR_LLM_API_KEY; never echoed "
            "in usage or errors)\n"
         << "  --help               show this usage text\n";
 }
@@ -135,12 +135,12 @@ void print_usage(std::ostream& out) {
 // Parses a decimal size >= min_value. Fails fast on a leading sign: strtoull("-1")
 // succeeds as ULLONG_MAX without setting errno, silently becoming the max size
 // instead of a usage error (mirrors mcp-server's parse_size).
-bool parse_size(std::string_view text, std::size_t min_value, std::size_t& out) {
+bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) {
     if (text.empty() || text.front() == '-' || text.front() == '+') {
         return false;
     }
     std::string owned(text);
-    char* end = nullptr;
+    char *end = nullptr;
     const unsigned long long value = std::strtoull(owned.c_str(), &end, 10);
     if (end == owned.c_str() || *end != '\0') {
         return false;
@@ -157,13 +157,13 @@ bool parse_size(std::string_view text, std::size_t min_value, std::size_t& out) 
 // Parses a comma-separated ladder into strictly ascending rung sizes (>= 1). The
 // ladder is processed ascending by the pipeline and the superlinear n/2, n/4 rule
 // depends on it, so a non-ascending ladder is a parse error, not a sort.
-bool parse_ladder(std::string_view text, std::vector<std::size_t>& out) {
+bool parse_ladder(std::string_view text, std::vector<std::size_t> &out) {
     std::vector<std::size_t> ladder;
     std::size_t start = 0;
     while (true) {
         const std::size_t comma = text.find(',', start);
-        const std::string_view token = text.substr(
-            start, comma == std::string::npos ? std::string_view::npos : comma - start);
+        const std::string_view token =
+            text.substr(start, comma == std::string::npos ? std::string_view::npos : comma - start);
         std::size_t n = 0;
         if (!parse_size(token, 1, n)) {
             return false;
@@ -184,7 +184,7 @@ bool parse_ladder(std::string_view text, std::vector<std::size_t>& out) {
 // The CLI is parsed by hand (no new dependencies), mirroring the mcp-server boot.
 // Fail fast: an unknown flag, a missing flag value, an invalid number, or an
 // invalid ladder makes the parse invalid (the caller prints usage and exits).
-CliParse parse_cli(int argc, char* argv[]) {
+CliParse parse_cli(int argc, char *argv[]) {
     CliParse parsed;
     parsed.options.ladder.assign(kDefaultLadder.begin(), kDefaultLadder.end());
     for (int i = 1; i < argc; ++i) {
@@ -225,45 +225,39 @@ CliParse parse_cli(int argc, char* argv[]) {
             parsed.options.out_given = true;
         } else if (arg == "--queries") {
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() ||
-                !parse_size(*value, 1, parsed.options.queries)) {
+            if (!value.has_value() || !parse_size(*value, 1, parsed.options.queries)) {
                 parsed.valid = false;
                 return parsed;
             }
         } else if (arg == "--repeat") {
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() ||
-                !parse_size(*value, 1, parsed.options.repeat)) {
+            if (!value.has_value() || !parse_size(*value, 1, parsed.options.repeat)) {
                 parsed.valid = false;
                 return parsed;
             }
         } else if (arg == "--budget") {
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() ||
-                !parse_size(*value, 1, parsed.options.budget)) {
+            if (!value.has_value() || !parse_size(*value, 1, parsed.options.budget)) {
                 parsed.valid = false;
                 return parsed;
             }
         } else if (arg == "--build-budget") {
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() ||
-                !parse_size(*value, 1, parsed.options.build_budget_sec)) {
+            if (!value.has_value() || !parse_size(*value, 1, parsed.options.build_budget_sec)) {
                 parsed.valid = false;
                 return parsed;
             }
         } else if (arg == "--mem-budget") {
             // 0 is legal: the RSS flag is off.
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() ||
-                !parse_size(*value, 0, parsed.options.mem_budget_mib)) {
+            if (!value.has_value() || !parse_size(*value, 0, parsed.options.mem_budget_mib)) {
                 parsed.valid = false;
                 return parsed;
             }
         } else if (arg == "--max-concurrency") {
             // 0 is legal: auto = up to 256 in-flight LLM calls per level.
             const std::optional<std::string_view> value = value_of();
-            if (!value.has_value() ||
-                !parse_size(*value, 0, parsed.options.max_concurrency)) {
+            if (!value.has_value() || !parse_size(*value, 0, parsed.options.max_concurrency)) {
                 parsed.valid = false;
                 return parsed;
             }
@@ -306,8 +300,8 @@ CliParse parse_cli(int argc, char* argv[]) {
     return parsed;
 }
 
-std::string env_or_empty(const char* name) {
-    const char* value = std::getenv(name);
+std::string env_or_empty(const char *name) {
+    const char *value = std::getenv(name);
     return (value == nullptr) ? std::string() : std::string(value);
 }
 
@@ -326,11 +320,10 @@ double millis_between(Clock::time_point start, Clock::time_point end) {
 struct TempDir {
     std::filesystem::path path;
 
-    explicit TempDir(const char* prefix) {
-        const std::string name =
-            std::string(prefix) + "_" +
-            std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-            std::to_string(g_serial++);
+    explicit TempDir(const char *prefix) {
+        const std::string name = std::string(prefix) + "_" +
+                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                                 std::to_string(g_serial++);
         path = std::filesystem::temp_directory_path() / name;
     }
     // Claims an explicit path for cleanup (--smoke --out <dir>): the app
@@ -342,14 +335,12 @@ struct TempDir {
         std::error_code ec;
         const bool exists = std::filesystem::exists(path, ec);
         if (ec) {
-            throw std::runtime_error("cannot inspect " + path.string() + ": " +
-                                     ec.message());
+            throw std::runtime_error("cannot inspect " + path.string() + ": " + ec.message());
         }
         if (exists) {
             const bool empty = std::filesystem::is_empty(path, ec);
             if (ec) {
-                throw std::runtime_error("cannot inspect " + path.string() + ": " +
-                                         ec.message());
+                throw std::runtime_error("cannot inspect " + path.string() + ": " + ec.message());
             }
             if (!empty) {
                 throw std::runtime_error(
@@ -378,15 +369,15 @@ struct ArenaTallies {
     std::size_t max_arity{0};
 };
 
-ArenaTallies tally_arena(const core::Tree& tree) {
+ArenaTallies tally_arena(const core::Tree &tree) {
     ArenaTallies tallies;
     for (core::NodeId id = 0U;; ++id) {
         try {
-            const core::Node& node = tree.node(id);
+            const core::Node &node = tree.node(id);
             ++tallies.nodes;
             tallies.leaves += node.is_leaf ? 1U : 0U;
             tallies.max_arity = std::max(tallies.max_arity, node.child_ids.size());
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             tallies.internal = tallies.nodes - tallies.leaves;
             return tallies;
         }
@@ -421,7 +412,7 @@ struct RungResult {
 // Nearest-rank percentile: the smallest value v such that at least p% of the
 // samples are <= v, i.e. sorted[ceil(p/100 · N) − 1]. Deterministic by
 // construction (ties are identical values). `sorted` must be ascending.
-double percentile(const std::vector<double>& sorted, double p) {
+double percentile(const std::vector<double> &sorted, double p) {
     if (sorted.empty()) {
         return 0.0;
     }
@@ -431,7 +422,7 @@ double percentile(const std::vector<double>& sorted, double p) {
     return sorted[std::min(index, n - 1)];
 }
 
-double mean_of(const std::vector<double>& samples) {
+double mean_of(const std::vector<double> &samples) {
     if (samples.empty()) {
         return 0.0;
     }
@@ -460,7 +451,7 @@ std::string format_double(double value, int precision) {
     return out.str();
 }
 
-void write_csv_header(std::ofstream& csv) {
+void write_csv_header(std::ofstream &csv) {
     // retrieve_* and query_total_* carry IDENTICAL values by design:
     // core::retrieve embeds the prompt exactly once internally (query.hpp
     // contract), so the timed retrieve window IS the single-embed query total.
@@ -475,11 +466,11 @@ void write_csv_header(std::ofstream& csv) {
 // One full rung — the (a)-(g) pipeline of slice E15: cumulative prefix, embed
 // pass, build_tree into a fresh per-size store, arena tallies, memory probes,
 // latency loop, one CSV row.
-RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
-                    const core::Embedder& embedder, const core::Calibration& calib,
-                    const bench::CountingLlm& llm, bench::PeakRssSampler& sampler,
-                    const CliOptions& opts, const std::vector<std::string_view>& held_out,
-                    std::ofstream& csv) {
+RungResult run_rung(std::size_t n, const std::vector<std::string> &corpus,
+                    const core::Embedder &embedder, const core::Calibration &calib,
+                    const bench::CountingLlm &llm, bench::PeakRssSampler &sampler,
+                    const CliOptions &opts, const std::vector<std::string_view> &held_out,
+                    std::ofstream &csv) {
     RungResult r;
     r.n = n;
 
@@ -507,8 +498,7 @@ RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
     // summarization calls per level, 1 = serial, >= 2 = explicit cap), persisting
     // into a FRESH per-size store: remove-if-exists first, so a stale tree_<n>.db
     // never leaks into the timings or the arena.
-    const std::filesystem::path db_path =
-        opts.out_dir / ("tree_" + std::to_string(n) + ".db");
+    const std::filesystem::path db_path = opts.out_dir / ("tree_" + std::to_string(n) + ".db");
     std::error_code ec;
     std::filesystem::remove(db_path, ec);
     if (ec) {
@@ -597,9 +587,7 @@ RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
     // embed_ms is a raw-embed-cost diagnostic ONLY: retrieve re-embeds the
     // prompt internally (query.hpp), so this probe is not part of query_total
     // (which is the retrieve window itself).
-    r.embed_ms = embed_ms_count > 0
-                     ? embed_ms_sum / static_cast<double>(embed_ms_count)
-                     : 0.0;
+    r.embed_ms = embed_ms_count > 0 ? embed_ms_sum / static_cast<double>(embed_ms_count) : 0.0;
     r.latency_measured = !retrieve_ms.empty();
     if (r.latency_measured) {
         std::vector<double> retrieve_sorted = retrieve_ms;
@@ -612,12 +600,11 @@ RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
         r.query_total_p50_ms = percentile(query_sorted, 50.0);
         r.query_total_p99_ms = percentile(query_sorted, 99.0);
         r.query_total_mean_ms = mean_of(query_total_ms);
-        r.context_chars = context_count > 0
-                              ? context_chars_sum / static_cast<double>(context_count)
-                              : 0.0;
+        r.context_chars =
+            context_count > 0 ? context_chars_sum / static_cast<double>(context_count) : 0.0;
     } else if (opts.repeat == 1) {
         std::fprintf(stderr,
-                     "tree-rag-benchmark: note: --repeat 1 leaves no warm repeats — "
+                     "setr-benchmark: note: --repeat 1 leaves no warm repeats — "
                      "latency columns are 0 for n=%zu\n",
                      n);
     }
@@ -627,13 +614,12 @@ RungResult run_rung(std::size_t n, const std::vector<std::string>& corpus,
 
     // (g) one CSV row (header written once by the caller). Floats are
     // std::fixed / setprecision(3), set once on the stream in main.
-    csv << r.n << ',' << r.embed_s << ',' << r.build_s << ',' << r.total_s << ','
-        << r.rss_delta_mb << ',' << r.peak_rss_mb << ',' << r.nodes << ',' << r.leaves
-        << ',' << r.internal << ',' << r.depth << ',' << r.max_arity << ','
-        << r.llm_calls << ',' << r.embed_ms << ',' << r.retrieve_p50_ms << ','
-        << r.retrieve_p99_ms << ',' << r.retrieve_mean_ms << ','
-        << r.query_total_p50_ms << ',' << r.query_total_p99_ms << ','
-        << r.query_total_mean_ms << ',' << r.context_chars << '\n';
+    csv << r.n << ',' << r.embed_s << ',' << r.build_s << ',' << r.total_s << ',' << r.rss_delta_mb
+        << ',' << r.peak_rss_mb << ',' << r.nodes << ',' << r.leaves << ',' << r.internal << ','
+        << r.depth << ',' << r.max_arity << ',' << r.llm_calls << ',' << r.embed_ms << ','
+        << r.retrieve_p50_ms << ',' << r.retrieve_p99_ms << ',' << r.retrieve_mean_ms << ','
+        << r.query_total_p50_ms << ',' << r.query_total_p99_ms << ',' << r.query_total_mean_ms
+        << ',' << r.context_chars << '\n';
     // Deliberate: flush after EVERY row so a killed run keeps the completed
     // rows (partial-run survival) instead of losing them in the buffer.
     csv.flush();
@@ -656,19 +642,19 @@ struct HnswFlags {
     bool flagged() const { return build_time || superlinear || rss; }
 };
 
-std::vector<HnswFlags> evaluate_hnsw_flags(const std::vector<RungResult>& rungs,
-                                           const CliOptions& opts) {
+std::vector<HnswFlags> evaluate_hnsw_flags(const std::vector<RungResult> &rungs,
+                                           const CliOptions &opts) {
     constexpr double kSuperlinearFactor = 3.5;
     std::vector<HnswFlags> flags;
     flags.reserve(rungs.size());
-    for (const RungResult& rung : rungs) {
+    for (const RungResult &rung : rungs) {
         HnswFlags flag;
         flag.build_time = rung.build_s > static_cast<double>(opts.build_budget_sec);
 
         bool found_half = false;
         bool found_quarter = false;
         double half_total_s = 0.0;
-        for (const RungResult& other : rungs) {
+        for (const RungResult &other : rungs) {
             if (other.n == rung.n / 2) {
                 half_total_s = other.total_s;
                 found_half = true;
@@ -689,7 +675,7 @@ std::vector<HnswFlags> evaluate_hnsw_flags(const std::vector<RungResult>& rungs,
     return flags;
 }
 
-std::string flag_reasons(const HnswFlags& flags) {
+std::string flag_reasons(const HnswFlags &flags) {
     if (!flags.flagged()) {
         return "-";
     }
@@ -710,44 +696,41 @@ std::string flag_reasons(const HnswFlags& flags) {
 // E14 verdict per size: query_total P50 <= 100 ms AND P99 <= 1000 ms -> PASS.
 // query_total is the single-embed retrieve window (one internal embed per the
 // query.hpp contract), so the verdict covers the full budgeted query path.
-const char* e14_verdict(const RungResult& rung) {
+const char *e14_verdict(const RungResult &rung) {
     if (!rung.latency_measured) {
         return "n/a";
     }
-    return (rung.query_total_p50_ms <= 100.0 && rung.query_total_p99_ms <= 1000.0)
-               ? "PASS"
-               : "FAIL";
+    return (rung.query_total_p50_ms <= 100.0 && rung.query_total_p99_ms <= 1000.0) ? "PASS"
+                                                                                   : "FAIL";
 }
 
-void print_rung_table(const std::vector<RungResult>& rungs,
-                      const std::vector<HnswFlags>& flags) {
-    std::printf("%-8s %9s %9s %9s %9s %10s %10s %8s %8s %6s %9s %8s %8s %8s %8s %-4s %s\n",
-                "rung", "embed_s", "ms/sent", "build_s", "total_s", "rss_delta",
-                "peak_rss", "nodes", "max_ar", "depth", "llm_calls", "retr_p50",
-                "retr_p99", "q_p50", "q_p99", "e14", "flags");
+void print_rung_table(const std::vector<RungResult> &rungs, const std::vector<HnswFlags> &flags) {
+    std::printf("%-8s %9s %9s %9s %9s %10s %10s %8s %8s %6s %9s %8s %8s %8s %8s %-4s %s\n", "rung",
+                "embed_s", "ms/sent", "build_s", "total_s", "rss_delta", "peak_rss", "nodes",
+                "max_ar", "depth", "llm_calls", "retr_p50", "retr_p99", "q_p50", "q_p99", "e14",
+                "flags");
     for (std::size_t i = 0; i < rungs.size(); ++i) {
-        const RungResult& r = rungs[i];
-        const double ms_per_sentence = r.n > 0 ? (r.embed_s * 1000.0) / static_cast<double>(r.n)
-                                               : 0.0;
+        const RungResult &r = rungs[i];
+        const double ms_per_sentence =
+            r.n > 0 ? (r.embed_s * 1000.0) / static_cast<double>(r.n) : 0.0;
         std::printf("%-8zu %9.2f %9.3f %9.2f %9.2f %10.1f %10.1f %8zu %8zu %6zu "
                     "%9zu %8.2f %8.2f %8.2f %8.2f %-4s %s\n",
                     r.n, r.embed_s, ms_per_sentence, r.build_s, r.total_s, r.rss_delta_mb,
-                    r.peak_rss_mb, r.nodes, r.max_arity, r.depth, r.llm_calls,
-                    r.retrieve_p50_ms, r.retrieve_p99_ms, r.query_total_p50_ms,
-                    r.query_total_p99_ms, e14_verdict(r), flag_reasons(flags[i]).c_str());
+                    r.peak_rss_mb, r.nodes, r.max_arity, r.depth, r.llm_calls, r.retrieve_p50_ms,
+                    r.retrieve_p99_ms, r.query_total_p50_ms, r.query_total_p99_ms, e14_verdict(r),
+                    flag_reasons(flags[i]).c_str());
     }
 }
 
-void print_decision(const std::vector<RungResult>& rungs,
-                    const std::vector<HnswFlags>& flags, const CliOptions& opts) {
+void print_decision(const std::vector<RungResult> &rungs, const std::vector<HnswFlags> &flags,
+                    const CliOptions &opts) {
     std::printf("\nHNSW-mandatory decision (build-budget %zu s, mem-budget %zu MiB, "
                 "superlinear t(n) >= 3.5 * t(n/2) when n/2 and n/4 are on the ladder):\n",
                 opts.build_budget_sec, opts.mem_budget_mib);
     bool any_flag = false;
     for (std::size_t i = 0; i < rungs.size(); ++i) {
         if (flags[i].flagged()) {
-            std::printf("  n=%zu: FLAG (%s)\n", rungs[i].n,
-                        flag_reasons(flags[i]).c_str());
+            std::printf("  n=%zu: FLAG (%s)\n", rungs[i].n, flag_reasons(flags[i]).c_str());
             any_flag = true;
         }
     }
@@ -775,7 +758,7 @@ void print_decision(const std::vector<RungResult>& rungs,
 
 }  // namespace
 
-int main(int argc, char* argv[]) {
+int main(int argc, char *argv[]) {
     const CliParse parsed = parse_cli(argc, argv);
     if (parsed.options.show_help) {
         print_usage(std::cout);
@@ -801,11 +784,10 @@ int main(int argc, char* argv[]) {
             // asset-less CI instead of SKIPping it. The model path only,
             // matching the canonical pattern (the vocab is vendored; a missing
             // vocab is a real error).
-            const std::filesystem::path model_path =
-                embed::default_all_minilm_model_path();
+            const std::filesystem::path model_path = embed::default_all_minilm_model_path();
             if (!std::filesystem::exists(model_path)) {
                 std::fprintf(stderr,
-                             "tree-rag-benchmark: SKIP: model '%s' not present; "
+                             "setr-benchmark: SKIP: model '%s' not present; "
                              "skipping smoke run (fetch with "
                              "scripts/fetch_all_minilm_l6_v2.sh)\n",
                              model_path.c_str());
@@ -823,19 +805,17 @@ int main(int argc, char* argv[]) {
                 // pre-existing dir — fail fast rather than silently deleting it.
                 smoke_out.emplace(opts.out_dir);
             } else {
-                smoke_out.emplace("tree_rag_bench_smoke_out");
+                smoke_out.emplace("setr_bench_smoke_out");
                 opts.out_dir = smoke_out->path;
             }
         }
 
         // --llm-model / --llm-api-key without --llm-base-url: warn and ignore (the
         // API key is never echoed anywhere; mirrors the mcp-server boot).
-        if (opts.llm_base_url.empty() &&
-            (!opts.llm_model.empty() || !opts.llm_api_key.empty())) {
-            std::fprintf(stderr,
-                         "tree-rag-benchmark: warning: --llm-model/--llm-api-key without "
-                         "--llm-base-url are ignored (the deterministic stub stays "
-                         "engaged)\n");
+        if (opts.llm_base_url.empty() && (!opts.llm_model.empty() || !opts.llm_api_key.empty())) {
+            std::fprintf(stderr, "setr-benchmark: warning: --llm-model/--llm-api-key without "
+                                 "--llm-base-url are ignored (the deterministic stub stays "
+                                 "engaged)\n");
         }
 
         // --generate: a deterministic synthetic corpus in a temp dir replaces
@@ -843,7 +823,7 @@ int main(int argc, char* argv[]) {
         // line shapes in so the reader sanity pass below has something to chew.
         std::optional<TempDir> generated;
         if (opts.generate.has_value()) {
-            generated.emplace("tree_rag_bench_gen");
+            generated.emplace("setr_bench_gen");
             bench::generate_synthetic_corpus(*opts.generate, generated->path, opts.smoke);
             opts.corpus_dir = generated->path;
         }
@@ -854,10 +834,9 @@ int main(int argc, char* argv[]) {
         const std::string llm_desc = opts.llm_base_url.empty()
                                          ? std::string("stub (deterministic)")
                                          : "openai-compatible " + opts.llm_base_url;
-        std::printf("machine: %s | %u hw threads | %s\n", machine.arch.c_str(),
-                    machine.hw_threads, machine.mem_total.c_str());
-        std::printf("corpus: %s (%zu lines)\n", opts.corpus_dir.string().c_str(),
-                    corpus.size());
+        std::printf("machine: %s | %u hw threads | %s\n", machine.arch.c_str(), machine.hw_threads,
+                    machine.mem_total.c_str());
+        std::printf("corpus: %s (%zu lines)\n", opts.corpus_dir.string().c_str(), corpus.size());
         if (opts.smoke) {
             // Reader sanity (Phase 3): the adversarial corpus's fixed shapes
             // (corpus.cpp: every 50th blank, every 97th CRLF, three all-digit
@@ -865,17 +844,16 @@ int main(int argc, char* argv[]) {
             // eyeballable counts; lines_read = kept + blanks_skipped.
             std::printf("reader sanity: lines_read=%zu blanks_skipped=%zu "
                         "crlf_trimmed=%zu prefixes_stripped=%zu embedded_tabs_kept=%zu\n",
-                        read_stats.lines_read, read_stats.blanks_skipped,
-                        read_stats.crlf_trimmed, read_stats.prefixes_stripped,
-                        read_stats.embedded_tabs_kept);
+                        read_stats.lines_read, read_stats.blanks_skipped, read_stats.crlf_trimmed,
+                        read_stats.prefixes_stripped, read_stats.embedded_tabs_kept);
         }
         std::printf("llm: %s\n", llm_desc.c_str());
 
         std::error_code ec;
         std::filesystem::create_directories(opts.out_dir, ec);
         if (ec) {
-            throw std::runtime_error("cannot create out dir " + opts.out_dir.string() +
-                                     ": " + ec.message());
+            throw std::runtime_error("cannot create out dir " + opts.out_dir.string() + ": " +
+                                     ec.message());
         }
 
         // Heavy dependencies up before any measurement; the embedder throws if the
@@ -885,7 +863,7 @@ int main(int argc, char* argv[]) {
 
         // The Target LLM: OpenAiCompatibleLlm exactly like apps/mcp-server when
         // --llm-base-url is given, else the deterministic stub. The API key is
-        // env-first (TREE_RAG_LLM_API_KEY); --llm-api-key is an explicit override
+        // env-first (SETR_LLM_API_KEY); --llm-api-key is an explicit override
         // for non-shell environments only. CountingLlm wraps whichever impl is
         // engaged so llm_calls is honest for both.
         std::optional<maintain::OpenAiCompatibleLlm> real_llm;
@@ -893,19 +871,17 @@ int main(int argc, char* argv[]) {
             maintain::OpenAiCompatibleLlmConfig config;
             config.base_url = opts.llm_base_url;
             config.model = opts.llm_model;
-            config.api_key = opts.llm_api_key.empty()
-                                 ? env_or_empty("TREE_RAG_LLM_API_KEY")
-                                 : opts.llm_api_key;
+            config.api_key =
+                opts.llm_api_key.empty() ? env_or_empty("SETR_LLM_API_KEY") : opts.llm_api_key;
             real_llm.emplace(std::move(config));
         }
         // The stub drafts to the ship-default soft output budget
         // (kDefaultSummaryTokenCap), mirroring the summarizer's engagement rule,
         // so the (E4) re-prompt never fires on benchmark builds.
-        bench::StubLlm stub_llm(tree_rag::maintain::kDefaultSummaryTokenCap);
-        const maintain::TargetLLM& llm_impl =
-            real_llm.has_value()
-                ? static_cast<const maintain::TargetLLM&>(*real_llm)
-                : static_cast<const maintain::TargetLLM&>(stub_llm);
+        bench::StubLlm stub_llm(setr::maintain::kDefaultSummaryTokenCap);
+        const maintain::TargetLLM &llm_impl =
+            real_llm.has_value() ? static_cast<const maintain::TargetLLM &>(*real_llm)
+                                 : static_cast<const maintain::TargetLLM &>(stub_llm);
         bench::CountingLlm llm(llm_impl);
 
         // Ship-default calibration: beta 1.0, tau 0.5, baselines 1.0.
@@ -913,8 +889,7 @@ int main(int argc, char* argv[]) {
 
         std::ofstream csv(opts.out_dir / "results.csv");
         if (!csv) {
-            throw std::runtime_error("cannot write " +
-                                     (opts.out_dir / "results.csv").string());
+            throw std::runtime_error("cannot write " + (opts.out_dir / "results.csv").string());
         }
         // Fixed-format floats for every row: the default formatting loses
         // precision and flips to scientific notation at >= 1e6 (a long
@@ -935,9 +910,8 @@ int main(int argc, char* argv[]) {
         }
         const std::size_t pool_size = std::min(opts.queries, corpus.size() - last_built);
         if (pool_size == 0) {
-            std::fprintf(stderr,
-                         "tree-rag-benchmark: note: no held-out lines beyond the last "
-                         "built size — latency columns will be 0\n");
+            std::fprintf(stderr, "setr-benchmark: note: no held-out lines beyond the last "
+                                 "built size — latency columns will be 0\n");
         }
         std::vector<std::string_view> held_out;
         held_out.reserve(pool_size);
@@ -953,7 +927,7 @@ int main(int argc, char* argv[]) {
         for (const std::size_t n : opts.ladder) {
             if (n > corpus.size()) {
                 std::fprintf(stderr,
-                             "tree-rag-benchmark: note: corpus has %zu lines; ladder "
+                             "setr-benchmark: note: corpus has %zu lines; ladder "
                              "rung %zu exceeds it — stopping\n",
                              corpus.size(), n);
                 break;
@@ -967,8 +941,8 @@ int main(int argc, char* argv[]) {
         print_rung_table(rungs, flags);
         print_decision(rungs, flags, opts);
         return EXIT_SUCCESS;
-    } catch (const std::exception& ex) {
-        std::fprintf(stderr, "tree-rag-benchmark: fatal: %s\n", ex.what());
+    } catch (const std::exception &ex) {
+        std::fprintf(stderr, "setr-benchmark: fatal: %s\n", ex.what());
         return EXIT_FAILURE;
     }
 }

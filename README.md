@@ -1,6 +1,6 @@
-# TreeSE RAG
+# Selective Expansion Tree (SETree)
 
-**Tree Selective Expansion** — a retrieval algorithm for LLMs that organizes a user's knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree: deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail.
+A retrieval algorithm for LLMs that organizes a user's knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree: deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail.
 
 The goal is an **overall view of the user while not disregarding details**: a prompt about a niche corner of the knowledge base resolves to the specific facts it needs — nothing is silently dropped, and nothing generic is padded in.
 
@@ -26,7 +26,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build          # 17 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
-./build/apps/playground/tree-rag-playground
+./build/apps/playground/setr-playground
 ```
 
 ### Benchmark quickstart
@@ -40,7 +40,7 @@ cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release
 
 # the default run: full ladder 100 → 50,000 sentences, results into bench-out/
-./build-release/apps/benchmark/tree-rag-benchmark
+./build-release/apps/benchmark/setr-benchmark
 ```
 
 The run prints a per-rung table plus the HNSW-mandatory decision line and writes `bench-out/results.csv` (one row per rung) next to one `tree_<n>.db` per size. Debug builds distort timings (sanitizers, no optimization) — measure on Release only. See [docs/benchmarks.md](docs/benchmarks.md) for the full reference.
@@ -53,11 +53,11 @@ The run prints a per-rung table plus the HNSW-mandatory decision line and writes
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
-  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["the user works on TreeSE RAG","the user writes C++20"]}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"build","arguments":{"assertions":["the user works on SETree","the user writes C++20"]}}}' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stats"}}' \
   '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"what does the user work on?","budget":512}}}' \
   '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"the user reads Hacker News"}}}' \
-  | ./build/apps/mcp-server/tree-rag-mcp-server --db kb.db --llm-base-url http://localhost:8080/v1
+  | ./build/apps/mcp-server/setr-mcp-server --db kb.db --llm-base-url http://localhost:8080/v1
 ```
 
 Note: `kb.db` need not hold a pre-existing tree — a fresh database is populated via the `build` tool (which requires at least 2 assertions; a single-assertion `build` is refused, since such a tree could never grow) or via the first `insert`, which creates an internal root — further `insert` calls succeed. Until it holds a tree, `retrieve` returns an empty context.
@@ -76,7 +76,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 ```
 
 - Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request.
-- `--config <path>` selects the file; without it the server falls back to the `TREE_RAG_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
+- `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
 - `beta`/`tau`/`alpha_1` must be finite numbers and `alpha_1 >= 0`; `default_budget` is an integer >= 1. `alpha_1` sets the summarizer's ε floor: ε = α₁ · fidelity_baseline.
 - The dynamic baselines (`loss_baseline`, `fidelity_baseline`) are **not** config — they live in the store's calibration table, refreshed by the maintenance walk.
 - `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
@@ -93,7 +93,7 @@ libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPi
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
 libs/maintain/       offline: insert_leaf, summarizer, RC4 state machine, maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
-docs/adr/            decision records 0001–0014
+docs/adr/            decision records 0001–0015
 docs/algorithm.md    the algorithm top to bottom, with every debated decision
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
@@ -107,7 +107,7 @@ tests/               zero-dependency test harnesses per target
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/benchmarks.md** — the E15/E14 benchmark harness: corpus, CLI reference, ladder semantics, outputs, memory.
-- **docs/adr/0001–0014** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
+- **docs/adr/0001–0015** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
 - [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
 
 ## Status

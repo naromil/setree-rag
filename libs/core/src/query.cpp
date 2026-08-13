@@ -1,19 +1,19 @@
-#include "tree_rag/core/query.hpp"
+#include "setr/core/query.hpp"
 
 #include <cstddef>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/tree_cut.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/tree_cut.hpp"
 
-namespace tree_rag::core {
+namespace setr::core {
 
 // The query path's only embedder call: embed `prompt` once and L2-normalize
 // (ADR-0005 §5 step 1-2). Boundary validation happens here — the result is a trusted,
 // typed `Embedding` before any traversal logic touches it (Parse-Don't-Validate, Law 2).
-TreeCut retrieve(const Tree& tree, const Embedder& embedder, const Calibration& cal,
+TreeCut retrieve(const Tree &tree, const Embedder &embedder, const Calibration &cal,
                  std::string_view prompt, std::size_t max_tokens) {
     // Early exit: an empty prompt has nothing to retrieve for (and most embedders treat
     // it as a degenerate input). Fail fast with a descriptive error rather than letting a
@@ -33,9 +33,9 @@ TreeCut retrieve(const Tree& tree, const Embedder& embedder, const Calibration& 
         throw std::logic_error("retrieve: embedder returned an empty prompt embedding");
     }
     if (q_unit.values.size() != d_emb) {
-        throw std::logic_error(
-            "retrieve: prompt embedding dimension " + std::to_string(q_unit.values.size()) +
-            " != embedder dimension " + std::to_string(d_emb));
+        throw std::logic_error("retrieve: prompt embedding dimension " +
+                               std::to_string(q_unit.values.size()) + " != embedder dimension " +
+                               std::to_string(d_emb));
     }
 
     // The traversal and capability logic all live in select_tree_cut (tree_cut.cpp); this
@@ -43,4 +43,4 @@ TreeCut retrieve(const Tree& tree, const Embedder& embedder, const Calibration& 
     return select_tree_cut(tree, embedder, q_unit, cal, max_tokens);
 }
 
-}  // namespace tree_rag::core
+}  // namespace setr::core

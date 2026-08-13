@@ -1,4 +1,4 @@
-#include "tree_rag/maintain/clustering.hpp"
+#include "setr/maintain/clustering.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -9,15 +9,15 @@
 #include <utility>
 #include <vector>
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
 namespace {
 
-using tree_rag::core::Embedding;
+using setr::core::Embedding;
 
 // Fail fast at the boundary: every embedding must be a non-empty vector and all
 // must share one dimension, so a cosine comparison is never meaningless.
-void require_same_dimensions(const std::vector<Embedding>& embeddings, const char* caller) {
+void require_same_dimensions(const std::vector<Embedding> &embeddings, const char *caller) {
     if (embeddings.empty()) {
         return;
     }
@@ -28,11 +28,10 @@ void require_same_dimensions(const std::vector<Embedding>& embeddings, const cha
     }
     for (std::size_t i = 1; i < embeddings.size(); ++i) {
         if (embeddings[i].values.size() != dim) {
-            throw std::invalid_argument(std::string(caller) + ": embedding " + std::to_string(i) +
-                                        " has dimension " +
-                                        std::to_string(embeddings[i].values.size()) +
-                                        " but the first embedding has dimension " +
-                                        std::to_string(dim));
+            throw std::invalid_argument(
+                std::string(caller) + ": embedding " + std::to_string(i) + " has dimension " +
+                std::to_string(embeddings[i].values.size()) +
+                " but the first embedding has dimension " + std::to_string(dim));
         }
     }
 }
@@ -40,12 +39,12 @@ void require_same_dimensions(const std::vector<Embedding>& embeddings, const cha
 // Full pairwise cosine-similarity matrix, negative similarities clamped to 0
 // (negative sims are NOT edges anywhere in the pipeline), diagonal 0 (self-edges
 // are never emitted). The matrix is symmetric.
-std::vector<std::vector<float>> pairwise_similarities(const std::vector<Embedding>& embeddings) {
+std::vector<std::vector<float>> pairwise_similarities(const std::vector<Embedding> &embeddings) {
     const std::size_t n = embeddings.size();
     std::vector<std::vector<float>> sim(n, std::vector<float>(n, 0.0F));
     for (std::size_t i = 0; i < n; ++i) {
         for (std::size_t j = i + 1; j < n; ++j) {
-            const float s = tree_rag::core::cosine_similarity(embeddings[i], embeddings[j]);
+            const float s = setr::core::cosine_similarity(embeddings[i], embeddings[j]);
             sim[i][j] = s > 0.0F ? s : 0.0F;
             sim[j][i] = sim[i][j];
         }
@@ -56,12 +55,12 @@ std::vector<std::vector<float>> pairwise_similarities(const std::vector<Embeddin
 // Mean of the member embeddings, UNNORMALIZED (a single member's mean is the
 // member's own embedding). Callers have already validated that all embeddings
 // share one dimension.
-Embedding mean_of_members(const std::vector<Embedding>& embeddings,
-                          const std::vector<std::size_t>& members) {
+Embedding mean_of_members(const std::vector<Embedding> &embeddings,
+                          const std::vector<std::size_t> &members) {
     const std::size_t dim = embeddings.empty() ? 0 : embeddings.front().values.size();
     std::vector<float> acc(dim, 0.0F);
     for (const std::size_t m : members) {
-        const std::vector<float>& v = embeddings[m].values;
+        const std::vector<float> &v = embeddings[m].values;
         for (std::size_t k = 0; k < dim; ++k) {
             acc[k] += v[k];
         }
@@ -74,7 +73,7 @@ Embedding mean_of_members(const std::vector<Embedding>& embeddings,
 }
 
 // Mean of EVERY embedding (all indices), unnormalized.
-Embedding mean_of_all(const std::vector<Embedding>& embeddings) {
+Embedding mean_of_all(const std::vector<Embedding> &embeddings) {
     std::vector<std::size_t> all(embeddings.size());
     std::iota(all.begin(), all.end(), std::size_t{0});
     return mean_of_members(embeddings, all);
@@ -83,7 +82,7 @@ Embedding mean_of_all(const std::vector<Embedding>& embeddings) {
 // Renumber a partition to dense ids 0..K-1, ordered by the lowest member id.
 // Deterministic: a community's rank is its smallest vertex. Community ids that no
 // vertex references (e.g. communities emptied by a merge) are dropped.
-std::vector<std::size_t> renumber_by_lowest_member(const std::vector<std::size_t>& comm) {
+std::vector<std::size_t> renumber_by_lowest_member(const std::vector<std::size_t> &comm) {
     const std::size_t n = comm.size();
     if (n == 0) {
         return {};
@@ -119,9 +118,9 @@ std::vector<std::size_t> renumber_by_lowest_member(const std::vector<std::size_t
 // Recursively split one community (member vertex ids, ascending) until every
 // piece fits under `arity_cap`. Final pieces are appended to `out`; each piece
 // stays in ascending vertex order, so a piece's front() is its lowest member.
-void split_oversized(const std::vector<std::size_t>& members,
-                     const std::vector<Embedding>& embeddings, std::size_t arity_cap,
-                     float resolution, std::vector<std::vector<std::size_t>>& out) {
+void split_oversized(const std::vector<std::size_t> &members,
+                     const std::vector<Embedding> &embeddings, std::size_t arity_cap,
+                     float resolution, std::vector<std::vector<std::size_t>> &out) {
     if (members.size() <= arity_cap) {
         out.push_back(members);
         return;
@@ -174,7 +173,7 @@ void split_oversized(const std::vector<std::size_t>& members,
     std::size_t seed1 = 0;
     float seed1_cos = std::numeric_limits<float>::infinity();
     for (std::size_t li = 0; li < local.size(); ++li) {
-        const float c = tree_rag::core::cosine_similarity(local[li], centroid);
+        const float c = setr::core::cosine_similarity(local[li], centroid);
         if (c < seed1_cos) {
             seed1_cos = c;
             seed1 = li;
@@ -188,7 +187,7 @@ void split_oversized(const std::vector<std::size_t>& members,
         if (li == seed1) {
             continue;
         }
-        const float c = tree_rag::core::cosine_similarity(local[li], local[seed1]);
+        const float c = setr::core::cosine_similarity(local[li], local[seed1]);
         if (c < seed2_cos) {
             seed2_cos = c;
             seed2 = li;
@@ -210,8 +209,8 @@ void split_oversized(const std::vector<std::size_t>& members,
         if (li == seed1 || li == seed2) {
             continue;
         }
-        const float c1 = tree_rag::core::cosine_similarity(local[li], local[seed1]);
-        const float c2 = tree_rag::core::cosine_similarity(local[li], local[seed2]);
+        const float c1 = setr::core::cosine_similarity(local[li], local[seed1]);
+        const float c2 = setr::core::cosine_similarity(local[li], local[seed2]);
         if (c1 > c2) {
             group1.push_back(members[li]);
         } else if (c2 > c1) {
@@ -228,7 +227,7 @@ void split_oversized(const std::vector<std::size_t>& members,
 
 }  // namespace
 
-Graph knn_graph(const std::vector<Embedding>& embeddings, std::size_t k) {
+Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     const std::size_t n = embeddings.size();
     Graph graph;
     graph.adj.assign(n, {});
@@ -242,7 +241,7 @@ Graph knn_graph(const std::vector<Embedding>& embeddings, std::size_t k) {
     // not change the result).
     std::vector<Embedding> unit;
     unit.reserve(n);
-    for (const Embedding& e : embeddings) {
+    for (const Embedding &e : embeddings) {
         Embedding copy = e;
         copy.normalize();
         unit.push_back(std::move(copy));
@@ -269,13 +268,12 @@ Graph knn_graph(const std::vector<Embedding>& embeddings, std::size_t k) {
                     candidates.push_back(j);
                 }
             }
-            std::sort(candidates.begin(), candidates.end(),
-                      [&](std::size_t a, std::size_t b) {
-                          if (sim[i][a] != sim[i][b]) {
-                              return sim[i][a] > sim[i][b];
-                          }
-                          return a < b;
-                      });
+            std::sort(candidates.begin(), candidates.end(), [&](std::size_t a, std::size_t b) {
+                if (sim[i][a] != sim[i][b]) {
+                    return sim[i][a] > sim[i][b];
+                }
+                return a < b;
+            });
             const std::size_t take = std::min(k, candidates.size());
             for (std::size_t t = 0; t < take; ++t) {
                 edge_set.push_back({std::min(i, candidates[t]), std::max(i, candidates[t])});
@@ -285,21 +283,21 @@ Graph knn_graph(const std::vector<Embedding>& embeddings, std::size_t k) {
     std::sort(edge_set.begin(), edge_set.end());
     edge_set.erase(std::unique(edge_set.begin(), edge_set.end()), edge_set.end());
 
-    for (const auto& edge : edge_set) {
+    for (const auto &edge : edge_set) {
         const float w = sim[edge.first][edge.second];
         graph.adj[edge.first].push_back(GraphEdge{edge.second, w});
         graph.adj[edge.second].push_back(GraphEdge{edge.first, w});
     }
     // Deterministic adjacency order: ascending destination id.
-    for (std::vector<GraphEdge>& list : graph.adj) {
+    for (std::vector<GraphEdge> &list : graph.adj) {
         std::sort(list.begin(), list.end(),
-                  [](const GraphEdge& a, const GraphEdge& b) { return a.to < b.to; });
+                  [](const GraphEdge &a, const GraphEdge &b) { return a.to < b.to; });
     }
     return graph;
 }
 
-std::vector<std::size_t> merge_small_communities(const std::vector<std::size_t>& partition,
-                                                 const std::vector<Embedding>& embeddings,
+std::vector<std::size_t> merge_small_communities(const std::vector<std::size_t> &partition,
+                                                 const std::vector<Embedding> &embeddings,
                                                  std::size_t min_comm_size) {
     const std::size_t n = partition.size();
     if (n == 0) {
@@ -368,7 +366,7 @@ std::vector<std::size_t> merge_small_communities(const std::vector<std::size_t>&
                 if (!connected) {
                     continue;
                 }
-                const float cos = tree_rag::core::cosine_similarity(mean[c], mean[c2]);
+                const float cos = setr::core::cosine_similarity(mean[c], mean[c2]);
                 if (cos > best_cos) {
                     best_cos = cos;
                     best = c2;
@@ -390,8 +388,8 @@ std::vector<std::size_t> merge_small_communities(const std::vector<std::size_t>&
     return renumber_by_lowest_member(comm);
 }
 
-std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t>& partition,
-                                           const std::vector<Embedding>& embeddings,
+std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t> &partition,
+                                           const std::vector<Embedding> &embeddings,
                                            std::size_t arity_cap, float resolution) {
     const std::size_t n = partition.size();
     if (n == 0) {
@@ -430,9 +428,8 @@ std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t>& parti
     for (std::size_t i = 0; i < order.size(); ++i) {
         order[i] = i;
     }
-    std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-        return pieces[a].front() < pieces[b].front();
-    });
+    std::sort(order.begin(), order.end(),
+              [&](std::size_t a, std::size_t b) { return pieces[a].front() < pieces[b].front(); });
     std::vector<std::size_t> out(n);
     for (std::size_t i = 0; i < order.size(); ++i) {
         for (const std::size_t v : pieces[order[i]]) {
@@ -442,4 +439,4 @@ std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t>& parti
     return out;
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

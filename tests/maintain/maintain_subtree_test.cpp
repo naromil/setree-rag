@@ -30,27 +30,27 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/capability.hpp"
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/maintain/maintain_subtree.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
+#include "setr/core/capability.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/maintain/maintain_subtree.hpp"
+#include "setr/maintain/target_llm.hpp"
 
-namespace core = tree_rag::core;
-namespace maintain = tree_rag::maintain;
+namespace core = setr::core;
+namespace maintain = setr::maintain;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // Floating-point equality within an explicit tolerance (binary-exact dyadic
@@ -72,7 +72,7 @@ core::Embedding make_emb(std::vector<float> values) {
 // FNV-1a-hash-seeded vector in [-1, 1) so nothing degenerates to all-zeros (which
 // would flatten every similarity comparison).
 class FakeEmbedder : public core::Embedder {
-   public:
+  public:
     explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
 
     std::size_t dim() const override { return dim_; }
@@ -101,7 +101,7 @@ class FakeEmbedder : public core::Embedder {
     // embedder-contract corruption the fail-fast tests rely on.
     std::map<std::string, std::vector<float>> overrides;
 
-   private:
+  private:
     std::size_t dim_;
 };
 
@@ -110,10 +110,10 @@ class FakeEmbedder : public core::Embedder {
 // degrades gracefully instead of throwing). Every request's messages are copied so
 // the tests can assert prompt shape and call ORDER.
 class FakeLLM : public maintain::TargetLLM {
-   public:
+  public:
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
@@ -130,7 +130,7 @@ class FakeLLM : public maintain::TargetLLM {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         std::vector<std::vector<maintain::ChatMessage>> copies;
         copies.reserve(requests_.size());
-        for (const maintain::ChatParams& params : requests_) {
+        for (const maintain::ChatParams &params : requests_) {
             copies.push_back(params.messages);
         }
         return copies;
@@ -140,7 +140,7 @@ class FakeLLM : public maintain::TargetLLM {
         return (call_count_ < script_.size()) ? script_.size() - call_count_ : 0;
     }
 
-   private:
+  private:
     std::vector<std::string> script_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
@@ -151,7 +151,7 @@ class FakeLLM : public maintain::TargetLLM {
 // Harness helpers
 // -----------------------------------------------------------------------------------
 
-bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -163,15 +163,15 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-bool emb_approx(const core::Embedding& a, const core::Embedding& b) {
+bool emb_approx(const core::Embedding &a, const core::Embedding &b) {
     return floats_approx(a.values, b.values);
 }
 
-bool contains(const std::string& haystack, std::string_view needle) {
+bool contains(const std::string &haystack, std::string_view needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
-float norm2(const std::vector<float>& v) {
+float norm2(const std::vector<float> &v) {
     float acc = 0.0F;
     for (const float x : v) {
         acc += x * x;
@@ -183,27 +183,26 @@ float norm2(const std::vector<float>& v) {
 // any OTHER exception type propagates (a wrong-type throw is a loud test failure).
 // std::out_of_range derives from std::logic_error, so the two helpers must be
 // distinct — throws_out_of_range proves the specific subclass, not just logic_error.
-bool throws_logic_error(const std::function<void()>& fn) {
+bool throws_logic_error(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::logic_error&) {
+    } catch (const std::logic_error &) {
         return true;
     }
     return false;
 }
 
-bool throws_out_of_range(const std::function<void()>& fn) {
+bool throws_out_of_range(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::out_of_range&) {
+    } catch (const std::out_of_range &) {
         return true;
     }
     return false;
 }
 
-bool all_flags_false(const maintain::MaintainResult& r) {
-    return !r.flattened && !r.regrouped && !r.truncated && !r.deferred &&
-           !r.restructure_needed;
+bool all_flags_false(const maintain::MaintainResult &r) {
+    return !r.flattened && !r.regrouped && !r.truncated && !r.deferred && !r.restructure_needed;
 }
 
 // A full-shape snapshot of a flat arena — every node's child set and text — used by
@@ -215,7 +214,7 @@ struct TreeSnapshot {
     std::vector<std::string> texts;
 };
 
-TreeSnapshot snapshot_tree(const core::Tree& t, std::size_t node_count) {
+TreeSnapshot snapshot_tree(const core::Tree &t, std::size_t node_count) {
     TreeSnapshot s;
     s.child_ids.reserve(node_count);
     s.texts.reserve(node_count);
@@ -226,17 +225,17 @@ TreeSnapshot snapshot_tree(const core::Tree& t, std::size_t node_count) {
     return s;
 }
 
-bool snapshot_equal(const TreeSnapshot& a, const TreeSnapshot& b) {
+bool snapshot_equal(const TreeSnapshot &a, const TreeSnapshot &b) {
     return a.child_ids == b.child_ids && a.texts == b.texts;
 }
 
-std::size_t node_count(const core::Tree& t) {
+std::size_t node_count(const core::Tree &t) {
     std::size_t n = 0;
     while (true) {
         try {
             (void)t.node(static_cast<core::NodeId>(n));
             ++n;
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             break;
         }
     }
@@ -244,7 +243,7 @@ std::size_t node_count(const core::Tree& t) {
 }
 
 // The set of nodes reachable from the root by child_id traversal.
-std::vector<bool> reachable_from_root(const core::Tree& t) {
+std::vector<bool> reachable_from_root(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::vector<bool> seen(n, false);
     std::vector<core::NodeId> stack{t.root()};
@@ -266,7 +265,7 @@ std::vector<bool> reachable_from_root(const core::Tree& t) {
 // True when exactly `leaf_count` leaf nodes are reachable from the root (the
 // arena's only leaves are the input leaves, so this proves every input leaf is
 // reachable and no other leaf exists).
-bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+bool all_leaves_reachable(const core::Tree &t, std::size_t leaf_count) {
     const std::vector<bool> seen = reachable_from_root(t);
     std::size_t leaves_seen = 0;
     for (std::size_t i = 0; i < seen.size(); ++i) {
@@ -280,7 +279,7 @@ bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
 // True when every non-root node appears in exactly one parent's child list
 // (total child references == node_count - 1): no orphaned, no double-parented
 // nodes.
-bool no_orphan(const core::Tree& t) {
+bool no_orphan(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::size_t total_children = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -292,7 +291,7 @@ bool no_orphan(const core::Tree& t) {
 // True when every input leaf (arena ids 0..leaf_count-1) appears in exactly one
 // parent's child list — a PER-LEAF reference count, so a missing or
 // double-parented leaf fails the check even if the aggregate count balances out.
-bool leaves_covered_exactly_once(const core::Tree& t, std::size_t leaf_count) {
+bool leaves_covered_exactly_once(const core::Tree &t, std::size_t leaf_count) {
     const std::size_t n = node_count(t);
     std::vector<std::size_t> references(leaf_count, 0);
     for (std::size_t i = 0; i < n; ++i) {
@@ -879,9 +878,8 @@ core::Tree make_repack_tree() {
             core::Node leaf;
             leaf.text = "c" + std::to_string(c) + "m" + std::to_string(k);
             leaf.is_leaf = true;
-            leaf.own_embedding =
-                make_emb({static_cast<float>(std::cos(theta)),
-                          static_cast<float>(std::sin(theta))});
+            leaf.own_embedding = make_emb(
+                {static_cast<float>(std::cos(theta)), static_cast<float>(std::sin(theta))});
             t.add_node(std::move(leaf));
         }
     }
@@ -940,15 +938,15 @@ core::Tree make_infeasible_tree() {
 // norm 0 and never throws.
 // -----------------------------------------------------------------------------------
 void run_g1_needs_maintenance_gate() {
-    const core::Calibration cal;  // loss_baseline = 1, fidelity_baseline = 1
+    const core::Calibration cal;           // loss_baseline = 1, fidelity_baseline = 1
     const maintain::MaintainOptions opts;  // lambda_loss = 2, lambda_fid = 2
 
     // Loss leg: 5 > 2·1 breaches.
     {
         core::Node n;
         n.loss = 5.0F;
-        CHECK(maintain::needs_maintenance(n, cal, opts),
-              "loss = 5 vs 2·1 must breach the loss leg", "g1-loss");
+        CHECK(maintain::needs_maintenance(n, cal, opts), "loss = 5 vs 2·1 must breach the loss leg",
+              "g1-loss");
     }
 
     // Fidelity leg: ||{3,4}|| = 5 > 2·1 breaches.
@@ -971,8 +969,8 @@ void run_g1_needs_maintenance_gate() {
     {
         core::Node n;
         n.loss = 1.0F;
-        CHECK(!maintain::needs_maintenance(n, cal, opts),
-              "loss 1 below 2·1 must not breach", "g1-below");
+        CHECK(!maintain::needs_maintenance(n, cal, opts), "loss 1 below 2·1 must not breach",
+              "g1-below");
     }
 
     // Empty fidelity (a leaf, or a node the DP has not touched): norm 0, never
@@ -983,7 +981,7 @@ void run_g1_needs_maintenance_gate() {
         bool result = false;
         try {
             result = maintain::needs_maintenance(n, cal, opts);
-        } catch (const std::exception&) {
+        } catch (const std::exception &) {
             threw = true;
         }
         CHECK(!result, "empty fidelity contributes norm 0: never gated", "g1-empty");
@@ -997,7 +995,7 @@ void run_g1_needs_maintenance_gate() {
 // node at exactly the cap is not; a leaf (empty child_ids) is never gated.
 // -----------------------------------------------------------------------------------
 void run_needs_maintenance_arity_leg() {
-    const core::Calibration cal;  // loss_baseline = 1, fidelity_baseline = 1
+    const core::Calibration cal;           // loss_baseline = 1, fidelity_baseline = 1
     const maintain::MaintainOptions opts;  // lambda_loss = 2, lambda_fid = 2, arity_cap = 7
 
     // 8 children with healthy metrics: only the arity leg can fire.
@@ -1032,8 +1030,8 @@ void run_needs_maintenance_arity_leg() {
 // -----------------------------------------------------------------------------------
 void run_g2_depth_anomaly_flatten() {
     core::Tree tree = make_flatten_tree();
-    core::compute_fidelity_loss(tree, 2);   // canonical state, as in production
-    core::compute_subtree_depths(tree);     // depths DP-fresh: G=1, C2=2, C1=0
+    core::compute_fidelity_loss(tree, 2);  // canonical state, as in production
+    core::compute_subtree_depths(tree);    // depths DP-fresh: G=1, C2=2, C1=0
     FakeEmbedder emb(2);
     FakeLLM llm({"draft c2", "draft p"});
 
@@ -1056,11 +1054,9 @@ void run_g2_depth_anomaly_flatten() {
           "the FIRST summarize must be C2: its remaining child X's text is in the prompt",
           "g2-order");
     CHECK(contains(llm.requests()[1][1].content, "G summary"),
-          "the SECOND summarize must be P: promoted G's text is in the prompt",
-          "g2-order");
+          "the SECOND summarize must be P: promoted G's text is in the prompt", "g2-order");
     CHECK(contains(llm.requests()[1][1].content, "draft c2"),
-          "P's prompt must carry C2's FRESHLY REWRITTEN summary (bottom-up order)",
-          "g2-order");
+          "P's prompt must carry C2's FRESHLY REWRITTEN summary (bottom-up order)", "g2-order");
 
     // Depths refreshed by the promotion: G(3) and C2(2) are both one level deep now.
     CHECK(tree.node(3).subtree_depth == 1, "G must sit at depth 1 under P", "g2-depths");
@@ -1089,8 +1085,8 @@ void run_g2b_flatten_skipped() {
     // delta = 0 makes C2 (depth 1) breach the sibling median 0 — exercising the
     // "breacher with < 2 children" skip; with the default delta = 1 the median of
     // {0, 1} would be 0 too, but 1 > 0+1 is false and no breacher would exist.
-    const maintain::MaintainResult res = maintain::maintain_subtree(
-        tree, emb, llm, maintain::MaintainOptions{.delta = 0}, 0, {});
+    const maintain::MaintainResult res =
+        maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{.delta = 0}, 0, {});
 
     CHECK(!res.flattened, "the one-child breacher must NOT be flattened", "g2b-skip");
     CHECK(res.restructure_needed, "the flow must continue to RC2 and fail both attempts",
@@ -1114,8 +1110,8 @@ void run_g2b_flatten_skipped() {
 // -----------------------------------------------------------------------------------
 void run_flatten_gate() {
     core::Tree tree = make_flatten_gate_tree();
-    core::compute_fidelity_loss(tree, 2);   // canonical state, as in production
-    core::compute_subtree_depths(tree);     // depths DP-fresh: C2=2, G=1, leaves=0
+    core::compute_fidelity_loss(tree, 2);  // canonical state, as in production
+    core::compute_subtree_depths(tree);    // depths DP-fresh: C2=2, G=1, leaves=0
     FakeEmbedder emb(2);
     FakeLLM llm({"d1", "d2"});
 
@@ -1124,8 +1120,8 @@ void run_flatten_gate() {
 
     CHECK(!res.flattened, "the at-cap P must NOT promote the breacher", "g2c-gate");
     CHECK(!res.regrouped && !res.deferred, "no regroup/defer flag may fire", "g2c-gate");
-    CHECK(res.restructure_needed,
-          "the flow must fall through to RC2 and fail both attempts", "g2c-rc2");
+    CHECK(res.restructure_needed, "the flow must fall through to RC2 and fail both attempts",
+          "g2c-rc2");
     CHECK(!res.truncated, "the failing drafts must be in-budget, not truncated", "g2c-rc2");
     CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 5, 6, 7, 8, 9, 10}),
           "P's arity must stay at 7 (no promotion, no breach)", "g2c-unchanged");
@@ -1159,13 +1155,12 @@ void run_g3_arity_regrouped() {
     const core::NodeId root = tree.root();
     CHECK(tree.node(root).child_ids == std::vector<core::NodeId>({9, 2}),
           "P must hold the new group node then the singleton (arity 2)", "g3-materialize");
-    CHECK(tree.node(root).child_ids.size() == 2,
-          "P's arity must be the group count 2 (<= 7)", "g3-materialize");
+    CHECK(tree.node(root).child_ids.size() == 2, "P's arity must be the group count 2 (<= 7)",
+          "g3-materialize");
     CHECK(!tree.node(9).is_leaf, "the group node must be internal", "g3-materialize");
     CHECK(tree.node(9).child_ids == std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
           "the group node must fold the 7-member group", "g3-materialize");
-    CHECK(tree.node(9).text == "d9", "the group node must carry its fresh draft",
-          "g3-materialize");
+    CHECK(tree.node(9).text == "d9", "the group node must carry its fresh draft", "g3-materialize");
     CHECK(tree.node(2).is_leaf, "the singleton member must stay a direct leaf child",
           "g3-materialize");
     CHECK(tree.node(root).text == "dP", "P must carry its fresh draft", "g3-materialize");
@@ -1204,14 +1199,13 @@ void run_step2_merge_loop() {
     CHECK(!res.deferred, "the regroup must not defer", "merge");
     CHECK(tree.node(8).child_ids == std::vector<core::NodeId>({9, 2, 3, 4, 5, 6, 7}),
           "P must hold the merged group then the six singletons (arity 7)", "merge");
-    CHECK(tree.node(8).child_ids.size() == 7,
-          "P's arity must be exactly 7 after the merge", "merge");
+    CHECK(tree.node(8).child_ids.size() == 7, "P's arity must be exactly 7 after the merge",
+          "merge");
     CHECK(tree.node(9).child_ids == std::vector<core::NodeId>({0, 1}),
           "the merge loop must fold exactly the first pair {0,1}", "merge");
     CHECK(node_count(tree) == 10, "8 leaves + group + root = 10 nodes", "merge");
     CHECK(all_leaves_reachable(tree, 8), "all 8 leaves must be reachable", "merge");
-    CHECK(leaves_covered_exactly_once(tree, 8), "each leaf must be covered exactly once",
-          "merge");
+    CHECK(leaves_covered_exactly_once(tree, 8), "each leaf must be covered exactly once", "merge");
     CHECK(no_orphan(tree), "no node may be orphaned", "merge");
     CHECK(llm.call_count() == 2, "summarize the group node then P = 2 calls", "merge");
 }
@@ -1238,8 +1232,8 @@ void run_step2_repack_stuck_shape() {
     CHECK(!res.deferred, "the regroup must not defer (m = 32 <= 49 = cap²)", "repack");
     CHECK(tree.node(32).child_ids == std::vector<core::NodeId>({33, 34, 35, 36, 37}),
           "P must hold the five new group nodes in creation order", "repack");
-    CHECK(tree.node(32).child_ids.size() == 5,
-          "P's arity must be the 5 repack bins (<= 7)", "repack");
+    CHECK(tree.node(32).child_ids.size() == 5, "P's arity must be the 5 repack bins (<= 7)",
+          "repack");
     CHECK(tree.node(33).child_ids == std::vector<core::NodeId>({0, 1, 2, 3, 4, 5, 6}),
           "bin 0 must hold 7 members", "repack");
     CHECK(tree.node(34).child_ids == std::vector<core::NodeId>({7, 8, 9, 10, 11, 12, 13}),
@@ -1279,8 +1273,7 @@ void run_step2_infeasible_deferred() {
           "no other flag may fire alongside the deferral", "infeasible");
     CHECK(llm.call_count() == 0, "the deferral must not call the LLM", "infeasible");
     CHECK(snapshot_equal(before, snapshot_tree(tree, 51)),
-          "the deferred pass must leave the arena's shape and texts untouched",
-          "infeasible");
+          "the deferred pass must leave the arena's shape and texts untouched", "infeasible");
     CHECK(throws_out_of_range([&] { (void)tree.node(51); }),
           "the arena must not grow past the 51 fixture nodes", "infeasible");
 }
@@ -1306,11 +1299,11 @@ void run_g5_rc2_floor_both_fail() {
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.restructure_needed,
-          "two attempts above the floor must ask the parent to regroup P", "g5-fail");
+    CHECK(res.restructure_needed, "two attempts above the floor must ask the parent to regroup P",
+          "g5-fail");
     CHECK(!res.truncated, "in-budget drafts: failure is the floor, not truncation", "g5-fail");
-    CHECK(!res.flattened && !res.regrouped && !res.deferred,
-          "no structural flag may fire", "g5-fail");
+    CHECK(!res.flattened && !res.regrouped && !res.deferred, "no structural flag may fire",
+          "g5-fail");
     CHECK(llm.call_count() == 2, "exactly two RC2 attempts", "g5-calls");
 
     // Mechanics after the LAST attempt: P's fidelity is DP-computed from draft2's
@@ -1355,10 +1348,9 @@ void run_g5b_truncation_counts_as_failure() {
     // Attempt 1 costs TWO calls (oversized draft -> ONE E4 re-prompt -> truncated);
     // attempt 2 costs ONE call (in-budget draft accepted).
     CHECK(llm.call_count() == 3,
-          "truncating attempt 1 consumes two calls, the successful attempt 2 one",
-          "g5b-calls");
-    CHECK(all_flags_false(res),
-          "the LAST attempt succeeds: the result must be the empty outcome", "g5b-result");
+          "truncating attempt 1 consumes two calls, the successful attempt 2 one", "g5b-calls");
+    CHECK(all_flags_false(res), "the LAST attempt succeeds: the result must be the empty outcome",
+          "g5b-result");
     CHECK(!res.truncated, "the last attempt is not truncated — truncated stays false",
           "g5b-result");
     CHECK(contains(llm.requests()[1][1].content, "Your previous response was"),
@@ -1389,8 +1381,8 @@ void run_g5c_success_in_one_call() {
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(all_flags_false(res),
-          "an attempt below the floor must return the empty outcome", "g5c-success");
+    CHECK(all_flags_false(res), "an attempt below the floor must return the empty outcome",
+          "g5c-success");
     CHECK(llm.call_count() == 1, "success must happen on the first attempt", "g5c-calls");
     CHECK(llm.remaining() == 0, "the single script entry must be consumed", "g5c-calls");
     CHECK(floats_approx(tree.node(0).fidelity, {0.0F, 0.0F}),
@@ -1414,12 +1406,10 @@ void run_g7_guards() {
         FakeEmbedder emb(2);
         FakeLLM llm({});
         const bool threw = throws_logic_error([&] {
-            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 1,
-                                             {});
+            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 1, {});
         });
         CHECK(threw, "P being a leaf must throw std::logic_error", "g7-leaf");
-        CHECK(llm.call_count() == 0,
-              "the leaf guard must fire before any LLM call", "g7-leaf");
+        CHECK(llm.call_count() == 0, "the leaf guard must fire before any LLM call", "g7-leaf");
     }
 
     // P is an internal node with no children -> std::logic_error.
@@ -1434,12 +1424,11 @@ void run_g7_guards() {
         FakeEmbedder emb(2);
         FakeLLM llm({});
         const bool threw = throws_logic_error([&] {
-            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0,
-                                             {});
+            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
         });
         CHECK(threw, "a childless internal P must throw std::logic_error", "g7-childless");
-        CHECK(llm.call_count() == 0,
-              "the childless guard must fire before any LLM call", "g7-childless");
+        CHECK(llm.call_count() == 0, "the childless guard must fire before any LLM call",
+              "g7-childless");
     }
 
     // P does not exist -> std::out_of_range (a std::logic_error subclass), propagated.
@@ -1448,12 +1437,11 @@ void run_g7_guards() {
         FakeEmbedder emb(2);
         FakeLLM llm({});
         const bool threw = throws_out_of_range([&] {
-            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 99,
-                                             {});
+            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 99, {});
         });
         CHECK(threw, "a nonexistent P must throw std::out_of_range", "g7-missing");
-        CHECK(llm.call_count() == 0,
-              "the missing-P guard must fire before any LLM call", "g7-missing");
+        CHECK(llm.call_count() == 0, "the missing-P guard must fire before any LLM call",
+              "g7-missing");
     }
 
     // embedder.dim() == 0 -> std::logic_error.
@@ -1462,12 +1450,11 @@ void run_g7_guards() {
         FakeEmbedder emb(0);
         FakeLLM llm({});
         const bool threw = throws_logic_error([&] {
-            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0,
-                                             {});
+            (void)maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
         });
         CHECK(threw, "embedder.dim() == 0 must throw std::logic_error", "g7-dim");
-        CHECK(llm.call_count() == 0,
-              "the embedder-dim guard must fire before any LLM call", "g7-dim");
+        CHECK(llm.call_count() == 0, "the embedder-dim guard must fire before any LLM call",
+              "g7-dim");
     }
 }
 
@@ -1506,13 +1493,10 @@ void run_g4_rc3_regroup_mechanics() {
     // the singleton {6} in its original order. The arena gains NO sibling node: with
     // one non-singleton group the regroup re-purposes C_k rather than materializing.
     CHECK(tree.node(2).child_ids == std::vector<core::NodeId>({4, 5, 6}),
-          "C2 must hold the first non-singleton group followed by the singleton",
-          "g4-repurpose");
-    CHECK(tree.node(2).text == "d1", "C2 must carry its freshly rewritten draft",
-          "g4-repurpose");
+          "C2 must hold the first non-singleton group followed by the singleton", "g4-repurpose");
+    CHECK(tree.node(2).text == "d1", "C2 must carry its freshly rewritten draft", "g4-repurpose");
     CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3}),
-          "P must keep its original children (no sibling node materialized)",
-          "g4-materialize");
+          "P must keep its original children (no sibling node materialized)", "g4-materialize");
     CHECK(throws_out_of_range([&] { (void)tree.node(9); }),
           "the arena must not grow past the 9 fixture nodes", "g4-materialize");
 
@@ -1524,8 +1508,7 @@ void run_g4_rc3_regroup_mechanics() {
           "the FIRST summarize must be C2: all three of its children are in the prompt",
           "g4-order");
     CHECK(contains(llm.requests()[2][1].content, "Child 2: d1"),
-          "P's prompt must carry C2's freshly rewritten draft (bottom-up order)",
-          "g4-order");
+          "P's prompt must carry C2's freshly rewritten draft (bottom-up order)", "g4-order");
     CHECK(!contains(llm.requests()[2][1].content, "C2 summary fixture"),
           "P's prompt must NOT carry C2's fixture text", "g4-order");
 
@@ -1534,13 +1517,11 @@ void run_g4_rc3_regroup_mechanics() {
     CHECK(contains(llm.requests()[0][0].content, "at most 7"),
           "the clustering system prompt must carry the 7-per-group cap", "g4-cluster");
     CHECK(contains(llm.requests()[0][0].content, "exactly one group"),
-          "the clustering system prompt must require exhaustive single assignment",
-          "g4-cluster");
+          "the clustering system prompt must require exhaustive single assignment", "g4-cluster");
     CHECK(contains(llm.requests()[0][1].content, "Child 1: 4: a fact alpha") &&
               contains(llm.requests()[0][1].content, "Child 2: 5: b fact beta") &&
               contains(llm.requests()[0][1].content, "Child 3: 6: c fact gamma"),
-          "the clustering user message must carry one labeled line per member",
-          "g4-cluster");
+          "the clustering user message must carry one labeled line per member", "g4-cluster");
 
     // The post-call arena must stay DP-consistent (the final summarize recomputed the
     // whole tree; an independent recompute must not throw).
@@ -1567,8 +1548,7 @@ void run_g4b_flag_triggers_regroup() {
     FakeLLM llm({"Group 1: 4; 5\nGroup 2: 6\n", "d1", "d2", "d3"});
 
     const maintain::MaintainResult res = maintain::maintain_subtree(
-        tree, emb, llm, maintain::MaintainOptions{}, 0,
-        std::unordered_set<core::NodeId>{2});
+        tree, emb, llm, maintain::MaintainOptions{}, 0, std::unordered_set<core::NodeId>{2});
 
     CHECK(res.regrouped, "the flag alone must fire the step-3 regroup", "g4b-flag");
     CHECK(!res.flattened && !res.deferred && !res.truncated && !res.restructure_needed,
@@ -1600,8 +1580,7 @@ void run_g4c_kmin_regrouped() {
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.regrouped, "|S| = 5 >= k_min must fire the deterministic regroup",
-          "g4c-regroup");
+    CHECK(res.regrouped, "|S| = 5 >= k_min must fire the deterministic regroup", "g4c-regroup");
     CHECK(!res.deferred, "the regroup must not defer (m = 5 <= 49 = cap²)", "g4c-regroup");
     CHECK(!res.flattened && !res.truncated && !res.restructure_needed,
           "no other flag may fire alongside the regroup", "g4c-regroup");
@@ -1621,14 +1600,12 @@ void run_g4c_kmin_regrouped() {
     CHECK(tree.node(12).text == "d2", "the second group node must carry its draft",
           "g4c-materialize");
     CHECK(tree.node(2).text == "d3", "C_k must carry its fresh draft", "g4c-materialize");
-    CHECK(node_count(tree) == 13, "11 fixture nodes + 2 group nodes = 13",
-          "g4c-materialize");
+    CHECK(node_count(tree) == 13, "11 fixture nodes + 2 group nodes = 13", "g4c-materialize");
 
     CHECK(all_leaves_reachable(tree, 7), "all 7 leaves must be reachable from the root",
           "g4c-invariants");
     CHECK(no_orphan(tree), "no node may be orphaned", "g4c-invariants");
-    CHECK(llm.call_count() == 3, "summarize group 11, group 12, then C_k = 3 calls",
-          "g4c-calls");
+    CHECK(llm.call_count() == 3, "summarize group 11, group 12, then C_k = 3 calls", "g4c-calls");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1650,15 +1627,13 @@ void run_g4d_cluster_failure_caught() {
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.deferred,
-          "a malformed clustering response after the retry must defer", "g4d-defer");
+    CHECK(res.deferred, "a malformed clustering response after the retry must defer", "g4d-defer");
     CHECK(!res.regrouped && !res.flattened && !res.truncated && !res.restructure_needed,
           "no other flag may fire alongside the deferral", "g4d-defer");
-    CHECK(llm.call_count() == 2,
-          "one initial clustering call plus one internal retry", "g4d-calls");
+    CHECK(llm.call_count() == 2, "one initial clustering call plus one internal retry",
+          "g4d-calls");
     CHECK(snapshot_equal(before, snapshot_tree(tree, 9)),
-          "the failed regroup must leave the arena's shape and texts untouched",
-          "g4d-unchanged");
+          "the failed regroup must leave the arena's shape and texts untouched", "g4d-unchanged");
     CHECK(throws_out_of_range([&] { (void)tree.node(9); }),
           "the arena must not grow past the 9 fixture nodes", "g4d-unchanged");
 }
@@ -1688,8 +1663,7 @@ void run_g4e_no_change_short_circuits() {
         CHECK(all_flags_false(res),
               "one group holding all of S must short-circuit to the empty outcome",
               "g4e-one-group");
-        CHECK(llm.call_count() == 1, "only the clustering call may happen",
-              "g4e-one-group");
+        CHECK(llm.call_count() == 1, "only the clustering call may happen", "g4e-one-group");
         CHECK(snapshot_equal(before, snapshot_tree(tree, 9)),
               "the short-circuit must leave the arena untouched", "g4e-one-group");
     }
@@ -1709,10 +1683,8 @@ void run_g4e_no_change_short_circuits() {
             maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
         CHECK(all_flags_false(res),
-              "all-singleton clusters must short-circuit to the empty outcome",
-              "g4e-singletons");
-        CHECK(llm.call_count() == 1, "only the clustering call may happen",
-              "g4e-singletons");
+              "all-singleton clusters must short-circuit to the empty outcome", "g4e-singletons");
+        CHECK(llm.call_count() == 1, "only the clustering call may happen", "g4e-singletons");
         CHECK(snapshot_equal(before, snapshot_tree(tree, 9)),
               "the short-circuit must leave the arena untouched", "g4e-singletons");
     }
@@ -1742,15 +1714,13 @@ void run_llm_path_p_gate() {
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.deferred,
-          "a 2-group cluster at an at-cap P must defer (P would reach 8 children)",
+    CHECK(res.deferred, "a 2-group cluster at an at-cap P must defer (P would reach 8 children)",
           "g4f-defer");
     CHECK(!res.regrouped && !res.flattened && !res.truncated && !res.restructure_needed,
           "no other flag may fire alongside the deferral", "g4f-defer");
     CHECK(llm.call_count() == 1, "only the clustering call may happen", "g4f-calls");
     CHECK(snapshot_equal(before, snapshot_tree(tree, 15)),
-          "the deferred pass must leave the arena's shape and texts untouched",
-          "g4f-unchanged");
+          "the deferred pass must leave the arena's shape and texts untouched", "g4f-unchanged");
     CHECK(throws_out_of_range([&] { (void)tree.node(15); }),
           "the arena must not grow past the 15 fixture nodes", "g4f-unchanged");
 }
@@ -1789,8 +1759,8 @@ void run_g6_sweep_flag_percolation() {
     emb.overrides["Pd"] = {0.5F, 0.5F};
     FakeLLM llm({"bad1", "bad2", "Group 1: 3; 4\nGroup 2: 5; 6\n", "Nd", "C2d", "Pd"});
 
-    const core::Calibration cal{.beta = 1.0F, .tau = 0.5F, .loss_baseline = 0.01F,
-                                .fidelity_baseline = 0.01F};
+    const core::Calibration cal{
+        .beta = 1.0F, .tau = 0.5F, .loss_baseline = 0.01F, .fidelity_baseline = 0.01F};
     maintain::maintenance_sweep(tree, emb, llm, maintain::MaintainOptions{}, cal);
 
     // Call sequence: C2's two RC2 drafts, the regroup's clustering, then the
@@ -1799,8 +1769,7 @@ void run_g6_sweep_flag_percolation() {
     CHECK(llm.remaining() == 0, "every script entry must be consumed", "g6-calls");
     const auto req = llm.requests();
     CHECK(contains(req[0][1].content, "leaf3") && contains(req[0][1].content, "leaf4"),
-          "call 1 must be C2's FIRST RC2 summarize (its children in the prompt)",
-          "g6-calls");
+          "call 1 must be C2's FIRST RC2 summarize (its children in the prompt)", "g6-calls");
     CHECK(contains(req[1][1].content, "leaf3") && contains(req[1][1].content, "leaf4"),
           "call 2 must be C2's SECOND RC2 summarize", "g6-calls");
     CHECK(contains(req[2][1].content, "Child 1: 3: leaf3") &&
@@ -1819,8 +1788,7 @@ void run_g6_sweep_flag_percolation() {
     CHECK(contains(req[4][1].content, "leaf3"),
           "call 5 must summarize the re-purposed C2 (members 3,4)", "g6-calls");
     CHECK(contains(req[5][1].content, "Nd") && contains(req[5][1].content, "C2d"),
-          "call 6 must summarize P with the freshly rewritten children (bottom-up)",
-          "g6-calls");
+          "call 6 must summarize P with the freshly rewritten children (bottom-up)", "g6-calls");
 
     // The regroup's materialization: N(8) is a child of P holding {5,6} with the
     // members' mean embedding; C2 is re-purposed to {3,4}.
@@ -1828,17 +1796,14 @@ void run_g6_sweep_flag_percolation() {
           "P must adopt the new group node N as a sibling of C2", "g6-materialize");
     CHECK(tree.node(8).child_ids == std::vector<core::NodeId>({5, 6}),
           "N must hold the second non-singleton group {5,6}", "g6-materialize");
-    CHECK(tree.node(8).text == "Nd", "N must carry its freshly rewritten draft",
-          "g6-materialize");
+    CHECK(tree.node(8).text == "Nd", "N must carry its freshly rewritten draft", "g6-materialize");
     CHECK(emb_approx(tree.node(8).own_embedding, make_emb({0.5F, 0.5F})),
           "N's embedding must be the re-embed of its accepted draft", "g6-materialize");
     CHECK(tree.node(2).child_ids == std::vector<core::NodeId>({3, 4}),
-          "C2 must be re-purposed with the first non-singleton group {3,4}",
-          "g6-materialize");
+          "C2 must be re-purposed with the first non-singleton group {3,4}", "g6-materialize");
     CHECK(tree.node(2).text == "C2d", "C2 must carry its freshly rewritten draft",
           "g6-materialize");
-    CHECK(tree.node(0).text == "Pd", "P must carry its freshly rewritten draft",
-          "g6-materialize");
+    CHECK(tree.node(0).text == "Pd", "P must carry its freshly rewritten draft", "g6-materialize");
 
     // The post-sweep arena must stay DP-consistent (the final summarize recomputed
     // the whole tree; an independent recompute must not throw).
@@ -1859,8 +1824,8 @@ void run_g6b_gate_skips_sweep() {
     FakeEmbedder emb(2);
     FakeLLM llm({});
 
-    const core::Calibration cal{.beta = 1.0F, .tau = 0.5F, .loss_baseline = 1e9F,
-                                .fidelity_baseline = 1e9F};
+    const core::Calibration cal{
+        .beta = 1.0F, .tau = 0.5F, .loss_baseline = 1e9F, .fidelity_baseline = 1e9F};
     maintain::maintenance_sweep(tree, emb, llm, maintain::MaintainOptions{}, cal);
 
     CHECK(llm.call_count() == 0, "no node may gate ON with 1e9 baselines", "g6b-gate");
@@ -1889,15 +1854,15 @@ void run_g6c_flag_overrides_gate() {
     emb.overrides["Pd"] = {0.5F, 0.5F};
     FakeLLM llm({"bad1", "bad2", "Group 1: 3; 4\nGroup 2: 5; 6\n", "Nd", "C2d", "Pd"});
 
-    const core::Calibration cal{.beta = 1.0F, .tau = 0.5F, .loss_baseline = 1e9F,
-                                .fidelity_baseline = 0.1F};
+    const core::Calibration cal{
+        .beta = 1.0F, .tau = 0.5F, .loss_baseline = 1e9F, .fidelity_baseline = 0.1F};
     maintain::maintenance_sweep(tree, emb, llm, maintain::MaintainOptions{}, cal);
 
     // Same 6-call sequence as G6: C2's RC2 (gate ON), then P's regroup (flag).
     CHECK(llm.call_count() == 6, "the sweep must make exactly 6 calls", "g6c-calls");
     const auto req = llm.requests();
-    CHECK(contains(req[0][1].content, "leaf3"),
-          "call 1 must still be C2's FIRST RC2 summarize", "g6c-calls");
+    CHECK(contains(req[0][1].content, "leaf3"), "call 1 must still be C2's FIRST RC2 summarize",
+          "g6c-calls");
     CHECK(contains(req[2][1].content, "Child 1: 3: leaf3"),
           "call 3 must still be the regroup's clustering prompt", "g6c-calls");
     CHECK(contains(req[5][1].content, "Nd") && contains(req[5][1].content, "C2d"),
@@ -1909,11 +1874,9 @@ void run_g6c_flag_overrides_gate() {
     CHECK(tree.node(8).child_ids == std::vector<core::NodeId>({5, 6}),
           "N must hold the second non-singleton group {5,6}", "g6c-flag");
     CHECK(tree.node(2).child_ids == std::vector<core::NodeId>({3, 4}),
-          "C2 must be re-purposed with the first non-singleton group {3,4}",
-          "g6c-flag");
+          "C2 must be re-purposed with the first non-singleton group {3,4}", "g6c-flag");
     CHECK(tree.node(0).text == "Pd",
-          "P must be summarized — the only way it is visited is via the child flag",
-          "g6c-flag");
+          "P must be summarized — the only way it is visited is via the child flag", "g6c-flag");
 
     // The post-sweep arena must stay DP-consistent.
     CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(tree, 2); }),
@@ -1949,10 +1912,9 @@ int main() {
     run_g6c_flag_overrides_gate();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-maintain-subtree-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-maintain-subtree-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-maintain-subtree-test: %d CHECK(S) FAILED\n",
-                 g_failures);
+    std::fprintf(stderr, "setr-maintain-maintain-subtree-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

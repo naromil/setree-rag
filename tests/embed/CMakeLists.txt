@@ -7,18 +7,18 @@
 find_package(Threads REQUIRED)
 
 # --- WordPiece tokenizer golden tests (deterministic, model-free) ---
-add_executable(tree_rag_embed_wordpiece_test wordpiece_test.cpp)
-target_link_libraries(tree_rag_embed_wordpiece_test PRIVATE tree_rag_embed Threads::Threads)
-set_target_properties(tree_rag_embed_wordpiece_test PROPERTIES
-    OUTPUT_NAME "tree-rag-embed-wordpiece-test")
-tree_rag_configure_target(tree_rag_embed_wordpiece_test)
-add_test(NAME tree_rag_embed_wordpiece_test COMMAND tree_rag_embed_wordpiece_test)
+add_executable(setr_embed_wordpiece_test wordpiece_test.cpp)
+target_link_libraries(setr_embed_wordpiece_test PRIVATE setr_embed Threads::Threads)
+set_target_properties(setr_embed_wordpiece_test PROPERTIES
+    OUTPUT_NAME "setr-embed-wordpiece-test")
+setr_configure_target(setr_embed_wordpiece_test)
+add_test(NAME setr_embed_wordpiece_test COMMAND setr_embed_wordpiece_test)
 
 # --- OnnxEmbedder smoke test (gated on model presence) ---
-add_executable(tree_rag_embed_onnx_smoke onnx_smoke.cpp)
-target_link_libraries(tree_rag_embed_onnx_smoke PRIVATE tree_rag_embed Threads::Threads)
-set_target_properties(tree_rag_embed_onnx_smoke PROPERTIES
-    OUTPUT_NAME "tree-rag-embed-onnx-smoke")
-tree_rag_configure_target(tree_rag_embed_onnx_smoke)
-add_test(NAME tree_rag_embed_onnx_smoke COMMAND tree_rag_embed_onnx_smoke)
-set_tests_properties(tree_rag_embed_onnx_smoke PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(setr_embed_onnx_smoke onnx_smoke.cpp)
+target_link_libraries(setr_embed_onnx_smoke PRIVATE setr_embed Threads::Threads)
+set_target_properties(setr_embed_onnx_smoke PROPERTIES
+    OUTPUT_NAME "setr-embed-onnx-smoke")
+setr_configure_target(setr_embed_onnx_smoke)
+add_test(NAME setr_embed_onnx_smoke COMMAND setr_embed_onnx_smoke)
+set_tests_properties(setr_embed_onnx_smoke PROPERTIES SKIP_RETURN_CODE 77)

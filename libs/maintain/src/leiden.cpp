@@ -1,4 +1,4 @@
-#include "tree_rag/maintain/leiden.hpp"
+#include "setr/maintain/leiden.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -7,12 +7,12 @@
 #include <utility>
 #include <vector>
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 namespace {
 
 // Renumber a partition to dense ids 0..K-1, ordered by the lowest member id.
 // Deterministic: community order is by its smallest vertex.
-std::vector<std::size_t> renumber(const std::vector<std::size_t>& part) {
+std::vector<std::size_t> renumber(const std::vector<std::size_t> &part) {
     const std::size_t n = part.size();
     if (n == 0) {
         return {};
@@ -46,9 +46,8 @@ std::vector<std::size_t> renumber(const std::vector<std::size_t>& part) {
 
 // Total edge weight m of the (undirected, weighted) graph: each non-self edge
 // appears twice in the adjacency lists, self-loops once in self_w.
-float graph_m(const std::vector<std::vector<std::size_t>>& nbrs,
-              const std::vector<std::vector<float>>& wts,
-              const std::vector<float>& self_w) {
+float graph_m(const std::vector<std::vector<std::size_t>> &nbrs,
+              const std::vector<std::vector<float>> &wts, const std::vector<float> &self_w) {
     float sum = 0.0F;
     for (std::size_t v = 0; v < nbrs.size(); ++v) {
         for (const float w : wts[v]) {
@@ -64,10 +63,9 @@ float graph_m(const std::vector<std::vector<std::size_t>>& nbrs,
 // community (tot_target, kvc_target edges from v to it):
 //   m * DeltaQ = kvc_target - kvc_cur - gamma * deg_v * (deg_v + tot_target - tot_cur) / (2m)
 // Self-loops cancel (they travel with v); strictly positive gains only.
-float move_gain(float kvc_target, float kvc_cur, float deg_v, float tot_cur,
-                float tot_target, float gamma, float m) {
-    return kvc_target - kvc_cur -
-           gamma * deg_v * (deg_v + tot_target - tot_cur) / (2.0F * m);
+float move_gain(float kvc_target, float kvc_cur, float deg_v, float tot_cur, float tot_target,
+                float gamma, float m) {
+    return kvc_target - kvc_cur - gamma * deg_v * (deg_v + tot_target - tot_cur) / (2.0F * m);
 }
 
 // Local moving phase on an undirected weighted graph with self-loop weights.
@@ -75,9 +73,9 @@ float move_gain(float kvc_target, float kvc_cur, float deg_v, float tot_cur,
 // vertex order, ties toward the lowest community id, strictly-positive gains
 // only. self_w[v] is the weight of v's self-loop (contributes 2*self_w[v] to
 // the degree); self-loops are carried by their vertex and cancel in moves.
-std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>>& nbrs,
-                                      const std::vector<std::vector<float>>& wts,
-                                      const std::vector<float>& self_w, float gamma) {
+std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>> &nbrs,
+                                      const std::vector<std::vector<float>> &wts,
+                                      const std::vector<float> &self_w, float gamma) {
     const std::size_t n = nbrs.size();
     std::vector<float> deg(n, 0.0F);
     for (std::size_t v = 0; v < n; ++v) {
@@ -112,13 +110,13 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
             float best_gain = 0.0F;  // staying has zero gain
             std::vector<std::pair<std::size_t, float>> cands(kvc.begin(), kvc.end());
             std::sort(cands.begin(), cands.end());
-            for (const auto& entry : cands) {
+            for (const auto &entry : cands) {
                 const std::size_t c = entry.first;
                 if (c == cur) {
                     continue;
                 }
-                const float gain = move_gain(entry.second, kvc_cur, deg[v], tot[cur],
-                                             tot[c], gamma, m);
+                const float gain =
+                    move_gain(entry.second, kvc_cur, deg[v], tot[cur], tot[c], gamma, m);
                 if (gain > best_gain) {
                     best = c;
                     best_gain = gain;
@@ -142,8 +140,8 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
 // adjacency) after removing `exclude` (also a local index, a member of verts).
 // True when the remaining vertices are all in one component (or at most one
 // remains).
-bool connected_without(const std::vector<std::vector<std::size_t>>& adj,
-                       const std::vector<std::size_t>& verts, std::size_t exclude) {
+bool connected_without(const std::vector<std::vector<std::size_t>> &adj,
+                       const std::vector<std::size_t> &verts, std::size_t exclude) {
     std::vector<bool> in_set(adj.size(), false);
     for (const std::size_t v : verts) {
         in_set[v] = true;
@@ -186,10 +184,10 @@ bool connected_without(const std::vector<std::vector<std::size_t>>& adj,
 // on the same scale as the level's local moving. Self-loops are carried by
 // their vertex. Returns a partition of the vertices (ids unique per (coarse,
 // sub); gaps ok).
-std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>>& nbrs,
-                                const std::vector<std::vector<float>>& wts,
-                                const std::vector<float>& self_w, float gamma, float m,
-                                const std::vector<std::size_t>& coarse) {
+std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbrs,
+                                const std::vector<std::vector<float>> &wts,
+                                const std::vector<float> &self_w, float gamma, float m,
+                                const std::vector<std::size_t> &coarse) {
     const std::size_t n = nbrs.size();
     std::size_t K = 0;
     for (const std::size_t c : coarse) {
@@ -202,7 +200,7 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>>& nbr
     std::vector<std::size_t> refined(n);
     std::size_t sub_base = 0;
     for (std::size_t ci = 0; ci < K; ++ci) {
-        const std::vector<std::size_t>& mem = members[ci];
+        const std::vector<std::size_t> &mem = members[ci];
         const std::size_t sz = mem.size();
         if (sz == 0) {
             continue;
@@ -266,13 +264,13 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>>& nbr
                     float best_gain = 0.0F;
                     std::vector<std::pair<std::size_t, float>> cands(kvc.begin(), kvc.end());
                     std::sort(cands.begin(), cands.end());
-                    for (const auto& entry : cands) {
+                    for (const auto &entry : cands) {
                         const std::size_t c = entry.first;
                         if (c == cur) {
                             continue;
                         }
-                        const float gain = move_gain(entry.second, kvc_cur, deg[i],
-                                                     tot[cur], tot[c], gamma, m);
+                        const float gain =
+                            move_gain(entry.second, kvc_cur, deg[i], tot[cur], tot[c], gamma, m);
                         if (gain <= best_gain) {
                             continue;
                         }
@@ -314,7 +312,7 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>>& nbr
 
 }  // namespace
 
-std::vector<std::size_t> leiden_communities(const Graph& graph, float resolution) {
+std::vector<std::size_t> leiden_communities(const Graph &graph, float resolution) {
     const std::size_t n = graph.vertex_count();
     if (n == 0) {
         return {};
@@ -322,7 +320,7 @@ std::vector<std::size_t> leiden_communities(const Graph& graph, float resolution
     std::vector<std::vector<std::size_t>> nbrs(n);
     std::vector<std::vector<float>> wts(n);
     for (std::size_t v = 0; v < n; ++v) {
-        for (const GraphEdge& e : graph.adj[v]) {
+        for (const GraphEdge &e : graph.adj[v]) {
             if (e.to == v || e.weight <= 0.0F) {
                 continue;
             }
@@ -394,7 +392,7 @@ std::vector<std::size_t> leiden_communities(const Graph& graph, float resolution
             }
             std::vector<std::pair<std::size_t, float>> sorted(acc.begin(), acc.end());
             std::sort(sorted.begin(), sorted.end());
-            for (const auto& entry : sorted) {
+            for (const auto &entry : sorted) {
                 an2[a].push_back(entry.first);
                 aw2[a].push_back(entry.second);
             }
@@ -409,4 +407,4 @@ std::vector<std::size_t> leiden_communities(const Graph& graph, float resolution
     return prev;
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

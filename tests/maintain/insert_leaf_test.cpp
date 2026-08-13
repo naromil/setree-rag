@@ -24,28 +24,28 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/core/tree_store.hpp"
-#include "tree_rag/maintain/insert_leaf.hpp"
-#include "tree_rag/store/sqlite_tree_store.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/core/tree_store.hpp"
+#include "setr/maintain/insert_leaf.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
-namespace core = tree_rag::core;
-namespace maintain = tree_rag::maintain;
-namespace store = tree_rag::store;
+namespace core = setr::core;
+namespace maintain = setr::maintain;
+namespace store = setr::store;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // Floating-point equality within an explicit tolerance (binary-exact dyadic
@@ -67,7 +67,7 @@ core::Embedding make_emb(std::vector<float> values) {
 // FNV-1a-hash-seeded vector in [-1, 1) so nothing degenerates to all-zeros (which
 // would flatten every S1 comparison).
 class FakeEmbedder : public core::Embedder {
-   public:
+  public:
     explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
 
     std::size_t dim() const override { return dim_; }
@@ -99,7 +99,7 @@ class FakeEmbedder : public core::Embedder {
     // embedder-contract corruption the fail-fast tests rely on.
     std::map<std::string, std::vector<float>> overrides;
 
-   private:
+  private:
     std::size_t dim_;
     mutable std::size_t embed_count_{0};
 };
@@ -107,15 +107,13 @@ class FakeEmbedder : public core::Embedder {
 // A TreeStore that absorbs saves without persisting — the abstract-interface test
 // double for every case where persistence is not the thing under test.
 class NoopTreeStore : public core::TreeStore {
-   public:
-    void save_tree(const core::Tree&) override {}
+  public:
+    void save_tree(const core::Tree &) override {}
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
     void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override {
-        return {1.0F, 1.0F};
-    }
+    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
 };
 
 // A unique temp DB path under the system temp dir; removed on destruction (mirrors
@@ -123,10 +121,9 @@ class NoopTreeStore : public core::TreeStore {
 struct TempDb {
     std::filesystem::path path;
     TempDb() {
-        const std::string name =
-            "tree_rag_insert_leaf_test_" +
-            std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-            std::to_string(g_serial++);
+        const std::string name = "setr_insert_leaf_test_" +
+                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                                 std::to_string(g_serial++);
         path = std::filesystem::temp_directory_path() / name;
     }
     ~TempDb() {
@@ -137,7 +134,7 @@ struct TempDb {
 };
 int TempDb::g_serial = 0;
 
-bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -149,11 +146,11 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-bool emb_approx(const core::Embedding& a, const core::Embedding& b) {
+bool emb_approx(const core::Embedding &a, const core::Embedding &b) {
     return floats_approx(a.values, b.values);
 }
 
-bool contains_id(const std::vector<core::NodeId>& ids, core::NodeId id) {
+bool contains_id(const std::vector<core::NodeId> &ids, core::NodeId id) {
     for (const core::NodeId i : ids) {
         if (i == id) {
             return true;
@@ -162,13 +159,13 @@ bool contains_id(const std::vector<core::NodeId>& ids, core::NodeId id) {
     return false;
 }
 
-std::size_t node_count(const core::Tree& t) {
+std::size_t node_count(const core::Tree &t) {
     std::size_t n = 0;
     while (true) {
         try {
             (void)t.node(static_cast<core::NodeId>(n));
             ++n;
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             break;
         }
     }
@@ -176,7 +173,7 @@ std::size_t node_count(const core::Tree& t) {
 }
 
 // The set of nodes reachable from the root by child_id traversal.
-std::vector<bool> reachable_from_root(const core::Tree& t) {
+std::vector<bool> reachable_from_root(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::vector<bool> seen(n, false);
     std::vector<core::NodeId> stack{t.root()};
@@ -198,7 +195,7 @@ std::vector<bool> reachable_from_root(const core::Tree& t) {
 // True when exactly `leaf_count` leaf nodes are reachable from the root (the
 // arena's only leaves are the inserted leaves, so this proves every inserted
 // leaf is reachable and no other leaf exists).
-bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+bool all_leaves_reachable(const core::Tree &t, std::size_t leaf_count) {
     const std::vector<bool> seen = reachable_from_root(t);
     std::size_t leaves_seen = 0;
     for (std::size_t i = 0; i < seen.size(); ++i) {
@@ -212,10 +209,10 @@ bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
 // The what() of the std::invalid_argument `fn` throws, or "" when it throws
 // nothing (any OTHER exception type propagates — a wrong-type throw is a loud
 // test failure).
-std::string invalid_argument_message(const std::function<void()>& fn) {
+std::string invalid_argument_message(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::invalid_argument& e) {
+    } catch (const std::invalid_argument &e) {
         return std::string(e.what());
     }
     return "";
@@ -307,8 +304,8 @@ void run_empty_tree_first_insert() {
           "root birth embedding must equal the first leaf's embedding", "empty-first");
     CHECK(floats_approx(tree.node(root).fidelity, {0.0F, 0.0F, 0.0F}),
           "root fidelity must be ~0 (single identical child)", "empty-first");
-    CHECK(std::fabs(tree.node(root).loss) <= kTol,
-          "root loss must be ~0 (single identical child)", "empty-first");
+    CHECK(std::fabs(tree.node(root).loss) <= kTol, "root loss must be ~0 (single identical child)",
+          "empty-first");
     CHECK(floats_approx(tree.node(res.new_node).fidelity, {0.0F, 0.0F, 0.0F}) &&
               tree.node(res.new_node).loss == 0.0F,
           "the new leaf must carry zero fidelity/loss", "empty-first");
@@ -339,8 +336,7 @@ void run_second_insert_under_root() {
     CHECK(second.affected_path == std::vector<core::NodeId>{root},
           "all-leaf root has no child to descend into: affected_path must be {root}", "second");
 
-    CHECK(tree.node(root).child_ids.size() == 2,
-          "root must now hold two leaf children", "second");
+    CHECK(tree.node(root).child_ids.size() == 2, "root must now hold two leaf children", "second");
     CHECK(contains_id(tree.node(root).child_ids, leaf1) &&
               contains_id(tree.node(root).child_ids, leaf2),
           "the two leaves must be siblings under the root", "second");
@@ -349,8 +345,7 @@ void run_second_insert_under_root() {
     // Recurrence: fidelity(root) = mean(emb(leaf1), emb(leaf2)) − emb(root);
     //   emb(root) is the birth embedding {1,2,3}, leaves are 0/0.
     CHECK(floats_approx(tree.node(root).fidelity, {1.5F, 1.5F, 1.5F}),
-          "root fidelity must be the 2-leaf centroid minus the birth embedding",
-          "second");
+          "root fidelity must be the 2-leaf centroid minus the birth embedding", "second");
     const float expected_loss = std::sqrt(1.5F * 1.5F * 3.0F);
     CHECK(std::fabs(tree.node(root).loss - expected_loss) <= kTol,
           "root loss must equal ||fidelity|| with two identical-weight leaves", "second");
@@ -391,15 +386,14 @@ void run_descent_into_b_subtree() {
     CHECK(floats_approx(tree.node(root).fidelity, {0.0F, 0.25F}),
           "root's fidelity must be {0, 0.25} after B's update", "descent-b");
     CHECK(std::fabs(tree.node(root).loss - 0.5F) <= kTol,
-          "root's loss must be 0.5 = child-loss mean 0.25 + ||fidelity|| 0.25",
-          "descent-b");
+          "root's loss must be 0.5 = child-loss mean 0.25 + ||fidelity|| 0.25", "descent-b");
     CHECK(std::fabs(tree.node(leaf_id).loss) <= kTol &&
               floats_approx(tree.node(leaf_id).fidelity, {0.0F, 0.0F}),
           "the new leaf must be 0/0", "descent-b");
 
     // Siblings untouched: leaves stay 0/0.
-    for (const core::NodeId off_path : {core::NodeId(2), core::NodeId(3), core::NodeId(5),
-                                        core::NodeId(6), core::NodeId(7)}) {
+    for (const core::NodeId off_path :
+         {core::NodeId(2), core::NodeId(3), core::NodeId(5), core::NodeId(6), core::NodeId(7)}) {
         CHECK(tree.node(off_path).loss == 0.0F &&
                   floats_approx(tree.node(off_path).fidelity, {0.0F, 0.0F}),
               "off-path leaves must stay zero-fidelity", "descent-b");
@@ -416,7 +410,8 @@ void run_broad_fact_attaches_at_root() {
     emb.overrides["broad recurring fact"] = {2.0F, 0.0F};
     NoopTreeStore store;
 
-    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "broad recurring fact");
+    const maintain::InsertResult res =
+        maintain::insert_leaf(tree, emb, store, "broad recurring fact");
 
     const core::NodeId root = tree.root();
     CHECK(res.new_node != root, "new leaf must be distinct from the root", "broad");
@@ -462,11 +457,10 @@ void run_dp_propagation_matches_canonical() {
           "independent recompute must match the arena size", "dp-match");
     const std::size_t n = node_count(tree);
     for (std::size_t i = 0; i < n; ++i) {
-        const core::Node& a = tree.node(static_cast<core::NodeId>(i));
-        const core::Node& b = recomputed.node(static_cast<core::NodeId>(i));
+        const core::Node &a = tree.node(static_cast<core::NodeId>(i));
+        const core::Node &b = recomputed.node(static_cast<core::NodeId>(i));
         CHECK(floats_approx(a.fidelity, b.fidelity),
-              "insert_leaf's stored fidelity must equal the canonical DP",
-              "dp-match");
+              "insert_leaf's stored fidelity must equal the canonical DP", "dp-match");
         CHECK(std::fabs(a.loss - b.loss) <= kTol,
               "insert_leaf's stored loss must equal the canonical DP", "dp-match");
     }
@@ -489,7 +483,8 @@ void run_persistence_round_trip() {
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
         emb.overrides["cluster-b fact"] = {10.0F, 0.0F};
-        const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "cluster-b fact");
+        const maintain::InsertResult res =
+            maintain::insert_leaf(tree, emb, store, "cluster-b fact");
         CHECK(tree.node(res.new_node).text == "cluster-b fact",
               "the new leaf's text must be the assertion", "persist");
         CHECK(contains_id(tree.node(4).child_ids, res.new_node),
@@ -506,8 +501,7 @@ void run_persistence_round_trip() {
     CHECK(loaded.node(leaf).text == "cluster-b fact",
           "reloaded tree must carry the inserted assertion text", "persist");
     CHECK(loaded.node(leaf).is_leaf, "reloaded assertion must be a leaf", "persist");
-    CHECK(floats_approx(loaded.node(leaf).fidelity, {0.0F, 0.0F}) &&
-              loaded.node(leaf).loss == 0.0F,
+    CHECK(floats_approx(loaded.node(leaf).fidelity, {0.0F, 0.0F}) && loaded.node(leaf).loss == 0.0F,
           "reloaded leaf must be zero fidelity/loss", "persist");
 
     CHECK(loaded.node(4).child_ids == std::vector<core::NodeId>({5, 6, 7, 8}),
@@ -518,12 +512,12 @@ void run_persistence_round_trip() {
     // Recomputed fidelity/loss survive the round-trip.
     CHECK(floats_approx(loaded.node(4).fidelity, {0.0F, 0.5F}),
           "B's recomputed fidelity must round-trip", "persist");
-    CHECK(std::fabs(loaded.node(4).loss - 0.5F) <= kTol,
-          "B's recomputed loss must round-trip", "persist");
+    CHECK(std::fabs(loaded.node(4).loss - 0.5F) <= kTol, "B's recomputed loss must round-trip",
+          "persist");
     CHECK(floats_approx(loaded.node(0).fidelity, {0.0F, 0.25F}),
           "root's recomputed fidelity must round-trip", "persist");
-    CHECK(std::fabs(loaded.node(0).loss - 0.5F) <= kTol,
-          "root's recomputed loss must round-trip", "persist");
+    CHECK(std::fabs(loaded.node(0).loss - 0.5F) <= kTol, "root's recomputed loss must round-trip",
+          "persist");
 }
 
 // -----------------------------------------------------------------------------------
@@ -541,7 +535,7 @@ void run_fail_fast() {
         bool threw = false;
         try {
             (void)maintain::insert_leaf(tree, emb, store, "   \t\n");
-        } catch (const std::invalid_argument&) {
+        } catch (const std::invalid_argument &) {
             threw = true;
         }
         CHECK(threw, "whitespace-only assertion must throw std::invalid_argument", "fail-fast");
@@ -554,7 +548,7 @@ void run_fail_fast() {
         bool threw = false;
         try {
             (void)maintain::insert_leaf(tree, emb, store, "");
-        } catch (const std::invalid_argument&) {
+        } catch (const std::invalid_argument &) {
             threw = true;
         }
         CHECK(threw, "empty assertion must throw std::invalid_argument", "fail-fast");
@@ -569,7 +563,7 @@ void run_fail_fast() {
         bool threw = false;
         try {
             (void)maintain::insert_leaf(tree, emb, store, "any fact");
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "embedder.dim()==0 must throw std::logic_error", "fail-fast");
@@ -585,7 +579,7 @@ void run_fail_fast() {
         bool threw = false;
         try {
             (void)maintain::insert_leaf(tree, emb, store, "wrong dim fact");
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "embed-dimension mismatch must throw std::logic_error", "fail-fast");
@@ -596,7 +590,7 @@ void run_fail_fast() {
     // An internal node on the descent path with an unset own_embedding -> logic_error.
     {
         core::Tree tree = make_three_branch_tree();
-        core::compute_fidelity_loss(tree, 2);          // canonical, all embeddings set...
+        core::compute_fidelity_loss(tree, 2);            // canonical, all embeddings set...
         tree.node(4).own_embedding = core::Embedding{};  // ...then corrupt B's embedding
         FakeEmbedder emb(2);
         emb.overrides["some fact"] = {0.5F, 0.5F};
@@ -604,7 +598,7 @@ void run_fail_fast() {
         bool threw = false;
         try {
             (void)maintain::insert_leaf(tree, emb, store, "some fact");
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "descent-path node with unset own_embedding must throw std::logic_error",
@@ -627,11 +621,10 @@ void run_fail_fast() {
         bool threw = false;
         try {
             (void)maintain::insert_leaf(tree, emb, store, "another fact");
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
-        CHECK(threw, "a leaf root in a non-empty tree must throw std::logic_error",
-              "fail-fast");
+        CHECK(threw, "a leaf root in a non-empty tree must throw std::logic_error", "fail-fast");
         CHECK(node_count(tree) == 1, "rejected insert must not mutate the tree", "fail-fast");
     }
 }
@@ -670,8 +663,7 @@ void run_split_at_full_leaf_frame() {
     CHECK(res.new_node == 8, "the 8th leaf must be arena id 8", "split");
     CHECK(node_count(tree) == 10, "7 leaves + new leaf + group + root = 10 nodes", "split");
     CHECK(tree.node(root).child_ids == std::vector<core::NodeId>({1, 2, 3, 6, 7, 9}),
-          "root must drop the two folded children and append the group (order preserved)",
-          "split");
+          "root must drop the two folded children and append the group (order preserved)", "split");
     CHECK(tree.node(root).child_ids.size() == 6,
           "root arity must be 6 after the split (7 - 2 folded + 1 group)", "split");
 
@@ -681,19 +673,17 @@ void run_split_at_full_leaf_frame() {
     CHECK(tree.node(group).child_ids == std::vector<core::NodeId>({4, 5, 8}),
           "the group must fold the two nearest children + the new leaf", "split");
     CHECK(emb_approx(tree.node(group).own_embedding, make_emb({3.5F, 0.0F})),
-          "the group's birth embedding must be the component mean of its three children",
-          "split");
+          "the group's birth embedding must be the component mean of its three children", "split");
     CHECK(tree.node(8).text == "f8" && tree.node(8).is_leaf,
           "the new leaf must carry the assertion text", "split");
 
     CHECK(res.affected_path == std::vector<core::NodeId>({group, root}),
           "affected_path must start with the group node and end at the root", "split");
-    CHECK(all_leaves_reachable(tree, 8), "all 8 leaves must be reachable from the root",
-          "split");
+    CHECK(all_leaves_reachable(tree, 8), "all 8 leaves must be reachable from the root", "split");
     CHECK(tree.node(root).subtree_depth == 2,
           "root's subtree depth must be 2 (root -> group -> leaves)", "split");
-    CHECK(tree.node(group).subtree_depth == 1,
-          "the group's subtree depth must be 1 (leaves below)", "split");
+    CHECK(tree.node(group).subtree_depth == 1, "the group's subtree depth must be 1 (leaves below)",
+          "split");
 }
 
 // -----------------------------------------------------------------------------------
@@ -792,8 +782,8 @@ void run_split_repairs_prior_breach() {
     CHECK(node_count(tree) == 11, "8 leaves + new leaf + group + root = 11 nodes", "breach");
     CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3, 6, 7, 8, 10}),
           "the split must repair the root arity to 7 (8 - 2 folded + 1 group)", "breach");
-    CHECK(tree.node(0).child_ids.size() == 7,
-          "the repaired root must hold exactly 7 children", "breach");
+    CHECK(tree.node(0).child_ids.size() == 7, "the repaired root must hold exactly 7 children",
+          "breach");
     const core::NodeId group = 10;
     CHECK(!tree.node(group).is_leaf && tree.node(group).text.empty(),
           "the group node must be an internal node with empty text", "breach");
@@ -801,8 +791,7 @@ void run_split_repairs_prior_breach() {
           "the group must fold the two nearest children + the new leaf", "breach");
     CHECK(res.affected_path == std::vector<core::NodeId>({group, 0}),
           "affected_path must start with the group node", "breach");
-    CHECK(tree.node(0).subtree_depth == 2,
-          "the repaired root's subtree depth must be 2", "breach");
+    CHECK(tree.node(0).subtree_depth == 2, "the repaired root's subtree depth must be 2", "breach");
 }
 
 // -----------------------------------------------------------------------------------
@@ -862,14 +851,11 @@ void run_insert_arity_cap_guards() {
         NoopTreeStore store;
         maintain::InsertOptions opts;
         opts.arity_cap = 1;
-        const std::string msg = invalid_argument_message([&] {
-            (void)maintain::insert_leaf(tree, emb, store, "fact", opts);
-        });
+        const std::string msg = invalid_argument_message(
+            [&] { (void)maintain::insert_leaf(tree, emb, store, "fact", opts); });
         CHECK(msg == kExpected,
-              "arity_cap == 1 must throw invalid_argument with the pinned message",
-              "cap-guard");
-        CHECK(tree.empty(), "the arity_cap guard must fire before any mutation",
-              "cap-guard");
+              "arity_cap == 1 must throw invalid_argument with the pinned message", "cap-guard");
+        CHECK(tree.empty(), "the arity_cap guard must fire before any mutation", "cap-guard");
     }
     {
         core::Tree tree;
@@ -877,14 +863,11 @@ void run_insert_arity_cap_guards() {
         NoopTreeStore store;
         maintain::InsertOptions opts;
         opts.arity_cap = 0;
-        const std::string msg = invalid_argument_message([&] {
-            (void)maintain::insert_leaf(tree, emb, store, "fact", opts);
-        });
+        const std::string msg = invalid_argument_message(
+            [&] { (void)maintain::insert_leaf(tree, emb, store, "fact", opts); });
         CHECK(msg == kExpected,
-              "arity_cap == 0 must throw invalid_argument with the pinned message",
-              "cap-guard");
-        CHECK(tree.empty(), "the arity_cap guard must fire before any mutation",
-              "cap-guard");
+              "arity_cap == 0 must throw invalid_argument with the pinned message", "cap-guard");
+        CHECK(tree.empty(), "the arity_cap guard must fire before any mutation", "cap-guard");
     }
 }
 
@@ -949,9 +932,9 @@ int main() {
     run_split_persistence_round_trip();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-insert-leaf-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-insert-leaf-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-insert-leaf-test: %d CHECK(S) FAILED\n", g_failures);
+    std::fprintf(stderr, "setr-maintain-insert-leaf-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

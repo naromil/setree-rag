@@ -3,10 +3,10 @@
 #include <atomic>
 #include <cstddef>
 
-#include "tree_rag/maintain/summarize_subtree.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
+#include "setr/maintain/summarize_subtree.hpp"
+#include "setr/maintain/target_llm.hpp"
 
-namespace tree_rag::bench {
+namespace setr::bench {
 
 // The deterministic TargetLLM stand-in for benchmark builds (slice E15). It is
 // content-faithful BY CONSTRUCTION: the draft is derived from the incoming
@@ -25,20 +25,20 @@ namespace tree_rag::bench {
 // "Budget:" line throws std::logic_error — the prompt shape changed and
 // guessing would silently corrupt every draft.
 class StubLlm final : public maintain::TargetLLM {
-   public:
+  public:
     // Mirrors SummarizeOptions.summary_token_cap: ship default
     // kDefaultSummaryTokenCap; 0 = off (the draft cap derives from raw M).
     explicit StubLlm(std::size_t summary_token_cap = maintain::kDefaultSummaryTokenCap)
         : summary_token_cap_(summary_token_cap) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override;
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override;
 
     // Total calls made (llm_calls record; the per-rung CSV probe is CountingLlm,
     // which wraps whichever impl — stub or real — is engaged). The counter is
     // atomic, so counts stay exact when build-path LLM concurrency lands.
     std::size_t call_count() const { return call_count_.load(); }
 
-   private:
+  private:
     std::size_t summary_token_cap_;
     mutable std::atomic<std::size_t> call_count_{0};
 };
@@ -47,19 +47,19 @@ class StubLlm final : public maintain::TargetLLM {
 // — the benchmark's llm_calls probe, honest for both impls. The counter is
 // atomic, so counts stay exact when build-path LLM concurrency lands.
 class CountingLlm final : public maintain::TargetLLM {
-   public:
-    explicit CountingLlm(const maintain::TargetLLM& inner) : inner_(inner) {}
+  public:
+    explicit CountingLlm(const maintain::TargetLLM &inner) : inner_(inner) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         ++call_count_;
         return inner_.complete(params);
     }
 
     std::size_t call_count() const { return call_count_.load(); }
 
-   private:
-    const maintain::TargetLLM& inner_;
+  private:
+    const maintain::TargetLLM &inner_;
     mutable std::atomic<std::size_t> call_count_{0};
 };
 
-}  // namespace tree_rag::bench
+}  // namespace setr::bench

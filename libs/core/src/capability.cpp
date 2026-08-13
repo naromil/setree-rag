@@ -1,11 +1,11 @@
-#include "tree_rag/core/capability.hpp"
+#include "setr/core/capability.hpp"
 
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/tree_node.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/tree_node.hpp"
 
-namespace tree_rag::core {
+namespace setr::core {
 
-float capability_score(const Node& node, const Embedding& q_unit, const Calibration& cal) {
+float capability_score(const Node &node, const Embedding &q_unit, const Calibration &cal) {
     // capability(P, q) = dot(q_unit, fidelity(P)) + β · loss(P) / loss_baseline
     // An empty fidelity vector (DP not yet run) contributes no directional signal.
     float directional = 0.0F;
@@ -27,8 +27,8 @@ float capability_score(const Node& node, const Embedding& q_unit, const Calibrat
     return directional + loss_term;
 }
 
-bool is_capable(const Node& node, const Embedding& q_unit, const Calibration& cal) {
+bool is_capable(const Node &node, const Embedding &q_unit, const Calibration &cal) {
     return capability_score(node, q_unit, cal) < cal.tau;
 }
 
-}  // namespace tree_rag::core
+}  // namespace setr::core

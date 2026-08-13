@@ -1,6 +1,6 @@
-# TreeSE RAG — Benchmarks (E15 + E14 harness)
+# SETree — Benchmarks (E15 + E14 harness)
 
-`tree-rag-benchmark` (`apps/benchmark`) is the E15 benchmark harness: an apps-side wiring point (ADR-0007 Consequence 3 — apps are the sole wiring points) that binds the concrete `OnnxEmbedder`, `SqliteTreeStore`, and a Target LLM to `core::retrieve`/`assemble_context` and `maintain::build_tree`, then drives a per-size ladder over a real corpus. It exposes no MCP surface. This document covers what it measures, its CLI, and how to read its outputs.
+`setr-benchmark` (`apps/benchmark`) is the E15 benchmark harness: an apps-side wiring point (ADR-0007 Consequence 3 — apps are the sole wiring points) that binds the concrete `OnnxEmbedder`, `SqliteTreeStore`, and a Target LLM to `core::retrieve`/`assemble_context` and `maintain::build_tree`, then drives a per-size ladder over a real corpus. It exposes no MCP surface. This document covers what it measures, its CLI, and how to read its outputs.
 
 ## Overview
 
@@ -33,7 +33,7 @@ Fetching (corpora are git-ignored — only `corpus/README.md` and `corpus/.gitig
 ## CLI reference
 
 ```
-Usage: tree-rag-benchmark [options]
+Usage: setr-benchmark [options]
 
 Options:
   --corpus-dir <dir>   directory of *.txt corpus files (default: corpus/eng_news_2025_100K)
@@ -55,7 +55,7 @@ Options:
                        instead of the deterministic stub
   --llm-model <name>   model name sent to the LLM endpoint (default: endpoint default)
   --llm-api-key <key>  explicit API key override, for non-shell environments only
-                       (default: env TREE_RAG_LLM_API_KEY; never echoed in usage or errors)
+                       (default: env SETR_LLM_API_KEY; never echoed in usage or errors)
   --help               show this usage text
 ```
 
@@ -128,10 +128,10 @@ cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release
 
 # full ladder 100 → 50,000, results into bench-out/ (git-ignored)
-./build-release/apps/benchmark/tree-rag-benchmark
+./build-release/apps/benchmark/setr-benchmark
 ```
 
-The embedder model asset must be present (`scripts/fetch_all_minilm_l6_v2.sh`) — without it the app fails, and `--smoke` exits 77 so asset-less CI stays green. `--smoke` is the ctest target `tree_rag_benchmark_smoke` (ladder 100,200; queries 10; repeat 5; `--generate 300`; its out dir is removed at exit).
+The embedder model asset must be present (`scripts/fetch_all_minilm_l6_v2.sh`) — without it the app fails, and `--smoke` exits 77 so asset-less CI stays green. `--smoke` is the ctest target `setr_benchmark_smoke` (ladder 100,200; queries 10; repeat 5; `--generate 300`; its out dir is removed at exit).
 
 ## Full-ladder run (Phase 5.2) — DONE
 

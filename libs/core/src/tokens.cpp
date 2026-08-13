@@ -1,6 +1,6 @@
-#include "tree_rag/core/tokens.hpp"
+#include "setr/core/tokens.hpp"
 
-namespace tree_rag::core {
+namespace setr::core {
 
 // Rough token estimate: ~4 characters per token, floored at 1 so every node costs at
 // least one token of assembled context (a collapsed representative is never "free").
@@ -9,4 +9,4 @@ std::size_t estimate_tokens(std::string_view text) {
     return (rough < 1) ? 1 : rough;
 }
 
-}  // namespace tree_rag::core
+}  // namespace setr::core

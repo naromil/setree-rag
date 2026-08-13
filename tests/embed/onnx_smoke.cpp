@@ -17,19 +17,20 @@
 #include <thread>
 #include <vector>
 
-#include "tree_rag/embed/onnx_embedder.hpp"
+#include "setr/embed/onnx_embedder.hpp"
 
-namespace embed = tree_rag::embed;
+namespace embed = setr::embed;
 
 namespace {
 
-double l2_norm(const std::vector<float>& v) {
+double l2_norm(const std::vector<float> &v) {
     double acc = 0.0;
-    for (const float x : v) acc += static_cast<double>(x) * static_cast<double>(x);
+    for (const float x : v)
+        acc += static_cast<double>(x) * static_cast<double>(x);
     return std::sqrt(acc);
 }
 
-double cos_sim(const std::vector<float>& a, const std::vector<float>& b) {
+double cos_sim(const std::vector<float> &a, const std::vector<float> &b) {
     double dot = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
         dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
@@ -57,8 +58,7 @@ int main() {
         cfg.vocab_path = vocab;
         const embed::OnnxEmbedder em(cfg);
 
-        std::fprintf(stderr, "dim()=%zu max_seq_length=%zu\n", em.dim(),
-                     em.max_seq_length());
+        std::fprintf(stderr, "dim()=%zu max_seq_length=%zu\n", em.dim(), em.max_seq_length());
         if (em.dim() != 384) {
             std::fprintf(stderr, "FAIL: expected dim 384\n");
             return 1;
@@ -78,9 +78,8 @@ int main() {
             vecs[i] = em.embed(texts[i]);
         }
         const auto t1 = std::chrono::high_resolution_clock::now();
-        const double per_call_ms =
-            std::chrono::duration<double, std::milli>(t1 - t0).count() /
-            static_cast<double>(texts.size());
+        const double per_call_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() /
+                                   static_cast<double>(texts.size());
 
         for (std::size_t i = 0; i < vecs.size(); ++i) {
             const double n = l2_norm(vecs[i]);
@@ -136,7 +135,7 @@ int main() {
                     thread_mismatches[t] = local_mismatches;  // own slot, no data race
                 });
             }
-            for (std::thread& th : threads) {
+            for (std::thread &th : threads) {
                 th.join();
             }
 
@@ -145,8 +144,7 @@ int main() {
                 total_mismatches += m;
             }
             if (total_mismatches != 0) {
-                std::fprintf(stderr,
-                             "FAIL: %d concurrent embeddings differed from serial golden\n",
+                std::fprintf(stderr, "FAIL: %d concurrent embeddings differed from serial golden\n",
                              total_mismatches);
                 return 1;
             }
@@ -158,7 +156,7 @@ int main() {
 
         std::fprintf(stderr, "onnx smoke test: all passed\n");
         return 0;
-    } catch (const std::exception& e) {
+    } catch (const std::exception &e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;
     }

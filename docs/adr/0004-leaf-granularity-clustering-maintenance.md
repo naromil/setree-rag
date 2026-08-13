@@ -179,7 +179,7 @@ The maintenance cadence of ADR-0004 §3b is concretized in the library as pure, 
 
 ## Note (slice 4f): initial build pipeline — exact kNN + Leiden, build_tree
 
-The deterministic initial build (ADR-0004 §2) is implemented as `tree_rag::maintain::build_tree(leaves, embedder, llm, store, opts)`:
+The deterministic initial build (ADR-0004 §2) is implemented as `setr::maintain::build_tree(leaves, embedder, llm, store, opts)`:
 - Leaves are embedded once each; each level's kNN graph (exact brute-force cosine, similarity clamped at 0, top-k by similarity with lowest-id tie-break) feeds hand-rolled Leiden community detection at the configured resolution.
 - Communities smaller than `min_comm_size` merge into their most similar neighboring community; communities larger than `arity_cap` (7) are recursively re-partitioned (Leiden on the induced subgraph, with similarity-greedy bisection as the guaranteed-termination fallback).
 - Each community becomes one internal node with a mean-of-members birth embedding, then is summarized bottom-up with the offset-aware summarizer (`summarize_subtree`): level-1 children are leaves (fidelity 0 → no anchors, children-only rewrite); higher levels exercise the (Fb″) anchor walk on real-fidelity children. The Parent-Summary Size Constraint is enforced by the summarizer (ADR-0005 §3 / E4).

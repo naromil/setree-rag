@@ -1,4 +1,4 @@
-#include "tree_rag/store/sqlite_tree_store.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,15 +10,15 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/tree_node.hpp"
+#include "setr/core/tree_node.hpp"
 
-namespace tree_rag::store {
+namespace setr::store {
 
 namespace {
 
-using tree_rag::core::Node;
-using tree_rag::core::NodeId;
-using tree_rag::core::Tree;
+using setr::core::Node;
+using setr::core::NodeId;
+using setr::core::Tree;
 
 constexpr std::size_t kU64Bytes = 8;
 constexpr std::size_t kF32Bytes = 4;
@@ -27,15 +27,15 @@ constexpr std::size_t kF32Bytes = 4;
 // Fail-fast helpers: every SQLite call goes through these so a failure surfaces
 // as a descriptive std::runtime_error instead of a silently ignored return code.
 // ---------------------------------------------------------------------------
-[[noreturn]] void throw_sqlite(const char* what, sqlite3* db) {
+[[noreturn]] void throw_sqlite(const char *what, sqlite3 *db) {
     throw std::runtime_error(std::string("SqliteTreeStore: ") + what + ": " +
                              (db != nullptr ? sqlite3_errmsg(db) : "unknown error"));
 }
 
 // RAII guard for a prepared statement; always finalized, even on early throw.
 class Prepared {
-   public:
-    Prepared(sqlite3* db, const char* sql, const char* what) : db_(db), stmt_(nullptr) {
+  public:
+    Prepared(sqlite3 *db, const char *sql, const char *what) : db_(db), stmt_(nullptr) {
         const int rc = sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr);
         if (rc != SQLITE_OK) {
             if (stmt_ != nullptr) {
@@ -50,37 +50,36 @@ class Prepared {
             sqlite3_finalize(stmt_);
         }
     }
-    Prepared(const Prepared&) = delete;
-    Prepared& operator=(const Prepared&) = delete;
-    sqlite3_stmt* get() const { return stmt_; }
+    Prepared(const Prepared &) = delete;
+    Prepared &operator=(const Prepared &) = delete;
+    sqlite3_stmt *get() const { return stmt_; }
 
-   private:
-    sqlite3* db_;
-    sqlite3_stmt* stmt_;
+  private:
+    sqlite3 *db_;
+    sqlite3_stmt *stmt_;
 };
 
-void bind_int64(sqlite3_stmt* stmt, int idx, std::int64_t v, const char* what, sqlite3* db) {
+void bind_int64(sqlite3_stmt *stmt, int idx, std::int64_t v, const char *what, sqlite3 *db) {
     if (sqlite3_bind_int64(stmt, idx, v) != SQLITE_OK) {
         throw_sqlite(what, db);
     }
 }
 
-void bind_double(sqlite3_stmt* stmt, int idx, double v, const char* what, sqlite3* db) {
+void bind_double(sqlite3_stmt *stmt, int idx, double v, const char *what, sqlite3 *db) {
     if (sqlite3_bind_double(stmt, idx, v) != SQLITE_OK) {
         throw_sqlite(what, db);
     }
 }
 
-void bind_text(sqlite3_stmt* stmt, int idx, const std::string& v, const char* what,
-               sqlite3* db) {
+void bind_text(sqlite3_stmt *stmt, int idx, const std::string &v, const char *what, sqlite3 *db) {
     const int len = static_cast<int>(v.size());
     if (sqlite3_bind_text(stmt, idx, v.data(), len, SQLITE_TRANSIENT) != SQLITE_OK) {
         throw_sqlite(what, db);
     }
 }
 
-void bind_blob(sqlite3_stmt* stmt, int idx, const std::vector<std::byte>& v,
-               const char* what, sqlite3* db) {
+void bind_blob(sqlite3_stmt *stmt, int idx, const std::vector<std::byte> &v, const char *what,
+               sqlite3 *db) {
     const int len = static_cast<int>(v.size());
     if (sqlite3_bind_blob(stmt, idx, v.data(), len, SQLITE_TRANSIENT) != SQLITE_OK) {
         throw_sqlite(what, db);
@@ -88,7 +87,7 @@ void bind_blob(sqlite3_stmt* stmt, int idx, const std::vector<std::byte>& v,
 }
 
 // Steps a statement that must land on one row (SELECT). Throws otherwise.
-void step_to_row(sqlite3_stmt* stmt, const char* what, sqlite3* db) {
+void step_to_row(sqlite3_stmt *stmt, const char *what, sqlite3 *db) {
     const int rc = sqlite3_step(stmt);
     if (rc != SQLITE_ROW) {
         throw_sqlite(what, db);
@@ -97,7 +96,7 @@ void step_to_row(sqlite3_stmt* stmt, const char* what, sqlite3* db) {
 
 // Steps a statement that must land on DONE (an INSERT/UPDATE/DELETE). Throws otherwise.
 // Also resets the statement so a reused prepared INSERT can be re-bound for the next row.
-void step_to_done(sqlite3_stmt* stmt, const char* what, sqlite3* db) {
+void step_to_done(sqlite3_stmt *stmt, const char *what, sqlite3 *db) {
     const int rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
         throw_sqlite(what, db);
@@ -113,14 +112,14 @@ void step_to_done(sqlite3_stmt* stmt, const char* what, sqlite3* db) {
 //   * own_embedding      -> a single embedding, serialized exactly as the
 //                           std::vector<float> above (no per-embedding count).
 // ---------------------------------------------------------------------------
-void append_u64(std::vector<std::byte>& out, std::uint64_t v) {
+void append_u64(std::vector<std::byte> &out, std::uint64_t v) {
     for (int i = 0; i < 8; ++i) {
         out.push_back(static_cast<std::byte>(v & 0xFFu));
         v >>= 8;
     }
 }
 
-void append_f32(std::vector<std::byte>& out, float f) {
+void append_f32(std::vector<std::byte> &out, float f) {
     std::uint32_t bits = 0;
     std::memcpy(&bits, &f, sizeof(bits));
     for (int i = 0; i < 4; ++i) {
@@ -129,21 +128,21 @@ void append_f32(std::vector<std::byte>& out, float f) {
     }
 }
 
-void append_floats(std::vector<std::byte>& out, const std::vector<float>& floats) {
+void append_floats(std::vector<std::byte> &out, const std::vector<float> &floats) {
     append_u64(out, static_cast<std::uint64_t>(floats.size()));
     for (const float f : floats) {
         append_f32(out, f);
     }
 }
 
-std::vector<std::byte> serialize_floats(const std::vector<float>& floats) {
+std::vector<std::byte> serialize_floats(const std::vector<float> &floats) {
     std::vector<std::byte> out;
     append_floats(out, floats);
     return out;
 }
 
 // Little-endian scalar readers. `p` points at the LSB-first bytes.
-std::uint64_t read_u64(const std::byte* p) {
+std::uint64_t read_u64(const std::byte *p) {
     std::uint64_t v = 0;
     for (int i = 7; i >= 0; --i) {
         v = (v << 8) | static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[i]));
@@ -151,7 +150,7 @@ std::uint64_t read_u64(const std::byte* p) {
     return v;
 }
 
-float read_f32(const std::byte* p) {
+float read_f32(const std::byte *p) {
     std::uint32_t bits = 0;
     for (int i = 3; i >= 0; --i) {
         bits = (bits << 8) | static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[i]));
@@ -163,9 +162,9 @@ float read_f32(const std::byte* p) {
 
 // Bounds-checked cursor over a blob; every unterminated/invalid field fails fast.
 class BlobReader {
-   public:
-    BlobReader(const void* data, std::size_t len, const char* what)
-        : data_(static_cast<const std::byte*>(data)), len_(len), pos_(0), what_(what) {}
+  public:
+    BlobReader(const void *data, std::size_t len, const char *what)
+        : data_(static_cast<const std::byte *>(data)), len_(len), pos_(0), what_(what) {}
 
     std::uint64_t take_u64() {
         require(kU64Bytes);
@@ -194,8 +193,8 @@ class BlobReader {
         return floats;
     }
 
-   private:
-    [[noreturn]] void fail(const char* reason) const {
+  private:
+    [[noreturn]] void fail(const char *reason) const {
         throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what_ + ": " + reason);
     }
 
@@ -205,10 +204,10 @@ class BlobReader {
         }
     }
 
-    const std::byte* data_;
+    const std::byte *data_;
     std::size_t len_;
     std::size_t pos_;
-    const char* what_;
+    const char *what_;
 };
 
 // ---------------------------------------------------------------------------
@@ -217,7 +216,7 @@ class BlobReader {
 // iteration API, so a well-formed tree is enumerated by a DFS that starts at
 // root() and follows children(), visiting each node exactly once.
 // ---------------------------------------------------------------------------
-std::vector<NodeId> collect_all_ids(const Tree& tree) {
+std::vector<NodeId> collect_all_ids(const Tree &tree) {
     std::vector<NodeId> ids;
     std::unordered_set<NodeId> visited;
     std::function<void(NodeId)> visit = [&](NodeId id) {
@@ -238,22 +237,19 @@ std::vector<NodeId> collect_all_ids(const Tree& tree) {
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
-SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path, bool read_only)
-    : db_(nullptr) {
+SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path, bool read_only) : db_(nullptr) {
     // Read-only opens use SQLITE_OPEN_READONLY (never creates the file) and skip
     // the schema DDL; read-write opens create the file if needed and run the
     // CREATE TABLE IF NOT EXISTS schema.
-    const int rc =
-        read_only ? sqlite3_open_v2(db_path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr)
-                  : sqlite3_open(db_path.c_str(), &db_);
+    const int rc = read_only ? sqlite3_open_v2(db_path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr)
+                             : sqlite3_open(db_path.c_str(), &db_);
     if (rc != SQLITE_OK) {
         std::string msg = db_ != nullptr ? sqlite3_errmsg(db_) : "failed to open database";
         if (db_ != nullptr) {
             sqlite3_close(db_);
             db_ = nullptr;
         }
-        throw std::runtime_error("SqliteTreeStore: cannot open '" + db_path.string() + "': " +
-                                 msg);
+        throw std::runtime_error("SqliteTreeStore: cannot open '" + db_path.string() + "': " + msg);
     }
     if (!read_only) {
         create_schema();
@@ -267,8 +263,8 @@ SqliteTreeStore::~SqliteTreeStore() {
     }
 }
 
-void SqliteTreeStore::exec(const char* sql, const char* what) const {
-    char* errmsg = nullptr;
+void SqliteTreeStore::exec(const char *sql, const char *what) const {
+    char *errmsg = nullptr;
     const int rc = sqlite3_exec(db_, sql, nullptr, nullptr, &errmsg);
     if (rc != SQLITE_OK) {
         const std::string detail = errmsg != nullptr ? errmsg : sqlite3_errmsg(db_);
@@ -280,7 +276,7 @@ void SqliteTreeStore::exec(const char* sql, const char* what) const {
 }
 
 void SqliteTreeStore::create_schema() {
-    const char* schema =
+    const char *schema =
         "CREATE TABLE IF NOT EXISTS nodes("
         "  id INTEGER PRIMARY KEY,"
         "  text TEXT NOT NULL,"
@@ -299,7 +295,7 @@ void SqliteTreeStore::create_schema() {
     exec(schema, "create schema");
 }
 
-void SqliteTreeStore::save_tree(const Tree& tree) {
+void SqliteTreeStore::save_tree(const Tree &tree) {
     exec("BEGIN", "begin save_tree transaction");
     try {
         exec("DELETE FROM nodes", "clear nodes");
@@ -310,23 +306,22 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
         // below cannot run on an empty arena because there is no root to visit.
         if (!tree.empty()) {
             std::vector<NodeId> ids = collect_all_ids(tree);
-            const char* insert_node =
+            const char *insert_node =
                 "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
                 "own_embedding) "
                 "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-            const char* insert_edge =
+            const char *insert_edge =
                 "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
-            const char* insert_root = "INSERT INTO root(node_id) VALUES(?1)";
+            const char *insert_root = "INSERT INTO root(node_id) VALUES(?1)";
 
             Prepared st_node(db_, insert_node, "insert node");
             Prepared st_edge(db_, insert_edge, "insert edge");
             Prepared st_root(db_, insert_root, "insert root");
 
             for (const NodeId id : ids) {
-                const Node& n = tree.node(id);
+                const Node &n = tree.node(id);
                 const std::vector<std::byte> fidelity = serialize_floats(n.fidelity);
-                const std::vector<std::byte> own =
-                    serialize_floats(n.own_embedding.values);
+                const std::vector<std::byte> own = serialize_floats(n.own_embedding.values);
 
                 bind_int64(st_node.get(), 1, static_cast<std::int64_t>(id), "bind node id", db_);
                 bind_text(st_node.get(), 2, n.text, "bind node text", db_);
@@ -340,18 +335,17 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
 
                 const std::vector<NodeId> child_ids = tree.children(id);
                 for (std::size_t order = 0; order < child_ids.size(); ++order) {
-                    bind_int64(st_edge.get(), 1, static_cast<std::int64_t>(id),
-                               "bind edge parent", db_);
-                    bind_int64(st_edge.get(), 2,
-                               static_cast<std::int64_t>(child_ids[order]), "bind edge child", db_);
+                    bind_int64(st_edge.get(), 1, static_cast<std::int64_t>(id), "bind edge parent",
+                               db_);
+                    bind_int64(st_edge.get(), 2, static_cast<std::int64_t>(child_ids[order]),
+                               "bind edge child", db_);
                     bind_int64(st_edge.get(), 3, static_cast<std::int64_t>(order),
                                "bind edge order", db_);
                     step_to_done(st_edge.get(), "insert edge", db_);
                 }
             }
 
-            bind_int64(st_root.get(), 1, static_cast<std::int64_t>(tree.root()), "bind root",
-                       db_);
+            bind_int64(st_root.get(), 1, static_cast<std::int64_t>(tree.root()), "bind root", db_);
             step_to_done(st_root.get(), "insert root", db_);
         }
 
@@ -363,7 +357,7 @@ void SqliteTreeStore::save_tree(const Tree& tree) {
 }
 
 Tree SqliteTreeStore::load_tree() const {
-    const char* count_nodes = "SELECT COUNT(*) FROM nodes";
+    const char *count_nodes = "SELECT COUNT(*) FROM nodes";
     Prepared st_count(db_, count_nodes, "count nodes");
     step_to_row(st_count.get(), "count nodes", db_);
     const std::int64_t total = sqlite3_column_int64(st_count.get(), 0);
@@ -374,7 +368,7 @@ Tree SqliteTreeStore::load_tree() const {
 
     Tree tree;
 
-    const char* select_nodes =
+    const char *select_nodes =
         "SELECT id, text, is_leaf, fidelity, loss, subtree_depth, own_embedding "
         "FROM nodes ORDER BY id";
     Prepared st_nodes(db_, select_nodes, "select nodes");
@@ -401,7 +395,7 @@ Tree SqliteTreeStore::load_tree() const {
         if (text_ptr == nullptr) {
             n.text.clear();
         } else {
-            n.text.assign(reinterpret_cast<const char*>(text_ptr),
+            n.text.assign(reinterpret_cast<const char *>(text_ptr),
                           static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_text)));
         }
         n.is_leaf = sqlite3_column_int(st_nodes.get(), col_leaf) != 0;
@@ -409,20 +403,23 @@ Tree SqliteTreeStore::load_tree() const {
         n.subtree_depth =
             static_cast<std::uint32_t>(sqlite3_column_int64(st_nodes.get(), col_subtree_depth));
 
-        BlobReader fid_reader(sqlite3_column_blob(st_nodes.get(), col_fidelity),
-                              static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_fidelity)),
-                              "node fidelity blob");
+        BlobReader fid_reader(
+            sqlite3_column_blob(st_nodes.get(), col_fidelity),
+            static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_fidelity)),
+            "node fidelity blob");
         n.fidelity = fid_reader.take_floats();
 
-        BlobReader own_reader(sqlite3_column_blob(st_nodes.get(), col_own),
-                              static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_own)),
-                              "own_embedding blob");
+        BlobReader own_reader(
+            sqlite3_column_blob(st_nodes.get(), col_own),
+            static_cast<std::size_t>(sqlite3_column_bytes(st_nodes.get(), col_own)),
+            "own_embedding blob");
         n.own_embedding.values = own_reader.take_floats();
 
         tree.add_node(std::move(n));
     }
 
-    const char* select_edges = "SELECT parent_id, child_id FROM edges ORDER BY parent_id, child_order";
+    const char *select_edges =
+        "SELECT parent_id, child_id FROM edges ORDER BY parent_id, child_order";
     Prepared st_edges(db_, select_edges, "select edges");
     while (true) {
         const int rc = sqlite3_step(st_edges.get());
@@ -437,7 +434,7 @@ Tree SqliteTreeStore::load_tree() const {
         tree.node(parent).child_ids.push_back(child);
     }
 
-    const char* select_root = "SELECT node_id FROM root LIMIT 1";
+    const char *select_root = "SELECT node_id FROM root LIMIT 1";
     Prepared st_root(db_, select_root, "select root");
     const int rc = sqlite3_step(st_root.get());
     if (rc == SQLITE_ROW) {
@@ -452,14 +449,13 @@ Tree SqliteTreeStore::load_tree() const {
 void SqliteTreeStore::save_calibration_baselines(float loss_baseline, float fidelity_baseline) {
     exec("BEGIN", "begin save baselines transaction");
     try {
-        const char* upsert =
-            "INSERT INTO calibration(key, value) VALUES(?1, ?2) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+        const char *upsert = "INSERT INTO calibration(key, value) VALUES(?1, ?2) "
+                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value";
         Prepared st_upsert(db_, upsert, "upsert baseline");
 
         bind_text(st_upsert.get(), 1, "loss_baseline", "bind baseline key", db_);
-        bind_double(st_upsert.get(), 2, static_cast<double>(loss_baseline),
-                    "bind baseline value", db_);
+        bind_double(st_upsert.get(), 2, static_cast<double>(loss_baseline), "bind baseline value",
+                    db_);
         step_to_done(st_upsert.get(), "upsert loss baseline", db_);
 
         bind_text(st_upsert.get(), 1, "fidelity_baseline", "bind baseline key", db_);
@@ -477,10 +473,10 @@ void SqliteTreeStore::save_calibration_baselines(float loss_baseline, float fide
 std::pair<float, float> SqliteTreeStore::load_calibration_baselines() const {
     constexpr float kDefaultBaseline = 1.0F;
 
-    const char* select = "SELECT value FROM calibration WHERE key = ?1";
+    const char *select = "SELECT value FROM calibration WHERE key = ?1";
     Prepared st_select(db_, select, "select baseline");
 
-    auto read_baseline = [&](const char* key) -> float {
+    auto read_baseline = [&](const char *key) -> float {
         // Reset first so the statement is clean regardless of the prior step's outcome
         // (a stepped-but-unreset statement rejects a subsequent bind with SQLITE_MISUSE).
         if (sqlite3_reset(st_select.get()) != SQLITE_OK) {
@@ -502,4 +498,4 @@ std::pair<float, float> SqliteTreeStore::load_calibration_baselines() const {
     return {loss_baseline, fidelity_baseline};
 }
 
-}  // namespace tree_rag::store
+}  // namespace setr::store

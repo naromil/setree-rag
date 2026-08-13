@@ -10,7 +10,7 @@
 // The exported ONNX graph has a single output `last_hidden_state` (confirmed by
 // inspection), so the pooling + normalization are done here in C++.
 
-#include "tree_rag/embed/onnx_embedder.hpp"
+#include "setr/embed/onnx_embedder.hpp"
 
 #include <cstdlib>
 #include <numeric>
@@ -26,44 +26,43 @@
 
 #include "embed_config.h"
 
-namespace tree_rag::embed {
+namespace setr::embed {
 
 namespace {
 
 // Active environment variable, else empty.
-std::string env_or_empty(const char* name) {
-    const char* v = std::getenv(name);
+std::string env_or_empty(const char *name) {
+    const char *v = std::getenv(name);
     return v == nullptr ? std::string{} : std::string{v};
 }
 
-const char* kInputIds = "input_ids";
-const char* kInputMask = "attention_mask";
-const char* kInputTypes = "token_type_ids";
-const char* kOutput = "last_hidden_state";
+const char *kInputIds = "input_ids";
+const char *kInputMask = "attention_mask";
+const char *kInputTypes = "token_type_ids";
+const char *kOutput = "last_hidden_state";
 
 }  // namespace
 
 std::filesystem::path default_all_minilm_vocab_path() {
-    const std::string env = env_or_empty("TREE_RAG_ALL_MINILM_VOCAB_PATH");
+    const std::string env = env_or_empty("SETR_ALL_MINILM_VOCAB_PATH");
     if (!env.empty()) return std::filesystem::path{env};
     return std::filesystem::path{std::string(config::kAllMiniLmAssetDir)} / "vocab.txt";
 }
 
 std::filesystem::path default_all_minilm_model_path() {
-    const std::string env = env_or_empty("TREE_RAG_ALL_MINILM_MODEL_PATH");
+    const std::string env = env_or_empty("SETR_ALL_MINILM_MODEL_PATH");
     if (!env.empty()) return std::filesystem::path{env};
     return std::filesystem::path{std::string(config::kAllMiniLmAssetDir)} / "model.onnx";
 }
 
-OnnxEmbedder::OnnxEmbedder(const OnnxEmbedderConfig& config)
-    : tokenizer_(config.vocab_path),
-      max_seq_length_(config.max_seq_length),
-      env_(std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "tree_rag_embed")) {
+OnnxEmbedder::OnnxEmbedder(const OnnxEmbedderConfig &config)
+    : tokenizer_(config.vocab_path), max_seq_length_(config.max_seq_length),
+      env_(std::make_unique<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, "setr_embed")) {
     if (!std::filesystem::exists(config.model_path)) {
         throw std::runtime_error(
             "OnnxEmbedder: model file not found: " + config.model_path.string() +
             ". Run scripts/fetch_all_minilm_l6_v2.sh (or set "
-            "TREE_RAG_ALL_MINILM_MODEL_PATH) to obtain it.");
+            "SETR_ALL_MINILM_MODEL_PATH) to obtain it.");
     }
 
     Ort::SessionOptions options;
@@ -79,9 +78,10 @@ OnnxEmbedder::OnnxEmbedder(const OnnxEmbedderConfig& config)
     }
 }
 
-OnnxEmbedder::OnnxEmbedder(const std::filesystem::path& model_path,
-                           const std::filesystem::path& vocab_path)
-    : OnnxEmbedder(OnnxEmbedderConfig{model_path, vocab_path, /*max_seq_length=*/256}) {}
+OnnxEmbedder::OnnxEmbedder(const std::filesystem::path &model_path,
+                           const std::filesystem::path &vocab_path)
+    : OnnxEmbedder(OnnxEmbedderConfig{model_path, vocab_path, /*max_seq_length=*/256}) {
+}
 
 OnnxEmbedder::~OnnxEmbedder() = default;
 
@@ -99,8 +99,7 @@ std::vector<float> OnnxEmbedder::embed(std::string_view text) const {
     }
 
     const std::array<std::int64_t, 2> shape{1, seq_len};
-    Ort::MemoryInfo mem_info =
-        Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     Ort::Value input_ids_t = Ort::Value::CreateTensor<std::int64_t>(
         mem_info, input_ids.data(), input_ids.size(), shape.data(), shape.size());
     Ort::Value mask_t = Ort::Value::CreateTensor<std::int64_t>(
@@ -108,9 +107,9 @@ std::vector<float> OnnxEmbedder::embed(std::string_view text) const {
     Ort::Value types_t = Ort::Value::CreateTensor<std::int64_t>(
         mem_info, token_type_ids.data(), token_type_ids.size(), shape.data(), shape.size());
 
-    std::array<const char*, 3> input_names{kInputIds, kInputMask, kInputTypes};
+    std::array<const char *, 3> input_names{kInputIds, kInputMask, kInputTypes};
     std::array<Ort::Value, 3> inputs{std::move(input_ids_t), std::move(mask_t), std::move(types_t)};
-    const char* output_names[] = {kOutput};
+    const char *output_names[] = {kOutput};
 
     Ort::RunOptions run_options;
     const auto outputs = session_->Run(run_options, input_names.data(), inputs.data(),
@@ -118,25 +117,24 @@ std::vector<float> OnnxEmbedder::embed(std::string_view text) const {
     if (outputs.size() != 1) {
         throw std::runtime_error("OnnxEmbedder: model returned an unexpected number of outputs.");
     }
-    const auto& out = outputs[0];
-    const std::vector<std::int64_t> out_shape =
-        out.GetTensorTypeAndShapeInfo().GetShape();
+    const auto &out = outputs[0];
+    const std::vector<std::int64_t> out_shape = out.GetTensorTypeAndShapeInfo().GetShape();
     if (out_shape.size() != 3 || out_shape[1] != seq_len || out_shape[2] != hidden) {
         throw std::runtime_error("OnnxEmbedder: unexpected model output shape.");
     }
-    const float* data = out.GetTensorData<float>();
+    const float *data = out.GetTensorData<float>();
 
     // Mean-pool over attended (non-pad) tokens. Every position here is attended,
     // so the mean is over all seq_len tokens.
     std::vector<float> pooled(static_cast<std::size_t>(hidden), 0.0F);
     for (std::int64_t t = 0; t < out_shape[1]; ++t) {
-        const float* row = data + t * hidden;
+        const float *row = data + t * hidden;
         for (std::int64_t d = 0; d < hidden; ++d) {
             pooled[static_cast<std::size_t>(d)] += row[d];
         }
     }
     const float inv = 1.0F / static_cast<float>(seq_len);
-    for (float& v : pooled) {
+    for (float &v : pooled) {
         v *= inv;
     }
 
@@ -147,11 +145,11 @@ std::vector<float> OnnxEmbedder::embed(std::string_view text) const {
     }
     norm = std::sqrt(norm);
     if (norm > 0.0F) {
-        for (float& v : pooled) {
+        for (float &v : pooled) {
             v /= norm;
         }
     }
     return pooled;
 }
 
-}  // namespace tree_rag::embed
+}  // namespace setr::embed

@@ -1,18 +1,18 @@
-#include "tree_rag/core/tree_cut.hpp"
+#include "setr/core/tree_cut.hpp"
 
-#include "tree_rag/core/tokens.hpp"
+#include "setr/core/tokens.hpp"
 
 #include <functional>
 #include <stdexcept>
 
-namespace tree_rag::core {
+namespace setr::core {
 namespace {
 
 // Restore `cut` to the state captured by `marker_nodes`/`marker_tokens` — the commit
 // point just before a not-capable frame began expanding its children. Rolling back to a
 // frame's marker removes EVERY selection committed since that frame's expansion started,
 // which is exactly the "collapse the entire frame" semantics of the budget fix.
-void rollback_cut(TreeCut& cut, std::size_t marker_nodes, std::size_t marker_tokens) {
+void rollback_cut(TreeCut &cut, std::size_t marker_nodes, std::size_t marker_tokens) {
     cut.nodes.resize(marker_nodes);
     cut.token_count = marker_tokens;
 }
@@ -24,9 +24,9 @@ void rollback_cut(TreeCut& cut, std::size_t marker_nodes, std::size_t marker_tok
 // A non-empty fidelity of the wrong dimension is a geometric corruption that would poison
 // every capability dot product, so it fails fast with a descriptive error. Leaves carry
 // no fidelity by definition and are skipped.
-void validate_fidelity_dimension(const Tree& tree, std::size_t d_emb) {
+void validate_fidelity_dimension(const Tree &tree, std::size_t d_emb) {
     std::function<void(NodeId)> visit = [&](NodeId id) {
-        const Node& n = tree.node(id);
+        const Node &n = tree.node(id);
         if (!n.is_leaf && !n.fidelity.empty() && n.fidelity.size() != d_emb) {
             throw std::logic_error(
                 "select_tree_cut: stored fidelity dimension != embedder dimension");
@@ -40,8 +40,8 @@ void validate_fidelity_dimension(const Tree& tree, std::size_t d_emb) {
 
 }  // namespace
 
-TreeCut select_tree_cut(const Tree& tree, const Embedder& embedder, const Embedding& q_unit,
-                        const Calibration& cal, std::size_t max_tokens) {
+TreeCut select_tree_cut(const Tree &tree, const Embedder &embedder, const Embedding &q_unit,
+                        const Calibration &cal, std::size_t max_tokens) {
     // Early exit: an empty budget can never yield a usable cut. An empty result is a
     // degenerate, non-antichain cut by definition (there is simply no context).
     if (max_tokens == 0) {
@@ -73,7 +73,7 @@ TreeCut select_tree_cut(const Tree& tree, const Embedder& embedder, const Embedd
     // the root until some ancestor's representative fits (or the root itself, the
     // documented last resort).
     std::function<bool(NodeId, std::size_t)> walk = [&](NodeId id, std::size_t depth) {
-        const Node& node = tree.node(id);
+        const Node &node = tree.node(id);
         const std::size_t tokens = estimate_tokens(node.text);
 
         // Is this node a candidate for selection? A leaf always selects; a capable
@@ -139,4 +139,4 @@ TreeCut select_tree_cut(const Tree& tree, const Embedder& embedder, const Embedd
     return cut;
 }
 
-}  // namespace tree_rag::core
+}  // namespace setr::core

@@ -6,11 +6,11 @@
 
 #include <string_view>
 
-namespace tree_rag::embed::config {
+namespace setr::embed::config {
 
 // Absolute path to the directory holding the all-MiniLM-L6-v2 assets
 // (vocab.txt is vendored; model.onnx is fetched at deploy time).
 inline constexpr std::string_view kAllMiniLmAssetDir =
-    "@TREE_RAG_ALL_MINILM_ASSET_DIR@";
+    "@SETR_ALL_MINILM_ASSET_DIR@";
 
-}  // namespace tree_rag::embed::config
+}  // namespace setr::embed::config

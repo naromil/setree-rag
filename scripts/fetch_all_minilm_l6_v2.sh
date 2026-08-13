@@ -16,12 +16,12 @@
 #   libs/embed/src/wordpiece_tokenizer.cpp
 #
 # Default destination: <repo>/libs/embed/assets/all-minilm-l6-v2/
-# Override with: TREE_RAG_ALL_MINILM_ASSET_DIR=<dir>
+# Override with: SETR_ALL_MINILM_ASSET_DIR=<dir>
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ASSET_DIR="${TREE_RAG_ALL_MINILM_ASSET_DIR:-${REPO_ROOT}/libs/embed/assets/all-minilm-l6-v2}"
+ASSET_DIR="${SETR_ALL_MINILM_ASSET_DIR:-${REPO_ROOT}/libs/embed/assets/all-minilm-l6-v2}"
 
 BASE_URL="https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main"
 MODEL_URL="${BASE_URL}/onnx/model.onnx"

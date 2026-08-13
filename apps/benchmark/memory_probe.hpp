@@ -6,7 +6,7 @@
 #include <string>
 #include <thread>
 
-namespace tree_rag::bench {
+namespace setr::bench {
 
 // Parses the "VmRSS:" line of /proc/self/status (resident set size, KiB).
 // Throws std::runtime_error on ANY failure (missing file, missing line,
@@ -16,7 +16,7 @@ std::size_t read_vmrss_kib();
 
 // Reads VmRSS and converts a failure into the app's one-line stderr warning
 // naming `metric` ("rss_delta_mb" / "peak_rss_mb"). nullopt = metric excluded.
-std::optional<std::size_t> try_read_vmrss_kib(const char* metric);
+std::optional<std::size_t> try_read_vmrss_kib(const char *metric);
 
 // Background VmRSS sampler: reads read_vmrss_kib() at ~100 ms cadence from a
 // std::thread, keeping the running peak in an atomic. Active during the embed +
@@ -24,12 +24,12 @@ std::optional<std::size_t> try_read_vmrss_kib(const char* metric);
 // A read failure warns ONCE (naming the excluded metric) and ends sampling —
 // /proc/self/status does not heal mid-run.
 class PeakRssSampler {
-   public:
+  public:
     PeakRssSampler();
     ~PeakRssSampler();
 
-    PeakRssSampler(const PeakRssSampler&) = delete;
-    PeakRssSampler& operator=(const PeakRssSampler&) = delete;
+    PeakRssSampler(const PeakRssSampler &) = delete;
+    PeakRssSampler &operator=(const PeakRssSampler &) = delete;
 
     // Idempotent: signals stop and joins the sampling thread.
     void stop();
@@ -41,7 +41,7 @@ class PeakRssSampler {
     // cumulative max across rungs.
     void reset_peak() { peak_.store(0, std::memory_order_relaxed); }
 
-   private:
+  private:
     void sample_loop();
 
     std::atomic<bool> running_{true};
@@ -60,4 +60,4 @@ struct MachineInfo {
 
 MachineInfo read_machine_info();
 
-}  // namespace tree_rag::bench
+}  // namespace setr::bench

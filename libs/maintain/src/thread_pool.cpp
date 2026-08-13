@@ -25,18 +25,17 @@
 // skipped), and the submitter rethrows the LOWEST-index exception after the
 // drain.
 
-#include "tree_rag/maintain/thread_pool.hpp"
+#include "setr/maintain/thread_pool.hpp"
 
 #include <algorithm>
 #include <new>
 #include <stdexcept>
 #include <utility>
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
 ThreadPool::ThreadPool(std::size_t max_workers)
-    : max_workers_(max_workers),
-      oom_fallback_(std::make_exception_ptr(std::bad_alloc())) {
+    : max_workers_(max_workers), oom_fallback_(std::make_exception_ptr(std::bad_alloc())) {
     if (max_workers_ == 0) {
         throw std::invalid_argument(
             "ThreadPool: max_workers must be >= 1 (a zero-capacity pool could "
@@ -50,7 +49,7 @@ ThreadPool::~ThreadPool() {
         shutdown_ = true;
     }
     cv_.notify_all();
-    for (std::thread& worker : workers_) {
+    for (std::thread &worker : workers_) {
         worker.join();
     }
 }
@@ -60,8 +59,7 @@ std::size_t ThreadPool::worker_count() const {
     return workers_.size();
 }
 
-void ThreadPool::run_batch_impl(std::size_t job_count,
-                                std::function<void(std::size_t)> job) {
+void ThreadPool::run_batch_impl(std::size_t job_count, std::function<void(std::size_t)> job) {
     if (job_count == 0) {
         return;  // An empty batch is a no-op: nothing to run, nothing to spawn.
     }
@@ -167,4 +165,4 @@ void ThreadPool::finish_one() {
     }
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

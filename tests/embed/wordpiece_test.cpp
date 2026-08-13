@@ -15,29 +15,28 @@
 #include <thread>
 #include <vector>
 
-#include "tree_rag/embed/onnx_embedder.hpp"
-#include "tree_rag/embed/wordpiece_tokenizer.hpp"
+#include "setr/embed/onnx_embedder.hpp"
+#include "setr/embed/wordpiece_tokenizer.hpp"
 
-namespace embed = tree_rag::embed;
+namespace embed = setr::embed;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg)                                         \
-    do {                                                         \
-        if (!(cond)) {                                           \
-            ++g_failures;                                        \
-            std::fprintf(stderr, "  FAIL: %s\n", (msg));         \
-        }                                                        \
+#define CHECK(cond, msg)                                                                           \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s\n", (msg));                                           \
+        }                                                                                          \
     } while (0)
 
-bool eq(const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
-    return a.size() == b.size() &&
-           std::equal(a.begin(), a.end(), b.begin());
+bool eq(const std::vector<std::int32_t> &a, const std::vector<std::int32_t> &b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
 
 struct GoldenCase {
-    const char* text;
+    const char *text;
     std::vector<std::int32_t> expected;  // includes [CLS] .. [SEP]
 };
 
@@ -45,8 +44,7 @@ struct GoldenCase {
 // thread-safety test below (each thread must reproduce these byte-identically).
 const std::vector<GoldenCase> kGoldenCases = {
     // Lowercasing + punctuation splitting + specials.
-    {"Hello world! This is a test.",
-     {101, 7592, 2088, 999, 2023, 2003, 1037, 3231, 1012, 102}},
+    {"Hello world! This is a test.", {101, 7592, 2088, 999, 2023, 2003, 1037, 3231, 1012, 102}},
     // WordPiece "##" continuation splitting.
     {"unaffable", {101, 14477, 20961, 3468, 102}},
     // Acronym "CRUD" splits via basic tokenizer into "cr" + "##ud".
@@ -58,20 +56,19 @@ const std::vector<GoldenCase> kGoldenCases = {
      {101, 100, 100, 1745, 100, 102}},
     {"the quick brown fox jumps over the lazy dog",
      {101, 1996, 4248, 2829, 4419, 14523, 2058, 1996, 13971, 3899, 102}},
-    {"I love Python programming language",
-     {101, 1045, 2293, 18750, 4730, 2653, 102}},
+    {"I love Python programming language", {101, 1045, 2293, 18750, 4730, 2653, 102}},
     {"what time is it?", {101, 2054, 2051, 2003, 2009, 1029, 102}},
 };
 
-void run_golden(const embed::WordPieceTokenizer& tok) {
-    for (const GoldenCase& c : kGoldenCases) {
+void run_golden(const embed::WordPieceTokenizer &tok) {
+    for (const GoldenCase &c : kGoldenCases) {
         const std::vector<std::int32_t> got = tok.encode(c.text);
         std::fprintf(stderr, "  [%s] ids=%zu\n", c.text, got.size());
         CHECK(eq(got, c.expected), c.text);
     }
 }
 
-void run_special_ids(const embed::WordPieceTokenizer& tok) {
+void run_special_ids(const embed::WordPieceTokenizer &tok) {
     // Special-token id constants must match the reference vocab.
     CHECK(embed::WordPieceTokenizer::kPadId == 0, "kPadId==0");
     CHECK(embed::WordPieceTokenizer::kUnkId == 100, "kUnkId==100");
@@ -81,7 +78,7 @@ void run_special_ids(const embed::WordPieceTokenizer& tok) {
     (void)tok;
 }
 
-void run_truncation(const embed::WordPieceTokenizer& tok) {
+void run_truncation(const embed::WordPieceTokenizer &tok) {
     // Explicit small max_length must reserve [CLS]/[SEP] slots and truncate right.
     // max_length=5 -> budget = 5 - 2 = 3 text tokens: the, quick, brown (fox cut).
     const std::vector<std::int32_t> got = tok.encode("the quick brown fox", 5);
@@ -89,7 +86,7 @@ void run_truncation(const embed::WordPieceTokenizer& tok) {
     CHECK(eq(got, expected), "truncate to 5 tokens");
 }
 
-void run_empty(const embed::WordPieceTokenizer& tok) {
+void run_empty(const embed::WordPieceTokenizer &tok) {
     const std::vector<std::int32_t> got = tok.encode("");
     const std::vector<std::int32_t> expected = {101, 102};
     CHECK(eq(got, expected), "empty text -> [CLS] [SEP]");
@@ -99,14 +96,14 @@ void run_empty(const embed::WordPieceTokenizer& tok) {
 // kIterations times and every result must be byte-identical to the serial golden
 // ids computed once up front. encode() is const over the immutable vocab_, so a
 // mismatch means hidden mutable state or a data race.
-void run_concurrent(const embed::WordPieceTokenizer& tok) {
+void run_concurrent(const embed::WordPieceTokenizer &tok) {
     constexpr std::size_t kThreads = 8;
     constexpr std::size_t kIterations = 50;
 
     // Serial golden ids, computed once on the main thread.
     std::vector<std::vector<std::int32_t>> golden;
     golden.reserve(kGoldenCases.size());
-    for (const GoldenCase& c : kGoldenCases) {
+    for (const GoldenCase &c : kGoldenCases) {
         golden.push_back(tok.encode(c.text));
     }
 
@@ -132,7 +129,7 @@ void run_concurrent(const embed::WordPieceTokenizer& tok) {
             thread_failures[t] = local_failures;  // own slot, no data race
         });
     }
-    for (std::thread& th : threads) {
+    for (std::thread &th : threads) {
         th.join();
     }
 
@@ -141,8 +138,8 @@ void run_concurrent(const embed::WordPieceTokenizer& tok) {
         failures += f;
     }
     CHECK(failures == 0, "all concurrent encodes match the serial golden ids");
-    std::fprintf(stderr, "  %zu threads x %zu iterations: %d mismatches\n", kThreads,
-                 kIterations, failures);
+    std::fprintf(stderr, "  %zu threads x %zu iterations: %d mismatches\n", kThreads, kIterations,
+                 failures);
 }
 
 }  // namespace
@@ -163,7 +160,7 @@ int main() {
         run_empty(tok);
         std::fprintf(stderr, "-- concurrent encode (thread safety) --\n");
         run_concurrent(tok);
-    } catch (const std::exception& e) {
+    } catch (const std::exception &e) {
         std::fprintf(stderr, "EXCEPTION: %s\n", e.what());
         return 1;
     }

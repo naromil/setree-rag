@@ -1,21 +1,21 @@
-# TreeSE RAG — The Algorithm, Top to Bottom
+# SETree — The Algorithm, Top to Bottom
 
-**Product:** TreeSE RAG (Tree Selective Expansion). **Code slug:** `tree_rag`.
-**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0014 (decisions), architecture.md (modules).
+**Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
+**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0015 (decisions), architecture.md (modules).
 
-This document states the TreeSE RAG algorithm end to end. At every point where the design had genuine room for debate — where a reasonable person could have chosen differently — the alternatives considered are recorded next to the choice that shipped. Decisions that were automatic (forced by a constraint) are marked *automatic*.
+This document states the SETree algorithm end to end. At every point where the design had genuine room for debate — where a reasonable person could have chosen differently — the alternatives considered are recorded next to the choice that shipped. Decisions that were automatic (forced by a constraint) are marked *automatic*.
 
 ---
 
 ## 1. The problem and the shape of the answer
 
-TreeSE RAG is a retrieval algorithm for LLMs that injects context automatically from a knowledge base about the user, based on the prompt's needs. The goal is to provide an **overall view of the user while not disregarding details**: a small prompt about a niche corner of the knowledge base should still resolve to the specific facts it needs, not just a generic portrait.
+SETree is a retrieval algorithm for LLMs that injects context automatically from a knowledge base about the user, based on the prompt's needs. The goal is to provide an **overall view of the user while not disregarding details**: a small prompt about a niche corner of the knowledge base should still resolve to the specific facts it needs, not just a generic portrait.
 
 The knowledge base is organized, at index time, into a **hierarchical summary tree**: lower depth = more generic; parents incorporate everything their children say; children are more detailed and concrete. At query time the system selects a **cut** through that tree — an antichain where every root-to-leaf path has exactly one selected node — and hands the selected summaries to the target LLM as context, bounded by a **context budget** (max tokens).
 
 **Constraint (automatic):** extraction must be fast — hard cap ≤ 1000ms wall-clock for the query-time decision path, with an online invariant: the target LLM is never invoked at query time (ADR-0002 §6).
 
-**The core bet (debated):** the retrieval result is a **tree cut with the every-leaf-represented invariant** — every leaf is represented by exactly one of its ancestors; a node whose summary is judged *not capable* for the prompt delegates its whole subtree to its children (all of them). The research brief (RAPTOR, GraphRAG, RUMS and follow-ups, 2024–2026) showed this exact shape is unstudied: RAPTOR-as-published retrieves from all levels in parallel (its authors abandoned greedy top-down descent as consistently worse), and GraphRAG prunes whole subtrees. The every-leaf-represented invariant is the distinctive wager of TreeSE RAG: wrong expansions cost budget, but nothing is ever silently dropped.
+**The core bet (debated):** the retrieval result is a **tree cut with the every-leaf-represented invariant** — every leaf is represented by exactly one of its ancestors; a node whose summary is judged *not capable* for the prompt delegates its whole subtree to its children (all of them). The research brief (RAPTOR, GraphRAG, RUMS and follow-ups, 2024–2026) showed this exact shape is unstudied: RAPTOR-as-published retrieves from all levels in parallel (its authors abandoned greedy top-down descent as consistently worse), and GraphRAG prunes whole subtrees. The every-leaf-represented invariant is the distinctive wager of SETree: wrong expansions cost budget, but nothing is ever silently dropped.
 
 ---
 
@@ -243,7 +243,7 @@ Only τ, β, α₁ need empirical tuning once the system runs on a real knowledg
 | Leaf granularity, clustering (TC7), maintenance model (M4) | 0004 |
 | Maintenance state machine (RC4), offset-aware template, latency budget | 0005 |
 | v0 calibration lockdown | 0006 |
-| Module structure and library topology (incl. TreeSE rename) | 0007 |
+| Module structure and library topology (incl. SETree rename) | 0007 |
 | Embedder stack — all-MiniLM-L6-v2, WordPiece, CPU ONNX | 0008 |
 | Node model — own-embedding, whole-tree DP | 0009 |
 | Persistence format — SQLite replace-all, LE blobs | 0010 |

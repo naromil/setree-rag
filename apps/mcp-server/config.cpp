@@ -9,22 +9,20 @@
 
 #include <nlohmann/json.hpp>
 
-namespace tree_rag::app {
+namespace setr::app {
 
 namespace {
 
 using nlohmann::json;
 
-[[noreturn]] void config_error(const std::filesystem::path& path,
-                               const std::string& detail) {
+[[noreturn]] void config_error(const std::filesystem::path &path, const std::string &detail) {
     throw std::runtime_error("config file " + path.string() + ": " + detail);
 }
 
 // One calibration float: must be a JSON number (JSON has one numeric type, so an
 // integer literal like 1 is accepted for a float field) and finite (1e999 parses
 // to +inf and must never reach the calibration gates).
-float read_float(const json& value, const char* key,
-                 const std::filesystem::path& path) {
+float read_float(const json &value, const char *key, const std::filesystem::path &path) {
     if (!value.is_number()) {
         config_error(path, std::string(key) + " must be a number");
     }
@@ -37,7 +35,7 @@ float read_float(const json& value, const char* key,
 
 }  // namespace
 
-ServerConfig load_config_file(const std::filesystem::path& path) {
+ServerConfig load_config_file(const std::filesystem::path &path) {
     // Open + parse at the boundary: any failure is a loud boot error (fail fast).
     std::ifstream in(path);
     if (!in) {
@@ -46,9 +44,9 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
     json doc;
     try {
         in >> doc;
-    } catch (const json::parse_error& ex) {
+    } catch (const json::parse_error &ex) {
         config_error(path, std::string("JSON parse error: ") + ex.what());
-    } catch (const json::out_of_range& ex) {
+    } catch (const json::out_of_range &ex) {
         // nlohmann rejects out-of-double-range numbers (1e999) at parse time
         // instead of storing inf — still a loud boot error (fail fast).
         config_error(path, std::string("JSON number overflow: ") + ex.what());
@@ -80,12 +78,10 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
                 config_error(path, "unknown key \"calibration." + it.key() + "\"");
             }
         }
-        if (const auto beta_it = calibration_it->find("beta");
-            beta_it != calibration_it->end()) {
+        if (const auto beta_it = calibration_it->find("beta"); beta_it != calibration_it->end()) {
             cfg.beta = read_float(*beta_it, "calibration.beta", path);
         }
-        if (const auto tau_it = calibration_it->find("tau");
-            tau_it != calibration_it->end()) {
+        if (const auto tau_it = calibration_it->find("tau"); tau_it != calibration_it->end()) {
             cfg.tau = read_float(*tau_it, "calibration.tau", path);
         }
         if (const auto alpha_it = calibration_it->find("alpha_1");
@@ -109,8 +105,7 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
             if (value < 1) {
                 config_error(path, "default_budget must be at least 1");
             }
-            if (value >
-                static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
                 config_error(path, "default_budget is too large");
             }
             cfg.default_budget = static_cast<std::size_t>(value);
@@ -125,8 +120,7 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
         }
     }
 
-    if (const auto concurrency_it = doc.find("max_concurrency");
-        concurrency_it != doc.end()) {
+    if (const auto concurrency_it = doc.find("max_concurrency"); concurrency_it != doc.end()) {
         // Integers only (the CLI parse is integer-only too); 0 is VALID (auto =
         // up to 256 in-flight calls) so there is no lower bound — negatives and
         // non-integers are rejected. Same unsigned-first dispatch as
@@ -135,8 +129,7 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
         // 2^63 into a negative); the only range check is the size_t cap.
         if (concurrency_it->is_number_unsigned()) {
             const std::uint64_t value = concurrency_it->get<std::uint64_t>();
-            if (value >
-                static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
                 config_error(path, "max_concurrency is too large");
             }
             cfg.max_concurrency = static_cast<std::size_t>(value);
@@ -154,7 +147,7 @@ ServerConfig load_config_file(const std::filesystem::path& path) {
     return cfg;
 }
 
-void apply_cli_overrides(ServerConfig& cfg, const CliOptions& cli) {
+void apply_cli_overrides(ServerConfig &cfg, const CliOptions &cli) {
     if (cli.beta.has_value()) {
         cfg.beta = *cli.beta;
     }
@@ -169,4 +162,4 @@ void apply_cli_overrides(ServerConfig& cfg, const CliOptions& cli) {
     }
 }
 
-}  // namespace tree_rag::app
+}  // namespace setr::app

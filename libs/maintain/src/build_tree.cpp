@@ -1,4 +1,4 @@
-#include "tree_rag/maintain/build_tree.hpp"
+#include "setr/maintain/build_tree.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,20 +9,20 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/maintain/clustering.hpp"
-#include "tree_rag/maintain/summarize_draft.hpp"
-#include "tree_rag/maintain/thread_pool.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/maintain/clustering.hpp"
+#include "setr/maintain/summarize_draft.hpp"
+#include "setr/maintain/thread_pool.hpp"
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
 namespace {
 
-using tree_rag::core::Embedding;
-using tree_rag::core::Node;
-using tree_rag::core::NodeId;
-using tree_rag::core::Tree;
+using setr::core::Embedding;
+using setr::core::Node;
+using setr::core::NodeId;
+using setr::core::Tree;
 
 // True when `text` is empty or made up solely of whitespace chars.
 bool is_blank(std::string_view text) {
@@ -39,14 +39,14 @@ bool is_blank(std::string_view text) {
 // — the id the next appended node will receive. Mirrors the node_count probe used
 // by insert_leaf and the store tests. build_tree owns the arena (it starts
 // empty), so this stays exact across every add_node.
-std::size_t next_free_id(const Tree& tree) {
+std::size_t next_free_id(const Tree &tree) {
     std::size_t id = 0;
     try {
         while (true) {
             (void)tree.node(static_cast<NodeId>(id));
             ++id;
         }
-    } catch (const std::out_of_range&) {
+    } catch (const std::out_of_range &) {
         return id;
     }
 }
@@ -54,21 +54,20 @@ std::size_t next_free_id(const Tree& tree) {
 // Mean of the given embeddings, UNNORMALIZED (the birth embedding of a parent is
 // the mean of its children's own_embeddings). Fail fast on inconsistent or empty
 // inputs: a parent whose children disagree in dimension is a corrupt tree.
-Embedding mean_of_embeddings(const std::vector<Embedding>& embeddings) {
+Embedding mean_of_embeddings(const std::vector<Embedding> &embeddings) {
     if (embeddings.empty()) {
         throw std::logic_error("build_tree: a new parent must have at least one child");
     }
     const std::size_t dim = embeddings.front().values.size();
-    for (const Embedding& e : embeddings) {
+    for (const Embedding &e : embeddings) {
         if (e.values.size() != dim) {
-            throw std::logic_error("build_tree: child own_embedding dimension " +
-                                   std::to_string(e.values.size()) +
-                                   " disagrees with the first child's dimension " +
-                                   std::to_string(dim));
+            throw std::logic_error(
+                "build_tree: child own_embedding dimension " + std::to_string(e.values.size()) +
+                " disagrees with the first child's dimension " + std::to_string(dim));
         }
     }
     std::vector<float> acc(dim, 0.0F);
-    for (const Embedding& e : embeddings) {
+    for (const Embedding &e : embeddings) {
         for (std::size_t k = 0; k < dim; ++k) {
             acc[k] += e.values[k];
         }
@@ -86,9 +85,9 @@ Embedding mean_of_embeddings(const std::vector<Embedding>& embeddings) {
 // fidelity DP inside summarize_subtree reaches it — at build time the node has no
 // parent yet, so it can only see itself if it is the root. The caller re-roots at
 // convergence.
-NodeId create_summarized_parent(Tree& tree, std::vector<NodeId> child_ids,
-                                const tree_rag::core::Embedder& embedder, const TargetLLM& llm,
-                                const SummarizeOptions& summarize_opts) {
+NodeId create_summarized_parent(Tree &tree, std::vector<NodeId> child_ids,
+                                const setr::core::Embedder &embedder, const TargetLLM &llm,
+                                const SummarizeOptions &summarize_opts) {
     std::vector<Embedding> child_embs;
     child_embs.reserve(child_ids.size());
     for (const NodeId child_id : child_ids) {
@@ -108,15 +107,15 @@ NodeId create_summarized_parent(Tree& tree, std::vector<NodeId> child_ids,
 
 }  // namespace
 
-BuildResult build_tree(const std::vector<LeafInput>& leaves,
-                       const tree_rag::core::Embedder& embedder, const TargetLLM& llm,
-                       tree_rag::core::TreeStore& store, const BuildOptions& opts) {
+BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::Embedder &embedder,
+                       const TargetLLM &llm, setr::core::TreeStore &store,
+                       const BuildOptions &opts) {
     // Guard clauses, before any embedding, LLM call, or tree mutation.
     const std::size_t d_emb = embedder.dim();
     if (d_emb == 0) {
         throw std::logic_error("build_tree: embedder.dim() must be positive");
     }
-    for (const LeafInput& leaf : leaves) {
+    for (const LeafInput &leaf : leaves) {
         if (is_blank(leaf.text)) {
             throw std::invalid_argument("build_tree: every leaf text must be non-blank");
         }
@@ -158,8 +157,8 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
         leaf.fidelity = std::vector<float>(d_emb, 0.0F);
         tree.add_node(std::move(leaf));
         tree.set_root(0);
-        tree_rag::core::compute_fidelity_loss(tree, d_emb);
-        tree_rag::core::compute_subtree_depths(tree);
+        setr::core::compute_fidelity_loss(tree, d_emb);
+        setr::core::compute_subtree_depths(tree);
         store.save_tree(tree);
         return BuildResult{std::move(tree), 0};
     }
@@ -167,7 +166,7 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
     // Multi-leaf: create ALL leaf nodes first (arena ids 0..L-1 in input order),
     // embedding each text exactly once. Leaves carry a zero fidelity so the first
     // summarize's boundary pass finds a computed fidelity of the right dimension.
-    for (const LeafInput& leaf : leaves) {
+    for (const LeafInput &leaf : leaves) {
         const std::vector<float> emb = embedder.embed(leaf.text);
         if (emb.size() != d_emb) {
             throw std::logic_error("build_tree: embedder returned " + std::to_string(emb.size()) +
@@ -197,8 +196,7 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
     // per level, or opts.max_concurrency == 1) never spawns a thread. The pool
     // lives for the whole function and joins its workers on scope exit.
     constexpr std::size_t kAutoConcurrencyCap = 256;
-    ThreadPool pool(opts.max_concurrency == 0 ? kAutoConcurrencyCap
-                                              : opts.max_concurrency);
+    ThreadPool pool(opts.max_concurrency == 0 ? kAutoConcurrencyCap : opts.max_concurrency);
 
     // Cluster-summarize loop, hard-capped at 16 levels.
     constexpr std::size_t kMaxLevels = 16;
@@ -222,8 +220,8 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
         const bool no_progress = community_count >= node_count;
         const bool cap_reached = community_count > 7 && level + 1 == kMaxLevels;
         if (no_progress || cap_reached) {
-            root = create_summarized_parent(tree, std::move(current), embedder, llm,
-                                            opts.summarize);
+            root =
+                create_summarized_parent(tree, std::move(current), embedder, llm, opts.summarize);
             built = true;
             break;
         }
@@ -278,14 +276,14 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
             // serial path's first failing community would throw (fail-late vs
             // serial fail-fast parity); it propagates out of build_tree, and
             // nothing is persisted because save_tree runs only after the loop.
-            pool.run_batch(community_count, [&tree, &embedder, &llm, &opts,
-                                             &new_nodes, d_emb](std::size_t c) {
-                const NodeId parent_id = new_nodes[c];
-                SummarizeDraft draft =
-                    summarize_draft(tree, embedder, llm, opts.summarize, parent_id);
-                commit_summarize(tree, parent_id, std::move(draft), d_emb,
-                                 SummarizeDpScope::Subtree);
-            });
+            pool.run_batch(community_count,
+                           [&tree, &embedder, &llm, &opts, &new_nodes, d_emb](std::size_t c) {
+                               const NodeId parent_id = new_nodes[c];
+                               SummarizeDraft draft =
+                                   summarize_draft(tree, embedder, llm, opts.summarize, parent_id);
+                               commit_summarize(tree, parent_id, std::move(draft), d_emb,
+                                                SummarizeDpScope::Subtree);
+                           });
 
             // d. The root state the serial path leaves behind after its last
             // summarize: the last created parent.
@@ -298,8 +296,8 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
                         child_ids.push_back(current[i]);
                     }
                 }
-                new_nodes.push_back(create_summarized_parent(tree, std::move(child_ids),
-                                                             embedder, llm, opts.summarize));
+                new_nodes.push_back(create_summarized_parent(tree, std::move(child_ids), embedder,
+                                                             llm, opts.summarize));
             }
         }
 
@@ -311,8 +309,8 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
         }
         // d. <= 7 communities -> a new root over all of them.
         if (community_count <= 7) {
-            root = create_summarized_parent(tree, std::move(new_nodes), embedder, llm,
-                                            opts.summarize);
+            root =
+                create_summarized_parent(tree, std::move(new_nodes), embedder, llm, opts.summarize);
             built = true;
             break;
         }
@@ -334,9 +332,9 @@ BuildResult build_tree(const std::vector<LeafInput>& leaves,
 
     // The final summarize already ran the canonical fidelity DP from the root;
     // only the structural depth pass remains.
-    tree_rag::core::compute_subtree_depths(tree);
+    setr::core::compute_subtree_depths(tree);
     store.save_tree(tree);
     return BuildResult{std::move(tree), root};
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

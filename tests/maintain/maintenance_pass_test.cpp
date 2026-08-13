@@ -37,30 +37,30 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/capability.hpp"
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/core/tree_store.hpp"
-#include "tree_rag/maintain/maintenance_pass.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
-#include "tree_rag/store/sqlite_tree_store.hpp"
+#include "setr/core/capability.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/core/tree_store.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
+#include "setr/maintain/target_llm.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
-namespace core = tree_rag::core;
-namespace maintain = tree_rag::maintain;
-namespace store = tree_rag::store;
+namespace core = setr::core;
+namespace maintain = setr::maintain;
+namespace store = setr::store;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // Floating-point equality within an explicit tolerance (binary-exact dyadic
@@ -82,7 +82,7 @@ core::Embedding make_emb(std::vector<float> values) {
 // FNV-1a-hash-seeded vector in [-1, 1) so nothing degenerates to all-zeros (which
 // would flatten every similarity comparison).
 class FakeEmbedder : public core::Embedder {
-   public:
+  public:
     explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
 
     std::size_t dim() const override { return dim_; }
@@ -111,7 +111,7 @@ class FakeEmbedder : public core::Embedder {
     // embedder-contract corruption the fail-fast tests rely on.
     std::map<std::string, std::vector<float>> overrides;
 
-   private:
+  private:
     std::size_t dim_;
 };
 
@@ -119,7 +119,7 @@ class FakeEmbedder : public core::Embedder {
 // complete() throw std::runtime_error — a simulated transport failure mid-pass.
 // The call still counts and the request is still recorded, exactly like a real
 // network failure would be.
-constexpr const char* kThrowSentinel = "!!!THROW!!!";
+constexpr const char *kThrowSentinel = "!!!THROW!!!";
 
 // A scripted TargetLLM: call i returns script[i]; a call past the end of the script
 // falls back to the short in-budget default draft "ok" (a test that overshoots the
@@ -128,10 +128,10 @@ constexpr const char* kThrowSentinel = "!!!THROW!!!";
 // per-node error-isolation surface. Every request is copied so the tests can assert
 // prompt shape and call order.
 class FakeLLM : public maintain::TargetLLM {
-   public:
+  public:
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
@@ -156,7 +156,7 @@ class FakeLLM : public maintain::TargetLLM {
         return (call_count_ < script_.size()) ? script_.size() - call_count_ : 0;
     }
 
-   private:
+  private:
     std::vector<std::string> script_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
@@ -166,15 +166,13 @@ class FakeLLM : public maintain::TargetLLM {
 // A TreeStore that absorbs saves without persisting — the abstract-interface test
 // double for every case where persistence is not the thing under test.
 class NoopTreeStore : public core::TreeStore {
-   public:
-    void save_tree(const core::Tree&) override {}
+  public:
+    void save_tree(const core::Tree &) override {}
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
     void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override {
-        return {1.0F, 1.0F};
-    }
+    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
 };
 
 // A unique temp DB path under the system temp dir; removed on destruction (mirrors
@@ -182,10 +180,9 @@ class NoopTreeStore : public core::TreeStore {
 struct TempDb {
     std::filesystem::path path;
     TempDb() {
-        const std::string name =
-            "tree_rag_maintenance_pass_test_" +
-            std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-            std::to_string(g_serial++);
+        const std::string name = "setr_maintenance_pass_test_" +
+                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                                 std::to_string(g_serial++);
         path = std::filesystem::temp_directory_path() / name;
     }
     ~TempDb() {
@@ -204,7 +201,7 @@ bool floats_close(float a, float b) {
     return std::fabs(static_cast<double>(a) - static_cast<double>(b)) <= kTol;
 }
 
-bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -216,23 +213,23 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-bool emb_approx(const core::Embedding& a, const core::Embedding& b) {
+bool emb_approx(const core::Embedding &a, const core::Embedding &b) {
     return floats_approx(a.values, b.values);
 }
 
-bool cal_approx(const core::Calibration& a, const core::Calibration& b) {
+bool cal_approx(const core::Calibration &a, const core::Calibration &b) {
     return floats_close(a.beta, b.beta) && floats_close(a.tau, b.tau) &&
            floats_close(a.loss_baseline, b.loss_baseline) &&
            floats_close(a.fidelity_baseline, b.fidelity_baseline);
 }
 
-std::size_t node_count(const core::Tree& t) {
+std::size_t node_count(const core::Tree &t) {
     std::size_t n = 0;
     while (true) {
         try {
             (void)t.node(static_cast<core::NodeId>(n));
             ++n;
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             break;
         }
     }
@@ -249,7 +246,7 @@ struct TreeSnapshot {
     std::vector<float> losses;
 };
 
-TreeSnapshot snapshot_tree(const core::Tree& t, std::size_t node_count) {
+TreeSnapshot snapshot_tree(const core::Tree &t, std::size_t node_count) {
     TreeSnapshot s;
     s.child_ids.reserve(node_count);
     s.texts.reserve(node_count);
@@ -264,17 +261,17 @@ TreeSnapshot snapshot_tree(const core::Tree& t, std::size_t node_count) {
     return s;
 }
 
-bool snapshot_equal(const TreeSnapshot& a, const TreeSnapshot& b) {
-    return a.child_ids == b.child_ids && a.texts == b.texts &&
-           a.fidelities == b.fidelities && a.losses == b.losses;
+bool snapshot_equal(const TreeSnapshot &a, const TreeSnapshot &b) {
+    return a.child_ids == b.child_ids && a.texts == b.texts && a.fidelities == b.fidelities &&
+           a.losses == b.losses;
 }
 
 // True when every internal node holds at most `cap` children — the ADR-0004 §2b
 // branching-factor invariant the arity repair must restore.
-bool all_arities_within_cap(const core::Tree& t, std::size_t cap) {
+bool all_arities_within_cap(const core::Tree &t, std::size_t cap) {
     const std::size_t n = node_count(t);
     for (std::size_t i = 0; i < n; ++i) {
-        const core::Node& node = t.node(static_cast<core::NodeId>(i));
+        const core::Node &node = t.node(static_cast<core::NodeId>(i));
         if (!node.is_leaf && node.child_ids.size() > cap) {
             return false;
         }
@@ -283,7 +280,7 @@ bool all_arities_within_cap(const core::Tree& t, std::size_t cap) {
 }
 
 // The set of nodes reachable from the root by child_id traversal.
-std::vector<bool> reachable_from_root(const core::Tree& t) {
+std::vector<bool> reachable_from_root(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::vector<bool> seen(n, false);
     std::vector<core::NodeId> stack{t.root()};
@@ -305,7 +302,7 @@ std::vector<bool> reachable_from_root(const core::Tree& t) {
 // True when exactly `leaf_count` leaf nodes are reachable from the root (the
 // arena's only leaves are the input leaves, so this proves every input leaf is
 // reachable and no other leaf exists).
-bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+bool all_leaves_reachable(const core::Tree &t, std::size_t leaf_count) {
     const std::vector<bool> seen = reachable_from_root(t);
     std::size_t leaves_seen = 0;
     for (std::size_t i = 0; i < seen.size(); ++i) {
@@ -319,7 +316,7 @@ bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
 // True when every non-root node appears in exactly one parent's child list
 // (total child references == node_count - 1): no orphaned, no double-parented
 // nodes.
-bool no_orphan(const core::Tree& t) {
+bool no_orphan(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::size_t total_children = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -330,10 +327,10 @@ bool no_orphan(const core::Tree& t) {
 
 // Fail-fast assertions: a call that throws the expected exception type returns true;
 // any OTHER exception type propagates (a wrong-type throw is a loud test failure).
-bool throws_logic_error(const std::function<void()>& fn) {
+bool throws_logic_error(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::logic_error&) {
+    } catch (const std::logic_error &) {
         return true;
     }
     return false;
@@ -780,11 +777,9 @@ void run_refresh_baselines_empty_and_leaf_only() {
             store::SqliteTreeStore store(db.path);
             core::Tree tree;
             const core::Calibration out = maintain::refresh_baselines(tree, store, in);
-            CHECK(cal_approx(out, in),
-                  "empty tree: cal must be returned unchanged", "g1c");
+            CHECK(cal_approx(out, in), "empty tree: cal must be returned unchanged", "g1c");
             const auto stored = store.load_calibration_baselines();
-            CHECK(floats_close(stored.first, 1.0F) &&
-                      floats_close(stored.second, 1.0F),
+            CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.0F),
                   "empty tree: the store must still hold the (1.0, 1.0) defaults — "
                   "no write happened",
                   "g1c");
@@ -800,8 +795,7 @@ void run_refresh_baselines_empty_and_leaf_only() {
                       pr.deferred == 0 && pr.truncated == 0 && pr.errors == 0 &&
                       !pr.restructure_pending,
                   "empty tree: the pass must return an empty result", "g1c");
-            CHECK(llm.call_count() == 0,
-                  "empty tree: the pass must never call the LLM", "g1c");
+            CHECK(llm.call_count() == 0, "empty tree: the pass must never call the LLM", "g1c");
         }
         {
             // Reopen the same db with a fresh connection (the writer closed above):
@@ -810,7 +804,7 @@ void run_refresh_baselines_empty_and_leaf_only() {
             bool threw = false;
             try {
                 (void)reader.load_tree();
-            } catch (const std::runtime_error&) {
+            } catch (const std::runtime_error &) {
                 threw = true;
             }
             CHECK(threw,
@@ -832,8 +826,8 @@ void run_refresh_baselines_empty_and_leaf_only() {
         tree.set_root(0);
 
         const core::Calibration out = maintain::refresh_baselines(tree, store, in);
-        CHECK(cal_approx(out, in),
-              "leaf-only tree: no internal nodes -> cal returned unchanged", "g1d");
+        CHECK(cal_approx(out, in), "leaf-only tree: no internal nodes -> cal returned unchanged",
+              "g1d");
         const auto stored = store.load_calibration_baselines();
         CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.0F),
               "leaf-only tree: the store must keep the defaults — no write", "g1d");
@@ -862,8 +856,7 @@ void run_due_for_maintenance() {
         const maintain::MaintainOptions opts;
         const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
 
-        const std::vector<core::NodeId> due =
-            maintain::due_for_maintenance(tree, cal, opts);
+        const std::vector<core::NodeId> due = maintain::due_for_maintenance(tree, cal, opts);
 
         CHECK(due == std::vector<core::NodeId>({1, 4}),
               "the two gate-passing internals must be returned in ASCENDING NodeId "
@@ -871,8 +864,7 @@ void run_due_for_maintenance() {
               "g2");
         CHECK(due.size() == 2, "exactly two nodes due", "g2");
         for (const core::NodeId id : due) {
-            CHECK(!tree.node(id).is_leaf,
-                  "leaves must never be due for maintenance", "g2");
+            CHECK(!tree.node(id).is_leaf, "leaves must never be due for maintenance", "g2");
         }
         CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
               "due_for_maintenance must be read-only: the arena is untouched", "g2");
@@ -895,19 +887,17 @@ void run_due_for_maintenance() {
 // -----------------------------------------------------------------------------------
 void run_due_for_maintenance_arity() {
     core::Tree tree = make_arity_due_tree();
-    const core::Calibration cal;    // loss_baseline 1, fidelity_baseline 1
+    const core::Calibration cal;           // loss_baseline 1, fidelity_baseline 1
     const maintain::MaintainOptions opts;  // lambda_loss 2, lambda_fid 2, arity_cap 7
     const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
 
-    const std::vector<core::NodeId> due =
-        maintain::due_for_maintenance(tree, cal, opts);
+    const std::vector<core::NodeId> due = maintain::due_for_maintenance(tree, cal, opts);
 
     // The equality pins membership AND order: exactly the two 8-child internals
     // (ids 1 and 2) in ASCENDING NodeId order — the DFS collect order was {2, 1} —
     // and the 7-child node 3 (at exactly the cap) is absent.
     CHECK(due == std::vector<core::NodeId>({1, 2}),
-          "the two 8-child internals must be due, in ascending NodeId order",
-          "arity-due");
+          "the two 8-child internals must be due, in ascending NodeId order", "arity-due");
     CHECK(due.size() == 2, "exactly the two over-cap internals are due", "arity-due");
     for (const core::NodeId id : due) {
         CHECK(tree.node(id).child_ids.size() == 8,
@@ -915,8 +905,7 @@ void run_due_for_maintenance_arity() {
         CHECK(!tree.node(id).is_leaf, "leaves are never due", "arity-due");
     }
     CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
-          "due_for_maintenance must be read-only: the arena is untouched",
-          "arity-due");
+          "due_for_maintenance must be read-only: the arena is untouched", "arity-due");
 }
 
 // -----------------------------------------------------------------------------------
@@ -944,8 +933,8 @@ void run_maintenance_pass_end_to_end() {
         const core::Calibration cal{1.0F, 1.0F, 0.01F, 0.01F};
         const maintain::MaintainOptions opts;
 
-        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
-            tree, emb, llm, store, cal, opts);
+        const maintain::MaintainPassResult res =
+            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
 
         // C1 and C2 both fire the gate and both FAIL their RC2 floor (leaf children
         // -> floor 0 -> the post-rewrite ||fidelity|| >= 0 is never strictly below
@@ -954,25 +943,20 @@ void run_maintenance_pass_end_to_end() {
         // flagged-child propagation; the header documents it: "a node whose result
         // carries restructure_needed is inserted so its parent regroups it on this
         // same pass").
-        CHECK(res.nodes_processed == 3,
-              "C1 + C2 gated, P driven by its flagged children", "g3a");
+        CHECK(res.nodes_processed == 3, "C1 + C2 gated, P driven by its flagged children", "g3a");
         // Short in-budget drafts never hard-truncate: the RC2 failures come from the
         // fidelity-floor leg, not from E4 truncation, so the pass-level truncated
         // count is 0 (and the persisted texts equal the drafts verbatim).
-        CHECK(res.truncated == 0,
-              "in-budget drafts: no E4 truncation anywhere in the pass", "g3a");
+        CHECK(res.truncated == 0, "in-budget drafts: no E4 truncation anywhere in the pass", "g3a");
         CHECK(res.restructure_pending,
               "C1's and C2's restructure escalation must set the pass flag", "g3a");
-        CHECK(res.flattened == 0 && res.regrouped == 0 && res.deferred == 0 &&
-                  res.errors == 0,
+        CHECK(res.flattened == 0 && res.regrouped == 0 && res.deferred == 0 && res.errors == 0,
               "no structural action, no deferral, no errors", "g3a");
         CHECK(llm.call_count() == 5 && llm.remaining() == 0,
               "the script must be consumed exactly (2 + 2 + 1 calls)", "g3a");
 
-        CHECK(tree.node(1).text == "bad2",
-              "C1's final summary is its second RC2 draft", "g3a");
-        CHECK(tree.node(2).text == "bad4",
-              "C2's final summary is its second RC2 draft", "g3a");
+        CHECK(tree.node(1).text == "bad2", "C1's final summary is its second RC2 draft", "g3a");
+        CHECK(tree.node(2).text == "bad4", "C2's final summary is its second RC2 draft", "g3a");
         CHECK(tree.node(0).text == "P",
               "P's step-3 regroup of flagged C1 short-circuits (one group holds "
               "all of S): P is untouched",
@@ -986,12 +970,11 @@ void run_maintenance_pass_end_to_end() {
     // save must have persisted the partial progress.
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
-    CHECK(!loaded.empty() && node_count(loaded) == 7,
-          "reloaded tree must be the full 7-node arena", "g3a");
+    CHECK(!loaded.empty() && node_count(loaded) == 7, "reloaded tree must be the full 7-node arena",
+          "g3a");
     CHECK(loaded.node(1).text == "bad2" && loaded.node(2).text == "bad4",
           "the RC2 drafts must round-trip through the store", "g3a");
-    CHECK(loaded.node(0).text == "P",
-          "P's untouched text must round-trip too", "g3a");
+    CHECK(loaded.node(0).text == "P", "P's untouched text must round-trip too", "g3a");
     CHECK(floats_approx(loaded.node(1).fidelity, {-0.2F, 0.2F}) &&
               floats_approx(loaded.node(2).fidelity, {-0.3F, 0.3F}),
           "the post-pass DP state must round-trip", "g3a");
@@ -1000,8 +983,7 @@ void run_maintenance_pass_end_to_end() {
     // throw over it).
     core::Tree mutable_loaded = loaded;
     core::compute_fidelity_loss(mutable_loaded, 2);
-    CHECK(true, "compute_fidelity_loss over the reloaded tree must not throw",
-          "g3a");
+    CHECK(true, "compute_fidelity_loss over the reloaded tree must not throw", "g3a");
 
     // (b) Success path: hand-set C1's children fidelity {1,0}/{0,1} lifts C1's RC2
     // floor to 1.5; a single in-budget draft at the leaf centroid rewrites C1 with
@@ -1020,21 +1002,18 @@ void run_maintenance_pass_end_to_end() {
         NoopTreeStore store;
         const core::Calibration cal{1.0F, 1.0F, 0.01F, 0.01F};
 
-        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
-            tree, emb, llm, store, cal, maintain::MaintainOptions{});
+        const maintain::MaintainPassResult res =
+            maintain::run_maintenance_pass(tree, emb, llm, store, cal, maintain::MaintainOptions{});
 
         CHECK(res.nodes_processed == 1,
               "only C1 is gated (C2 and P have zero drift after the rewrite)", "g3b");
-        CHECK(llm.call_count() == 1,
-              "one in-budget draft must succeed on the first RC2 attempt", "g3b");
-        CHECK(tree.node(1).text == "good",
-              "C1's summary must be the successful draft", "g3b");
-        CHECK(res.truncated == 0,
-              "the success path must never hit E4 truncation", "g3b");
+        CHECK(llm.call_count() == 1, "one in-budget draft must succeed on the first RC2 attempt",
+              "g3b");
+        CHECK(tree.node(1).text == "good", "C1's summary must be the successful draft", "g3b");
+        CHECK(res.truncated == 0, "the success path must never hit E4 truncation", "g3b");
         CHECK(!res.restructure_pending,
               "all processed nodes succeeded: nothing restructure-pending", "g3b");
-        CHECK(res.flattened == 0 && res.regrouped == 0 && res.deferred == 0 &&
-                  res.errors == 0,
+        CHECK(res.flattened == 0 && res.regrouped == 0 && res.deferred == 0 && res.errors == 0,
               "the success path must take no other action", "g3b");
         CHECK(floats_approx(tree.node(1).fidelity, {0.0F, 0.0F}),
               "C1's rewrite at the leaf centroid must leave zero drift", "g3b");
@@ -1064,47 +1043,40 @@ void run_per_node_error_isolation() {
         const core::Calibration cal{1.0F, 1.0F, 0.01F, 0.01F};
         const maintain::MaintainOptions opts;
 
-        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
-            tree, emb, llm, store, cal, opts);
+        const maintain::MaintainPassResult res =
+            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
 
-        CHECK(res.errors == 1,
-              "exactly the sentinel node's runtime_error must be caught", "g4");
+        CHECK(res.errors == 1, "exactly the sentinel node's runtime_error must be caught", "g4");
         CHECK(res.nodes_processed == 3,
               "C1 + C2 processed, P driven by flagged C1 (the erroring C2 is never "
               "flagged)",
               "g4");
-        CHECK(res.restructure_pending,
-              "C1's completed restructure must set the pass flag", "g4");
+        CHECK(res.restructure_pending, "C1's completed restructure must set the pass flag", "g4");
         CHECK(res.deferred == 1,
-              "P's regroup of flagged C1 defers: both cluster retries are malformed",
-              "g4");
+              "P's regroup of flagged C1 defers: both cluster retries are malformed", "g4");
         CHECK(res.flattened == 0 && res.regrouped == 0 && res.truncated == 0,
               "no other action in the pass", "g4");
         CHECK(llm.call_count() == 5 && llm.remaining() == 0,
               "the sentinel call counts like any other", "g4");
-        CHECK(llm.requests().size() == 5,
-              "the sentinel request must be recorded like any other", "g4");
+        CHECK(llm.requests().size() == 5, "the sentinel request must be recorded like any other",
+              "g4");
 
         CHECK(tree.node(1).text == "bad2",
-              "the non-throwing node's RC2 completed: its second draft is stored",
-              "g4");
+              "the non-throwing node's RC2 completed: its second draft is stored", "g4");
         CHECK(tree.node(2).text == "C2",
               "the erroring node must be untouched (summarize fails before any "
               "mutation)",
               "g4");
-        CHECK(tree.node(0).text == "P",
-              "P's deferred regroup must leave P untouched too", "g4");
+        CHECK(tree.node(0).text == "P", "P's deferred regroup must leave P untouched too", "g4");
     }
 
     // The end-of-pass save persists partial progress: the completed node's draft,
     // the erroring node's original text.
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
-    CHECK(!loaded.empty(), "the pass must persist even with an isolated error",
-          "g4");
+    CHECK(!loaded.empty(), "the pass must persist even with an isolated error", "g4");
     CHECK(loaded.node(1).text == "bad2" && loaded.node(2).text == "C2",
-          "partial progress must round-trip (draft saved, erroring node unchanged)",
-          "g4");
+          "partial progress must round-trip (draft saved, erroring node unchanged)", "g4");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1137,13 +1109,9 @@ void run_corruption_propagates() {
         (void)maintain::run_maintenance_pass(tree, emb, llm, store, cal,
                                              maintain::MaintainOptions{});
     });
-    CHECK(threw,
-          "a childless internal must throw std::logic_error THROUGH the pass",
-          "g5");
-    CHECK(llm.call_count() == 0,
-          "the maintain_subtree guard must fire before any LLM call", "g5");
-    CHECK(tree.node(1).text == "orphan",
-          "a rejected pass must not mutate the tree", "g5");
+    CHECK(threw, "a childless internal must throw std::logic_error THROUGH the pass", "g5");
+    CHECK(llm.call_count() == 0, "the maintain_subtree guard must fire before any LLM call", "g5");
+    CHECK(tree.node(1).text == "orphan", "a rejected pass must not mutate the tree", "g5");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1164,43 +1132,39 @@ void run_trigger_maintain_refresh_then_pass() {
         FakeLLM llm({"bad1", "bad2", "Group 1: 2; 3"});
         const core::Calibration stale{0.7F, 0.9F, 100.0F, 100.0F};
 
-        const maintain::MaintainPassResult res = maintain::trigger_maintain(
-            tree, emb, llm, store, stale, maintain::MaintainOptions{});
+        const maintain::MaintainPassResult res =
+            maintain::trigger_maintain(tree, emb, llm, store, stale, maintain::MaintainOptions{});
 
         // The refreshed medians: losses {0, 0, 2.5, 5.0} -> lower-middle 0;
         // norms {0, 0, 0, 5.0} -> 0. Under the stale 100/100 calibration nothing
         // would fire; under (0, 0) C1 (loss 5.0) and P (loss 2.5) are gated.
         const auto stored = store.load_calibration_baselines();
-        CHECK(!(floats_close(stored.first, 100.0F) &&
-                floats_close(stored.second, 100.0F)),
+        CHECK(!(floats_close(stored.first, 100.0F) && floats_close(stored.second, 100.0F)),
               "the stale baselines must be overwritten by the refresh", "g6");
-        CHECK(floats_close(stored.first, 0.0F) &&
-                  floats_close(stored.second, 0.0F),
+        CHECK(floats_close(stored.first, 0.0F) && floats_close(stored.second, 0.0F),
               "the store must hold the fresh medians (0, 0)", "g6");
 
         CHECK(res.nodes_processed == 2,
-              "the pass must run on the FRESH calibration: C1 and P fire the gate",
+              "the pass must run on the FRESH calibration: C1 and P fire the gate", "g6");
+        CHECK(res.restructure_pending, "C1's RC2 floor is 0 (leaf children): both attempts fail",
               "g6");
-        CHECK(res.restructure_pending,
-              "C1's RC2 floor is 0 (leaf children): both attempts fail", "g6");
         CHECK(res.errors == 0 && res.deferred == 0 && res.truncated == 0,
               "no failures on the refresh-then-pass path", "g6");
         CHECK(llm.call_count() == 3 && llm.remaining() == 0,
               "C1 consumes 2 drafts, P's flagged-child regroup consumes 1 cluster "
               "call",
               "g6");
-        CHECK(tree.node(1).text == "bad2",
-              "C1's rewritten summary must be persisted by the pass", "g6");
-        CHECK(tree.node(0).text == "P",
-              "P's regroup of flagged C1 short-circuits: P untouched", "g6");
+        CHECK(tree.node(1).text == "bad2", "C1's rewritten summary must be persisted by the pass",
+              "g6");
+        CHECK(tree.node(0).text == "P", "P's regroup of flagged C1 short-circuits: P untouched",
+              "g6");
     }
 
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
     CHECK(!loaded.empty() && node_count(loaded) == 8,
           "the pass result must be persisted (8-node arena)", "g6");
-    CHECK(loaded.node(1).text == "bad2",
-          "the persisted tree must carry C1's new summary", "g6");
+    CHECK(loaded.node(1).text == "bad2", "the persisted tree must carry C1's new summary", "g6");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1225,66 +1189,53 @@ void run_maintenance_pass_repairs_arity() {
         const core::Calibration cal;
         const maintain::MaintainOptions opts;
 
-        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
-            tree, emb, llm, store, cal, opts);
+        const maintain::MaintainPassResult res =
+            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
 
         CHECK(res.nodes_processed == 1,
-              "exactly the gated 8-child node must be processed (leaves never)",
-              "arity-pass");
+              "exactly the gated 8-child node must be processed (leaves never)", "arity-pass");
         CHECK(res.regrouped == 1,
-              "the arity breach must materialize exactly one deterministic regroup",
+              "the arity breach must materialize exactly one deterministic regroup", "arity-pass");
+        CHECK(res.errors == 0, "no runtime failures in the repair pass", "arity-pass");
+        CHECK(!res.restructure_pending, "a successful regroup must not escalate restructure",
               "arity-pass");
-        CHECK(res.errors == 0,
-              "no runtime failures in the repair pass", "arity-pass");
-        CHECK(!res.restructure_pending,
-              "a successful regroup must not escalate restructure", "arity-pass");
         CHECK(res.flattened == 0 && res.deferred == 0 && res.truncated == 0,
-              "no other structural action may fire alongside the regroup",
-              "arity-pass");
+              "no other structural action may fire alongside the regroup", "arity-pass");
         CHECK(llm.call_count() == 2 && llm.remaining() == 0,
-              "the script must be consumed exactly (group node, then P)",
-              "arity-pass");
+              "the script must be consumed exactly (group node, then P)", "arity-pass");
 
         // The repaired shape, pinned from maintain_subtree_test's run_g3: the 8
         // collinear leaves cluster into {1,3,4,5,6,7,8} (the bisection peels {2}
         // off) plus the singleton {2} — P ends at arity 2 with the new group node
         // 9 first, then the singleton.
         CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
-              "P must hold the new group node then the singleton (arity 2)",
-              "arity-pass");
-        CHECK(tree.node(9).child_ids ==
-                  std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+              "P must hold the new group node then the singleton (arity 2)", "arity-pass");
+        CHECK(tree.node(9).child_ids == std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
               "the group node must fold the 7-member group", "arity-pass");
         CHECK(tree.node(9).text == "d9" && tree.node(0).text == "dP",
               "both step-2 drafts must land in the arena", "arity-pass");
-        CHECK(node_count(tree) == 10,
-              "8 leaves + group 9 + root = 10 nodes", "arity-pass");
+        CHECK(node_count(tree) == 10, "8 leaves + group 9 + root = 10 nodes", "arity-pass");
         CHECK(all_arities_within_cap(tree, 7),
-              "every internal node must hold at most 7 children after the repair",
+              "every internal node must hold at most 7 children after the repair", "arity-pass");
+        CHECK(all_leaves_reachable(tree, 8), "all eight leaves must be reachable from the root",
               "arity-pass");
-        CHECK(all_leaves_reachable(tree, 8),
-              "all eight leaves must be reachable from the root", "arity-pass");
-        CHECK(no_orphan(tree),
-              "no node may be orphaned or double-parented", "arity-pass");
+        CHECK(no_orphan(tree), "no node may be orphaned or double-parented", "arity-pass");
     }
 
     // Fresh connection: the pass's single end-of-pass save must have persisted the
     // repaired shape.
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
-    CHECK(node_count(loaded) == 10,
-          "the repaired arena must reload in full (10 nodes)", "arity-pass");
+    CHECK(node_count(loaded) == 10, "the repaired arena must reload in full (10 nodes)",
+          "arity-pass");
     CHECK(loaded.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
           "P's repaired arity must persist", "arity-pass");
-    CHECK(loaded.node(9).child_ids ==
-              std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+    CHECK(loaded.node(9).child_ids == std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
           "the group node's folded children must persist", "arity-pass");
     CHECK(loaded.node(9).text == "d9" && loaded.node(0).text == "dP",
           "the step-2 drafts must round-trip through the store", "arity-pass");
-    CHECK(all_arities_within_cap(loaded, 7) && all_leaves_reachable(loaded, 8) &&
-              no_orphan(loaded),
-          "the persisted shape must respect the cap with every leaf reachable",
-          "arity-pass");
+    CHECK(all_arities_within_cap(loaded, 7) && all_leaves_reachable(loaded, 8) && no_orphan(loaded),
+          "the persisted shape must respect the cap with every leaf reachable", "arity-pass");
 }
 
 // The pre-existing-breach variant: the 8-child arena is saved to disk and the
@@ -1308,22 +1259,18 @@ void run_maintenance_pass_repairs_pre_existing_breach() {
         const core::Calibration cal;
         const maintain::MaintainOptions opts;
 
-        const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
-            tree, emb, llm, store, cal, opts);
+        const maintain::MaintainPassResult res =
+            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
 
         CHECK(res.nodes_processed == 1 && res.regrouped == 1,
-              "the reloaded 8-child node must be processed and regrouped",
-              "arity-pre");
+              "the reloaded 8-child node must be processed and regrouped", "arity-pre");
         CHECK(res.errors == 0 && !res.restructure_pending,
               "the pre-existing breach must repair cleanly", "arity-pre");
         CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
-              "the reloaded P must hold the group node then the singleton",
-              "arity-pre");
-        CHECK(node_count(tree) == 10,
-              "8 leaves + group 9 + root = 10 nodes", "arity-pre");
+              "the reloaded P must hold the group node then the singleton", "arity-pre");
+        CHECK(node_count(tree) == 10, "8 leaves + group 9 + root = 10 nodes", "arity-pre");
         CHECK(all_arities_within_cap(tree, 7),
-              "the in-memory repair must bring every internal node under the cap",
-              "arity-pre");
+              "the in-memory repair must bring every internal node under the cap", "arity-pre");
     }
 
     {
@@ -1331,18 +1278,15 @@ void run_maintenance_pass_repairs_pre_existing_breach() {
         // persisted the repaired shape OVER the breached one.
         store::SqliteTreeStore reader(db.path);
         const core::Tree loaded = reader.load_tree();
-        CHECK(node_count(loaded) == 10,
-              "the repaired arena must reload in full (10 nodes)", "arity-pre");
-        CHECK(loaded.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
-              "P's repaired arity must persist over the pre-existing breach",
+        CHECK(node_count(loaded) == 10, "the repaired arena must reload in full (10 nodes)",
               "arity-pre");
-        CHECK(loaded.node(9).child_ids ==
-                  std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
+        CHECK(loaded.node(0).child_ids == std::vector<core::NodeId>({9, 2}),
+              "P's repaired arity must persist over the pre-existing breach", "arity-pre");
+        CHECK(loaded.node(9).child_ids == std::vector<core::NodeId>({1, 3, 4, 5, 6, 7, 8}),
               "the group node's fold must persist", "arity-pre");
         CHECK(all_arities_within_cap(loaded, 7) && all_leaves_reachable(loaded, 8) &&
                   no_orphan(loaded),
-              "the persisted shape must be repaired, capped, and complete",
-              "arity-pre");
+              "the persisted shape must be repaired, capped, and complete", "arity-pre");
     }
 }
 
@@ -1358,17 +1302,15 @@ void run_maintenance_pass_healthy_tree_untouched() {
     const maintain::MaintainOptions opts;
     const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
 
-    const maintain::MaintainPassResult res = maintain::run_maintenance_pass(
-        tree, emb, llm, store, cal, opts);
+    const maintain::MaintainPassResult res =
+        maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
 
     CHECK(res.nodes_processed == 0,
-          "a healthy at-cap tree: nothing fires the gate (7 not > 7, metrics 0)",
-          "arity-healthy");
-    CHECK(res.regrouped == 0 && res.flattened == 0 && res.deferred == 0 &&
-              res.truncated == 0 && res.errors == 0 && !res.restructure_pending,
+          "a healthy at-cap tree: nothing fires the gate (7 not > 7, metrics 0)", "arity-healthy");
+    CHECK(res.regrouped == 0 && res.flattened == 0 && res.deferred == 0 && res.truncated == 0 &&
+              res.errors == 0 && !res.restructure_pending,
           "a healthy tree must produce an all-zero pass result", "arity-healthy");
-    CHECK(llm.call_count() == 0,
-          "a healthy tree must never call the LLM", "arity-healthy");
+    CHECK(llm.call_count() == 0, "a healthy tree must never call the LLM", "arity-healthy");
     CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
           "a healthy tree must pass through untouched", "arity-healthy");
 }
@@ -1389,10 +1331,9 @@ int main() {
     run_maintenance_pass_healthy_tree_untouched();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-maintenance-pass-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-maintenance-pass-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-maintenance-pass-test: %d CHECK(S) FAILED\n",
-                 g_failures);
+    std::fprintf(stderr, "setr-maintain-maintenance-pass-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

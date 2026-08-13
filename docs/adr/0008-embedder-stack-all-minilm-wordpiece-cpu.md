@@ -25,11 +25,11 @@ The embedder runs in-process on the CPU execution provider of the system ONNX Ru
 
 ### 4. Asset management — vocab committed, model fetched
 
-`vocab.txt` (30,522 entries, ~231KB) is committed to the repo under `libs/embed/assets/all-minilm-l6-v2/`. The model file (`model.onnx`, ~90MB unoptimized export) is NOT committed: it is fetched by `scripts/fetch_all_minilm_l6_v2.sh` (idempotent, curl with Python-urllib fallback, pinned to the sentence-transformers/all-MiniLM-L6-v2 repository) and excluded via .gitignore. Runtime resolution order: env `TREE_RAG_ALL_MINILM_MODEL_PATH` / `TREE_RAG_ALL_MINILM_VOCAB_PATH`, else the compiled-in asset directory. The constructor fails fast with std::runtime_error when the model is absent, so a tree-rag consumer without the asset gets a clear error at startup, not a mystery at query time.
+`vocab.txt` (30,522 entries, ~231KB) is committed to the repo under `libs/embed/assets/all-minilm-l6-v2/`. The model file (`model.onnx`, ~90MB unoptimized export) is NOT committed: it is fetched by `scripts/fetch_all_minilm_l6_v2.sh` (idempotent, curl with Python-urllib fallback, pinned to the sentence-transformers/all-MiniLM-L6-v2 repository) and excluded via .gitignore. Runtime resolution order: env `SETR_ALL_MINILM_MODEL_PATH` / `SETR_ALL_MINILM_VOCAB_PATH`, else the compiled-in asset directory. The constructor fails fast with std::runtime_error when the model is absent, so a setr consumer without the asset gets a clear error at startup, not a mystery at query time.
 
 ### 5. Embedding contract
 
-`OnnxEmbedder` implements `tree_rag::core::Embedder` (embed / dim / embed_normalized). dim() = 384. Every boundary that consumes an embedding or a stored fidelity vector validates the dimension against embedder.dim() and fails fast (std::logic_error) on mismatch.
+`OnnxEmbedder` implements `setr::core::Embedder` (embed / dim / embed_normalized). dim() = 384. Every boundary that consumes an embedding or a stored fidelity vector validates the dimension against embedder.dim() and fails fast (std::logic_error) on mismatch.
 
 ## Consequences
 

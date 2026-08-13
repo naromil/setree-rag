@@ -22,25 +22,25 @@
 #include <thread>
 #include <vector>
 
-#include "tree_rag/maintain/thread_pool.hpp"
+#include "setr/maintain/thread_pool.hpp"
 
-namespace maintain = tree_rag::maintain;
+namespace maintain = setr::maintain;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // Spins (yielding) until `started` reaches `need`. Jobs rendezvous here before
 // the failure fires, so the assertions can rely on ALL first-claimed jobs
 // having started (and none finished) before any stop flag is set.
-void rendezvous(const std::atomic<int>& started, int need) {
+void rendezvous(const std::atomic<int> &started, int need) {
     while (started.load(std::memory_order_relaxed) < need) {
         std::this_thread::yield();
     }
@@ -62,8 +62,7 @@ void run_exactly_once_and_concurrent() {
         const int now = ++in_flight;
         int observed = max_in_flight.load(std::memory_order_relaxed);
         while (observed < now &&
-               !max_in_flight.compare_exchange_weak(observed, now,
-                                                    std::memory_order_relaxed)) {
+               !max_in_flight.compare_exchange_weak(observed, now, std::memory_order_relaxed)) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         --in_flight;
@@ -76,8 +75,8 @@ void run_exactly_once_and_concurrent() {
         }
     }
     CHECK(all_once, "every job ran exactly once", "run-once");
-    CHECK(max_in_flight.load() > 1,
-          "jobs ran genuinely concurrently (max in flight > 1)", "concurrency");
+    CHECK(max_in_flight.load() > 1, "jobs ran genuinely concurrently (max in flight > 1)",
+          "concurrency");
 }
 
 // -----------------------------------------------------------------------------------
@@ -89,15 +88,13 @@ void run_worker_reuse() {
     maintain::ThreadPool pool(256);
 
     pool.run_batch(3, [](std::size_t) {});
-    CHECK(pool.worker_count() == 3,
-          "a 3-job batch spawns exactly 3 workers (lazy spawn, not 256)",
+    CHECK(pool.worker_count() == 3, "a 3-job batch spawns exactly 3 workers (lazy spawn, not 256)",
           "lazy-spawn");
 
     std::vector<int> hits(8, 0);
     for (int batch = 0; batch < 3; ++batch) {
         pool.run_batch(8, [&](std::size_t index) { ++hits[index]; });
-        CHECK(pool.worker_count() == 8,
-              "a batch of 8 keeps exactly 8 workers (reuse, no regrowth)",
+        CHECK(pool.worker_count() == 8, "a batch of 8 keeps exactly 8 workers (reuse, no regrowth)",
               "reuse-grow");
     }
     bool all_three = true;
@@ -106,13 +103,11 @@ void run_worker_reuse() {
             all_three = false;
         }
     }
-    CHECK(all_three, "all 8 slots hit once per batch across 3 batches",
-          "reuse-results");
+    CHECK(all_three, "all 8 slots hit once per batch across 3 batches", "reuse-results");
 
     pool.run_batch(2, [](std::size_t) {});
     CHECK(pool.worker_count() == 8,
-          "a smaller batch neither spawns new nor retires existing workers",
-          "reuse-stable");
+          "a smaller batch neither spawns new nor retires existing workers", "reuse-stable");
 }
 
 // -----------------------------------------------------------------------------------
@@ -135,7 +130,7 @@ void run_lowest_index_rethrow() {
                 throw std::invalid_argument("boom-7");
             }
         });
-    } catch (const std::runtime_error& error) {
+    } catch (const std::runtime_error &error) {
         correct_rethrow = std::string(error.what()) == "boom-3";
     } catch (...) {
         correct_rethrow = false;  // wrong type: a non-lowest error was rethrown
@@ -169,16 +164,14 @@ void run_drain_semantics() {
             std::this_thread::sleep_for(std::chrono::milliseconds(3));
             ran[index] = 1;  // recorded AFTER the sleep: proves drain
         });
-    } catch (const std::runtime_error& error) {
+    } catch (const std::runtime_error &error) {
         caught_fail_2 = std::string(error.what()) == "fail-2";
     }
-    CHECK(caught_fail_2, "the drained batch rethrows its first failure",
-          "drain-throw");
+    CHECK(caught_fail_2, "the drained batch rethrows its first failure", "drain-throw");
     CHECK(started.load() == kWorkers,
-          "exactly the 8 first-claimed jobs started (none after the failure)",
-          "drain-started");
-    CHECK(ran[1] == 1 && ran[4] == 1,
-          "already-started jobs 1 and 4 ran to completion (drain)", "drain-run");
+          "exactly the 8 first-claimed jobs started (none after the failure)", "drain-started");
+    CHECK(ran[1] == 1 && ran[4] == 1, "already-started jobs 1 and 4 ran to completion (drain)",
+          "drain-run");
     bool tail_clean = true;
     for (std::size_t i = kWorkers; i < kJobs; ++i) {
         if (ran[i] != 0) {
@@ -213,12 +206,11 @@ void run_stop_flag_skip() {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
             ran[index] = 1;
         });
-    } catch (const std::runtime_error& error) {
+    } catch (const std::runtime_error &error) {
         caught_first_fail = std::string(error.what()) == "first-fail";
     }
     CHECK(caught_first_fail, "the first failure is rethrown", "stop-throw");
-    CHECK(started.load() == kWorkers,
-          "exactly the 8 first-claimed jobs started (one per worker)",
+    CHECK(started.load() == kWorkers, "exactly the 8 first-claimed jobs started (one per worker)",
           "stop-started");
     bool tail_clean = true;
     for (std::size_t i = kWorkers; i < kJobs; ++i) {
@@ -226,8 +218,7 @@ void run_stop_flag_skip() {
             tail_clean = false;
         }
     }
-    CHECK(tail_clean,
-          "queued-but-not-started jobs were skipped once the stop flag was set",
+    CHECK(tail_clean, "queued-but-not-started jobs were skipped once the stop flag was set",
           "stop-skip");
 }
 
@@ -257,12 +248,10 @@ void run_destructor_joins() {
     {
         maintain::ThreadPool pool(4);
         pool.run_batch(0, [](std::size_t) {});
-        CHECK(pool.worker_count() == 0,
-              "an empty batch spawns no workers and returns immediately",
+        CHECK(pool.worker_count() == 0, "an empty batch spawns no workers and returns immediately",
               "empty-batch");
     }
-    CHECK(true, "destructor joins spawned workers and tolerates empty pools",
-          "dtor");
+    CHECK(true, "destructor joins spawned workers and tolerates empty pools", "dtor");
 }
 
 // -----------------------------------------------------------------------------------
@@ -278,14 +267,12 @@ void run_exception_message_preserved() {
                 throw std::logic_error("custom-boom-1");
             }
         });
-    } catch (const std::logic_error& error) {
-        message_preserved =
-            std::string(error.what()).find("custom-boom-1") != std::string::npos;
+    } catch (const std::logic_error &error) {
+        message_preserved = std::string(error.what()).find("custom-boom-1") != std::string::npos;
     } catch (...) {
         message_preserved = false;
     }
-    CHECK(message_preserved,
-          "rethrow preserves the original exception type and message",
+    CHECK(message_preserved, "rethrow preserves the original exception type and message",
           "message");
 }
 
@@ -296,7 +283,7 @@ void run_constructor_guard() {
     bool threw = false;
     try {
         maintain::ThreadPool pool(0);
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument &) {
         threw = true;
     }
     CHECK(threw, "a zero-capacity pool fails fast at construction", "ctor");
@@ -336,31 +323,28 @@ void run_cross_batch_epoch_hammer() {
         std::vector<std::size_t> runs(job_count, 0);
         // ~1/3 of batches throw, in a random slot that is guaranteed to start.
         const bool expect_throw = (roll() % 3) == 0;
-        const std::size_t throw_slot =
-            expect_throw ? roll() % std::min(job_count, kMaxWorkers) : 0;
+        const std::size_t throw_slot = expect_throw ? roll() % std::min(job_count, kMaxWorkers) : 0;
 
         bool caught_any = false;
         bool rethrown_correctly = false;
         try {
-            pool.run_batch(job_count,
-                           [&, expect_throw, throw_slot](std::size_t index) {
-                               if (expect_throw && index == throw_slot) {
-                                   throw std::runtime_error("hammer-" +
-                                                            std::to_string(index));
-                               }
-                               ++runs[index];
-                           });
-        } catch (const std::runtime_error& error) {
+            pool.run_batch(job_count, [&, expect_throw, throw_slot](std::size_t index) {
+                if (expect_throw && index == throw_slot) {
+                    throw std::runtime_error("hammer-" + std::to_string(index));
+                }
+                ++runs[index];
+            });
+        } catch (const std::runtime_error &error) {
             caught_any = true;
-            rethrown_correctly = std::string(error.what()) ==
-                                 "hammer-" + std::to_string(throw_slot);
+            rethrown_correctly =
+                std::string(error.what()) == "hammer-" + std::to_string(throw_slot);
         } catch (...) {
             caught_any = true;  // wrong type: not the runtime_error we threw
             rethrown_correctly = false;
         }
 
-        CHECK(caught_any == expect_throw,
-              "a throwing batch rethrows and a clean batch returns", "hammer");
+        CHECK(caught_any == expect_throw, "a throwing batch rethrows and a clean batch returns",
+              "hammer");
         if (expect_throw) {
             CHECK(rethrown_correctly,
                   "the batch rethrows the throwing slot with type and message "
@@ -394,8 +378,7 @@ void run_cross_batch_epoch_hammer() {
                   "hammer");
         }
         CHECK(pool.worker_count() <= kMaxWorkers,
-              "the pool must never grow past max_workers across batch boundaries",
-              "hammer");
+              "the pool must never grow past max_workers across batch boundaries", "hammer");
     }
 }
 
@@ -413,10 +396,9 @@ int main() {
     run_cross_batch_epoch_hammer();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-thread-pool-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-thread-pool-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-thread-pool-test: %d CHECK(S) FAILED\n",
-                 g_failures);
+    std::fprintf(stderr, "setr-maintain-thread-pool-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

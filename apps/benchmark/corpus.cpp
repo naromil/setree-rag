@@ -10,7 +10,7 @@
 #include <string_view>
 #include <utility>
 
-namespace tree_rag::bench {
+namespace setr::bench {
 
 namespace {
 
@@ -66,31 +66,29 @@ AdversarialShape adversarial_shape(std::size_t line_no) {
 
 }  // namespace
 
-std::vector<std::string> read_corpus(const std::filesystem::path& dir,
-                                     CorpusReadStats& stats) {
+std::vector<std::string> read_corpus(const std::filesystem::path &dir, CorpusReadStats &stats) {
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec) || ec) {
         throw std::runtime_error("read_corpus: not a directory: " + dir.string());
     }
 
     std::vector<std::filesystem::path> files;
-    for (const std::filesystem::directory_entry& entry :
+    for (const std::filesystem::directory_entry &entry :
          std::filesystem::directory_iterator(dir, ec)) {
         if (entry.is_regular_file() && entry.path().extension() == ".txt") {
             files.push_back(entry.path());
         }
     }
     if (ec) {
-        throw std::runtime_error("read_corpus: cannot list " + dir.string() + ": " +
-                                 ec.message());
+        throw std::runtime_error("read_corpus: cannot list " + dir.string() + ": " + ec.message());
     }
     std::sort(files.begin(), files.end(),
-              [](const std::filesystem::path& a, const std::filesystem::path& b) {
+              [](const std::filesystem::path &a, const std::filesystem::path &b) {
                   return a.filename().string() < b.filename().string();
               });
 
     std::vector<std::string> lines;
-    for (const std::filesystem::path& file : files) {
+    for (const std::filesystem::path &file : files) {
         std::ifstream in(file);
         if (!in) {
             throw std::runtime_error("read_corpus: cannot open " + file.string());
@@ -125,16 +123,15 @@ std::vector<std::string> read_corpus(const std::filesystem::path& dir,
     return lines;
 }
 
-void generate_synthetic_corpus(std::size_t count, const std::filesystem::path& dir,
+void generate_synthetic_corpus(std::size_t count, const std::filesystem::path &dir,
                                bool adversarial) {
     constexpr std::array<std::string_view, 48> kWords = {
-        "market",   "policy",  "river",   "signal",  "winter", "budget",  "citizen",
-        "engine",   "record",  "garden",  "network", "office", "summer",  "pattern",
-        "factory",  "vote",    "bridge",  "studio",  "climate", "ticket", "tunnel",
-        "gallery",  "census",  "pilot",   "battery", "library", "reserve", "temple",
-        "horizon",  "invoice", "meadow",  "panel",   "quartz",  "banner",  "circuit",
-        "dossier",  "mosaic",  "vertex",  "courier", "anchor",  "orbital", "printer",
-        "quantum",  "reflect", "shelter", "tractor", "vantage", "walnut",
+        "market",  "policy",  "river",   "signal",  "winter",  "budget",  "citizen", "engine",
+        "record",  "garden",  "network", "office",  "summer",  "pattern", "factory", "vote",
+        "bridge",  "studio",  "climate", "ticket",  "tunnel",  "gallery", "census",  "pilot",
+        "battery", "library", "reserve", "temple",  "horizon", "invoice", "meadow",  "panel",
+        "quartz",  "banner",  "circuit", "dossier", "mosaic",  "vertex",  "courier", "anchor",
+        "orbital", "printer", "quantum", "reflect", "shelter", "tractor", "vantage", "walnut",
     };
 
     // Deterministic LCG (splitmix64 constants): the same count always produces
@@ -149,8 +146,8 @@ void generate_synthetic_corpus(std::size_t count, const std::filesystem::path& d
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) {
-        throw std::runtime_error("generate_synthetic_corpus: cannot create " +
-                                 dir.string() + ": " + ec.message());
+        throw std::runtime_error("generate_synthetic_corpus: cannot create " + dir.string() + ": " +
+                                 ec.message());
     }
     std::ofstream out(dir / "sentences.txt");
     if (!out) {
@@ -192,4 +189,4 @@ void generate_synthetic_corpus(std::size_t count, const std::filesystem::path& d
     }
 }
 
-}  // namespace tree_rag::bench
+}  // namespace setr::bench

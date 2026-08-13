@@ -16,7 +16,7 @@
 // model_max_length is 512, but 256 is the sentence-transformers runtime default
 // this project consumes. Encode() takes max_length so the caller can override.)
 
-#include "tree_rag/embed/wordpiece_tokenizer.hpp"
+#include "setr/embed/wordpiece_tokenizer.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-namespace tree_rag::embed {
+namespace setr::embed {
 
 namespace {
 
@@ -34,8 +34,7 @@ namespace {
 // True for whitespace characters BERT treats as token separators
 // (matches transformers' _is_whitespace).
 bool is_whitespace(char32_t cp) {
-    if (cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C ||
-        cp == 0x0D) {
+    if (cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D) {
         return true;
     }
     if (cp == 0x0085 || cp == 0x00A0 || cp == 0x1680) return true;
@@ -51,8 +50,8 @@ bool is_control(char32_t cp) {
 
 // ASCII punctuation ranges (matches _is_punctuation's explicit ranges).
 bool is_basic_punctuation(char32_t cp) {
-    return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) ||
-           (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7E);
+    return (cp >= 0x21 && cp <= 0x2F) || (cp >= 0x3A && cp <= 0x40) || (cp >= 0x5B && cp <= 0x60) ||
+           (cp >= 0x7B && cp <= 0x7E);
 }
 
 // Representative Unicode punctuation that users type (general punctuation block
@@ -76,8 +75,8 @@ bool is_chinese_char(char32_t cp) {
 
 // Decode a UTF-8 sequence starting at `it`; advances `it` and returns the code
 // point, or 0xFFFD (replacement char) on malformed input. Never reads past `end`.
-char32_t decode_utf8(const char*& it, const char* end) {
-    const auto* b = reinterpret_cast<const unsigned char*>(it);
+char32_t decode_utf8(const char *&it, const char *end) {
+    const auto *b = reinterpret_cast<const unsigned char *>(it);
     const std::size_t remaining = static_cast<std::size_t>(end - it);
     if (remaining == 0) return 0xFFFD;
     const unsigned char c0 = b[0];
@@ -115,7 +114,7 @@ char32_t decode_utf8(const char*& it, const char* end) {
 }
 
 // Encode a code point as UTF-8 appended to `out`.
-void encode_utf8(char32_t cp, std::string& out) {
+void encode_utf8(char32_t cp, std::string &out) {
     if (cp < 0x80) {
         out.push_back(static_cast<char>(cp));
     } else if (cp < 0x800) {
@@ -139,9 +138,9 @@ void encode_utf8(char32_t cp, std::string& out) {
 // case-folding for every script is out of scope for v0; other code points pass
 // through unchanged.
 char32_t lowercase_cp(char32_t cp) {
-    if (cp >= 0x41 && cp <= 0x5A) return cp + 0x20;  // A-Z -> a-z
-    if (cp >= 0xC0 && cp <= 0xD6) return cp + 0x20;  // À-Ö -> à-ö
-    if (cp >= 0xD8 && cp <= 0xDE) return cp + 0x20;  // Ø-Þ -> ø-þ
+    if (cp >= 0x41 && cp <= 0x5A) return cp + 0x20;      // A-Z -> a-z
+    if (cp >= 0xC0 && cp <= 0xD6) return cp + 0x20;      // À-Ö -> à-ö
+    if (cp >= 0xD8 && cp <= 0xDE) return cp + 0x20;      // Ø-Þ -> ø-þ
     if (cp >= 0x0391 && cp <= 0x03A9) return cp + 0x20;  // Greek -> lowercase Greek
     return cp;
 }
@@ -150,35 +149,68 @@ char32_t lowercase_cp(char32_t cp) {
 // lowercased) base letter. Identity for code points without a diacritic.
 char32_t strip_accent(char32_t cp) {
     switch (cp) {
-        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5:
-        case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5:
-            return 0x61;  // -> a
-        case 0x00E7: case 0x00C7:
-            return 0x63;  // -> c
-        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB:
-        case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB:
-            return 0x65;  // -> e
-        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF:
-        case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF:
-            return 0x69;  // -> i
-        case 0x00F1: case 0x00D1:
-            return 0x6E;  // -> n
-        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: case 0x00F8:
-        case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: case 0x00D8:
-            return 0x6F;  // -> o
-        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC:
-        case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC:
-            return 0x75;  // -> u
-        case 0x00FD: case 0x00FF: case 0x00DD:
-            return 0x79;  // -> y
-        default:
-            return cp;
+        case 0x00E0:
+        case 0x00E1:
+        case 0x00E2:
+        case 0x00E3:
+        case 0x00E4:
+        case 0x00E5:
+        case 0x00C0:
+        case 0x00C1:
+        case 0x00C2:
+        case 0x00C3:
+        case 0x00C4:
+        case 0x00C5: return 0x61;  // -> a
+        case 0x00E7:
+        case 0x00C7: return 0x63;  // -> c
+        case 0x00E8:
+        case 0x00E9:
+        case 0x00EA:
+        case 0x00EB:
+        case 0x00C8:
+        case 0x00C9:
+        case 0x00CA:
+        case 0x00CB: return 0x65;  // -> e
+        case 0x00EC:
+        case 0x00ED:
+        case 0x00EE:
+        case 0x00EF:
+        case 0x00CC:
+        case 0x00CD:
+        case 0x00CE:
+        case 0x00CF: return 0x69;  // -> i
+        case 0x00F1:
+        case 0x00D1: return 0x6E;  // -> n
+        case 0x00F2:
+        case 0x00F3:
+        case 0x00F4:
+        case 0x00F5:
+        case 0x00F6:
+        case 0x00F8:
+        case 0x00D2:
+        case 0x00D3:
+        case 0x00D4:
+        case 0x00D5:
+        case 0x00D6:
+        case 0x00D8: return 0x6F;  // -> o
+        case 0x00F9:
+        case 0x00FA:
+        case 0x00FB:
+        case 0x00FC:
+        case 0x00D9:
+        case 0x00DA:
+        case 0x00DB:
+        case 0x00DC: return 0x75;  // -> u
+        case 0x00FD:
+        case 0x00FF:
+        case 0x00DD: return 0x79;  // -> y
+        default: return cp;
     }
 }
 
 }  // namespace
 
-WordPieceTokenizer::WordPieceTokenizer(const std::filesystem::path& vocab_path) {
+WordPieceTokenizer::WordPieceTokenizer(const std::filesystem::path &vocab_path) {
     std::ifstream in(vocab_path);
     if (!in) {
         throw std::runtime_error("WordPieceTokenizer: cannot open vocab file: " +
@@ -205,7 +237,7 @@ std::vector<std::int32_t> WordPieceTokenizer::encode(std::string_view text,
 
     const std::size_t budget = (max_length > 2) ? max_length - 2 : 0;
 
-    for (const std::string& word : basic_tokenize(text)) {
+    for (const std::string &word : basic_tokenize(text)) {
         if (ids.size() >= max_length) break;
         const std::size_t before = ids.size();
         wordpiece_encode(word, ids);
@@ -221,8 +253,8 @@ std::vector<std::int32_t> WordPieceTokenizer::encode(std::string_view text,
     return ids;
 }
 
-void WordPieceTokenizer::wordpiece_encode(const std::string& word,
-                                          std::vector<std::int32_t>& out) const {
+void WordPieceTokenizer::wordpiece_encode(const std::string &word,
+                                          std::vector<std::int32_t> &out) const {
     if (word.size() > kMaxInputCharsPerWord) {
         out.push_back(kUnkId);
         return;
@@ -231,7 +263,7 @@ void WordPieceTokenizer::wordpiece_encode(const std::string& word,
     // Move `end` (a character boundary) back to the boundary preceding the last
     // complete UTF-8 code point in [start, end). `start..end` always spans whole
     // code points, so every prefix substring we try is a valid sequence.
-    auto prev_char_boundary = [](const std::string& s, std::size_t start,
+    auto prev_char_boundary = [](const std::string &s, std::size_t start,
                                  std::size_t end) -> std::size_t {
         if (end <= start) return start;
         std::size_t e = end - 1;
@@ -287,8 +319,8 @@ std::vector<std::string> WordPieceTokenizer::basic_tokenize(std::string_view tex
     std::string cleaned;
     cleaned.reserve(text.size());
     {
-        const char* it = text.data();
-        const char* end = it + text.size();
+        const char *it = text.data();
+        const char *end = it + text.size();
         while (it < end) {
             const char32_t cp = decode_utf8(it, end);
             if (is_control(cp)) continue;
@@ -308,8 +340,8 @@ std::vector<std::string> WordPieceTokenizer::basic_tokenize(std::string_view tex
     std::vector<std::string> words;
     std::string current;
 
-    const char* it = cleaned.data();
-    const char* end = it + cleaned.size();
+    const char *it = cleaned.data();
+    const char *end = it + cleaned.size();
     while (it < end) {
         const char32_t cp = decode_utf8(it, end);
         if (is_whitespace(cp)) {
@@ -338,4 +370,4 @@ std::vector<std::string> WordPieceTokenizer::basic_tokenize(std::string_view tex
     return words;
 }
 
-}  // namespace tree_rag::embed
+}  // namespace setr::embed

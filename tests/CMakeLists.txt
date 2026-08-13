@@ -1,16 +1,16 @@
 # Core unit/regression tests — a zero-dependency assert-based harness (Major #2).
 # No third-party framework is vendored; each regression case is a real programmatic
 # check via asserts inside `core/main.cpp`. Registered with ctest via `add_test`.
-add_executable(tree_rag_core_test core/main.cpp)
+add_executable(setr_core_test core/main.cpp)
 
-target_link_libraries(tree_rag_core_test PRIVATE tree_rag_core)
+target_link_libraries(setr_core_test PRIVATE setr_core)
 
 # Hyphen in binary name, underscore in CMake target name (mirrors the playground).
-set_target_properties(tree_rag_core_test PROPERTIES OUTPUT_NAME "tree-rag-core-test")
+set_target_properties(setr_core_test PROPERTIES OUTPUT_NAME "setr-core-test")
 
-tree_rag_configure_target(tree_rag_core_test)
+setr_configure_target(setr_core_test)
 
-add_test(NAME tree_rag_core_test COMMAND tree_rag_core_test)
+add_test(NAME setr_core_test COMMAND setr_core_test)
 
 # Embed tests (slice 3): WordPiece tokenizer golden tests + gated OnnxEmbedder smoke.
 add_subdirectory(embed)

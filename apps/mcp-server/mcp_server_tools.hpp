@@ -4,15 +4,15 @@
 #include <functional>
 #include <optional>
 
-#include "tree_rag/core/capability.hpp"
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_store.hpp"
-#include "tree_rag/mcp/mcp_server.hpp"
-#include "tree_rag/maintain/maintenance_pass.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
+#include "setr/core/capability.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_store.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
+#include "setr/maintain/target_llm.hpp"
+#include "setr/mcp/mcp_server.hpp"
 
-namespace tree_rag::app {
+namespace setr::app {
 
 // The ONE testable seam for the v0 MCP tool surface (slice B4; ADR-0007: apps are
 // the only wiring points). Registers exactly the five locked v0 tools on `server`,
@@ -84,14 +84,11 @@ namespace tree_rag::app {
 // baselines trigger_maintain refreshes internally FIRST, while ε carries the
 // in-memory calibration at handler entry (≤1 pass lag — see mcp_server_tools.cpp).
 // build wires the same ε into SummarizeOptions.epsilon at its handler entry.
-void register_default_tools(tree_rag::mcp::McpServer& server,
-                            tree_rag::core::Tree& tree,
-                            const tree_rag::core::Embedder& embedder,
-                            tree_rag::core::TreeStore& store,
-                            const std::optional<std::reference_wrapper<
-                                const tree_rag::maintain::TargetLLM>>& llm,
-                            tree_rag::core::Calibration& calib, std::size_t default_budget,
-                            float alpha_1 = 1.0F,
-                            std::size_t max_concurrency = 0);
+void register_default_tools(
+    setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,
+    setr::core::TreeStore &store,
+    const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
+    setr::core::Calibration &calib, std::size_t default_budget, float alpha_1 = 1.0F,
+    std::size_t max_concurrency = 0);
 
-}  // namespace tree_rag::app
+}  // namespace setr::app

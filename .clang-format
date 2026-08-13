@@ -1,0 +1,16 @@
+BasedOnStyle: LLVM
+
+Language: Cpp
+
+ColumnLimit: 100
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+
+SpacesBeforeTrailingComments: 2
+IndentAccessModifiers: false
+
+AllowShortFunctionsOnASingleLine: InlineOnly
+AllowShortIfStatementsOnASingleLine: true
+IndentCaseLabels: true
+AllowShortCaseLabelsOnASingleLine: true

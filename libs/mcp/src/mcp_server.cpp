@@ -1,4 +1,4 @@
-#include "tree_rag/mcp/mcp_server.hpp"
+#include "setr/mcp/mcp_server.hpp"
 
 #include <optional>
 #include <stdexcept>
@@ -6,37 +6,33 @@
 #include <string_view>
 #include <utility>
 
-namespace tree_rag::mcp {
+namespace setr::mcp {
 namespace {
 
 // The single protocol version this server speaks (MCP 2025-06-18 revision). The
 // supported set is EXACTLY this one version: initialize negotiation echoes the
 // client's requested version only when it equals this string.
-constexpr const char* kSupportedProtocolVersion = "2025-06-18";
+constexpr const char *kSupportedProtocolVersion = "2025-06-18";
 
 // Pinned JSON-RPC 2.0 error message texts (spec §5.1). These exact strings are
 // asserted by the protocol tests — they are contract, never paraphrased.
-constexpr const char* kParseErrorMessage = "Parse error";
-constexpr const char* kInvalidRequestMessage = "Invalid Request";
-constexpr const char* kMethodNotFoundMessage = "Method not found";
-constexpr const char* kInvalidParamsMessage = "Invalid params";
-constexpr const char* kInternalErrorMessage = "Internal error";
+constexpr const char *kParseErrorMessage = "Parse error";
+constexpr const char *kInvalidRequestMessage = "Invalid Request";
+constexpr const char *kMethodNotFoundMessage = "Method not found";
+constexpr const char *kInvalidParamsMessage = "Invalid params";
+constexpr const char *kInternalErrorMessage = "Internal error";
 
-std::string error_line(int code, const char* message, const nlohmann::json& id) {
-    return nlohmann::json({{"jsonrpc", "2.0"},
-                           {"error", {{"code", code}, {"message", message}}},
-                           {"id", id}})
+std::string error_line(int code, const char *message, const nlohmann::json &id) {
+    return nlohmann::json(
+               {{"jsonrpc", "2.0"}, {"error", {{"code", code}, {"message", message}}}, {"id", id}})
         .dump();
 }
 
-std::string result_line(nlohmann::json result, const nlohmann::json& id) {
-    return nlohmann::json({{"jsonrpc", "2.0"},
-                           {"result", std::move(result)},
-                           {"id", id}})
-        .dump();
+std::string result_line(nlohmann::json result, const nlohmann::json &id) {
+    return nlohmann::json({{"jsonrpc", "2.0"}, {"result", std::move(result)}, {"id", id}}).dump();
 }
 
-nlohmann::json tool_result_payload(const McpToolResult& result) {
+nlohmann::json tool_result_payload(const McpToolResult &result) {
     nlohmann::json payload;
     payload["content"] = nlohmann::json::array();
     payload["content"].push_back({{"type", "text"}, {"text", result.text}});
@@ -52,7 +48,7 @@ nlohmann::json tool_result_payload(const McpToolResult& result) {
 // are all present. NO range checks happen here — `minimum` is advisory, and the
 // handler owns the semantic checks (empty prompt, budget < 1). Unknown extra
 // properties are ignored (documented in the header).
-bool matches_schema_type(const nlohmann::json& value, const nlohmann::json& property) {
+bool matches_schema_type(const nlohmann::json &value, const nlohmann::json &property) {
     const auto type = property.find("type");
     if (type == property.end() || !type->is_string()) {
         return true;  // a schema without a type constraint never rejects
@@ -79,13 +75,13 @@ bool matches_schema_type(const nlohmann::json& value, const nlohmann::json& prop
     return true;  // an unknown schema type imposes no constraint
 }
 
-bool validate_arguments(const nlohmann::json& arguments, const nlohmann::json& schema) {
+bool validate_arguments(const nlohmann::json &arguments, const nlohmann::json &schema) {
     if (!arguments.is_object()) {
         return false;
     }
     const auto required = schema.find("required");
     if (required != schema.end() && required->is_array()) {
-        for (const auto& name : *required) {
+        for (const auto &name : *required) {
             if (!name.is_string() || !arguments.contains(name.get<std::string>())) {
                 return false;
             }
@@ -109,18 +105,18 @@ bool validate_arguments(const nlohmann::json& arguments, const nlohmann::json& s
 
 }  // namespace
 
-McpServer::McpServer(McpServerInfo info) : info_(std::move(info)) {}
+McpServer::McpServer(McpServerInfo info) : info_(std::move(info)) {
+}
 
 void McpServer::register_tool(std::string name, std::string description,
                               nlohmann::json input_schema, McpToolHandler handler) {
-    for (const ToolDescriptor& tool : tools_) {
+    for (const ToolDescriptor &tool : tools_) {
         if (tool.name == name) {
-            throw std::invalid_argument("McpServer::register_tool: duplicate tool name \"" +
-                                        name + "\"");
+            throw std::invalid_argument("McpServer::register_tool: duplicate tool name \"" + name +
+                                        "\"");
         }
     }
-    tools_.push_back(
-        ToolDescriptor{name, std::move(description), std::move(input_schema)});
+    tools_.push_back(ToolDescriptor{name, std::move(description), std::move(input_schema)});
     handlers_.push_back(std::move(handler));
 }
 
@@ -135,7 +131,7 @@ std::optional<std::string> McpServer::handle_line(std::string_view line) {
     nlohmann::json request;
     try {
         request = nlohmann::json::parse(line.begin(), line.end());
-    } catch (const nlohmann::json::parse_error&) {
+    } catch (const nlohmann::json::parse_error &) {
         return error_line(kParseError, kParseErrorMessage, nullptr);
     }
 
@@ -143,8 +139,7 @@ std::optional<std::string> McpServer::handle_line(std::string_view line) {
         return error_line(kInvalidRequest, kInvalidRequestMessage, nullptr);
     }
     const auto jsonrpc = request.find("jsonrpc");
-    if (jsonrpc == request.end() || !jsonrpc->is_string() ||
-        jsonrpc->get<std::string>() != "2.0") {
+    if (jsonrpc == request.end() || !jsonrpc->is_string() || jsonrpc->get<std::string>() != "2.0") {
         return error_line(kInvalidRequest, kInvalidRequestMessage, nullptr);
     }
     const auto method = request.find("method");
@@ -185,8 +180,8 @@ std::optional<std::string> McpServer::handle_line(std::string_view line) {
     return error_line(kMethodNotFound, kMethodNotFoundMessage, request_id);
 }
 
-std::optional<std::string> McpServer::handle_initialize(const nlohmann::json& request,
-                                                        const nlohmann::json& id) const {
+std::optional<std::string> McpServer::handle_initialize(const nlohmann::json &request,
+                                                        const nlohmann::json &id) const {
     // Version negotiation per the MCP spec: the client requests a version; the
     // server responds with the version IT supports. A missing or non-string
     // protocolVersion is an invalid initialize request (-32602); any other
@@ -200,19 +195,18 @@ std::optional<std::string> McpServer::handle_initialize(const nlohmann::json& re
     if (requested == params->end() || !requested->is_string()) {
         return error_line(kInvalidParams, kInvalidParamsMessage, id);
     }
-    return result_line(
-        {{"protocolVersion", kSupportedProtocolVersion},
-         {"capabilities", {{"tools", nlohmann::json::object()}}},
-         {"serverInfo", {{"name", info_.name}, {"version", info_.version}}}},
-        id);
+    return result_line({{"protocolVersion", kSupportedProtocolVersion},
+                        {"capabilities", {{"tools", nlohmann::json::object()}}},
+                        {"serverInfo", {{"name", info_.name}, {"version", info_.version}}}},
+                       id);
 }
 
-std::optional<std::string> McpServer::handle_tools_list(const nlohmann::json& id) const {
+std::optional<std::string> McpServer::handle_tools_list(const nlohmann::json &id) const {
     // Single page by design: the cursor (if any) is ignored and nextCursor is
     // intentionally omitted — the v0 tool surface is five tools (retrieve,
     // trigger_maintain, insert, build, stats).
     nlohmann::json tools = nlohmann::json::array();
-    for (const ToolDescriptor& tool : tools_) {
+    for (const ToolDescriptor &tool : tools_) {
         tools.push_back({{"name", tool.name},
                          {"description", tool.description},
                          {"inputSchema", tool.input_schema}});
@@ -220,8 +214,8 @@ std::optional<std::string> McpServer::handle_tools_list(const nlohmann::json& id
     return result_line({{"tools", std::move(tools)}}, id);
 }
 
-std::optional<std::string> McpServer::handle_tools_call(const nlohmann::json& request,
-                                                        const nlohmann::json& id) const {
+std::optional<std::string> McpServer::handle_tools_call(const nlohmann::json &request,
+                                                        const nlohmann::json &id) const {
     // SINGLE-OWNER argument validation: the dispatch layer owns the shape/type
     // checks; the handler owns the semantic checks. Failures here are -32602.
     const auto params = request.find("params");
@@ -241,8 +235,7 @@ std::optional<std::string> McpServer::handle_tools_call(const nlohmann::json& re
     // arguments). Present-but-non-object is rejected by validate_arguments.
     const auto arguments = params->find("arguments");
     const nlohmann::json empty_arguments = nlohmann::json::object();
-    const nlohmann::json& args =
-        (arguments == params->end()) ? empty_arguments : *arguments;
+    const nlohmann::json &args = (arguments == params->end()) ? empty_arguments : *arguments;
     if (!validate_arguments(args, tools_[*index].input_schema)) {
         return error_line(kInvalidParams, kInvalidParamsMessage, id);
     }
@@ -251,22 +244,22 @@ std::optional<std::string> McpServer::handle_tools_call(const nlohmann::json& re
     // anything else is a protocol-level internal error.
     try {
         return result_line(tool_result_payload(handlers_[*index](args)), id);
-    } catch (const std::invalid_argument& ex) {
+    } catch (const std::invalid_argument &ex) {
         return result_line(tool_result_payload(McpToolResult{ex.what(), true}), id);
-    } catch (const std::runtime_error& ex) {
+    } catch (const std::runtime_error &ex) {
         return result_line(tool_result_payload(McpToolResult{ex.what(), true}), id);
-    } catch (const std::logic_error& ex) {
+    } catch (const std::logic_error &ex) {
         // Catch-by-type is the deliberate limit of distinguishability: it also
         // admits std::out_of_range/std::length_error to isError — narrower than
         // assemble_context's corrupt-cut intent, but types are all we can
         // distinguish.
         return result_line(tool_result_payload(McpToolResult{ex.what(), true}), id);
-    } catch (const std::exception&) {
+    } catch (const std::exception &) {
         return error_line(kInternalError, kInternalErrorMessage, id);
     }
 }
 
-std::optional<std::size_t> McpServer::find_tool(const std::string& name) const {
+std::optional<std::size_t> McpServer::find_tool(const std::string &name) const {
     for (std::size_t i = 0; i < tools_.size(); ++i) {
         if (tools_[i].name == name) {
             return i;
@@ -275,7 +268,7 @@ std::optional<std::size_t> McpServer::find_tool(const std::string& name) const {
     return std::nullopt;
 }
 
-void serve_stdio(McpServer& server, std::istream& in, std::ostream& out) {
+void serve_stdio(McpServer &server, std::istream &in, std::ostream &out) {
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') {
@@ -292,4 +285,4 @@ void serve_stdio(McpServer& server, std::istream& in, std::ostream& out) {
     }
 }
 
-}  // namespace tree_rag::mcp
+}  // namespace setr::mcp

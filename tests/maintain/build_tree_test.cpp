@@ -32,29 +32,29 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/core/tree_store.hpp"
-#include "tree_rag/maintain/build_tree.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
-#include "tree_rag/store/sqlite_tree_store.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/core/tree_store.hpp"
+#include "setr/maintain/build_tree.hpp"
+#include "setr/maintain/target_llm.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
-namespace core = tree_rag::core;
-namespace maintain = tree_rag::maintain;
-namespace store = tree_rag::store;
+namespace core = setr::core;
+namespace maintain = setr::maintain;
+namespace store = setr::store;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // Floating-point equality within an explicit tolerance (binary-exact dyadic
@@ -71,7 +71,7 @@ constexpr double kTol = 1e-4;
 // all-zeros. `embed_count()` exposes how many texts the pipeline embedded — the
 // 0-leaf build must embed nothing.
 class FakeEmbedder : public core::Embedder {
-   public:
+  public:
     explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
 
     std::size_t dim() const override { return dim_; }
@@ -104,7 +104,7 @@ class FakeEmbedder : public core::Embedder {
     // concurrently: embed() reads this map without a lock.
     std::map<std::string, std::vector<float>> overrides;
 
-   private:
+  private:
     std::size_t dim_;
     mutable std::atomic<std::size_t> embed_count_{0};
 };
@@ -114,10 +114,10 @@ class FakeEmbedder : public core::Embedder {
 // overshoots the intended call count degrades gracefully instead of throwing).
 // Every request is copied so the tests can assert prompt shape and call order.
 class FakeLLM : public maintain::TargetLLM {
-   public:
+  public:
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
@@ -139,7 +139,7 @@ class FakeLLM : public maintain::TargetLLM {
         return (call_count_ < script_.size()) ? script_.size() - call_count_ : 0;
     }
 
-   private:
+  private:
     std::vector<std::string> script_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
@@ -149,9 +149,9 @@ class FakeLLM : public maintain::TargetLLM {
 // The text of the FIRST child from a summarizer user message (the "Child 1: "
 // line). The (C1) template always emits it for an internal parent, so the
 // fallback is unreachable in practice; it exists only to keep the reply total.
-std::string first_child_text(const maintain::ChatParams& params) {
+std::string first_child_text(const maintain::ChatParams &params) {
     const std::string needle = "Child 1: ";
-    const std::string& user = params.messages[1].content;
+    const std::string &user = params.messages[1].content;
     const std::size_t start = user.find(needle);
     if (start == std::string::npos) {
         return "summary";
@@ -168,8 +168,8 @@ std::string first_child_text(const maintain::ChatParams& params) {
 // mutex-guarded request log (the Phase 1 pattern), so parallel builds can
 // share one instance.
 class ContentFakeLLM : public maintain::TargetLLM {
-   public:
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+  public:
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         ++call_count_;
@@ -186,7 +186,7 @@ class ContentFakeLLM : public maintain::TargetLLM {
         return requests_;
     }
 
-   private:
+  private:
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
     mutable std::mutex requests_mutex_;
@@ -200,10 +200,10 @@ class ContentFakeLLM : public maintain::TargetLLM {
 // rethrows the lowest failing job index — the same type and message the serial
 // path's first failing community throws.
 class MarkerThrowLLM : public maintain::TargetLLM {
-   public:
+  public:
     explicit MarkerThrowLLM(std::string marker) : marker_(std::move(marker)) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         ++call_count_;
@@ -217,7 +217,7 @@ class MarkerThrowLLM : public maintain::TargetLLM {
 
     std::size_t call_count() const { return call_count_.load(); }
 
-   private:
+  private:
     std::string marker_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
@@ -227,15 +227,13 @@ class MarkerThrowLLM : public maintain::TargetLLM {
 // A TreeStore that absorbs saves without persisting — the abstract-interface
 // test double for every case where persistence is not the thing under test.
 class NoopTreeStore : public core::TreeStore {
-   public:
-    void save_tree(const core::Tree&) override {}
+  public:
+    void save_tree(const core::Tree &) override {}
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
     void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override {
-        return {1.0F, 1.0F};
-    }
+    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
 };
 
 // A TreeStore that FAILS LOUDLY on save — the Phase 3 failure-atomicity spy: a
@@ -243,17 +241,15 @@ class NoopTreeStore : public core::TreeStore {
 // loop), so if it does, this logic_error escapes where the LLM error was
 // expected and the parity CHECK fails with the spy's message.
 class SaveFailTreeStore : public core::TreeStore {
-   public:
-    void save_tree(const core::Tree&) override {
+  public:
+    void save_tree(const core::Tree &) override {
         throw std::logic_error("SaveFailTreeStore: save_tree reached by a failed build");
     }
     core::Tree load_tree() const override {
         throw std::runtime_error("SaveFailTreeStore: load_tree unsupported in this test");
     }
     void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override {
-        return {1.0F, 1.0F};
-    }
+    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
 };
 
 // A unique temp DB path under the system temp dir; removed on destruction
@@ -261,10 +257,9 @@ class SaveFailTreeStore : public core::TreeStore {
 struct TempDb {
     std::filesystem::path path;
     TempDb() {
-        const std::string name =
-            "tree_rag_build_tree_test_" +
-            std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-            std::to_string(g_serial++);
+        const std::string name = "setr_build_tree_test_" +
+                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                                 std::to_string(g_serial++);
         path = std::filesystem::temp_directory_path() / name;
     }
     ~TempDb() {
@@ -279,7 +274,7 @@ int TempDb::g_serial = 0;
 // Harness helpers
 // -----------------------------------------------------------------------------------
 
-bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -291,13 +286,13 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-std::size_t node_count(const core::Tree& t) {
+std::size_t node_count(const core::Tree &t) {
     std::size_t n = 0;
     while (true) {
         try {
             (void)t.node(static_cast<core::NodeId>(n));
             ++n;
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             break;
         }
     }
@@ -305,7 +300,7 @@ std::size_t node_count(const core::Tree& t) {
 }
 
 // The set of nodes reachable from the root by child_id traversal.
-std::vector<bool> reachable_from_root(const core::Tree& t) {
+std::vector<bool> reachable_from_root(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::vector<bool> seen(n, false);
     std::vector<core::NodeId> stack{t.root()};
@@ -327,7 +322,7 @@ std::vector<bool> reachable_from_root(const core::Tree& t) {
 // True when exactly `leaf_count` leaf nodes are reachable from the root (the
 // built arena's only leaves are the input leaves, so this proves every input
 // leaf is reachable and no other leaf exists).
-bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
+bool all_leaves_reachable(const core::Tree &t, std::size_t leaf_count) {
     const std::vector<bool> seen = reachable_from_root(t);
     std::size_t leaves_seen = 0;
     for (std::size_t i = 0; i < seen.size(); ++i) {
@@ -341,7 +336,7 @@ bool all_leaves_reachable(const core::Tree& t, std::size_t leaf_count) {
 // True when every non-root node appears in exactly one parent's child list
 // (total child references == node_count - 1): no orphaned, no double-parented
 // nodes.
-bool no_orphan(const core::Tree& t) {
+bool no_orphan(const core::Tree &t) {
     const std::size_t n = node_count(t);
     std::size_t total_children = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -352,7 +347,7 @@ bool no_orphan(const core::Tree& t) {
 
 // True when every input leaf (arena ids 0..leaf_count-1) appears in exactly one
 // parent's child list.
-bool leaves_covered_exactly_once(const core::Tree& t, std::size_t leaf_count) {
+bool leaves_covered_exactly_once(const core::Tree &t, std::size_t leaf_count) {
     const std::size_t n = node_count(t);
     std::size_t references = 0;
     for (std::size_t i = 0; i < n; ++i) {
@@ -398,7 +393,7 @@ struct ParallelBuild {
     std::size_t llm_calls{0};
 };
 
-ParallelBuild build_circle_tree(const std::vector<maintain::LeafInput>& leaves,
+ParallelBuild build_circle_tree(const std::vector<maintain::LeafInput> &leaves,
                                 std::size_t max_concurrency) {
     FakeEmbedder emb(2);
     for (std::size_t j = 0; j < 8; ++j) {
@@ -425,7 +420,7 @@ ParallelBuild build_circle_tree(const std::vector<maintain::LeafInput>& leaves,
 // True when two float vectors are BIT-identical (raw bit patterns via
 // bit_cast): the parity contract demands byte-identical arena content, so any
 // -0.0/0.0 difference or reordering must FAIL loudly, not pass approximately.
-bool bit_exact_floats(const std::vector<float>& a, const std::vector<float>& b) {
+bool bit_exact_floats(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -441,16 +436,16 @@ bool bit_exact_floats(const std::vector<float>& a, const std::vector<float>& b) 
 // and per node the same text, is_leaf, child_ids, subtree_depth, loss, and
 // BIT-EXACT own_embedding and fidelity (the Phase 3 serial-vs-parallel parity
 // contract — the parallel batch must leave a byte-identical arena).
-bool arenas_identical(const core::Tree& a, const core::Tree& b) {
+bool arenas_identical(const core::Tree &a, const core::Tree &b) {
     const std::size_t n = node_count(a);
     if (n != node_count(b) || a.root() != b.root()) {
         return false;
     }
     for (std::size_t i = 0; i < n; ++i) {
-        const core::Node& na = a.node(static_cast<core::NodeId>(i));
-        const core::Node& nb = b.node(static_cast<core::NodeId>(i));
-        if (na.text != nb.text || na.is_leaf != nb.is_leaf ||
-            na.child_ids != nb.child_ids || na.subtree_depth != nb.subtree_depth ||
+        const core::Node &na = a.node(static_cast<core::NodeId>(i));
+        const core::Node &nb = b.node(static_cast<core::NodeId>(i));
+        if (na.text != nb.text || na.is_leaf != nb.is_leaf || na.child_ids != nb.child_ids ||
+            na.subtree_depth != nb.subtree_depth ||
             std::bit_cast<std::uint32_t>(na.loss) != std::bit_cast<std::uint32_t>(nb.loss) ||
             !bit_exact_floats(na.own_embedding.values, nb.own_embedding.values) ||
             !bit_exact_floats(na.fidelity, nb.fidelity)) {
@@ -463,19 +458,19 @@ bool arenas_identical(const core::Tree& a, const core::Tree& b) {
 // Fail-fast assertions: a call that throws the expected exception type returns
 // true; any OTHER exception type propagates (a wrong-type throw is a loud test
 // failure).
-bool throws_logic_error(const std::function<void()>& fn) {
+bool throws_logic_error(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::logic_error&) {
+    } catch (const std::logic_error &) {
         return true;
     }
     return false;
 }
 
-bool throws_invalid_argument(const std::function<void()>& fn) {
+bool throws_invalid_argument(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument &) {
         return true;
     }
     return false;
@@ -505,7 +500,7 @@ void run_zero_leaves() {
     bool threw = false;
     try {
         (void)reader.load_tree();
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error &) {
         threw = true;
     }
     CHECK(threw, "the empty build must persist an empty set (load_tree throws)", "zero");
@@ -528,7 +523,7 @@ void run_one_leaf() {
 
         CHECK(res.root == 0, "the single leaf must be the root (id 0)", "one");
         CHECK(node_count(res.tree) == 1, "one leaf must produce exactly one node", "one");
-        const core::Node& n = res.tree.node(res.root);
+        const core::Node &n = res.tree.node(res.root);
         CHECK(n.is_leaf, "the single node must be a leaf", "one");
         CHECK(n.text == "solo", "the leaf must carry the input text", "one");
         CHECK(floats_approx(n.fidelity, {0.0F, 0.0F}) && n.loss == 0.0F,
@@ -555,16 +550,15 @@ void run_three_leaves_single_root() {
     {
         store::SqliteTreeStore store(db.path);
         FakeEmbedder emb(2);
-        for (const char* t : {"L1", "L2", "L3"}) {
+        for (const char *t : {"L1", "L2", "L3"}) {
             emb.overrides[t] = {1.0F, 0.0F};
         }
         emb.overrides["root draft"] = {1.0F, 0.0F};
         FakeLLM llm({"root draft"});
 
         const maintain::BuildResult res = maintain::build_tree(
-            {maintain::LeafInput{"L1"}, maintain::LeafInput{"L2"},
-             maintain::LeafInput{"L3"}},
-            emb, llm, store, maintain::BuildOptions{});
+            {maintain::LeafInput{"L1"}, maintain::LeafInput{"L2"}, maintain::LeafInput{"L3"}}, emb,
+            llm, store, maintain::BuildOptions{});
 
         CHECK(node_count(res.tree) == 4, "3 leaves + 1 root must be 4 nodes", "three");
         CHECK(!res.tree.node(res.root).is_leaf, "the root must be internal", "three");
@@ -622,11 +616,10 @@ void run_two_clusters_multi_level() {
         const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
 
         const core::NodeId root = res.root;
-        CHECK(node_count(res.tree) == 15,
-              "12 leaves + 2 level-1 + 1 root must be 15 nodes", "clusters");
-        CHECK(llm.call_count() == 3 && llm.remaining() == 0,
-              "the two cluster drafts + the root draft must be consumed exactly",
+        CHECK(node_count(res.tree) == 15, "12 leaves + 2 level-1 + 1 root must be 15 nodes",
               "clusters");
+        CHECK(llm.call_count() == 3 && llm.remaining() == 0,
+              "the two cluster drafts + the root draft must be consumed exactly", "clusters");
         CHECK(res.tree.node(root).child_ids == std::vector<core::NodeId>({12, 13}),
               "the root must hold the two level-1 nodes in creation order", "clusters");
         CHECK(res.tree.node(12).child_ids == std::vector<core::NodeId>({0, 1, 2, 3, 4, 5}),
@@ -639,21 +632,19 @@ void run_two_clusters_multi_level() {
 
         std::size_t max_children = 0;
         for (std::size_t i = 0; i < node_count(res.tree); ++i) {
-            const core::Node& node = res.tree.node(static_cast<core::NodeId>(i));
+            const core::Node &node = res.tree.node(static_cast<core::NodeId>(i));
             if (!node.is_leaf) {
                 max_children = std::max(max_children, node.child_ids.size());
             }
         }
-        CHECK(max_children <= 7, "every internal node must respect the arity cap",
+        CHECK(max_children <= 7, "every internal node must respect the arity cap", "clusters");
+        CHECK(all_leaves_reachable(res.tree, 12), "all 12 leaves must be reachable from the root",
               "clusters");
-        CHECK(all_leaves_reachable(res.tree, 12),
-              "all 12 leaves must be reachable from the root", "clusters");
         core::Tree mutable_tree = res.tree;
         CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(mutable_tree, 2); }),
               "the canonical DP must not throw over the built arena", "clusters");
         CHECK(res.tree.node(root).subtree_depth == 2,
-              "the root's subtree depth must be 2 (root -> level-1 -> leaves)",
-              "clusters");
+              "the root's subtree depth must be 2 (root -> level-1 -> leaves)", "clusters");
     }
 
     store::SqliteTreeStore reader(db.path);
@@ -691,7 +682,7 @@ void run_arity_cap_twenty() {
         std::size_t internal = 0;
         std::size_t max_children = 0;
         for (std::size_t i = 0; i < total; ++i) {
-            const core::Node& node = res.tree.node(static_cast<core::NodeId>(i));
+            const core::Node &node = res.tree.node(static_cast<core::NodeId>(i));
             if (!node.is_leaf) {
                 ++internal;
                 max_children = std::max(max_children, node.child_ids.size());
@@ -699,20 +690,18 @@ void run_arity_cap_twenty() {
         }
         CHECK(internal >= 1, "20 leaves must produce at least one internal node", "arity");
         CHECK(max_children <= 7, "every internal node must respect the arity cap", "arity");
-        CHECK(all_leaves_reachable(res.tree, 20),
-              "all 20 leaves must be reachable from the root", "arity");
+        CHECK(all_leaves_reachable(res.tree, 20), "all 20 leaves must be reachable from the root",
+              "arity");
         CHECK(leaves_covered_exactly_once(res.tree, 20),
               "each input leaf must be covered exactly once", "arity");
         CHECK(no_orphan(res.tree), "no node may be orphaned", "arity");
         CHECK(total == 20 + internal,
-              "the arena must hold exactly the 20 leaves plus the internal nodes",
-              "arity");
+              "the arena must hold exactly the 20 leaves plus the internal nodes", "arity");
         core::Tree mutable_tree = res.tree;
         CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(mutable_tree, 2); }),
               "the canonical DP must not throw over the built arena", "arity");
         CHECK(llm.call_count() == internal && llm.remaining() == 0,
-              "every internal node costs exactly one in-budget draft (no re-prompts)",
-              "arity");
+              "every internal node costs exactly one in-budget draft (no re-prompts)", "arity");
     }
 
     store::SqliteTreeStore reader(db.path);
@@ -724,8 +713,7 @@ void run_arity_cap_twenty() {
         }
     }
     CHECK(node_count(loaded) == 20 + loaded_internal,
-          "the persisted tree must hold exactly 20 leaves plus the internal nodes",
-          "arity");
+          "the persisted tree must hold exactly 20 leaves plus the internal nodes", "arity");
 }
 
 // -----------------------------------------------------------------------------------
@@ -739,13 +727,11 @@ void run_guards() {
         FakeLLM llm({});
         NoopTreeStore store;
         const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree(
-                {maintain::LeafInput{"   \t\n"}}, emb, llm, store,
-                maintain::BuildOptions{});
+            (void)maintain::build_tree({maintain::LeafInput{"   \t\n"}}, emb, llm, store,
+                                       maintain::BuildOptions{});
         });
         CHECK(threw, "a blank leaf text must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the blank-text guard must fire before any call",
-              "guard");
+        CHECK(llm.call_count() == 0, "the blank-text guard must fire before any call", "guard");
     }
 
     // embedder.dim() == 0 -> std::logic_error.
@@ -754,9 +740,8 @@ void run_guards() {
         FakeLLM llm({});
         NoopTreeStore store;
         const bool threw = throws_logic_error([&] {
-            (void)maintain::build_tree(
-                {maintain::LeafInput{"fact"}}, emb, llm, store,
-                maintain::BuildOptions{});
+            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store,
+                                       maintain::BuildOptions{});
         });
         CHECK(threw, "embedder.dim()==0 must throw std::logic_error", "guard");
         CHECK(llm.call_count() == 0, "the dim guard must fire before any call", "guard");
@@ -770,12 +755,10 @@ void run_guards() {
         maintain::BuildOptions opts;
         opts.resolution = 0.0F;
         const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree(
-                {maintain::LeafInput{"fact"}}, emb, llm, store, opts);
+            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store, opts);
         });
         CHECK(threw, "opts.resolution == 0 must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the resolution guard must fire before any call",
-              "guard");
+        CHECK(llm.call_count() == 0, "the resolution guard must fire before any call", "guard");
     }
 
     // k_neighbors 0 -> std::invalid_argument.
@@ -786,12 +769,10 @@ void run_guards() {
         maintain::BuildOptions opts;
         opts.k_neighbors = 0;
         const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree(
-                {maintain::LeafInput{"fact"}}, emb, llm, store, opts);
+            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store, opts);
         });
         CHECK(threw, "opts.k_neighbors == 0 must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the k_neighbors guard must fire before any call",
-              "guard");
+        CHECK(llm.call_count() == 0, "the k_neighbors guard must fire before any call", "guard");
     }
 
     // min_comm_size 0 -> std::invalid_argument.
@@ -802,12 +783,10 @@ void run_guards() {
         maintain::BuildOptions opts;
         opts.min_comm_size = 0;
         const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree(
-                {maintain::LeafInput{"fact"}}, emb, llm, store, opts);
+            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store, opts);
         });
         CHECK(threw, "opts.min_comm_size == 0 must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the min_comm_size guard must fire before any call",
-              "guard");
+        CHECK(llm.call_count() == 0, "the min_comm_size guard must fire before any call", "guard");
     }
 
     // arity_cap 0 -> std::invalid_argument.
@@ -818,12 +797,10 @@ void run_guards() {
         maintain::BuildOptions opts;
         opts.arity_cap = 0;
         const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree(
-                {maintain::LeafInput{"fact"}}, emb, llm, store, opts);
+            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store, opts);
         });
         CHECK(threw, "opts.arity_cap == 0 must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the arity_cap guard must fire before any call",
-              "guard");
+        CHECK(llm.call_count() == 0, "the arity_cap guard must fire before any call", "guard");
     }
 }
 
@@ -845,25 +822,22 @@ void run_parallel_parity() {
     std::size_t parents_over_leaves = 0;
     const std::size_t total = node_count(serial.result.tree);
     for (std::size_t i = 0; i < total; ++i) {
-        const core::Node& n = serial.result.tree.node(static_cast<core::NodeId>(i));
+        const core::Node &n = serial.result.tree.node(static_cast<core::NodeId>(i));
         bool all_leaf_children = !n.is_leaf && !n.child_ids.empty();
         for (const core::NodeId child : n.child_ids) {
-            all_leaf_children = all_leaf_children &&
-                                serial.result.tree.node(child).is_leaf;
+            all_leaf_children = all_leaf_children && serial.result.tree.node(child).is_leaf;
         }
         if (all_leaf_children) {
             ++parents_over_leaves;
         }
     }
     CHECK(parents_over_leaves == 8,
-          "level 0 must recover the 8 clusters (> 7 communities -> batch path)",
-          "parity");
+          "level 0 must recover the 8 clusters (> 7 communities -> batch path)", "parity");
     CHECK(serial.result.tree.node(serial.result.root).subtree_depth >= 2,
           "the build must span at least 2 levels", "parity");
     // 8 level-0 drafts + 4 level-1 drafts + 1 root draft (each parent in the
     // circle corpus is a 2-token in-budget reply -> exactly one call).
-    CHECK(serial.llm_calls == 13, "the serial oracle must make exactly 13 calls",
-          "parity");
+    CHECK(serial.llm_calls == 13, "the serial oracle must make exactly 13 calls", "parity");
 
     // Every parallel config must reproduce the serial arena BIT-EXACTLY and
     // make the same number of LLM calls; 5 iterations each shake out races.
@@ -906,9 +880,9 @@ std::string expect_marker_failure(std::size_t max_concurrency) {
 
     try {
         (void)maintain::build_tree(leaves, emb, llm, store, opts);
-    } catch (const std::runtime_error& e) {
+    } catch (const std::runtime_error &e) {
         return e.what();
-    } catch (const std::exception& e) {
+    } catch (const std::exception &e) {
         // A NON-runtime_error escaping means persistence was reached (the save
         // spy) or a different contract broke — both must fail the parity CHECK.
         return std::string("unexpected exception type: ") + e.what();
@@ -920,8 +894,7 @@ void run_parallel_failure_parity() {
     const std::string serial_message = expect_marker_failure(/*max_concurrency=*/1);
     const std::string parallel_message = expect_marker_failure(/*max_concurrency=*/2);
     CHECK(serial_message == "marker-throw fake llm failure",
-          "the serial build must surface the marker throw with its message",
-          "failure parity");
+          "the serial build must surface the marker throw with its message", "failure parity");
     CHECK(parallel_message == serial_message,
           "the parallel build must throw the same type and message", "failure parity");
 }
@@ -954,10 +927,9 @@ int main() {
     run_parallel_cap_four();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-build-tree-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-build-tree-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-build-tree-test: %d CHECK(S) FAILED\n",
-                 g_failures);
+    std::fprintf(stderr, "setr-maintain-build-tree-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

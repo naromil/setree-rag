@@ -16,19 +16,19 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/maintain/leiden.hpp"
+#include "setr/maintain/leiden.hpp"
 
-namespace maintain = tree_rag::maintain;
+namespace maintain = setr::maintain;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // -----------------------------------------------------------------------------------
@@ -43,13 +43,13 @@ maintain::Graph make_graph(std::size_t n) {
 }
 
 // Add one undirected edge (weight w) to both adjacency lists.
-void add_edge(maintain::Graph& g, std::size_t a, std::size_t b, float w) {
+void add_edge(maintain::Graph &g, std::size_t a, std::size_t b, float w) {
     g.adj[a].push_back(maintain::GraphEdge{b, w});
     g.adj[b].push_back(maintain::GraphEdge{a, w});
 }
 
 // Add all-pairs edges over `verts` (an all-pairs clique at weight w).
-void add_clique(maintain::Graph& g, const std::vector<std::size_t>& verts, float w) {
+void add_clique(maintain::Graph &g, const std::vector<std::size_t> &verts, float w) {
     for (std::size_t i = 0; i < verts.size(); ++i) {
         for (std::size_t j = i + 1; j < verts.size(); ++j) {
             add_edge(g, verts[i], verts[j], w);
@@ -108,7 +108,7 @@ maintain::Graph make_random(std::size_t n, std::uint64_t seed) {
 // Partition-property helpers
 // -----------------------------------------------------------------------------------
 
-std::size_t community_count(const std::vector<std::size_t>& part) {
+std::size_t community_count(const std::vector<std::size_t> &part) {
     std::size_t k = 0;
     for (const std::size_t c : part) {
         k = std::max(k, c + 1);
@@ -118,7 +118,7 @@ std::size_t community_count(const std::vector<std::size_t>& part) {
 
 // True when every vertex is assigned exactly one id and the ids are dense
 // 0..K-1 with K <= n (none >= n; no gaps).
-bool dense_ids(const std::vector<std::size_t>& part) {
+bool dense_ids(const std::vector<std::size_t> &part) {
     const std::size_t k = community_count(part);
     if (k > part.size()) {
         return false;
@@ -138,8 +138,7 @@ bool dense_ids(const std::vector<std::size_t>& part) {
 // True when every community's induced subgraph over the graph's positive-weight
 // edges is connected (Leiden's refinement guarantee). Singleton communities are
 // trivially connected.
-bool all_communities_connected(const maintain::Graph& g,
-                               const std::vector<std::size_t>& part) {
+bool all_communities_connected(const maintain::Graph &g, const std::vector<std::size_t> &part) {
     const std::size_t k = community_count(part);
     std::vector<std::vector<std::size_t>> members(k);
     for (std::size_t v = 0; v < part.size(); ++v) {
@@ -161,7 +160,7 @@ bool all_communities_connected(const maintain::Graph& g,
             const std::size_t u = stack.back();
             stack.pop_back();
             ++count;
-            for (const maintain::GraphEdge& e : g.adj[u]) {
+            for (const maintain::GraphEdge &e : g.adj[u]) {
                 if (e.weight <= 0.0F || !in_set[e.to] || seen[e.to]) {
                     continue;
                 }
@@ -178,7 +177,7 @@ bool all_communities_connected(const maintain::Graph& g,
 
 // True when every community of `fine` is contained in ONE community of `coarse`
 // (fine is a refinement of coarse; coarse is NOT coarser than fine).
-bool refines(const std::vector<std::size_t>& fine, const std::vector<std::size_t>& coarse) {
+bool refines(const std::vector<std::size_t> &fine, const std::vector<std::size_t> &coarse) {
     const std::size_t k = community_count(fine);
     std::vector<std::vector<std::size_t>> members(k);
     for (std::size_t v = 0; v < fine.size(); ++v) {
@@ -209,12 +208,12 @@ void run_two_cliques() {
     add_edge(g, 0, 3, 0.1F);
 
     const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-    CHECK(community_count(part) == 2,
-          "γ=1.0 must split the two triangles across the weak bridge", "cliques");
-    CHECK(part[0] == part[1] && part[1] == part[2],
-          "vertices 0,1,2 must share one community", "cliques");
-    CHECK(part[3] == part[4] && part[4] == part[5],
-          "vertices 3,4,5 must share the other community", "cliques");
+    CHECK(community_count(part) == 2, "γ=1.0 must split the two triangles across the weak bridge",
+          "cliques");
+    CHECK(part[0] == part[1] && part[1] == part[2], "vertices 0,1,2 must share one community",
+          "cliques");
+    CHECK(part[3] == part[4] && part[4] == part[5], "vertices 3,4,5 must share the other community",
+          "cliques");
     CHECK(part[0] != part[3], "the two cliques must be separated", "cliques");
 
     const std::vector<std::size_t> part2 = maintain::leiden_communities(g, 1.0F);
@@ -223,12 +222,12 @@ void run_two_cliques() {
           "three consecutive runs must be identical (deterministic)", "cliques-det");
 
     const std::vector<std::size_t> lowres = maintain::leiden_communities(g, 0.5F);
-    CHECK(community_count(lowres) == 2,
-          "γ=0.5 (lower resolution) must still separate the cliques", "cliques-lowres");
+    CHECK(community_count(lowres) == 2, "γ=0.5 (lower resolution) must still separate the cliques",
+          "cliques-lowres");
 
     const std::vector<std::size_t> hires = maintain::leiden_communities(g, 10.0F);
-    CHECK(community_count(hires) > 2,
-          "γ=10 (higher resolution) must split the cliques further", "cliques-hires");
+    CHECK(community_count(hires) > 2, "γ=10 (higher resolution) must split the cliques further",
+          "cliques-hires");
 }
 
 // -----------------------------------------------------------------------------------
@@ -240,11 +239,9 @@ void run_disconnected_k4s() {
     add_clique(g, {4, 5, 6, 7}, 1.0F);
 
     const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-    CHECK(community_count(part) == 2,
-          "two disconnected K4s must stay separate at γ=1.0", "k4s");
-    CHECK(part[0] == part[1] && part[1] == part[2] && part[2] == part[3] &&
-              part[4] == part[5] && part[5] == part[6] && part[6] == part[7] &&
-              part[0] != part[4],
+    CHECK(community_count(part) == 2, "two disconnected K4s must stay separate at γ=1.0", "k4s");
+    CHECK(part[0] == part[1] && part[1] == part[2] && part[2] == part[3] && part[4] == part[5] &&
+              part[5] == part[6] && part[6] == part[7] && part[0] != part[4],
           "each K4 must be one community and the two must be separated", "k4s");
 }
 
@@ -256,8 +253,7 @@ void run_complete_k6() {
     add_clique(g, {0, 1, 2, 3, 4, 5}, 1.0F);
 
     const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-    CHECK(community_count(part) == 1,
-          "a complete K6 must be a single community at γ=1.0", "k6");
+    CHECK(community_count(part) == 1, "a complete K6 must be a single community at γ=1.0", "k6");
     CHECK(part[0] == part[5], "all six vertices must share the one community", "k6");
 }
 
@@ -268,8 +264,7 @@ void run_ring() {
     const maintain::Graph g = make_ring(10);
 
     const std::vector<std::size_t> coarse = maintain::leiden_communities(g, 0.1F);
-    CHECK(community_count(coarse) == 1,
-          "γ=0.1 must collapse the ring into one community", "ring");
+    CHECK(community_count(coarse) == 1, "γ=0.1 must collapse the ring into one community", "ring");
 
     const std::vector<std::size_t> hires = maintain::leiden_communities(g, 100.0F);
     CHECK(community_count(hires) > 1, "γ=100 must split the ring", "ring-hires");
@@ -285,15 +280,15 @@ void run_edge_cases() {
     {
         const maintain::Graph g = make_graph(1);
         const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-        CHECK(part.size() == 1 && community_count(part) == 1,
-              "a lone vertex is its own community", "edge");
+        CHECK(part.size() == 1 && community_count(part) == 1, "a lone vertex is its own community",
+              "edge");
     }
     {
         maintain::Graph g = make_graph(2);
         add_edge(g, 0, 1, 0.0F);
         const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-        CHECK(community_count(part) == 2,
-              "a zero-weight edge is not an edge: 2 communities", "edge");
+        CHECK(community_count(part) == 2, "a zero-weight edge is not an edge: 2 communities",
+              "edge");
     }
     {
         const maintain::Graph g = make_graph(0);
@@ -304,11 +299,10 @@ void run_edge_cases() {
         maintain::Graph g = make_graph(2);
         add_edge(g, 0, 1, 1.0F);
         const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-        CHECK(community_count(part) == 1,
-              "two vertices joined by weight 1.0 merge at γ=1.0", "edge");
+        CHECK(community_count(part) == 1, "two vertices joined by weight 1.0 merge at γ=1.0",
+              "edge");
         const std::vector<std::size_t> hires = maintain::leiden_communities(g, 10.0F);
-        CHECK(community_count(hires) == 2,
-              "the same pair stays split at γ=10", "edge");
+        CHECK(community_count(hires) == 2, "the same pair stays split at γ=10", "edge");
     }
 }
 
@@ -320,8 +314,8 @@ void run_path_200() {
     const maintain::Graph g = make_path(kVertices);
 
     const std::vector<std::size_t> part = maintain::leiden_communities(g, 1.0F);
-    CHECK(part.size() == kVertices,
-          "path-200 must terminate with one assignment per vertex", "path");
+    CHECK(part.size() == kVertices, "path-200 must terminate with one assignment per vertex",
+          "path");
     CHECK(dense_ids(part), "path-200 ids must be dense 0..K-1, none >= n", "path");
     CHECK(all_communities_connected(g, part),
           "every path-200 community's induced subgraph must be connected", "path");
@@ -338,10 +332,9 @@ void run_random_50() {
     const std::vector<std::size_t> p2 = maintain::leiden_communities(g, 1.0F);
     const std::vector<std::size_t> p3 = maintain::leiden_communities(g, 1.0F);
     CHECK(p1 == p2 && p2 == p3, "three runs on the fixed seed must be identical", "rand");
-    CHECK(p1.size() == 50 && dense_ids(p1),
-          "every vertex covered, ids dense 0..K-1", "rand");
-    CHECK(all_communities_connected(g, p1),
-          "every community's induced subgraph must be connected", "rand");
+    CHECK(p1.size() == 50 && dense_ids(p1), "every vertex covered, ids dense 0..K-1", "rand");
+    CHECK(all_communities_connected(g, p1), "every community's induced subgraph must be connected",
+          "rand");
 
     const std::vector<std::size_t> hires = maintain::leiden_communities(g, 10.0F);
     CHECK(refines(hires, p1),
@@ -362,9 +355,9 @@ int main() {
     run_random_50();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-leiden-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-leiden-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-leiden-test: %d CHECK(S) FAILED\n", g_failures);
+    std::fprintf(stderr, "setr-maintain-leiden-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

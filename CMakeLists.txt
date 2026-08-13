@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(tree_rag VERSION 0.1.0 LANGUAGES CXX)
+project(setr VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,14 +15,14 @@ endif()
 option(ENABLE_SANITIZERS "Enable address and undefined behavior sanitizers" ON)
 
 # Shared warning flags applied to every target (libraries and executables).
-set(TREE_RAG_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+set(SETR_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
 
 # Applies the shared warning flags plus per-config flags:
 #   - Debug + ENABLE_SANITIZERS  -> address/undefined sanitizers
 #   - Release                    -> -O3 -march=native
-function(tree_rag_configure_target target)
+function(setr_configure_target target)
     target_compile_options(${target} PRIVATE
-        $<$<COMPILE_LANGUAGE:CXX>:${TREE_RAG_WARNINGS}>)
+        $<$<COMPILE_LANGUAGE:CXX>:${SETR_WARNINGS}>)
     target_compile_options(${target} PRIVATE
         $<$<AND:$<CONFIG:Debug>,$<BOOL:${ENABLE_SANITIZERS}>>:-fsanitize=address,undefined>)
     target_link_options(${target} PRIVATE

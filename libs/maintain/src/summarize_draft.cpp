@@ -1,4 +1,4 @@
-#include "tree_rag/maintain/summarize_draft.hpp"
+#include "setr/maintain/summarize_draft.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,20 +11,20 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/tokens.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/tokens.hpp"
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
 namespace {
 
-using tree_rag::core::Embedding;
-using tree_rag::core::Node;
-using tree_rag::core::NodeId;
-using tree_rag::core::Tree;
+using setr::core::Embedding;
+using setr::core::Node;
+using setr::core::NodeId;
+using setr::core::Tree;
 
-[[noreturn]] void malformed(const std::string& message) {
+[[noreturn]] void malformed(const std::string &message) {
     throw std::logic_error(message);
 }
 
@@ -32,16 +32,14 @@ using tree_rag::core::Tree;
 // fidelity arithmetic (design decision (B): every embedding is read from stored
 // state). Reject it the moment it would participate in any computation — mirrors
 // insert_leaf's boundary check.
-void require_own_embedding(const Node& node, std::size_t d_emb, const char* role) {
+void require_own_embedding(const Node &node, std::size_t d_emb, const char *role) {
     if (node.own_embedding.values.empty()) {
-        malformed(std::string("summarize_subtree: ") + role + " id=" +
-                  std::to_string(node.id) +
+        malformed(std::string("summarize_subtree: ") + role + " id=" + std::to_string(node.id) +
                   " has an unset (empty) own_embedding; cannot score or summarize it");
     }
     if (node.own_embedding.values.size() != d_emb) {
-        malformed(std::string("summarize_subtree: ") + role + " id=" +
-                  std::to_string(node.id) + " own_embedding dimension " +
-                  std::to_string(node.own_embedding.values.size()) +
+        malformed(std::string("summarize_subtree: ") + role + " id=" + std::to_string(node.id) +
+                  " own_embedding dimension " + std::to_string(node.own_embedding.values.size()) +
                   " != d_emb=" + std::to_string(d_emb));
     }
 }
@@ -49,12 +47,11 @@ void require_own_embedding(const Node& node, std::size_t d_emb, const char* role
 // The L2 norm of a node's stored fidelity, demanding the ambient dimension so an
 // empty/uncomputed fidelity is caught instead of silently treated as zero — mirrors
 // insert_leaf's fidelity-norm check.
-float fidelity_norm(const Node& node, std::size_t d_emb) {
+float fidelity_norm(const Node &node, std::size_t d_emb) {
     if (node.fidelity.size() != d_emb) {
         malformed(std::string("summarize_subtree: node id=") + std::to_string(node.id) +
-                  " has no computed fidelity of dimension d_emb=" +
-                  std::to_string(d_emb) + " (got " +
-                  std::to_string(node.fidelity.size()) + ")");
+                  " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
+                  " (got " + std::to_string(node.fidelity.size()) + ")");
     }
     float norm_sq = 0.0F;
     for (const float v : node.fidelity) {
@@ -83,9 +80,9 @@ struct Anchor {
 // must carry a set, ambient-dimension own_embedding and a computed fidelity (else
 // std::logic_error), and a cyclic child pointer that would re-enter the walked
 // subtree throws std::logic_error (insert_leaf's cycle-guard style).
-void collect_anchors(const Tree& tree, NodeId child_id, std::size_t d_emb,
-                     const SummarizeOptions& opts, std::vector<Anchor>& out) {
-    const Node& child = tree.node(child_id);
+void collect_anchors(const Tree &tree, NodeId child_id, std::size_t d_emb,
+                     const SummarizeOptions &opts, std::vector<Anchor> &out) {
+    const Node &child = tree.node(child_id);
     const float child_fid_norm = fidelity_norm(child, d_emb);
 
     std::set<NodeId> visited;
@@ -101,7 +98,7 @@ void collect_anchors(const Tree& tree, NodeId child_id, std::size_t d_emb,
                       "re-visit id=" +
                       std::to_string(id));
         }
-        const Node& x = tree.node(id);
+        const Node &x = tree.node(id);
         require_own_embedding(x, d_emb, "anchor candidate");
         const float x_fid_norm = fidelity_norm(x, d_emb);
 
@@ -122,7 +119,7 @@ void collect_anchors(const Tree& tree, NodeId child_id, std::size_t d_emb,
     }
 
     // Top-k by score; ties -> lower arena id first (deterministic).
-    std::sort(candidates.begin(), candidates.end(), [](const Anchor& a, const Anchor& b) {
+    std::sort(candidates.begin(), candidates.end(), [](const Anchor &a, const Anchor &b) {
         if (a.score != b.score) {
             return a.score > b.score;
         }
@@ -141,13 +138,13 @@ void collect_anchors(const Tree& tree, NodeId child_id, std::size_t d_emb,
 // descendants emits no anchor block; leaves appear ONLY as anchors (full subtrees
 // are never dumped). `m` is the RAW children total — always: a soft output budget
 // (opts.summary_token_cap) never truncates inputs and never rewrites this line.
-std::string build_user_content(const Tree& tree, NodeId P, std::size_t d_emb,
-                               const SummarizeOptions& opts, std::size_t m) {
-    const Node& p = tree.node(P);
+std::string build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
+                               const SummarizeOptions &opts, std::size_t m) {
+    const Node &p = tree.node(P);
     std::string content;
     std::size_t n = 1;
     for (const NodeId child_id : p.child_ids) {
-        const Node& child = tree.node(child_id);
+        const Node &child = tree.node(child_id);
         require_own_embedding(child, d_emb, "child");
         const float child_fid_norm = fidelity_norm(child, d_emb);
 
@@ -197,10 +194,9 @@ std::string build_system_prompt(std::size_t output_budget) {
 // The (E4) correction line appended to the user message on the ONE re-prompt: the
 // previous draft measured X tokens against the output budget.
 std::string build_correction_line(std::size_t draft_tokens, std::size_t output_budget) {
-    return "Your previous response was " + std::to_string(draft_tokens) +
-           " tokens; the limit is " + std::to_string(output_budget) +
-           ". Rewrite the summary so it is at most " + std::to_string(output_budget) +
-           " tokens, keeping the same coverage.";
+    return "Your previous response was " + std::to_string(draft_tokens) + " tokens; the limit is " +
+           std::to_string(output_budget) + ". Rewrite the summary so it is at most " +
+           std::to_string(output_budget) + " tokens, keeping the same coverage.";
 }
 
 // (E4) deterministic hard truncation, applied only when BOTH drafts exceed the
@@ -217,14 +213,12 @@ std::string hard_truncate(std::string_view draft, std::size_t budget) {
     std::size_t cut = hard_limit;  // fallback: raw cut at the limit (mid-word)
     for (std::size_t i = 0; i < hard_limit; ++i) {
         const char c = draft[i];
-        if (std::isspace(static_cast<unsigned char>(c)) || c == '.' || c == '!' ||
-            c == '?') {
+        if (std::isspace(static_cast<unsigned char>(c)) || c == '.' || c == '!' || c == '?') {
             cut = i + 1;
         }
     }
     std::string result(draft.substr(0, cut));
-    while (!result.empty() &&
-           std::isspace(static_cast<unsigned char>(result.back()))) {
+    while (!result.empty() && std::isspace(static_cast<unsigned char>(result.back()))) {
         result.pop_back();
     }
     return result;
@@ -232,14 +226,13 @@ std::string hard_truncate(std::string_view draft, std::size_t budget) {
 
 }  // namespace
 
-SummarizeDraft summarize_draft(const Tree& tree, const tree_rag::core::Embedder& embedder,
-                               const TargetLLM& llm, const SummarizeOptions& opts,
-                               NodeId P) {
+SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &embedder,
+                               const TargetLLM &llm, const SummarizeOptions &opts, NodeId P) {
     // Guard clauses, before any LLM call or tree mutation.
 
     // P must exist: Tree::node(P) throws std::out_of_range (a std::logic_error
     // subclass) for a nonexistent id — propagated as-is (documented in the header).
-    const Node& p = tree.node(P);
+    const Node &p = tree.node(P);
     if (p.is_leaf) {
         malformed("summarize_subtree: P id=" + std::to_string(P) +
                   " is a leaf; only internal nodes carry summaries");
@@ -252,8 +245,7 @@ SummarizeDraft summarize_draft(const Tree& tree, const tree_rag::core::Embedder&
         throw std::invalid_argument("summarize_subtree: opts.k_anchor must be >= 1");
     }
     if (opts.alpha <= 0.0F || opts.alpha >= 1.0F) {
-        throw std::invalid_argument(
-            "summarize_subtree: opts.alpha must lie strictly in (0, 1)");
+        throw std::invalid_argument("summarize_subtree: opts.alpha must lie strictly in (0, 1)");
     }
     if (opts.epsilon < 0.0F) {
         throw std::invalid_argument("summarize_subtree: opts.epsilon must be >= 0");
@@ -269,10 +261,10 @@ SummarizeDraft summarize_draft(const Tree& tree, const tree_rag::core::Embedder&
     // child M is already positive — the M == 0 guard below is belt-and-braces.
     std::size_t m = 0;
     for (const NodeId child_id : p.child_ids) {
-        const Node& child = tree.node(child_id);
+        const Node &child = tree.node(child_id);
         require_own_embedding(child, d_emb, "child");
         (void)fidelity_norm(child, d_emb);
-        m += tree_rag::core::estimate_tokens(child.text);
+        m += setr::core::estimate_tokens(child.text);
     }
     if (m == 0) {
         malformed("summarize_subtree: children token budget M is zero");
@@ -287,8 +279,7 @@ SummarizeDraft summarize_draft(const Tree& tree, const tree_rag::core::Embedder&
     // it. With cap = 0 or cap ≥ M the output budget IS M: byte-identical to the
     // uncapped behavior.
     const std::size_t output_budget =
-        opts.summary_token_cap > 0 && opts.summary_token_cap < m ? opts.summary_token_cap
-                                                                 : m;
+        opts.summary_token_cap > 0 && opts.summary_token_cap < m ? opts.summary_token_cap : m;
 
     // Context assembly (C1) — children summaries + ε-gated anchors ONLY. The anchor
     // walks validate every descendant they touch; all of this happens before any
@@ -309,14 +300,14 @@ SummarizeDraft summarize_draft(const Tree& tree, const tree_rag::core::Embedder&
 
     SummarizeDraft draft;
     draft.text = llm.complete(params).content;
-    if (tree_rag::core::estimate_tokens(draft.text) > output_budget) {
+    if (setr::core::estimate_tokens(draft.text) > output_budget) {
         // Re-prompt ONCE with the same child/anchor content plus the correction
         // line; never more than 2 LLM calls.
         params.messages[1].content =
             user_content + "\n\n" +
-            build_correction_line(tree_rag::core::estimate_tokens(draft.text), output_budget);
+            build_correction_line(setr::core::estimate_tokens(draft.text), output_budget);
         draft.text = llm.complete(params).content;
-        if (tree_rag::core::estimate_tokens(draft.text) > output_budget) {
+        if (setr::core::estimate_tokens(draft.text) > output_budget) {
             draft.text = hard_truncate(draft.text, output_budget);
             draft.truncated = true;
         }
@@ -331,7 +322,7 @@ SummarizeDraft summarize_draft(const Tree& tree, const tree_rag::core::Embedder&
     return draft;
 }
 
-void commit_summarize(Tree& tree, NodeId P, SummarizeDraft&& draft, std::size_t d_emb,
+void commit_summarize(Tree &tree, NodeId P, SummarizeDraft &&draft, std::size_t d_emb,
                       SummarizeDpScope scope) {
     // Precondition (post-LLM boundary check, same message as pre-split): the draft
     // embedding must match the ambient dimension — an embedder contract violation
@@ -343,7 +334,7 @@ void commit_summarize(Tree& tree, NodeId P, SummarizeDraft&& draft, std::size_t 
     }
 
     // (S1/S2-b) Post-success mutation — only after a fully successful final draft.
-    Node& p = tree.node(P);
+    Node &p = tree.node(P);
     p.text = std::move(draft.text);
     p.own_embedding = Embedding{std::move(draft.embedding)};
 
@@ -352,10 +343,10 @@ void commit_summarize(Tree& tree, NodeId P, SummarizeDraft&& draft, std::size_t 
     // (compute_subtree_fidelity_loss) — one tested copy of the ADR-0003 §3-§4
     // recurrence either way.
     if (scope == SummarizeDpScope::WholeTree) {
-        tree_rag::core::compute_fidelity_loss(tree, d_emb);
+        setr::core::compute_fidelity_loss(tree, d_emb);
     } else {
-        tree_rag::core::compute_subtree_fidelity_loss(tree, P, d_emb);
+        setr::core::compute_subtree_fidelity_loss(tree, P, d_emb);
     }
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

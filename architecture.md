@@ -1,11 +1,11 @@
-# TreeSE RAG — Architecture
+# SETree — Architecture
 
-**Product:** TreeSE RAG (Tree Selective Expansion). **Code slug:** `tree_rag`.
-**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0014 (decision records).
+**Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
+**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0015 (decision records).
 
 ## 1. Overview
 
-TreeSE RAG is a retrieval algorithm for LLMs that organizes a user knowledge base into a **hierarchical summary tree** and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail. Extraction is fast (query path P50 ≤ 100ms, hard cap 1000ms) and the target LLM is **never invoked at query time** (online invariant, ADR-0002 §6). Maintenance (summarization, re-clustering, calibration) runs offline, driven by an AI maintainer.
+SETree is a retrieval algorithm for LLMs that organizes a user knowledge base into a **hierarchical summary tree** and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail. Extraction is fast (query path P50 ≤ 100ms, hard cap 1000ms) and the target LLM is **never invoked at query time** (online invariant, ADR-0002 §6). Maintenance (summarization, re-clustering, calibration) runs offline, driven by an AI maintainer.
 
 ```
                       ┌─────────────────────────────────────────────┐
@@ -26,19 +26,19 @@ TreeSE RAG is a retrieval algorithm for LLMs that organizes a user knowledge bas
 
 ## 2. Module topology (ADR-0007)
 
-All libraries are static; the namespace convention is `tree_rag::<lib>` (core uses `tree_rag::core`).
+All libraries are static; the namespace convention is `setr::<lib>` (core uses `setr::core`).
 
 | Directory | Target | Responsibility | Depends on |
 |---|---|---|---|
-| `libs/core` | `tree_rag_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cut traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
-| `libs/embed` | `tree_rag_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
-| `libs/store` | `tree_rag_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
-| `libs/maintain` | `tree_rag_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`/`enforce_arity_cap`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
-| `libs/mcp` | `tree_rag_mcp` | Protocol-pure MCP layer (slice B4): JSON-RPC 2.0 over stdio, newline-delimited messages; tools injected as `std::function` handlers; version negotiation (supported set exactly `{"2025-06-18"}`) | nlohmann-json ONLY (NOT core/maintain/store) |
-| `apps/mcp-server` | `tree-rag-mcp-server` | The MCP wiring app: binds embedder/store/LLM to the protocol layer via `register_default_tools` (the v0 tool surface: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). Startup config seam (slice B6): `config.{hpp,cpp}` loads the strict JSON calibration file (`load_config_file` + `apply_cli_overrides`, CLI > file > built-in defaults — ADR-0007 Decision 6) and wires α₁ into the trigger_maintain ε gate (ε = α₁ · fidelity_baseline, ADR-0006 §2a) | all libs |
-| `apps/playground` | `tree-rag-playground` | Smoke/demo executable | all libs |
-| `apps/benchmark` | `tree-rag-benchmark` | E15 benchmark harness: corpus reader (`corpus.{hpp,cpp}`), per-size scaling ladder over a fetched Leipzig corpus, per-rung latency proof (E14 verdict) and HNSW-mandatory decision; wires embedder + store + Target LLM (deterministic stub by default, `--llm-base-url` for the real one) to `core::retrieve`/`assemble_context` and `maintain::build_tree`; apps-sole wiring (ADR-0007 Consequence 3); exposes no MCP surface | all libs |
-| `apps/inspect` | `tree-rag-inspect` | Read-only DB inspector: dumps tree shape, per-node properties, calibration baselines and health diagnostics from an existing SQLite DB (no embedder/LLM); uses the SqliteTreeStore seam + a read-only pre-flight probe; never writes | core, store, nlohmann-json |
+| `libs/core` | `setr_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cut traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
+| `libs/embed` | `setr_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
+| `libs/store` | `setr_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
+| `libs/maintain` | `setr_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`/`enforce_arity_cap`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
+| `libs/mcp` | `setr_mcp` | Protocol-pure MCP layer (slice B4): JSON-RPC 2.0 over stdio, newline-delimited messages; tools injected as `std::function` handlers; version negotiation (supported set exactly `{"2025-06-18"}`) | nlohmann-json ONLY (NOT core/maintain/store) |
+| `apps/mcp-server` | `setr-mcp-server` | The MCP wiring app: binds embedder/store/LLM to the protocol layer via `register_default_tools` (the v0 tool surface: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). Startup config seam (slice B6): `config.{hpp,cpp}` loads the strict JSON calibration file (`load_config_file` + `apply_cli_overrides`, CLI > file > built-in defaults — ADR-0007 Decision 6) and wires α₁ into the trigger_maintain ε gate (ε = α₁ · fidelity_baseline, ADR-0006 §2a) | all libs |
+| `apps/playground` | `setr-playground` | Smoke/demo executable | all libs |
+| `apps/benchmark` | `setr-benchmark` | E15 benchmark harness: corpus reader (`corpus.{hpp,cpp}`), per-size scaling ladder over a fetched Leipzig corpus, per-rung latency proof (E14 verdict) and HNSW-mandatory decision; wires embedder + store + Target LLM (deterministic stub by default, `--llm-base-url` for the real one) to `core::retrieve`/`assemble_context` and `maintain::build_tree`; apps-sole wiring (ADR-0007 Consequence 3); exposes no MCP surface | all libs |
+| `apps/inspect` | `setr-inspect` | Read-only DB inspector: dumps tree shape, per-node properties, calibration baselines and health diagnostics from an existing SQLite DB (no embedder/LLM); uses the SqliteTreeStore seam + a read-only pre-flight probe; never writes | core, store, nlohmann-json |
 
 **The seam:** `core` depends on nothing; `maintain` depends on `core` (never the reverse). A query-only consumer (a chat host doing only `retrieve`) links just the tiny online lib and physically cannot pull in the LLM/HNSW/Leiden machinery — the online invariant is a link-level guarantee, not a code-review catch.
 
@@ -105,8 +105,8 @@ SQLite, four tables (`nodes`, `edges`, `root`, `calibration`); little-endian blo
 
 17 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke and the benchmark smoke tests skip with exit 77 when the model asset is absent):
 
-core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree, maintain_thread_pool_test, mcp, mcp_tools, mcp_config, tree_rag_inspect_test, tree_rag_benchmark_smoke.
+core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree, maintain_thread_pool_test, mcp, mcp_tools, mcp_config, setr_inspect_test, setr_benchmark_smoke.
 
 ## 9. Deployment shapes (ADR-0007)
 
-The library is the unit of truth; two consumers are planned: (1) **host-embedding** — a chat host links the library and calls `retrieve` per prompt; (2) **MCP server** — a thin wrapper exposing `retrieve`, `trigger_maintain`, `insert`, `build`, and `stats` as tools (v0 MCP tool set; `expand_node` deferred). The MCP shape is BUILT (`apps/mcp-server` + `libs/mcp`, slice B4): a protocol-pure JSON-RPC 2.0-over-stdio library with tools injected as handlers, wired by the app to the concrete embedder/store/LLM. The server boots without LLM config — `trigger_maintain` and `build` then answer with an isError tool result — and serves retrieve with an empty tree when the store holds no nodes (documented discriminated catch on the store's pinned "no nodes" message). Startup calibration (slice B6) is app-owned: `apps/mcp-server/config.cpp` parses the strict JSON config (`--config` / `TREE_RAG_CONFIG`, CLI > file > built-in defaults) and hands the merged α₁ to `register_default_tools`, whose `trigger_maintain` handler gates the offset-aware anchors at ε = α₁ · fidelity_baseline (ADR-0006 §2a).
+The library is the unit of truth; two consumers are planned: (1) **host-embedding** — a chat host links the library and calls `retrieve` per prompt; (2) **MCP server** — a thin wrapper exposing `retrieve`, `trigger_maintain`, `insert`, `build`, and `stats` as tools (v0 MCP tool set; `expand_node` deferred). The MCP shape is BUILT (`apps/mcp-server` + `libs/mcp`, slice B4): a protocol-pure JSON-RPC 2.0-over-stdio library with tools injected as handlers, wired by the app to the concrete embedder/store/LLM. The server boots without LLM config — `trigger_maintain` and `build` then answer with an isError tool result — and serves retrieve with an empty tree when the store holds no nodes (documented discriminated catch on the store's pinned "no nodes" message). Startup calibration (slice B6) is app-owned: `apps/mcp-server/config.cpp` parses the strict JSON config (`--config` / `SETR_CONFIG`, CLI > file > built-in defaults) and hands the merged α₁ to `register_default_tools`, whose `trigger_maintain` handler gates the offset-aware anchors at ε = α₁ · fidelity_baseline (ADR-0006 §2a).

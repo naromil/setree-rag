@@ -1,15 +1,14 @@
-#include "tree_rag/maintain/summarize_subtree.hpp"
+#include "setr/maintain/summarize_subtree.hpp"
 
 #include <utility>
 
-#include "tree_rag/maintain/summarize_draft.hpp"
+#include "setr/maintain/summarize_draft.hpp"
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
-SummarizeResult summarize_subtree(tree_rag::core::Tree& tree,
-                                  const tree_rag::core::Embedder& embedder,
-                                  const TargetLLM& llm, const SummarizeOptions& opts,
-                                  tree_rag::core::NodeId P) {
+SummarizeResult summarize_subtree(setr::core::Tree &tree, const setr::core::Embedder &embedder,
+                                  const TargetLLM &llm, const SummarizeOptions &opts,
+                                  setr::core::NodeId P) {
     // Phase 1 — the READ-ONLY draft phase (summarize_draft): all guards, prompt
     // assembly, at most two LLM calls, (E4) hard truncation, and the final-draft
     // embedding. The tree is never mutated here; every throw leaves it untouched.
@@ -20,10 +19,9 @@ SummarizeResult summarize_subtree(tree_rag::core::Tree& tree,
     // P.own_embedding from the draft (moves), then recomputes fidelity/loss over
     // the WHOLE tree via the canonical `core::compute_fidelity_loss` (PD1, same
     // rationale as insert_leaf).
-    commit_summarize(tree, P, std::move(draft), embedder.dim(),
-                     SummarizeDpScope::WholeTree);
+    commit_summarize(tree, P, std::move(draft), embedder.dim(), SummarizeDpScope::WholeTree);
 
     return SummarizeResult{truncated};
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

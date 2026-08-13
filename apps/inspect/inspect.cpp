@@ -1,5 +1,5 @@
 // Command-line parsing, read-only SQLite probing, and tree inspection for
-// tree-rag-inspect. parse_args mirrors the hand-rolled CLI style of
+// setr-inspect. parse_args mirrors the hand-rolled CLI style of
 // apps/mcp-server/main.cpp (no new dependencies; conversion-clean number
 // parsing under -Wconversion and -Wsign-conversion). The text and JSON
 // formatters share the fmt_float/format_row/join_ids helpers below.
@@ -24,20 +24,20 @@
 
 #include "inspect.hpp"
 
-namespace tree_rag::inspect {
+namespace setr::inspect {
 
 namespace {
 
 // Parses a decimal size >= min_value, conversion-clean under
 // -Wconversion/-Wsign-conversion (mirrors apps/mcp-server/main.cpp::parse_size).
-bool parse_size(std::string_view text, std::size_t min_value, std::size_t& out) {
+bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) {
     // Fail fast on a leading sign: strtoull("-1") succeeds as ULLONG_MAX without
     // setting errno, silently becoming the max size instead of a usage error.
     if (text.empty() || text.front() == '-' || text.front() == '+') {
         return false;
     }
     std::string owned(text);
-    char* end = nullptr;
+    char *end = nullptr;
     errno = 0;
     const unsigned long long value = std::strtoull(owned.c_str(), &end, 10);
     if (errno == ERANGE) {
@@ -58,7 +58,7 @@ bool parse_size(std::string_view text, std::size_t min_value, std::size_t& out) 
 
 // Parses a decimal node id (--node). Node ids are 64-bit on every supported
 // platform, so the size_t parse above is lossless once it passes.
-bool parse_node_id(std::string_view text, std::uint64_t& out) {
+bool parse_node_id(std::string_view text, std::uint64_t &out) {
     std::size_t parsed = 0;
     if (!parse_size(text, /*min_value=*/0, parsed)) {
         return false;
@@ -69,7 +69,7 @@ bool parse_node_id(std::string_view text, std::uint64_t& out) {
 
 }  // namespace
 
-Options parse_args(int argc, char** argv) {
+Options parse_args(int argc, char **argv) {
     Options opts;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -99,8 +99,7 @@ Options parse_args(int argc, char** argv) {
                 throw std::invalid_argument("missing value for --node");
             }
             if (!parse_node_id(*value, node_id)) {
-                throw std::invalid_argument("invalid value for --node: " +
-                                            std::string(*value));
+                throw std::invalid_argument("invalid value for --node: " + std::string(*value));
             }
             opts.node_id = node_id;
         } else if (arg == "--flat") {
@@ -116,8 +115,7 @@ Options parse_args(int argc, char** argv) {
                 throw std::invalid_argument("missing value for --top-loss");
             }
             if (!parse_size(*value, /*min_value=*/1, count)) {
-                throw std::invalid_argument("invalid value for --top-loss: " +
-                                            std::string(*value));
+                throw std::invalid_argument("invalid value for --top-loss: " + std::string(*value));
             }
             opts.top_loss = count;
         } else if (arg == "--top-fidelity") {
@@ -138,8 +136,7 @@ Options parse_args(int argc, char** argv) {
                 throw std::invalid_argument("missing value for --truncate");
             }
             if (!parse_size(*value, /*min_value=*/0, count)) {
-                throw std::invalid_argument("invalid value for --truncate: " +
-                                            std::string(*value));
+                throw std::invalid_argument("invalid value for --truncate: " + std::string(*value));
             }
             opts.truncate = count;
         } else {
@@ -160,8 +157,7 @@ Options parse_args(int argc, char** argv) {
             "--top-loss/--top-fidelity cannot be combined with --json or --flat");
     }
     if (opts.top_loss.has_value() && opts.top_fidelity.has_value()) {
-        throw std::invalid_argument(
-            "--top-loss and --top-fidelity cannot be combined");
+        throw std::invalid_argument("--top-loss and --top-fidelity cannot be combined");
     }
     if (opts.node_id.has_value() && (opts.flat || wants_top)) {
         throw std::invalid_argument(
@@ -178,46 +174,42 @@ Options parse_args(int argc, char** argv) {
 
 // Human-readable flag reference for --help (main.cpp prints it).
 std::string usage_text() {
-    return std::string(
-        "Usage: tree-rag-inspect --db <path> [options]\n"
-        "\n"
-        "Required:\n"
-        "  --db <path>          SQLite database holding the tree (required, "
-        "non-empty)\n"
-        "\n"
-        "Options:\n"
-        "  --node <id>          inspect a single node by id\n"
-        "  --flat               flat listing of all nodes\n"
-        "  --json               JSON output\n"
-        "  --full-vectors       include full embedding vectors (requires --json)\n"
-        "  --top-loss <n>       top-n nodes by loss, n >= 1\n"
-        "  --top-fidelity <n>   top-n nodes by fidelity, n >= 1\n"
-        "  --truncate <n>       truncate node text to n characters (default: 60)\n"
-        "  --help               show this usage text\n"
-        "\n"
-        "Rules:\n"
-        "  --json and --flat are mutually exclusive; both are exclusive with\n"
-        "  --top-loss/--top-fidelity, and --top-loss is exclusive with "
-        "--top-fidelity.\n"
-        "  --node is exclusive with --flat and --top-loss/--top-fidelity.\n"
-        "  --full-vectors requires --json and is exclusive with --node.\n");
+    return std::string("Usage: setr-inspect --db <path> [options]\n"
+                       "\n"
+                       "Required:\n"
+                       "  --db <path>          SQLite database holding the tree (required, "
+                       "non-empty)\n"
+                       "\n"
+                       "Options:\n"
+                       "  --node <id>          inspect a single node by id\n"
+                       "  --flat               flat listing of all nodes\n"
+                       "  --json               JSON output\n"
+                       "  --full-vectors       include full embedding vectors (requires --json)\n"
+                       "  --top-loss <n>       top-n nodes by loss, n >= 1\n"
+                       "  --top-fidelity <n>   top-n nodes by fidelity, n >= 1\n"
+                       "  --truncate <n>       truncate node text to n characters (default: 60)\n"
+                       "  --help               show this usage text\n"
+                       "\n"
+                       "Rules:\n"
+                       "  --json and --flat are mutually exclusive; both are exclusive with\n"
+                       "  --top-loss/--top-fidelity, and --top-loss is exclusive with "
+                       "--top-fidelity.\n"
+                       "  --node is exclusive with --flat and --top-loss/--top-fidelity.\n"
+                       "  --full-vectors requires --json and is exclusive with --node.\n");
 }
 
-ProbeResult probe_readonly_db(const std::string& path) {
-    sqlite3* db = nullptr;
-    const int open_rc =
-        sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
+ProbeResult probe_readonly_db(const std::string &path) {
+    sqlite3 *db = nullptr;
+    const int open_rc = sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr);
     if (open_rc != SQLITE_OK) {
         sqlite3_close(db);
         return ProbeResult{ProbeStatus::NotSqlite, "", false};
     }
-    static constexpr const char* kTables[] = {"nodes", "edges", "root",
-                                              "calibration"};
-    for (const char* table_name : kTables) {
-        sqlite3_stmt* stmt = nullptr;
+    static constexpr const char *kTables[] = {"nodes", "edges", "root", "calibration"};
+    for (const char *table_name : kTables) {
+        sqlite3_stmt *stmt = nullptr;
         const int prepare_rc = sqlite3_prepare_v2(
-            db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            -1, &stmt, nullptr);
+            db, "SELECT name FROM sqlite_master WHERE type='table' AND name=?", -1, &stmt, nullptr);
         if (prepare_rc != SQLITE_OK) {
             sqlite3_finalize(stmt);
             sqlite3_close(db);
@@ -228,8 +220,7 @@ ProbeResult probe_readonly_db(const std::string& path) {
         sqlite3_finalize(stmt);
         if (step_rc == SQLITE_DONE) {
             sqlite3_close(db);
-            return ProbeResult{ProbeStatus::MissingTable, std::string(table_name),
-                               false};
+            return ProbeResult{ProbeStatus::MissingTable, std::string(table_name), false};
         }
         if (step_rc != SQLITE_ROW) {
             // A genuine step error (e.g. SQLITE_CORRUPT) is not a missing
@@ -238,9 +229,9 @@ ProbeResult probe_readonly_db(const std::string& path) {
             return ProbeResult{ProbeStatus::NotSqlite, "", false};
         }
     }
-    sqlite3_stmt* stmt = nullptr;
-    const int prepare_rc = sqlite3_prepare_v2(
-        db, "SELECT node_id FROM root LIMIT 1", -1, &stmt, nullptr);
+    sqlite3_stmt *stmt = nullptr;
+    const int prepare_rc =
+        sqlite3_prepare_v2(db, "SELECT node_id FROM root LIMIT 1", -1, &stmt, nullptr);
     if (prepare_rc != SQLITE_OK) {
         sqlite3_finalize(stmt);
         sqlite3_close(db);
@@ -257,7 +248,7 @@ namespace {
 
 // Builds the NodeInfo snapshot of `node` as seen at `depth` in the walk, with
 // `parent` recorded from the local parent map (std::nullopt for the root).
-NodeInfo make_node_info(const core::Node& node, std::size_t depth,
+NodeInfo make_node_info(const core::Node &node, std::size_t depth,
                         std::optional<core::NodeId> parent) {
     NodeInfo info;
     info.id = node.id;
@@ -271,8 +262,7 @@ NodeInfo make_node_info(const core::Node& node, std::size_t depth,
     for (const float value : node.fidelity) {
         norm_sq += static_cast<double>(value) * static_cast<double>(value);
     }
-    info.fidelity_norm =
-        node.fidelity.empty() ? 0.0F : static_cast<float>(std::sqrt(norm_sq));
+    info.fidelity_norm = node.fidelity.empty() ? 0.0F : static_cast<float>(std::sqrt(norm_sq));
 
     info.subtree_depth = node.subtree_depth;
     info.arity = node.child_ids.size();
@@ -302,8 +292,7 @@ struct WalkState {
 // Iterative with an explicit stack so a pathological deep chain in a corrupt
 // DB cannot overflow the call stack; children are pushed in reverse so the
 // first child pops first, preserving recursive pre-order exactly.
-void walk_preorder(const core::Tree& tree, core::NodeId id, WalkState& state,
-                   Inspection& out) {
+void walk_preorder(const core::Tree &tree, core::NodeId id, WalkState &state, Inspection &out) {
     struct Frame {
         core::NodeId node_id;
         std::size_t depth;
@@ -319,24 +308,21 @@ void walk_preorder(const core::Tree& tree, core::NodeId id, WalkState& state,
         // Mark on pop: a node enqueued twice is walked once, and the second
         // pop emits the diagnostic instead of descending again.
         if (!state.visited.insert(frame.node_id).second) {
-            out.warnings.push_back("[cycle] node " +
-                                   std::to_string(frame.node_id) +
-                                   " revisited");
+            out.warnings.push_back("[cycle] node " + std::to_string(frame.node_id) + " revisited");
             continue;
         }
 
         // Resolves through Tree::node, which throws std::out_of_range for an
         // id outside the arena — a corrupt tree halts loudly instead of
         // walking on.
-        const core::Node& node = tree.node(frame.node_id);
+        const core::Node &node = tree.node(frame.node_id);
 
         const std::size_t index = out.nodes.size();
         const auto parent_it = state.parent_of.find(frame.node_id);
-        out.nodes.push_back(make_node_info(
-            node, frame.depth,
-            parent_it != state.parent_of.end()
-                ? std::optional<core::NodeId>(parent_it->second)
-                : std::nullopt));
+        out.nodes.push_back(make_node_info(node, frame.depth,
+                                           parent_it != state.parent_of.end()
+                                               ? std::optional<core::NodeId>(parent_it->second)
+                                               : std::nullopt));
         state.walked_index.emplace(frame.node_id, index);
 
         ++out.node_count;
@@ -360,16 +346,13 @@ void walk_preorder(const core::Tree& tree, core::NodeId id, WalkState& state,
 
 }  // namespace
 
-Inspection load_inspection(const core::Tree& tree, float loss_baseline,
-                           float fidelity_baseline,
-                           std::optional<std::uint64_t> wanted,
-                           bool root_row_present) {
+Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fidelity_baseline,
+                           std::optional<std::uint64_t> wanted, bool root_row_present) {
     Inspection inspection;
     inspection.root_id = tree.root();
     inspection.loss_baseline = loss_baseline;
     inspection.fidelity_baseline = fidelity_baseline;
-    inspection.defaults_in_effect =
-        loss_baseline == 1.0F && fidelity_baseline == 1.0F;
+    inspection.defaults_in_effect = loss_baseline == 1.0F && fidelity_baseline == 1.0F;
 
     // A missing root table row still leaves the arena walkable, so we walk the
     // stored root id (node 0) and say so.
@@ -384,36 +367,32 @@ Inspection load_inspection(const core::Tree& tree, float loss_baseline,
 
     // Per-node health warnings in node id order (walked nodes only; a `wanted`
     // extra does not participate).
-    for (const auto& [node_id, index] : state.walked_index) {
-        const NodeInfo& info = inspection.nodes[index];
+    for (const auto &[node_id, index] : state.walked_index) {
+        const NodeInfo &info = inspection.nodes[index];
         if (loss_baseline > 0.0F && info.loss > 2.0F * loss_baseline) {
             inspection.warnings.push_back("node " + std::to_string(node_id) +
                                           " loss exceeds 2.0x loss baseline");
         }
-        if (fidelity_baseline > 0.0F &&
-            info.fidelity_norm > 2.0F * fidelity_baseline) {
+        if (fidelity_baseline > 0.0F && info.fidelity_norm > 2.0F * fidelity_baseline) {
             inspection.warnings.push_back("node " + std::to_string(node_id) +
                                           " fidelity exceeds 2.0x fidelity baseline");
         }
         if (info.arity > 7) {
-            inspection.warnings.push_back("node " + std::to_string(node_id) +
-                                          " arity exceeds 7");
+            inspection.warnings.push_back("node " + std::to_string(node_id) + " arity exceeds 7");
         }
     }
 
     if (wanted.has_value()) {
         const core::NodeId wanted_id = *wanted;
         try {
-            const core::Node& node = tree.node(wanted_id);
+            const core::Node &node = tree.node(wanted_id);
             if (!state.visited.count(wanted_id)) {
                 // Valid but unreachable from the root: report it standalone
                 // without touching the walk tallies.
-                inspection.nodes.push_back(
-                    make_node_info(node, /*depth=*/0, std::nullopt));
+                inspection.nodes.push_back(make_node_info(node, /*depth=*/0, std::nullopt));
             }
-        } catch (const std::out_of_range&) {
-            throw std::invalid_argument("unknown node id " +
-                                        std::to_string(wanted_id));
+        } catch (const std::out_of_range &) {
+            throw std::invalid_argument("unknown node id " + std::to_string(wanted_id));
         }
     }
 
@@ -424,7 +403,7 @@ namespace {
 
 // Truncates `s` to `n` characters with a trailing ellipsis. n == 0 disables
 // truncation and short strings pass through untouched.
-std::string truncate_text(const std::string& s, std::size_t n) {
+std::string truncate_text(const std::string &s, std::size_t n) {
     if (n == 0 || s.size() <= n) {
         return s;
     }
@@ -440,7 +419,7 @@ std::string fmt_float(float v) {
 
 // One flat row, shared by format_dump and format_flat; the dump adds the
 // depth indent around it.
-std::string format_row(const NodeInfo& info, std::size_t truncate) {
+std::string format_row(const NodeInfo &info, std::size_t truncate) {
     std::string row = "[" + std::to_string(info.id) + "] ";
     row += info.is_leaf ? "LEAF" : "INTERNAL";
     row += " loss=" + fmt_float(info.loss);
@@ -452,7 +431,7 @@ std::string format_row(const NodeInfo& info, std::size_t truncate) {
 }
 
 // Space-separated decimals for a child id vector.
-std::string join_ids(const std::vector<std::uint64_t>& ids) {
+std::string join_ids(const std::vector<std::uint64_t> &ids) {
     std::string out;
     for (std::size_t i = 0; i < ids.size(); ++i) {
         if (i > 0) {
@@ -464,7 +443,7 @@ std::string join_ids(const std::vector<std::uint64_t>& ids) {
 }
 
 // Space-separated %.6g values for a float vector.
-std::string join_floats(const std::vector<float>& values) {
+std::string join_floats(const std::vector<float> &values) {
     std::string out;
     for (std::size_t i = 0; i < values.size(); ++i) {
         if (i > 0) {
@@ -477,7 +456,7 @@ std::string join_floats(const std::vector<float>& values) {
 
 }  // namespace
 
-std::string format_dump(const Inspection& ins, std::size_t truncate) {
+std::string format_dump(const Inspection &ins, std::size_t truncate) {
     std::string out;
     out += "tree root=" + std::to_string(ins.root_id);
     out += " nodes=" + std::to_string(ins.node_count);
@@ -492,15 +471,15 @@ std::string format_dump(const Inspection& ins, std::size_t truncate) {
         out += " (defaults in effect)";
     }
     out += "\n";
-    for (const NodeInfo& info : ins.nodes) {
+    for (const NodeInfo &info : ins.nodes) {
         out.append(info.depth * 2, ' ');
         out += format_row(info, truncate);
     }
     return out;
 }
 
-std::string format_node_text(const Inspection& ins, std::uint64_t id) {
-    for (const NodeInfo& info : ins.nodes) {
+std::string format_node_text(const Inspection &ins, std::uint64_t id) {
+    for (const NodeInfo &info : ins.nodes) {
         if (info.id == id) {
             std::string out;
             out += "[node " + std::to_string(id) + "]\n";
@@ -523,8 +502,7 @@ std::string format_node_text(const Inspection& ins, std::uint64_t id) {
             out += "\n";
             out += "embedding_dim: " + std::to_string(info.embedding_dim) + "\n";
             out += "embedding_head: ";
-            out += info.embedding_head.empty() ? "none"
-                                               : join_floats(info.embedding_head);
+            out += info.embedding_head.empty() ? "none" : join_floats(info.embedding_head);
             out += "\n";
             out += "text: " + info.text + "\n";
             return out;
@@ -533,16 +511,15 @@ std::string format_node_text(const Inspection& ins, std::uint64_t id) {
     return "unknown node id " + std::to_string(id) + "\n";
 }
 
-std::string format_flat(const Inspection& ins, std::size_t truncate) {
+std::string format_flat(const Inspection &ins, std::size_t truncate) {
     std::string out;
-    for (const NodeInfo& info : ins.nodes) {
+    for (const NodeInfo &info : ins.nodes) {
         out += format_row(info, truncate);
     }
     return out;
 }
 
-std::string format_top(const Inspection& ins, bool by_loss, std::size_t n,
-                       std::size_t truncate) {
+std::string format_top(const Inspection &ins, bool by_loss, std::size_t n, std::size_t truncate) {
     // Index sort keeps the inspection read-only; the score comparison uses
     // only < so NaNs stay a strict weak ordering and fall through to the
     // ascending-id tie break.
@@ -552,10 +529,8 @@ std::string format_top(const Inspection& ins, bool by_loss, std::size_t n,
         order.push_back(i);
     }
     std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
-        const float lhs_score =
-            by_loss ? ins.nodes[lhs].loss : ins.nodes[lhs].fidelity_norm;
-        const float rhs_score =
-            by_loss ? ins.nodes[rhs].loss : ins.nodes[rhs].fidelity_norm;
+        const float lhs_score = by_loss ? ins.nodes[lhs].loss : ins.nodes[lhs].fidelity_norm;
+        const float rhs_score = by_loss ? ins.nodes[rhs].loss : ins.nodes[rhs].fidelity_norm;
         if (lhs_score > rhs_score) {
             return true;
         }
@@ -575,12 +550,12 @@ std::string format_top(const Inspection& ins, bool by_loss, std::size_t n,
     return out;
 }
 
-std::string format_warnings(const Inspection& ins) {
+std::string format_warnings(const Inspection &ins) {
     if (ins.warnings.empty()) {
         return "";
     }
     std::string out = "warnings:\n";
-    for (const std::string& warning : ins.warnings) {
+    for (const std::string &warning : ins.warnings) {
         out += "  " + warning + "\n";
     }
     return out;
@@ -591,7 +566,7 @@ namespace {
 // Node keys shared by both JSON modes; the mode-specific vector keys
 // (child_ids/fidelity/embedding_head vs fidelity/own_embedding) are added by
 // format_json after the shared body is built.
-nlohmann::json node_json_base(const NodeInfo& info) {
+nlohmann::json node_json_base(const NodeInfo &info) {
     nlohmann::json node;
     node["id"] = info.id;
     node["parent"] = info.parent;
@@ -608,7 +583,7 @@ nlohmann::json node_json_base(const NodeInfo& info) {
 
 }  // namespace
 
-std::string format_json(const Inspection& ins, bool full_vectors,
+std::string format_json(const Inspection &ins, bool full_vectors,
                         std::optional<std::uint64_t> node_only) {
     nlohmann::json meta;
     meta["node_count"] = ins.node_count;
@@ -625,16 +600,15 @@ std::string format_json(const Inspection& ins, bool full_vectors,
     nlohmann::json output;
     output["meta"] = std::move(meta);
     if (node_only.has_value()) {
-        const NodeInfo* found = nullptr;
-        for (const NodeInfo& info : ins.nodes) {
+        const NodeInfo *found = nullptr;
+        for (const NodeInfo &info : ins.nodes) {
             if (info.id == *node_only) {
                 found = &info;
                 break;
             }
         }
         if (found == nullptr) {
-            throw std::invalid_argument("unknown node id " +
-                                        std::to_string(*node_only));
+            throw std::invalid_argument("unknown node id " + std::to_string(*node_only));
         }
         nlohmann::json node = node_json_base(*found);
         node["child_ids"] = found->child_ids;
@@ -643,7 +617,7 @@ std::string format_json(const Inspection& ins, bool full_vectors,
         output["node"] = std::move(node);
     } else {
         nlohmann::json nodes = nlohmann::json::array();
-        for (const NodeInfo& info : ins.nodes) {
+        for (const NodeInfo &info : ins.nodes) {
             nlohmann::json node = node_json_base(info);
             if (full_vectors) {
                 node["fidelity"] = info.fidelity;
@@ -656,4 +630,4 @@ std::string format_json(const Inspection& ins, bool full_vectors,
     return output.dump(2) + "\n";
 }
 
-}  // namespace tree_rag::inspect
+}  // namespace setr::inspect

@@ -32,17 +32,17 @@
 
 #include "config.hpp"
 
-namespace app = tree_rag::app;
+namespace app = setr::app;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 constexpr double kTol = 1e-4;
@@ -52,10 +52,10 @@ bool floats_close(float a, float b) {
 }
 
 // True iff fn() throws std::runtime_error whose message contains `needle`.
-bool throws_with(const std::function<void()>& fn, std::string_view needle) {
+bool throws_with(const std::function<void()> &fn, std::string_view needle) {
     try {
         fn();
-    } catch (const std::runtime_error& ex) {
+    } catch (const std::runtime_error &ex) {
         return std::string_view(ex.what()).find(needle) != std::string_view::npos;
     }
     return false;
@@ -65,11 +65,10 @@ bool throws_with(const std::function<void()>& fn, std::string_view needle) {
 // on destruction (mirrors the tools test's TempDb).
 struct TempConfigFile {
     std::filesystem::path path;
-    explicit TempConfigFile(const std::string& content) {
-        const std::string name =
-            "tree_rag_mcp_config_test_" +
-            std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-            std::to_string(g_serial++) + ".json";
+    explicit TempConfigFile(const std::string &content) {
+        const std::string name = "setr_mcp_config_test_" +
+                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                                 std::to_string(g_serial++) + ".json";
         path = std::filesystem::temp_directory_path() / name;
         std::ofstream out(path);
         out << content;
@@ -88,11 +87,9 @@ int TempConfigFile::g_serial = 0;
 
 void run_missing_file() {
     const std::filesystem::path missing =
-        std::filesystem::temp_directory_path() /
-        "tree_rag_mcp_config_missing_does_not_exist.json";
+        std::filesystem::temp_directory_path() / "setr_mcp_config_missing_does_not_exist.json";
     CHECK(throws_with([&] { (void)app::load_config_file(missing); }, "config file"),
-          "a missing file must throw a runtime_error with the prefix",
-          "missing file");
+          "a missing file must throw a runtime_error with the prefix", "missing file");
     CHECK(throws_with([&] { (void)app::load_config_file(missing); }, missing.string()),
           "the error must carry the missing path", "missing file");
 }
@@ -128,8 +125,7 @@ void run_defaults_from_empty_object() {
 void run_partial_calibration() {
     TempConfigFile file(R"({"calibration": {"tau": 0.7}})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.tau, 0.7F),
-          "the present tau must be applied", "partial calibration");
+    CHECK(floats_close(cfg.tau, 0.7F), "the present tau must be applied", "partial calibration");
     CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.alpha_1, 1.0F) &&
               cfg.default_budget == 4096 && cfg.max_concurrency == 0,
           "absent siblings must keep the built-in defaults", "partial calibration");
@@ -161,10 +157,10 @@ void run_max_concurrency_values() {
     for (const std::size_t value : {std::size_t{0}, std::size_t{1}, std::size_t{5}}) {
         TempConfigFile file("{\"max_concurrency\": " + std::to_string(value) + "}");
         const app::ServerConfig cfg = app::load_config_file(file.path);
-        CHECK(cfg.max_concurrency == value,
-              "a valid max_concurrency must land in the config", "mc values");
-        CHECK(cfg.default_budget == 4096,
-              "absent siblings must keep the built-in defaults", "mc values");
+        CHECK(cfg.max_concurrency == value, "a valid max_concurrency must land in the config",
+              "mc values");
+        CHECK(cfg.default_budget == 4096, "absent siblings must keep the built-in defaults",
+              "mc values");
     }
 }
 
@@ -184,8 +180,7 @@ void run_unknown_calibration_key() {
     TempConfigFile file(R"({"calibration": {"alpha": 0.5}})");
     CHECK(throws_with([&] { (void)app::load_config_file(file.path); }, "unknown key"),
           "an unknown key inside calibration must be rejected", "unknown calib key");
-    CHECK(throws_with([&] { (void)app::load_config_file(file.path); },
-                      "calibration.alpha"),
+    CHECK(throws_with([&] { (void)app::load_config_file(file.path); }, "calibration.alpha"),
           "the error must name the nested key", "unknown calib key");
 }
 
@@ -283,14 +278,10 @@ void run_budget_unsigned_range() {
 #else
     // 32-bit size_t: both values exceed the cap and must be rejected with the
     // range error, exactly like parse_size rejects them (never "at least 1").
-    CHECK(throws_with([&] { (void)app::load_config_file(above_int64_max.path); },
-                      "too large"),
-          "2^63 exceeds a 32-bit size_t: rejected like the CLI",
-          "budget above INT64_MAX");
-    CHECK(throws_with([&] { (void)app::load_config_file(at_size_max.path); },
-                      "too large"),
-          "UINT64_MAX exceeds a 32-bit size_t: rejected like the CLI",
-          "budget at SIZE_MAX");
+    CHECK(throws_with([&] { (void)app::load_config_file(above_int64_max.path); }, "too large"),
+          "2^63 exceeds a 32-bit size_t: rejected like the CLI", "budget above INT64_MAX");
+    CHECK(throws_with([&] { (void)app::load_config_file(at_size_max.path); }, "too large"),
+          "UINT64_MAX exceeds a 32-bit size_t: rejected like the CLI", "budget at SIZE_MAX");
 #endif
 }
 
@@ -315,14 +306,10 @@ void run_max_concurrency_unsigned_range() {
 #else
     // 32-bit size_t: both values exceed the cap and must be rejected with the
     // range error, exactly like parse_size rejects them (never "must be >= 0").
-    CHECK(throws_with([&] { (void)app::load_config_file(above_int64_max.path); },
-                      "too large"),
-          "2^63 exceeds a 32-bit size_t: rejected like the CLI",
-          "mc above INT64_MAX");
-    CHECK(throws_with([&] { (void)app::load_config_file(at_size_max.path); },
-                      "too large"),
-          "UINT64_MAX exceeds a 32-bit size_t: rejected like the CLI",
-          "mc at SIZE_MAX");
+    CHECK(throws_with([&] { (void)app::load_config_file(above_int64_max.path); }, "too large"),
+          "2^63 exceeds a 32-bit size_t: rejected like the CLI", "mc above INT64_MAX");
+    CHECK(throws_with([&] { (void)app::load_config_file(at_size_max.path); }, "too large"),
+          "UINT64_MAX exceeds a 32-bit size_t: rejected like the CLI", "mc at SIZE_MAX");
 #endif
 }
 
@@ -336,12 +323,12 @@ void run_cli_wins_over_file() {
     app::CliOptions cli;
     cli.beta = 2.0F;  // only beta on the CLI
     app::apply_cli_overrides(cfg, cli);
-    CHECK(floats_close(cfg.beta, 2.0F),
-          "a CLI-present beta must win over the file", "merge cli wins");
-    CHECK(floats_close(cfg.tau, 0.7F),
-          "an absent CLI tau must leave the file value", "merge cli wins");
-    CHECK(cfg.default_budget == 512,
-          "an absent CLI budget must leave the file value", "merge cli wins");
+    CHECK(floats_close(cfg.beta, 2.0F), "a CLI-present beta must win over the file",
+          "merge cli wins");
+    CHECK(floats_close(cfg.tau, 0.7F), "an absent CLI tau must leave the file value",
+          "merge cli wins");
+    CHECK(cfg.default_budget == 512, "an absent CLI budget must leave the file value",
+          "merge cli wins");
     CHECK(floats_close(cfg.alpha_1, 1.0F) && cfg.max_concurrency == 0,
           "untouched defaults must survive the merge", "merge cli wins");
 }
@@ -352,10 +339,10 @@ void run_cli_budget_wins_over_file() {
     app::CliOptions cli;
     cli.default_budget = 128;
     app::apply_cli_overrides(cfg, cli);
-    CHECK(cfg.default_budget == 128,
-          "a CLI-present budget must win over the file", "merge cli budget");
-    CHECK(floats_close(cfg.beta, 2.5F),
-          "an absent CLI beta must leave the file value", "merge cli budget");
+    CHECK(cfg.default_budget == 128, "a CLI-present budget must win over the file",
+          "merge cli budget");
+    CHECK(floats_close(cfg.beta, 2.5F), "an absent CLI beta must leave the file value",
+          "merge cli budget");
     CHECK(floats_close(cfg.tau, 0.5F) && floats_close(cfg.alpha_1, 1.0F),
           "untouched defaults must survive the merge", "merge cli budget");
 }
@@ -391,15 +378,14 @@ void run_max_concurrency_merge() {
     app::CliOptions cli_two;
     cli_two.max_concurrency = 2;
     app::apply_cli_overrides(cfg, cli_two);
-    CHECK(cfg.max_concurrency == 2,
-          "a CLI-present cap must win over the file", "merge mc cap");
+    CHECK(cfg.max_concurrency == 2, "a CLI-present cap must win over the file", "merge mc cap");
 
     app::ServerConfig cfg_zero = app::load_config_file(file.path);
     app::CliOptions cli_zero;
     cli_zero.max_concurrency = 0;  // present: auto, explicitly chosen
     app::apply_cli_overrides(cfg_zero, cli_zero);
-    CHECK(cfg_zero.max_concurrency == 0,
-          "a present CLI 0 (auto) must beat the file value", "merge mc zero");
+    CHECK(cfg_zero.max_concurrency == 0, "a present CLI 0 (auto) must beat the file value",
+          "merge mc zero");
 
     app::ServerConfig cfg_file_only = app::load_config_file(file.path);
     app::CliOptions no_cli;  // absent -> the file value stands
@@ -440,9 +426,9 @@ int main() {
     run_defaults_only();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-mcp-config-test: ALL CHECKS PASSED\n");
+        std::printf("setr-mcp-config-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-mcp-config-test: %d CHECK(S) FAILED\n", g_failures);
+    std::fprintf(stderr, "setr-mcp-config-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

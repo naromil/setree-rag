@@ -13,10 +13,10 @@
 //
 // Token cost = max(1, text.size()/4); use exactly 4*N 'x' chars for N tokens.
 
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -24,31 +24,31 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/capability.hpp"
-#include "tree_rag/core/context.hpp"
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/query.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_cut.hpp"
-#include "tree_rag/core/tree_node.hpp"
+#include "setr/core/capability.hpp"
+#include "setr/core/context.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/query.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_cut.hpp"
+#include "setr/core/tree_node.hpp"
 
-namespace core = tree_rag::core;
+namespace core = setr::core;
 
 namespace {
 
 // Failure counter + CHECK macro (assert-like, non-aborting, prints + counts).
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
-constexpr std::size_t kDim = 4;                    // ambient embedder dim (matches layout)
+constexpr std::size_t kDim = 4;  // ambient embedder dim (matches layout)
 constexpr std::size_t kBudgets[] = {1, 2, 3, 5, 10, 20, 50, 100, 200, 1000};
 
 // A minimal fixed-dim embedder. On the query path `select_tree_cut` only queries
@@ -90,7 +90,7 @@ struct EmptyEmbedder : core::Embedder {
 
 // Convenience token estimator mirroring the implementation (used to double-check
 // `cut.token_count`, so it is deliberately re-derived here, not shared).
-std::size_t estimate_tokens(const std::string& text) {
+std::size_t estimate_tokens(const std::string &text) {
     return std::max<std::size_t>(1, text.size() / 4);
 }
 
@@ -119,26 +119,28 @@ struct Builder {
         return add(std::string(4 * tokens, 'i'), /*leaf=*/false, loss);
     }
     // A leaf costing `tokens` tokens (never capable by definition).
-    core::NodeId leaf(std::size_t tokens) { return add(std::string(4 * tokens, 'l'), /*leaf=*/true, 0.0F); }
+    core::NodeId leaf(std::size_t tokens) {
+        return add(std::string(4 * tokens, 'l'), /*leaf=*/true, 0.0F);
+    }
 };
 
 // Every root-to-leaf path must contain exactly one selected node (ADR-0002 §2), and
 // `token_count` must equal the sum of the selected nodes' token costs.
-bool is_valid_antichain(const core::Tree& tree, const core::TreeCut& cut) {
+bool is_valid_antichain(const core::Tree &tree, const core::TreeCut &cut) {
     if (cut.nodes.empty()) {
         return false;
     }
     std::unordered_set<core::NodeId> selected;
     std::size_t sum = 0;
-    for (const core::SelectedNode& s : cut.nodes) {
+    for (const core::SelectedNode &s : cut.nodes) {
         selected.insert(s.id);
         sum += estimate_tokens(s.node->text);
     }
     if (sum != cut.token_count) {
         return false;
     }
-    std::function<bool(core::NodeId, std::size_t)> check =
-        [&](core::NodeId id, std::size_t count) -> bool {
+    std::function<bool(core::NodeId, std::size_t)> check = [&](core::NodeId id,
+                                                               std::size_t count) -> bool {
         count += (selected.count(id) ? 1u : 0u);
         const std::vector<core::NodeId> kids = tree.children(id);
         if (kids.empty()) {
@@ -154,16 +156,16 @@ bool is_valid_antichain(const core::Tree& tree, const core::TreeCut& cut) {
     return check(tree.root(), 0);
 }
 
-std::vector<core::NodeId> selected_ids(const core::TreeCut& cut) {
+std::vector<core::NodeId> selected_ids(const core::TreeCut &cut) {
     std::vector<core::NodeId> ids;
     ids.reserve(cut.nodes.size());
-    for (const core::SelectedNode& s : cut.nodes) {
+    for (const core::SelectedNode &s : cut.nodes) {
         ids.push_back(s.id);
     }
     return ids;
 }
 
-bool contains(const std::vector<core::NodeId>& ids, core::NodeId id) {
+bool contains(const std::vector<core::NodeId> &ids, core::NodeId id) {
     for (core::NodeId i : ids) {
         if (i == id) {
             return true;
@@ -172,15 +174,13 @@ bool contains(const std::vector<core::NodeId>& ids, core::NodeId id) {
     return false;
 }
 
-void assert_valid_within_budget(const core::Tree& tree, const core::TreeCut& cut,
-                                std::size_t max_tokens, const char* tag) {
+void assert_valid_within_budget(const core::Tree &tree, const core::TreeCut &cut,
+                                std::size_t max_tokens, const char *tag) {
     CHECK(cut.token_count <= max_tokens, "token_count must not exceed budget",
           ("[" + std::string(tag) + " max=" + std::to_string(max_tokens)).c_str());
     CHECK(is_valid_antichain(tree, cut), "cut must be a valid every-leaf-represented antichain",
           ("[" + std::string(tag) + " max=" + std::to_string(max_tokens)).c_str());
 }
-
-
 
 // -----------------------------------------------------------------------------------
 // (a) Major #1 — aggregate-overflow repro: Root(not-cap)->X,Y; X->R,S; R->r1,r2;
@@ -241,7 +241,8 @@ void run_frame_collapse_to_x_continues_sibling() {
 
     const core::TreeCut cut = core::select_tree_cut(b.tree, emb, q_unit, cal, 12);
     assert_valid_within_budget(b.tree, cut, 12, "frame collapse to X");
-    CHECK(cut.token_count == 10, "X-frame collapse must produce {X,Y} at 10 tokens", "frame collapse to X");
+    CHECK(cut.token_count == 10, "X-frame collapse must produce {X,Y} at 10 tokens",
+          "frame collapse to X");
     const std::vector<core::NodeId> ids = selected_ids(cut);
     CHECK(ids.size() == 2 && contains(ids, X) && contains(ids, Y),
           "expected {X, Y} as the selected representatives", "frame collapse to X");
@@ -273,7 +274,8 @@ void run_original_counterexample() {
     const std::vector<core::NodeId> ids = selected_ids(cut);
     CHECK(ids.size() == 3 && contains(ids, a1) && contains(ids, a2) && contains(ids, B),
           "expected exactly {a1, a2, B}", "original counterexample {a1,a2,B}");
-    CHECK(cut.token_count == 10 + 10 + 5, "token_count = a1+a2+B = 25", "original counterexample {a1,a2,B}");
+    CHECK(cut.token_count == 10 + 10 + 5, "token_count = a1+a2+B = 25",
+          "original counterexample {a1,a2,B}");
 }
 
 // -----------------------------------------------------------------------------------
@@ -387,7 +389,8 @@ void run_exact_fit_allowed() {
         assert_valid_within_budget(b.tree, cut, 10, "exact fit leaf");
         CHECK(cut.token_count == 10, "exact fit (10==10) must select the leaf, not overflow",
               "exact fit leaf");
-        CHECK(contains(selected_ids(cut), leaf10), "exact-fit leaf must be selected", "exact fit leaf");
+        CHECK(contains(selected_ids(cut), leaf10), "exact-fit leaf must be selected",
+              "exact fit leaf");
     }
 
     // Strict `>`: two 10-token leaves with max=10. First selects (10==10), the second
@@ -425,7 +428,7 @@ void run_loss_baseline_zero() {
     const core::TreeCut cut = core::select_tree_cut(b.tree, emb, q_unit, cal, 50);
     CHECK(is_valid_antichain(b.tree, cut), "cut must remain valid with loss_baseline==0",
           "loss_baseline zero");
-    for (const core::SelectedNode& s : cut.nodes) {
+    for (const core::SelectedNode &s : cut.nodes) {
         const float score = core::capability_score(*s.node, q_unit, cal);
         CHECK(std::isfinite(score),
               "capability_score must be finite when loss_baseline==0 (no inf/NaN)",
@@ -452,7 +455,7 @@ void run_dimension_mismatch_throws() {
     bool threw = false;
     try {
         (void)core::select_tree_cut(b.tree, emb, q_unit, cal, 50);
-    } catch (const std::logic_error&) {
+    } catch (const std::logic_error &) {
         threw = true;
     }
     CHECK(threw, "fidelity dimension mismatch must throw std::logic_error", "dim mismatch");
@@ -474,7 +477,7 @@ void run_empty_tree() {
     core::TreeCut cut;
     try {
         cut = core::select_tree_cut(tree, emb, q_unit, cal, 100);
-    } catch (const std::out_of_range&) {
+    } catch (const std::out_of_range &) {
         threw = true;
     }
     CHECK(!threw, "empty tree must not throw std::out_of_range", "empty tree");
@@ -493,7 +496,7 @@ void run_empty_tree() {
 void run_root_over_budget() {
     Builder b;
     const core::NodeId root = b.internal(100, 1.0F);  // root text alone = 100 tokens > 50
-    b.link(root, {b.leaf(100), b.leaf(100)});          // huge leaves force escalation to root
+    b.link(root, {b.leaf(100), b.leaf(100)});         // huge leaves force escalation to root
     b.tree.set_root(root);
 
     TestEmbedder emb;
@@ -504,13 +507,14 @@ void run_root_over_budget() {
     const core::TreeCut cut = core::select_tree_cut(b.tree, emb, q_unit, cal, max_tokens);
     const std::vector<core::NodeId> ids = selected_ids(cut);
     CHECK(ids.size() == 1 && ids[0] == root,
-          "root-over-budget must degenerate to the root as sole representative", "root over budget");
+          "root-over-budget must degenerate to the root as sole representative",
+          "root over budget");
     CHECK(cut.token_count == estimate_tokens(b.tree.node(root).text),
           "degenerate cut token_count must equal the root's own tokens", "root over budget");
     CHECK(cut.token_count > max_tokens,
           "degenerate last resort may exceed max_tokens (single forced node)", "root over budget");
-    CHECK(is_valid_antichain(b.tree, cut),
-          "degenerate root cut must remain a valid antichain", "root over budget");
+    CHECK(is_valid_antichain(b.tree, cut), "degenerate root cut must remain a valid antichain",
+          "root over budget");
 }
 
 // -----------------------------------------------------------------------------------
@@ -523,8 +527,8 @@ void run_root_over_budget() {
 void run_retrieve_end_to_end() {
     Builder b;
     const core::NodeId root = b.add("root!", /*leaf=*/false, 1.0F);
-    const core::NodeId A = b.add("AAA", /*leaf=*/false, 0.2F);   // capable
-    const core::NodeId B = b.add("BBB", /*leaf=*/false, 1.0F);   // not capable
+    const core::NodeId A = b.add("AAA", /*leaf=*/false, 0.2F);  // capable
+    const core::NodeId B = b.add("BBB", /*leaf=*/false, 1.0F);  // not capable
     const core::NodeId a1 = b.add("a1", true, 0.0F), a2 = b.add("a2", true, 0.0F);
     const core::NodeId b1 = b.add("b1", true, 0.0F), b2 = b.add("b2", true, 0.0F);
     b.link(A, {a1, a2});
@@ -535,34 +539,39 @@ void run_retrieve_end_to_end() {
     CountingEmbedder emb;
     const core::Calibration cal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
 
-    const core::TreeCut cut = core::retrieve(b.tree, emb, cal, "the user's developer tooling?", 100);
+    const core::TreeCut cut =
+        core::retrieve(b.tree, emb, cal, "the user's developer tooling?", 100);
 
     // normalize-once: `embed` must be called exactly once at the start of the query
     // (the traversal only queries `dim()` + stored fidelity/loss).
     CHECK(emb.embed_calls == 1, "retrieve must embed the prompt exactly once", "retrieve e2e");
-    CHECK(is_valid_antichain(b.tree, cut), "retrieve cut must be a valid antichain", "retrieve e2e");
+    CHECK(is_valid_antichain(b.tree, cut), "retrieve cut must be a valid antichain",
+          "retrieve e2e");
     const std::vector<core::NodeId> ids = selected_ids(cut);
     CHECK(ids.size() == 3 && contains(ids, A) && contains(ids, b1) && contains(ids, b2),
           "expected selected A (capable) + B's leaves (not capable)", "retrieve e2e");
-    CHECK(cut.token_count == 3, "retrieve token_count must be the 3 selected 1-token nodes", "retrieve e2e");
+    CHECK(cut.token_count == 3, "retrieve token_count must be the 3 selected 1-token nodes",
+          "retrieve e2e");
     CHECK(cut.token_count <= 100, "retrieve cut must respect the budget", "retrieve e2e");
 
     const std::string ctx = core::assemble_context(cut, 100);
     const std::size_t pos_a = ctx.find("AAA"), pos_b1 = ctx.find("b1"), pos_b2 = ctx.find("b2");
-    CHECK(pos_a != std::string::npos && pos_b1 != std::string::npos && pos_b2 != std::string::npos &&
-              pos_a < pos_b1 && pos_b1 < pos_b2,
-          "assembled context must contain the selected node texts in traversal order", "retrieve e2e");
+    CHECK(pos_a != std::string::npos && pos_b1 != std::string::npos &&
+              pos_b2 != std::string::npos && pos_a < pos_b1 && pos_b1 < pos_b2,
+          "assembled context must contain the selected node texts in traversal order",
+          "retrieve e2e");
 
     // Guard ordering: an empty prompt must be rejected BEFORE any embedding happens.
     {
         bool threw = false;
         try {
             (void)core::retrieve(b.tree, emb, cal, "", 100);
-        } catch (const std::invalid_argument&) {
+        } catch (const std::invalid_argument &) {
             threw = true;
         }
         CHECK(threw, "empty prompt must throw std::invalid_argument", "retrieve empty prompt");
-        CHECK(emb.embed_calls == 1, "empty prompt must be rejected before embedding", "retrieve empty prompt");
+        CHECK(emb.embed_calls == 1, "empty prompt must be rejected before embedding",
+              "retrieve empty prompt");
     }
 }
 
@@ -612,7 +621,7 @@ void run_retrieve_dimension_mismatch_throws() {
         bool threw = false;
         try {
             (void)core::retrieve(b.tree, emb, cal, "prompt", 100);
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "prompt embedding dimension mismatch must throw std::logic_error",
@@ -623,7 +632,7 @@ void run_retrieve_dimension_mismatch_throws() {
         bool threw = false;
         try {
             (void)core::retrieve(b.tree, emb, cal, "prompt", 100);
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "empty prompt embedding must throw std::logic_error", "retrieve empty embed");
@@ -665,7 +674,7 @@ void run_assemble_context_budget_guard() {
         bool threw = false;
         try {
             (void)core::assemble_context(corrupt, 5);
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "multi-node over-budget cut must be rejected with std::logic_error",
@@ -679,7 +688,7 @@ void run_assemble_context_budget_guard() {
         std::string ctx;
         try {
             ctx = core::assemble_context(degenerate, 5);
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(!threw, "degenerate single-representative over-budget cut must assemble",
@@ -700,19 +709,19 @@ void run_compute_subtree_depths() {
     Builder b;
     // 0: root -> {1, 4, 6, 9}; 1: A -> {2, 3} leaves; 4: 2-level chain -> {5};
     // 6: 3-level chain -> 7 -> 8; 9: mixed-depth node -> {10 (leaf), 11 -> 12}.
-    const core::NodeId root = b.internal(1, 1.0F);      // id 0
-    const core::NodeId A = b.internal(1, 1.0F);         // id 1
-    const core::NodeId a1 = b.leaf(1);                  // id 2
-    const core::NodeId a2 = b.leaf(1);                  // id 3
-    const core::NodeId two_level_root = b.internal(1, 1.0F);  // id 4
-    const core::NodeId two_level_leaf = b.leaf(1);      // id 5
+    const core::NodeId root = b.internal(1, 1.0F);              // id 0
+    const core::NodeId A = b.internal(1, 1.0F);                 // id 1
+    const core::NodeId a1 = b.leaf(1);                          // id 2
+    const core::NodeId a2 = b.leaf(1);                          // id 3
+    const core::NodeId two_level_root = b.internal(1, 1.0F);    // id 4
+    const core::NodeId two_level_leaf = b.leaf(1);              // id 5
     const core::NodeId three_level_root = b.internal(1, 1.0F);  // id 6
     const core::NodeId three_level_mid = b.internal(1, 1.0F);   // id 7
-    const core::NodeId three_level_leaf = b.leaf(1);    // id 8
-    const core::NodeId mixed = b.internal(1, 1.0F);     // id 9
-    const core::NodeId mixed_leaf = b.leaf(1);          // id 10
-    const core::NodeId mixed_chain = b.internal(1, 1.0F);  // id 11
-    const core::NodeId mixed_chain_leaf = b.leaf(1);    // id 12
+    const core::NodeId three_level_leaf = b.leaf(1);            // id 8
+    const core::NodeId mixed = b.internal(1, 1.0F);             // id 9
+    const core::NodeId mixed_leaf = b.leaf(1);                  // id 10
+    const core::NodeId mixed_chain = b.internal(1, 1.0F);       // id 11
+    const core::NodeId mixed_chain_leaf = b.leaf(1);            // id 12
 
     b.link(A, {a1, a2});
     b.link(two_level_root, {two_level_leaf});
@@ -725,15 +734,25 @@ void run_compute_subtree_depths() {
 
     core::compute_subtree_depths(b.tree);
 
-    const struct { core::NodeId id; std::uint32_t expected; } kExpect[] = {
-        {root, 3},                  // max(1, 1, 2, 2) + 1
-        {A, 1}, {a1, 0}, {a2, 0},   // parent of leaves / leaves
-        {two_level_root, 1}, {two_level_leaf, 0},
-        {three_level_root, 2}, {three_level_mid, 1}, {three_level_leaf, 0},
-        {mixed, 2},                 // children of depths 0 (leaf) and 1 (chain)
-        {mixed_leaf, 0}, {mixed_chain, 1}, {mixed_chain_leaf, 0},
+    const struct {
+        core::NodeId id;
+        std::uint32_t expected;
+    } kExpect[] = {
+        {root, 3},  // max(1, 1, 2, 2) + 1
+        {A, 1},
+        {a1, 0},
+        {a2, 0},  // parent of leaves / leaves
+        {two_level_root, 1},
+        {two_level_leaf, 0},
+        {three_level_root, 2},
+        {three_level_mid, 1},
+        {three_level_leaf, 0},
+        {mixed, 2},  // children of depths 0 (leaf) and 1 (chain)
+        {mixed_leaf, 0},
+        {mixed_chain, 1},
+        {mixed_chain_leaf, 0},
     };
-    for (const auto& [id, expected] : kExpect) {
+    for (const auto &[id, expected] : kExpect) {
         CHECK(b.tree.node(id).subtree_depth == expected,
               "subtree_depth must equal the max root-to-leaf path below the node",
               ("compute_subtree_depths [id=" + std::to_string(id) + "]").c_str());
@@ -745,7 +764,7 @@ void run_compute_subtree_depths() {
         bool threw = false;
         try {
             core::compute_subtree_depths(empty);
-        } catch (const std::exception&) {
+        } catch (const std::exception &) {
             threw = true;
         }
         CHECK(!threw, "empty tree must be a silent no-op", "compute_subtree_depths empty");
@@ -759,7 +778,7 @@ void run_compute_subtree_depths() {
         bool threw = false;
         try {
             core::compute_subtree_depths(malformed.tree);
-        } catch (const std::logic_error&) {
+        } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "an internal node without children must throw std::logic_error",
@@ -886,7 +905,7 @@ void run_compute_subtree_fidelity_loss() {
         bool threw = false;
         try {
             core::compute_subtree_fidelity_loss(tree, /*id=*/99, 2);
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             threw = true;
         }
         CHECK(threw, "a nonexistent id must throw std::out_of_range",
@@ -897,11 +916,12 @@ void run_compute_subtree_fidelity_loss() {
         bool threw = false;
         try {
             core::compute_subtree_fidelity_loss(empty, 0, 2);
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             threw = true;
         }
-        CHECK(threw, "an empty arena must propagate std::out_of_range from the id "
-                     "lookup",
+        CHECK(threw,
+              "an empty arena must propagate std::out_of_range from the id "
+              "lookup",
               "subtree-fidelity empty tree");
     }
 
@@ -911,11 +931,10 @@ void run_compute_subtree_fidelity_loss() {
         bool threw = false;
         try {
             core::compute_subtree_fidelity_loss(tree, 4, 0);
-        } catch (const std::invalid_argument&) {
+        } catch (const std::invalid_argument &) {
             threw = true;
         }
-        CHECK(threw, "d_emb == 0 must throw std::invalid_argument",
-              "subtree-fidelity d_emb zero");
+        CHECK(threw, "d_emb == 0 must throw std::invalid_argument", "subtree-fidelity d_emb zero");
     }
 }
 
@@ -941,9 +960,9 @@ int main() {
     run_compute_subtree_fidelity_loss();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-core-test: ALL CHECKS PASSED\n");
+        std::printf("setr-core-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-core-test: %d CHECK(S) FAILED\n", g_failures);
+    std::fprintf(stderr, "setr-core-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

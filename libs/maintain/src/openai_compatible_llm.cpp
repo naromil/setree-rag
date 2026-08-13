@@ -14,7 +14,7 @@
 // curl_global_init/cleanup so a library instance can't tear down another user's
 // global state on destruction.
 
-#include "tree_rag/maintain/openai_compatible_llm.hpp"
+#include "setr/maintain/openai_compatible_llm.hpp"
 
 #include <chrono>
 #include <memory>
@@ -25,7 +25,7 @@
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 namespace {
 
 using json = nlohmann::json;
@@ -38,7 +38,7 @@ constexpr long kBackoffMs[] = {250, 500, 1000};  // per retry number: 1st 250, 2
 // owns no handle, so destroying an instance on one thread can't disturb another
 // thread's in-flight or future calls.
 struct ThreadLocalCurlContext {
-    CURL* handle{nullptr};
+    CURL *handle{nullptr};
     std::string response_body;  // scratch buffer fed by curl's write callback
 
     ~ThreadLocalCurlContext() {
@@ -51,7 +51,7 @@ struct ThreadLocalCurlContext {
 // Returns the calling thread's curl context, creating its easy handle on first use
 // (Parse, Don't Validate: a returned context is guaranteed to carry a live handle,
 // so callers never re-check). Fail fast, fail loud: init failure throws immediately.
-ThreadLocalCurlContext& thread_curl_context() {
+ThreadLocalCurlContext &thread_curl_context() {
     thread_local ThreadLocalCurlContext context;
     if (context.handle == nullptr) {
         context.handle = curl_easy_init();
@@ -64,13 +64,13 @@ ThreadLocalCurlContext& thread_curl_context() {
 }
 
 // curl write callback: appends every received chunk to the scratch response buffer.
-std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* userdata) {
-    auto* buf = static_cast<std::string*>(userdata);
+std::size_t on_write(char *data, std::size_t size, std::size_t nmemb, void *userdata) {
+    auto *buf = static_cast<std::string *>(userdata);
     buf->append(data, size * nmemb);
     return size * nmemb;
 }
 
-std::string endpoint_url(const std::string& base_url) {
+std::string endpoint_url(const std::string &base_url) {
     std::string url = base_url;
     if (!url.empty() && url.back() == '/') {
         url.pop_back();  // base_url documented without a trailing slash; tolerate one
@@ -87,11 +87,10 @@ bool is_transient(CURLcode result, long http_code) {
     return http_code >= 500 && http_code != 0;
 }
 
-std::string describe_failure(CURLcode result, long http_code, const std::string& http_body) {
+std::string describe_failure(CURLcode result, long http_code, const std::string &http_body) {
     std::string msg;
     if (result != CURLE_OK) {
-        msg += std::string("libcurl error (") +
-               std::string(curl_easy_strerror(result)) + ")";
+        msg += std::string("libcurl error (") + std::string(curl_easy_strerror(result)) + ")";
     }
     if (http_code != 0) {
         if (!msg.empty()) {
@@ -120,7 +119,7 @@ void sleep_backoff(int retry_number) {
 // RAII for a curl_slist header chain: freed on scope exit whether complete() returns
 // or throws, so no manual free is needed on any path.
 struct CurlSlistGuard {
-    curl_slist* list{nullptr};
+    curl_slist *list{nullptr};
     ~CurlSlistGuard() {
         if (list != nullptr) {
             curl_slist_free_all(list);
@@ -131,22 +130,20 @@ struct CurlSlistGuard {
 // Boundary parse (Parse, Don't Validate): checks the HTTP response's shape ONCE here
 // and hands a trusted ChatResult to the caller. Any malformed/missing field is a
 // permanent, immediate std::runtime_error — response parsing is never retried.
-ChatResult parse_response(const std::string& body) {
+ChatResult parse_response(const std::string &body) {
     json doc;
     try {
         doc = json::parse(body);
-    } catch (const json::parse_error& e) {
-        throw std::runtime_error("malformed JSON from Target LLM: " +
-                                 std::string(e.what()));
+    } catch (const json::parse_error &e) {
+        throw std::runtime_error("malformed JSON from Target LLM: " + std::string(e.what()));
     }
 
-    const bool well_formed = doc.is_object() && doc.contains("choices") &&
-                             doc["choices"].is_array() && !doc["choices"].empty() &&
-                             doc["choices"][0].is_object() &&
-                             doc["choices"][0].contains("message") &&
-                             doc["choices"][0]["message"].is_object() &&
-                             doc["choices"][0]["message"].contains("content") &&
-                             doc["choices"][0]["message"]["content"].is_string();
+    const bool well_formed =
+        doc.is_object() && doc.contains("choices") && doc["choices"].is_array() &&
+        !doc["choices"].empty() && doc["choices"][0].is_object() &&
+        doc["choices"][0].contains("message") && doc["choices"][0]["message"].is_object() &&
+        doc["choices"][0]["message"].contains("content") &&
+        doc["choices"][0]["message"]["content"].is_string();
     if (!well_formed) {
         throw std::runtime_error(
             "malformed Target LLM response: missing choices[0].message.content");
@@ -157,13 +154,13 @@ ChatResult parse_response(const std::string& body) {
     return result;
 }
 
-json serialize_request(const ChatParams& params, const std::string& model) {
+json serialize_request(const ChatParams &params, const std::string &model) {
     json request;
     if (!model.empty()) {
         request["model"] = model;  // empty model => omit, let the endpoint default
     }
     json messages = json::array();
-    for (const ChatMessage& message : params.messages) {
+    for (const ChatMessage &message : params.messages) {
         messages.push_back({{"role", message.role}, {"content", message.content}});
     }
     request["messages"] = std::move(messages);
@@ -177,9 +174,8 @@ json serialize_request(const ChatParams& params, const std::string& model) {
 OpenAiCompatibleLlm::OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config)
     : config_(std::move(config)) {
     if (config_.base_url.empty()) {
-        throw std::invalid_argument(
-            "OpenAiCompatibleLlmConfig::base_url is required (e.g. "
-            "\"http://localhost:8080/v1\")");
+        throw std::invalid_argument("OpenAiCompatibleLlmConfig::base_url is required (e.g. "
+                                    "\"http://localhost:8080/v1\")");
     }
     // Fail fast on curl init: create the constructing thread's handle NOW, so a
     // broken curl environment surfaces at construction, not on the first call.
@@ -192,9 +188,9 @@ OpenAiCompatibleLlm::~OpenAiCompatibleLlm() = default;  // owns no curl handle; 
                                                         // per-thread contexts clean
                                                         // themselves up at thread exit
 
-ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
-    ThreadLocalCurlContext& context = thread_curl_context();
-    CURL* const handle = context.handle;
+ChatResult OpenAiCompatibleLlm::complete(const ChatParams &params) const {
+    ThreadLocalCurlContext &context = thread_curl_context();
+    CURL *const handle = context.handle;
 
     const std::string url = endpoint_url(config_.base_url);
     const std::string body = serialize_request(params, config_.model).dump();
@@ -204,7 +200,7 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
         throw std::runtime_error("OpenAiCompatibleLlm: out of memory building request headers");
     }
     if (!config_.api_key.empty()) {
-        curl_slist* with_auth =
+        curl_slist *with_auth =
             curl_slist_append(headers.list, ("Authorization: Bearer " + config_.api_key).c_str());
         if (with_auth == nullptr) {
             throw std::runtime_error("OpenAiCompatibleLlm: out of memory building request headers");
@@ -243,11 +239,11 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams& params) const {
 
         const std::string excerpt =
             result == CURLE_OK ? context.response_body : std::string{};  // HTTP-level failure
-        throw std::runtime_error(
-            "OpenAiCompatibleLlm::complete failed after " + std::to_string(attempt) +
-            " attempt(s): " + describe_failure(result, http_code, excerpt));
+        throw std::runtime_error("OpenAiCompatibleLlm::complete failed after " +
+                                 std::to_string(attempt) +
+                                 " attempt(s): " + describe_failure(result, http_code, excerpt));
     }
     throw std::logic_error("OpenAiCompatibleLlm::complete retry loop fell through");
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

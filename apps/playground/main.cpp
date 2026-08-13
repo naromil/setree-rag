@@ -14,19 +14,19 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/capability.hpp"
-#include "tree_rag/core/context.hpp"
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/query.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_cut.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/embed/onnx_embedder.hpp"
+#include "setr/core/capability.hpp"
+#include "setr/core/context.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/query.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_cut.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/embed/onnx_embedder.hpp"
 
-namespace core = tree_rag::core;
-namespace embed = tree_rag::embed;
+namespace core = setr::core;
+namespace embed = setr::embed;
 
 // =============================================================================
 // Helper: simple timer for benchmarking the query path
@@ -34,7 +34,7 @@ namespace embed = tree_rag::embed;
 class Timer {
     std::chrono::high_resolution_clock::time_point start_;
 
-   public:
+  public:
     Timer() : start_(std::chrono::high_resolution_clock::now()) {}
 
     auto elapsed() const {
@@ -45,7 +45,7 @@ class Timer {
     void reset() { start_ = std::chrono::high_resolution_clock::now(); }
 };
 
-std::ostream& operator<<(std::ostream& os, const Timer& t) {
+std::ostream &operator<<(std::ostream &os, const Timer &t) {
     return os << std::fixed << std::setprecision(6) << t.elapsed() << "s";
 }
 
@@ -55,7 +55,7 @@ std::ostream& operator<<(std::ostream& os, const Timer& t) {
 // vectors (seeded by text hash) of the ambient dimension.
 // =============================================================================
 class FakeEmbedder : public core::Embedder {
-   public:
+  public:
     explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
 
     std::vector<float> embed(std::string_view text) const override {
@@ -67,7 +67,7 @@ class FakeEmbedder : public core::Embedder {
         std::vector<float> vec(dim_);
         std::mt19937 gen(static_cast<std::uint32_t>(std::hash<std::string>{}(std::string(text))));
         std::uniform_real_distribution<float> dist(-1.0F, 1.0F);
-        for (float& value : vec) {
+        for (float &value : vec) {
             value = dist(gen);
         }
         return vec;
@@ -79,22 +79,22 @@ class FakeEmbedder : public core::Embedder {
         overrides_[std::move(text)] = std::move(vec);
     }
 
-   private:
+  private:
     std::size_t dim_;
     std::unordered_map<std::string, std::vector<float>> overrides_;
 };
 
-float fidelity_magnitude(const core::Node& node) {
+float fidelity_magnitude(const core::Node &node) {
     return std::sqrt(std::accumulate(node.fidelity.begin(), node.fidelity.end(), 0.0F,
                                      [](float acc, float value) { return acc + value * value; }));
 }
 
-void print_fidelity(const core::Tree& tree, core::NodeId id, std::size_t depth) {
-    const core::Node& node = tree.node(id);
+void print_fidelity(const core::Tree &tree, core::NodeId id, std::size_t depth) {
+    const core::Node &node = tree.node(id);
     std::cout << std::string(depth * 2, ' ') << "[id=" << id << "] "
-              << (node.is_leaf ? "LEAF    " : "INTERNAL")
-              << " ||fidelity||=" << std::fixed << std::setprecision(3) << fidelity_magnitude(node)
-              << " loss=" << node.loss << "  \"" << node.text << "\"\n";
+              << (node.is_leaf ? "LEAF    " : "INTERNAL") << " ||fidelity||=" << std::fixed
+              << std::setprecision(3) << fidelity_magnitude(node) << " loss=" << node.loss << "  \""
+              << node.text << "\"\n";
     for (core::NodeId child : tree.children(id)) {
         print_fidelity(tree, child, depth + 1);
     }
@@ -137,9 +137,7 @@ int main() {
     // Embed the prompt up front: the B node's override below steers B's *fidelity*
     // into exact alignment with this normalized prompt so B is deterministically
     // not-capable regardless of the pseudo-random leaf embeddings.
-    const auto pick_prompt = [&](std::string_view text) {
-        return embedder.embed_normalized(text);
-    };
+    const auto pick_prompt = [&](std::string_view text) { return embedder.embed_normalized(text); };
     const core::Embedding q_unit = pick_prompt("how does the user manage their developer tooling?");
 
     // Fix the two branches to demonstrate BOTH traversal behaviours deterministically:
@@ -179,7 +177,7 @@ int main() {
     // because embed() consults the override map by node text.
     const core::NodeId all_ids[] = {kRoot, kA, kB, 3u, 4u, 5u, 6u, 7u};
     for (const core::NodeId id : all_ids) {
-        core::Node& node = tree.node(id);
+        core::Node &node = tree.node(id);
         node.own_embedding = core::Embedding{embedder.embed(node.text)};
     }
 
@@ -210,8 +208,8 @@ int main() {
     std::cout << "query path (embed+traverse+assemble): " << timer << '\n';
 
     std::cout << "\n--- Selected nodes (antichain: one per root-to-leaf path) ---\n";
-    for (const core::SelectedNode& selected : cut.nodes) {
-        const core::Node& node = *selected.node;
+    for (const core::SelectedNode &selected : cut.nodes) {
+        const core::Node &node = *selected.node;
         const float score = core::capability_score(node, q_unit, calib);
         // Annotate which traversal behaviour led to each selection.
         std::string_view behaviour = "leaf (always selected)";
@@ -222,8 +220,8 @@ int main() {
         }
         std::cout << "  depth=" << selected.depth << " id=" << selected.id
                   << (node.is_leaf ? " LEAF " : " INTR ") << " capability=" << std::fixed
-                  << std::setprecision(3) << score << "  [" << behaviour << "]  \""
-                  << node.text << "\"\n";
+                  << std::setprecision(3) << score << "  [" << behaviour << "]  \"" << node.text
+                  << "\"\n";
     }
 
     std::cout << "\n--- Assembled context (" << context.size() << " chars) ---\n" << context;
@@ -236,23 +234,23 @@ int main() {
     std::cout << "\n=== Public query surface: retrieve + assemble_context ===\n";
     {
         Timer qtimer;
-        const core::TreeCut qcut = core::retrieve(tree, embedder, calib, "how does the user manage their developer tooling?", kMaxTokens);
+        const core::TreeCut qcut = core::retrieve(
+            tree, embedder, calib, "how does the user manage their developer tooling?", kMaxTokens);
         const std::string qcontext = core::assemble_context(qcut, kMaxTokens);
-        const bool same_cut = (qcut.nodes.size() == cut.nodes.size()) &&
-                              [&] {
-                                  for (std::size_t i = 0; i < cut.nodes.size(); ++i) {
-                                      if (qcut.nodes[i].id != cut.nodes[i].id ||
-                                          qcut.nodes[i].depth != cut.nodes[i].depth) {
-                                          return false;
-                                      }
-                                  }
-                                  return true;
-                              }();
+        const bool same_cut = (qcut.nodes.size() == cut.nodes.size()) && [&] {
+            for (std::size_t i = 0; i < cut.nodes.size(); ++i) {
+                if (qcut.nodes[i].id != cut.nodes[i].id ||
+                    qcut.nodes[i].depth != cut.nodes[i].depth) {
+                    return false;
+                }
+            }
+            return true;
+        }();
         std::cout << "retrieve: selected=" << qcut.nodes.size()
                   << " token_count=" << qcut.token_count
                   << " same_cut_as_direct_path=" << (same_cut ? "yes" : "NO")
-                  << " context_identical=" << (qcontext == context ? "yes" : "NO")
-                  << " (elapsed " << qtimer << ")\n";
+                  << " context_identical=" << (qcontext == context ? "yes" : "NO") << " (elapsed "
+                  << qtimer << ")\n";
     }
 
     std::cout << "\n=== Real embedder demo (all-MiniLM-L6-v2 via ONNX) ===\n";
@@ -268,12 +266,12 @@ int main() {
                 embed::OnnxEmbedder em(model, embed::default_all_minilm_vocab_path());
                 const auto v = em.embed("the quick brown fox jumps over the lazy dog");
                 double n = 0.0;
-                for (const float x : v) n += static_cast<double>(x) * static_cast<double>(x);
-                std::cout << "dim=" << em.dim()
-                          << " L2_norm=" << std::fixed << std::setprecision(4)
-                          << std::sqrt(n) << " first5=" << v[0] << " " << v[1] << " "
-                          << v[2] << " " << v[3] << " " << v[4] << '\n';
-            } catch (const std::exception& ex) {
+                for (const float x : v)
+                    n += static_cast<double>(x) * static_cast<double>(x);
+                std::cout << "dim=" << em.dim() << " L2_norm=" << std::fixed << std::setprecision(4)
+                          << std::sqrt(n) << " first5=" << v[0] << " " << v[1] << " " << v[2] << " "
+                          << v[3] << " " << v[4] << '\n';
+            } catch (const std::exception &ex) {
                 std::cout << "embedder demo failed: " << ex.what() << '\n';
             }
         }

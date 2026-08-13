@@ -11,9 +11,11 @@ The grilling sessions locked the full design across ADR-0001..0006: fidelity as 
 
 ## Decisions
 
-### 1. Name: TreeSE RAG
+### 1. Name: Selective Expansion Tree (SETree)
 
-The algorithm is renamed from "Tree RAG" to **TreeSE RAG** — full name "Tree Selective Expansion (TreeSE) RAG", short "TreeSE", repo/dir slug "treese-rag". The name encodes the core design: expansion from generic context to specific detail decided at query time by need. It literally contains "Expansion", is composed of common words (RAPTOR-style), and is not a rare-word coinage. Applies to human-readable text (README intro, CONTEXT.md heading + intro, ADR titles). Code identifiers (`tree_rag` / `tree-rag`) are unchanged for now; a later refactor may realign them.
+*(History)* This ADR originally recorded the algorithm's rename from its earlier working title. The name encodes the core design: expansion from generic context to specific detail decided at query time by need. It literally contains "Expansion", is composed of common words (RAPTOR-style), and is not a rare-word coinage. It applies to human-readable text (README intro, CONTEXT.md heading + intro, ADR titles).
+
+**Realigned (2026-08-13):** the product name is **Selective Expansion Tree (SETree)** — short "SETree" — and the code identifiers have been realigned to match: code slug `setr` (CMake targets `setr_core`, namespaces `setr::core`, include tree `libs/*/include/setr/`, binaries `setr-*`, env prefix `SETR_`). The earlier note that code identifiers would keep the old slug "for now" is superseded by this realignment; no identifier keeps the old slug, with the documented exceptions in CONTEXT.md (Code mapping).
 
 ### 2. Packaging shape — library-first, two deployment shapes
 
@@ -28,8 +30,8 @@ Rejected: application-first (daemon/service over IPC) as the primary shape — t
 
 ### 3. Two libraries with one-way dependency — online/offline seam as a linker error
 
-- **`tree_rag_core`** — the ONLINE surface: embedder interface, tree read path, capability eval `dot(q_unit, fidelity(P)) + β·loss(P)/loss_baseline < τ`, tree-cut greedy traversal + context assembly under budget, calibration read side (loss_baseline, fidelity_baseline, τ, β, α₁). Depends on **NOTHING**.
-- **`tree_rag_maintain`** — the OFFLINE surface: HNSW-Leiden build, synchronous insertion + fidelity/loss DP propagation to root (PD1), RC4 maintainer state-machine (`re_summarize_subtree` / `re_cluster_subtree`), the (Fb″) offset-aware summarizer, periodic walks (30s baselines / 5min LLM pass), and the TargetLLM client (maintenance only). Depends on **core**, never the reverse.
+- **`setr_core`** — the ONLINE surface: embedder interface, tree read path, capability eval `dot(q_unit, fidelity(P)) + β·loss(P)/loss_baseline < τ`, tree-cut greedy traversal + context assembly under budget, calibration read side (loss_baseline, fidelity_baseline, τ, β, α₁). Depends on **NOTHING**.
+- **`setr_maintain`** — the OFFLINE surface: HNSW-Leiden build, synchronous insertion + fidelity/loss DP propagation to root (PD1), RC4 maintainer state-machine (`re_summarize_subtree` / `re_cluster_subtree`), the (Fb″) offset-aware summarizer, periodic walks (30s baselines / 5min LLM pass), and the TargetLLM client (maintenance only). Depends on **core**, never the reverse.
 
 This enforces ADR-0002 §6's online invariant (target LLM never invoked at query time) as a **linker error**, not a code-review catch. A query-only consumer (a chat host doing only `retrieve()`, with the tree built elsewhere) links just the small online library with no LLM/HNSW/Leiden baggage.
 
@@ -37,11 +39,11 @@ This enforces ADR-0002 §6's online invariant (target LLM never invoked at query
 
 ```
 libs/
-  core/      → tree_rag_core     (domain types: tree/node/leaf/fidelity/loss; Embedder INTERFACE; TreeStore INTERFACE; capability eval; tree-cut traversal; context assembly; calibration read)  — dep-free
-  embed/     → tree_rag_embed    (Embedder impls; L1 in-process ONNX Runtime default; L2/L3 behind config)  — links core
-  store/     → tree_rag_store    (SQLite TreeStore impl: schema, migrations, prepared statements)  — links core
-  maintain/  → tree_rag_maintain (HNSW-Leiden build; insert_leaf; RC4 state-machine; (Fb″) offset-aware summarizer; periodic walks; TargetLLM interface + impls)  — links core+embed+store, never reversed
-  mcp/       → tree_rag_mcp      (MCP server: retrieve + trigger_maintain tools)
+  core/      → setr_core     (domain types: tree/node/leaf/fidelity/loss; Embedder INTERFACE; TreeStore INTERFACE; capability eval; tree-cut traversal; context assembly; calibration read)  — dep-free
+  embed/     → setr_embed    (Embedder impls; L1 in-process ONNX Runtime default; L2/L3 behind config)  — links core
+  store/     → setr_store    (SQLite TreeStore impl: schema, migrations, prepared statements)  — links core
+  maintain/  → setr_maintain (HNSW-Leiden build; insert_leaf; RC4 state-machine; (Fb″) offset-aware summarizer; periodic walks; TargetLLM interface + impls)  — links core+embed+store, never reversed
+  mcp/       → setr_mcp      (MCP server: retrieve + trigger_maintain tools)
 apps/
   playground/                    (the old src/main.cpp demo — moved here)
   mcp-server/                    (future: MCP server app linking libs/mcp)
@@ -51,7 +53,7 @@ Project layout: **one CMakeLists.txt per library directory** with `add_subdirect
 
 ### 5. Storage — SQLite embedded DB
 
-Tree persistence is **SQLite** (embedded DB), not snapshot-to-RAM. Chosen for incremental writes, transactional durability, and cross-machine/proc sharing. The `TreeStore` interface lives in core (dep-free); the SQLite implementation lives in `tree_rag_store` (schema, migrations, prepared statements) and links core. Query-only consumers may supply their own store.
+Tree persistence is **SQLite** (embedded DB), not snapshot-to-RAM. Chosen for incremental writes, transactional durability, and cross-machine/proc sharing. The `TreeStore` interface lives in core (dep-free); the SQLite implementation lives in `setr_store` (schema, migrations, prepared statements) and links core. Query-only consumers may supply their own store.
 
 ### 6. Calibration config placement
 
@@ -67,7 +69,7 @@ Decision 6's static placeholders are loaded at startup by `apps/mcp-server/confi
 1. **JSON via nlohmann-json** (already a pkg-config dependency of libs/mcp + libs/maintain; core stays dep-free).
 2. **App-level placement.** The loader is app source (compiled into the server binary and directly into tests/mcp, the same documented deviation as `mcp_server_tools.cpp`), consistent with Consequence 3 — apps are the only wiring points.
 3. **Key set.** `{calibration: {beta, tau, alpha_1}, default_budget}` ONLY — no dead keys. λ_loss/λ_fid stay locked in MaintainOptions defaults; T_periods/resolution/min_comm_size arrive with slice B5 and are rejected by the strict schema until then.
-4. **Precedence.** CLI > file > built-in defaults. `--config` selects the file; env fallback `TREE_RAG_CONFIG`; an empty env value means "not given" (`--config ""` is a usage error, mirroring `--db`).
+4. **Precedence.** CLI > file > built-in defaults. `--config` selects the file; env fallback `SETR_CONFIG`; an empty env value means "not given" (`--config ""` is a usage error, mirroring `--db`).
 5. **Strict rejection.** Unknown keys fail the boot at the top level AND inside calibration (the error names the key). Counter-precedent acknowledged: MCP dispatch ignores unknown tool properties (per-call advisory) — but the startup file is server-owned; a typo would degrade every request.
 6. **α₁ wiring.** The trigger_maintain handler computes ε = α₁ · fidelity_baseline (ADR-0006 §2a) from the live in-memory calibration at handler entry; no maintain-library API change (ε stays caller-supplied).
 
@@ -93,7 +95,7 @@ When two bare atomic facts conflict semantically (e.g. "used to hate Python" vs 
 
 ### 10. Embedder runtime — ONNX Runtime (R-A)
 
-The L1 in-process embedder uses **ONNX Runtime** (sentence-embedding ONNX exports: bge/gte/e5). GPU-capable host is assumed (most users run local LLMs for the maintenance-path summarization/re-clustering). The ONNX export step itself lives outside the repo; `tree_rag_embed` is a thin wrapper.
+The L1 in-process embedder uses **ONNX Runtime** (sentence-embedding ONNX exports: bge/gte/e5). GPU-capable host is assumed (most users run local LLMs for the maintenance-path summarization/re-clustering). The ONNX export step itself lives outside the repo; `setr_embed` is a thin wrapper.
 
 ## What is explicitly abandoned
 
@@ -101,7 +103,7 @@ The L1 in-process embedder uses **ONNX Runtime** (sentence-embedding ONNX export
 - **Snapshot-to-RAM tree persistence** — SQLite chosen instead.
 - **In-process model serving** (llama.cpp/GGUF linked directly into maintain) — heavy dep buying nothing since maintenance isn't latency-critical.
 - **Per-call API caching** in v0.
-- **Tree RAG** name — superseded by TreeSE RAG (though code identifiers are unchanged for now).
+- **Earlier product name** — *(history)* superseded by **SETree** (Decision 1); the code slug is `setr`.
 
 ## ADR-0004 §1b amendment — conflict-resolution responsibility
 
@@ -109,7 +111,7 @@ ADR-0004 §1b originally placed "synthesize a nuanced assertion / temporal marke
 
 ## Consequences
 
-1. **Online/offline invariant enforced at link time.** `tree_rag_core` has no LLM/HNSW/Leiden/none of the maintenance stack in its dependency graph — linking failure is the enforcement mechanism, not review discipline.
+1. **Online/offline invariant enforced at link time.** `setr_core` has no LLM/HNSW/Leiden/none of the maintenance stack in its dependency graph — linking failure is the enforcement mechanism, not review discipline.
 
 2. **Core is a pure, dependency-free library** — algorithmically testable in isolation; `retrieve`/`assemble_context`/capability math can be tested with a mock embedder + mock store and no third-party deps.
 
@@ -126,13 +128,13 @@ ADR-0004 §1b originally placed "synthesize a nuanced assertion / temporal marke
 - ADR-0001..0006: the design decisions this topology implements (fidelity ambient vector, capability (Ca), LG3 leaves, HNSW-Leiden build, M4 maintenance, RC4 state-machine, (Fb″) summarizer template, calibration pool).
 - ADR-0002 §6: online invariant — structurally enforced here.
 - ADR-0004 §1b: leaf granularity / refuting facts — amended here (conflict resolution).
-- MCP (Model Context Protocol): the wrapper protocol for `tree_rag_mcp`.
+- MCP (Model Context Protocol): the wrapper protocol for `setr_mcp`.
 
 ## Amendment (B4/B6): MCP tool surface — five registered tools
 
 Date: 2026-08-08
 
-The MCP tool surface registered by `apps/mcp-server` is extended from two names to five, in registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`. This supersedes the two-tool framing in Decision 2 ("exposing the retrieval as a tool") and in Decision 4's topology listing (`mcp/ → tree_rag_mcp (MCP server: retrieve + trigger_maintain tools)`); the original decision text is unchanged.
+The MCP tool surface registered by `apps/mcp-server` is extended from two names to five, in registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`. This supersedes the two-tool framing in Decision 2 ("exposing the retrieval as a tool") and in Decision 4's topology listing (`mcp/ → setr_mcp (MCP server: retrieve + trigger_maintain tools)`); the original decision text is unchanged.
 
 1. **Apps remain the sole wiring points** (Consequence 3, unchanged). Registration happens ONLY in `apps/mcp-server` (`register_default_tools`), never in the protocol library.
 2. **`insert(assertion)`** is the deterministic single-assertion intake tool — no Target LLM needed (ADR-0007 §9 intake-α; ADR-0004 §3a).

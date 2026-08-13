@@ -1,10 +1,10 @@
-# TreeSE RAG
+# SETree
 
-TreeSE RAG (short for Tree Selective Expansion) is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
+SETree (short for Selective Expansion Tree) is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
 
 ## Code mapping
 
-The product name is **TreeSE RAG** (`tree-rag`), but the internal code identifier is `tree_rag` (CMake targets `tree_rag_core`, namespaces `tree_rag::core`), kept deliberately to match the repository directory name. Follow the code slug `tree_rag` in code; use "TreeSE RAG" in prose and documentation.
+The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed.
 
 ## Language
 
@@ -102,5 +102,5 @@ _Avoid_: HTTP transport, TCP socket, pipes (the transport term is "stdio").
 
 ### Diagnostics
 
-**tree-rag-inspect**:
-A read-only diagnostics app that dumps tree shape, per-node properties, calibration baselines, and health diagnostics from a TreeSE SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store.
+**setr-inspect**:
+A read-only diagnostics app that dumps tree shape, per-node properties, calibration baselines, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store.

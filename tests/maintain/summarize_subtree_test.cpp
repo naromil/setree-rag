@@ -30,28 +30,28 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedder.hpp"
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/core/tokens.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/maintain/summarize_draft.hpp"
-#include "tree_rag/maintain/summarize_subtree.hpp"
-#include "tree_rag/maintain/target_llm.hpp"
+#include "setr/core/embedder.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/core/tokens.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/maintain/summarize_draft.hpp"
+#include "setr/maintain/summarize_subtree.hpp"
+#include "setr/maintain/target_llm.hpp"
 
-namespace core = tree_rag::core;
-namespace maintain = tree_rag::maintain;
+namespace core = setr::core;
+namespace maintain = setr::maintain;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // Floating-point equality within an explicit tolerance (binary-exact dyadic
@@ -82,7 +82,7 @@ core::Embedding make_emb(std::vector<float> values) {
 // FNV-1a-hash-seeded vector in [-1, 1) so nothing degenerates to all-zeros (which
 // would flatten every similarity comparison).
 class FakeEmbedder : public core::Embedder {
-   public:
+  public:
     explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
 
     std::size_t dim() const override { return dim_; }
@@ -111,7 +111,7 @@ class FakeEmbedder : public core::Embedder {
     // embedder-contract corruption the fail-fast tests rely on.
     std::map<std::string, std::vector<float>> overrides;
 
-   private:
+  private:
     std::size_t dim_;
 };
 
@@ -119,10 +119,10 @@ class FakeEmbedder : public core::Embedder {
 // throws (a test that overshoots the intended call count fails loudly). Every request
 // is copied so the tests can assert prompt shape and the (E4) correction line.
 class FakeLLM : public maintain::TargetLLM {
-   public:
+  public:
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
 
-    maintain::ChatResult complete(const maintain::ChatParams& params) const override {
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
@@ -142,7 +142,7 @@ class FakeLLM : public maintain::TargetLLM {
         return requests_;
     }
 
-   private:
+  private:
     std::vector<std::string> script_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
@@ -153,7 +153,7 @@ class FakeLLM : public maintain::TargetLLM {
 // Harness helpers
 // -----------------------------------------------------------------------------------
 
-bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -165,28 +165,28 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-bool emb_approx(const core::Embedding& a, const core::Embedding& b) {
+bool emb_approx(const core::Embedding &a, const core::Embedding &b) {
     return floats_approx(a.values, b.values);
 }
 
-std::size_t node_count(const core::Tree& t) {
+std::size_t node_count(const core::Tree &t) {
     std::size_t n = 0;
     while (true) {
         try {
             (void)t.node(static_cast<core::NodeId>(n));
             ++n;
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             break;
         }
     }
     return n;
 }
 
-bool contains(const std::string& haystack, std::string_view needle) {
+bool contains(const std::string &haystack, std::string_view needle) {
     return haystack.find(needle) != std::string::npos;
 }
 
-float norm2(const std::vector<float>& v) {
+float norm2(const std::vector<float> &v) {
     float acc = 0.0F;
     for (const float x : v) {
         acc += x * x;
@@ -196,19 +196,19 @@ float norm2(const std::vector<float>& v) {
 
 // Fail-fast assertions: a call that throws the expected exception type returns true;
 // any OTHER exception type propagates (a wrong-type throw is a loud test failure).
-bool throws_logic_error(const std::function<void()>& fn) {
+bool throws_logic_error(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::logic_error&) {
+    } catch (const std::logic_error &) {
         return true;
     }
     return false;
 }
 
-bool throws_invalid_argument(const std::function<void()>& fn) {
+bool throws_invalid_argument(const std::function<void()> &fn) {
     try {
         fn();
-    } catch (const std::invalid_argument&) {
+    } catch (const std::invalid_argument &) {
         return true;
     }
     return false;
@@ -489,15 +489,15 @@ void run_basic_rewrite_reembed_dp() {
     emb.overrides["coherent parent summary"] = {3.5F, -1.5F};
     FakeLLM llm({"coherent parent summary"});
 
-    const maintain::SummarizeResult res = maintain::summarize_subtree(
-        tree, emb, llm, kDefaultOpts, 4);
+    const maintain::SummarizeResult res =
+        maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4);
 
     const std::size_t m = core::estimate_tokens(tree.node(5).text) +
                           core::estimate_tokens(tree.node(6).text) +
                           core::estimate_tokens(tree.node(7).text);
 
-    CHECK(tree.node(4).text == "coherent parent summary",
-          "P's summary must be the LLM draft", "basic");
+    CHECK(tree.node(4).text == "coherent parent summary", "P's summary must be the LLM draft",
+          "basic");
     CHECK(emb_approx(tree.node(4).own_embedding, make_emb({3.5F, -1.5F})),
           "P's own_embedding must be the S1 re-embed of the final summary", "basic");
     CHECK(llm.call_count() == 1, "an in-budget draft must need exactly one call", "basic");
@@ -516,14 +516,14 @@ void run_basic_rewrite_reembed_dp() {
 
     // C1 prompt shape: labeled child summaries, the budget line with the real M, and
     // the system prompt's rule-5 token cap.
-    const std::string& user = req.messages[1].content;
+    const std::string &user = req.messages[1].content;
     CHECK(contains(user, "Child 1: " + tree.node(5).text) &&
               contains(user, "Child 2: " + tree.node(6).text) &&
               contains(user, "Child 3: " + tree.node(7).text),
           "each child's summary must appear on its labeled line", "basic");
-    const std::string budget_line =
-        "Budget: children total \u2248 " + std::to_string(m) +
-        " tokens; your summary must be \u2264 " + std::to_string(m) + " tokens.";
+    const std::string budget_line = "Budget: children total \u2248 " + std::to_string(m) +
+                                    " tokens; your summary must be \u2264 " + std::to_string(m) +
+                                    " tokens.";
     CHECK(contains(user, budget_line),
           "the user message must carry the C1 budget line with the exact M", "basic");
     CHECK(contains(user, "\u2264 " + std::to_string(m) + " tokens."),
@@ -549,8 +549,8 @@ void run_basic_rewrite_reembed_dp() {
           "independent recompute must match the arena size", "basic-dp");
     const std::size_t n = node_count(tree);
     for (std::size_t i = 0; i < n; ++i) {
-        const core::Node& a = tree.node(static_cast<core::NodeId>(i));
-        const core::Node& b = recomputed.node(static_cast<core::NodeId>(i));
+        const core::Node &a = tree.node(static_cast<core::NodeId>(i));
+        const core::Node &b = recomputed.node(static_cast<core::NodeId>(i));
         CHECK(floats_approx(a.fidelity, b.fidelity),
               "summarize's stored fidelity must equal the canonical DP", "basic-dp");
         CHECK(std::fabs(a.loss - b.loss) <= kTol,
@@ -575,11 +575,10 @@ void run_epsilon_gate() {
     FakeLLM llm({"accepted"});
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
-        tree, emb, llm,
-        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F}, 0);
+        tree, emb, llm, maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F},
+        0);
 
-    CHECK(llm.call_count() == 1 && !res.truncated,
-          "one in-budget call, no truncation", "epsilon");
+    CHECK(llm.call_count() == 1 && !res.truncated, "one in-budget call, no truncation", "epsilon");
 
     const std::string user = llm.requests()[0].messages[1].content;
     CHECK(contains(user, "Child 1: " + tree.node(1).text) &&
@@ -605,8 +604,8 @@ void run_anchor_walk_alpha_gate() {
     tree.node(2).fidelity = {0.1F, 0.0F};  // X1: α-eligible (0.1 < 0.5)
     tree.node(3).fidelity = {0.8F, 0.0F};  // X2: α-INELIGIBLE (0.8 ≥ 0.5)
     tree.node(0).fidelity = {0.0F, 0.0F};
-    for (const core::NodeId leaf : {core::NodeId(4), core::NodeId(5), core::NodeId(6),
-                                    core::NodeId(7)}) {
+    for (const core::NodeId leaf :
+         {core::NodeId(4), core::NodeId(5), core::NodeId(6), core::NodeId(7)}) {
         tree.node(leaf).fidelity = {0.0F, 0.0F};
     }
 
@@ -625,22 +624,20 @@ void run_anchor_walk_alpha_gate() {
     FakeEmbedder emb(2);
     FakeLLM llm({"ok draft"});
 
-    const maintain::SummarizeResult res = maintain::summarize_subtree(
-        tree, emb, llm, kDefaultOpts, 0);
+    const maintain::SummarizeResult res =
+        maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
-    CHECK(llm.call_count() == 1 && !res.truncated,
-          "one in-budget call, no truncation", "alpha");
+    CHECK(llm.call_count() == 1 && !res.truncated, "one in-budget call, no truncation", "alpha");
 
     const std::string user = llm.requests()[0].messages[1].content;
     CHECK(contains(user, "Child 1: " + tree.node(1).text),
           "C's summary must be the single child line", "alpha");
-    const std::string expected_anchors = "Anchors for child 1: " + tree.node(4).text +
-                                         "; " + tree.node(5).text + "; " +
-                                         tree.node(2).text;
+    const std::string expected_anchors = "Anchors for child 1: " + tree.node(4).text + "; " +
+                                         tree.node(5).text + "; " + tree.node(2).text;
     CHECK(contains(user, expected_anchors),
           "top-3 must be L1, L2 (tie -> lower arena id) then X1; X2 gated out", "alpha");
-    CHECK(!contains(user, tree.node(3).text),
-          "the α-ineligible X2 must never be an anchor", "alpha");
+    CHECK(!contains(user, tree.node(3).text), "the α-ineligible X2 must never be an anchor",
+          "alpha");
     CHECK(!contains(user, tree.node(6).text) && !contains(user, tree.node(7).text),
           "below-top-k candidates must not appear in the prompt", "alpha");
 }
@@ -659,14 +656,14 @@ void run_size_enforcement() {
         FakeEmbedder emb(2);
         FakeLLM llm({"short ok"});
 
-        const maintain::SummarizeResult res = maintain::summarize_subtree(
-            tree, emb, llm, kDefaultOpts, 0);
+        const maintain::SummarizeResult res =
+            maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
-        CHECK(llm.call_count() == 1,
-              "an in-budget draft must be accepted on the first call", "size-a");
+        CHECK(llm.call_count() == 1, "an in-budget draft must be accepted on the first call",
+              "size-a");
         CHECK(!res.truncated, "an in-budget draft must not be truncated", "size-a");
-        CHECK(tree.node(0).text == "short ok",
-              "P's text must be the accepted first draft", "size-a");
+        CHECK(tree.node(0).text == "short ok", "P's text must be the accepted first draft",
+              "size-a");
     }
 
     // (b) Oversized first draft: exactly one re-prompt with the correction line.
@@ -679,22 +676,22 @@ void run_size_enforcement() {
         const std::string second = "tight now";
         FakeLLM llm({first, second});
 
-        const maintain::SummarizeResult res = maintain::summarize_subtree(
-            tree, emb, llm, kDefaultOpts, 0);
+        const maintain::SummarizeResult res =
+            maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
-        CHECK(llm.call_count() == 2,
-              "an oversized draft must trigger exactly one re-prompt", "size-b");
+        CHECK(llm.call_count() == 2, "an oversized draft must trigger exactly one re-prompt",
+              "size-b");
         CHECK(!res.truncated, "the corrected draft fits: no hard truncation", "size-b");
-        CHECK(tree.node(0).text == "tight now",
-              "P's text must be the corrected second draft", "size-b");
+        CHECK(tree.node(0).text == "tight now", "P's text must be the corrected second draft",
+              "size-b");
 
-        const std::size_t m = core::estimate_tokens(tree.node(1).text) +
-                              core::estimate_tokens(tree.node(2).text);
-        const std::string correction =
-            "Your previous response was " + std::to_string(core::estimate_tokens(first)) +
-            " tokens; the limit is " + std::to_string(m) +
-            ". Rewrite the summary so it is at most " + std::to_string(m) +
-            " tokens, keeping the same coverage.";
+        const std::size_t m =
+            core::estimate_tokens(tree.node(1).text) + core::estimate_tokens(tree.node(2).text);
+        const std::string correction = "Your previous response was " +
+                                       std::to_string(core::estimate_tokens(first)) +
+                                       " tokens; the limit is " + std::to_string(m) +
+                                       ". Rewrite the summary so it is at most " +
+                                       std::to_string(m) + " tokens, keeping the same coverage.";
         CHECK(llm.requests().size() == 2, "two recorded requests", "size-b");
         CHECK(contains(llm.requests()[1].messages[1].content, correction),
               "the re-prompt must carry the E4 correction line naming the previous "
@@ -715,19 +712,17 @@ void run_size_enforcement() {
                      "entirely",
                      "still far too long and exceeding the limit again"});
 
-        const maintain::SummarizeResult res = maintain::summarize_subtree(
-            tree, emb, llm, kDefaultOpts, 0);
+        const maintain::SummarizeResult res =
+            maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
-        CHECK(llm.call_count() == 2,
-              "the (E4) fallback must never make a third call", "size-c");
+        CHECK(llm.call_count() == 2, "the (E4) fallback must never make a third call", "size-c");
         CHECK(res.truncated, "two oversized drafts must hard-truncate", "size-c");
-        const std::size_t m = core::estimate_tokens(tree.node(1).text) +
-                              core::estimate_tokens(tree.node(2).text);
+        const std::size_t m =
+            core::estimate_tokens(tree.node(1).text) + core::estimate_tokens(tree.node(2).text);
         CHECK(core::estimate_tokens(tree.node(0).text) <= m,
               "the truncated summary must fit the budget M", "size-c");
         CHECK(tree.node(0).text == "still far",
-              "truncation must cut at the last boundary before 4M+3 (deterministic)",
-              "size-c");
+              "truncation must cut at the last boundary before 4M+3 (deterministic)", "size-c");
     }
 }
 
@@ -744,14 +739,12 @@ void run_fail_fast() {
         FakeEmbedder emb(2);
         FakeLLM llm({"whatever"});
         const std::string before = tree.node(5).text;
-        const bool threw = throws_logic_error([&] {
-            (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 5);
-        });
+        const bool threw = throws_logic_error(
+            [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 5); });
         CHECK(threw, "P being a leaf must throw std::logic_error", "fail-leaf");
-        CHECK(llm.call_count() == 0,
-              "the leaf-P guard must fire before any LLM call", "fail-leaf");
-        CHECK(tree.node(5).text == before,
-              "a rejected summarize must not mutate the tree", "fail-leaf");
+        CHECK(llm.call_count() == 0, "the leaf-P guard must fire before any LLM call", "fail-leaf");
+        CHECK(tree.node(5).text == before, "a rejected summarize must not mutate the tree",
+              "fail-leaf");
     }
 
     // P is an internal node with no children -> std::logic_error.
@@ -766,14 +759,13 @@ void run_fail_fast() {
         FakeEmbedder emb(2);
         FakeLLM llm({"whatever"});
         const std::string before = tree.node(0).text;
-        const bool threw = throws_logic_error([&] {
-            (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
-        });
+        const bool threw = throws_logic_error(
+            [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0); });
         CHECK(threw, "a childless internal P must throw std::logic_error", "fail-childless");
-        CHECK(llm.call_count() == 0,
-              "the childless-P guard must fire before any LLM call", "fail-childless");
-        CHECK(tree.node(0).text == before,
-              "a rejected summarize must not mutate the tree", "fail-childless");
+        CHECK(llm.call_count() == 0, "the childless-P guard must fire before any LLM call",
+              "fail-childless");
+        CHECK(tree.node(0).text == before, "a rejected summarize must not mutate the tree",
+              "fail-childless");
     }
 
     // k_anchor == 0 -> std::invalid_argument.
@@ -788,8 +780,7 @@ void run_fail_fast() {
                 maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 0, .alpha = 0.5F}, 4);
         });
         CHECK(threw, "k_anchor == 0 must throw std::invalid_argument", "fail-k");
-        CHECK(llm.call_count() == 0,
-              "the k_anchor guard must fire before any LLM call", "fail-k");
+        CHECK(llm.call_count() == 0, "the k_anchor guard must fire before any LLM call", "fail-k");
     }
 
     // alpha == 0 and alpha == 1 -> std::invalid_argument.
@@ -808,10 +799,9 @@ void run_fail_fast() {
                 tree, emb, llm,
                 maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 1.0F}, 4);
         });
-        CHECK(threw_zero && threw_one,
-              "alpha outside (0, 1) must throw std::invalid_argument", "fail-alpha");
-        CHECK(llm.call_count() == 0,
-              "the alpha guard must fire before any LLM call", "fail-alpha");
+        CHECK(threw_zero && threw_one, "alpha outside (0, 1) must throw std::invalid_argument",
+              "fail-alpha");
+        CHECK(llm.call_count() == 0, "the alpha guard must fire before any LLM call", "fail-alpha");
     }
 
     // epsilon < 0 -> std::invalid_argument.
@@ -826,8 +816,7 @@ void run_fail_fast() {
                 maintain::SummarizeOptions{.epsilon = -1.0F, .k_anchor = 3, .alpha = 0.5F}, 4);
         });
         CHECK(threw, "epsilon < 0 must throw std::invalid_argument", "fail-eps");
-        CHECK(llm.call_count() == 0,
-              "the epsilon guard must fire before any LLM call", "fail-eps");
+        CHECK(llm.call_count() == 0, "the epsilon guard must fire before any LLM call", "fail-eps");
     }
 
     // A child of P with an unset (empty) own_embedding -> std::logic_error.
@@ -838,16 +827,14 @@ void run_fail_fast() {
         FakeEmbedder emb(2);
         FakeLLM llm({"whatever"});
         const std::string before = tree.node(4).text;
-        const bool threw = throws_logic_error([&] {
-            (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4);
-        });
+        const bool threw = throws_logic_error(
+            [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4); });
         CHECK(threw, "a child with unset own_embedding must throw std::logic_error",
               "fail-child-emb");
         CHECK(llm.call_count() == 0,
-              "the child-embedding boundary pass must run before any LLM call",
+              "the child-embedding boundary pass must run before any LLM call", "fail-child-emb");
+        CHECK(tree.node(4).text == before, "a rejected summarize must not mutate the tree",
               "fail-child-emb");
-        CHECK(tree.node(4).text == before,
-              "a rejected summarize must not mutate the tree", "fail-child-emb");
     }
 
     // Embedder returns a wrong-size vector for the final draft -> std::logic_error
@@ -860,13 +847,11 @@ void run_fail_fast() {
         FakeLLM llm({"draft text"});
         const std::string before_text = tree.node(4).text;
         const core::Embedding before_emb = tree.node(4).own_embedding;
-        const bool threw = throws_logic_error([&] {
-            (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4);
-        });
+        const bool threw = throws_logic_error(
+            [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4); });
         CHECK(threw, "a wrong-size re-embed must throw std::logic_error", "fail-dim");
         CHECK(llm.call_count() == 1,
-              "the re-embed happens after the successful draft: one LLM call occurred",
-              "fail-dim");
+              "the re-embed happens after the successful draft: one LLM call occurred", "fail-dim");
         CHECK(tree.node(4).text == before_text,
               "the tree must stay unmutated on a re-embed failure", "fail-dim");
         CHECK(emb_approx(tree.node(4).own_embedding, before_emb),
@@ -890,8 +875,8 @@ OverflowOutcome run_size_overflow_scenario() {
     FakeLLM llm({"way too long first draft with lots of words exceeding the budget "
                  "entirely",
                  "still far too long and exceeding the limit again"});
-    const maintain::SummarizeResult res = maintain::summarize_subtree(
-        tree, emb, llm, kDefaultOpts, 0);
+    const maintain::SummarizeResult res =
+        maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
     return {tree.node(0).text, res.truncated};
 }
 
@@ -899,8 +884,8 @@ void run_truncation_determinism() {
     const OverflowOutcome first = run_size_overflow_scenario();
     const OverflowOutcome second = run_size_overflow_scenario();
     CHECK(first.truncated, "the scenario must be a truncation scenario", "determinism");
-    CHECK(first.text == second.text,
-          "two identical runs must produce the same final summary", "determinism");
+    CHECK(first.text == second.text, "two identical runs must produce the same final summary",
+          "determinism");
     CHECK(first.truncated == second.truncated,
           "two identical runs must agree on the truncated flag", "determinism");
 }
@@ -922,35 +907,30 @@ void run_token_cap_engaged() {
 
         const maintain::SummarizeResult res = maintain::summarize_subtree(
             tree, emb, llm,
-            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
-                                       .summary_token_cap = kCapTokens},
+            maintain::SummarizeOptions{
+                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
             0);
 
-        CHECK(llm.call_count() == 1,
-              "an in-budget draft needs exactly one call", "cap-a");
+        CHECK(llm.call_count() == 1, "an in-budget draft needs exactly one call", "cap-a");
         CHECK(!res.truncated,
               "an in-budget draft against the capped output budget is never "
               "truncated",
               "cap-a");
-        CHECK(tree.node(0).text == "concise summary",
-              "P's summary must be the accepted draft", "cap-a");
+        CHECK(tree.node(0).text == "concise summary", "P's summary must be the accepted draft",
+              "cap-a");
 
         const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
                                   core::estimate_tokens(tree.node(2).text) +
                                   core::estimate_tokens(tree.node(3).text);
-        CHECK(raw_m > kCapTokens,
-              "fixture sanity: the raw children total must exceed the cap",
+        CHECK(raw_m > kCapTokens, "fixture sanity: the raw children total must exceed the cap",
               "cap-a");
         const std::string user = llm.requests()[0].messages[1].content;
-        const std::string budget_line =
-            "Budget: children total \u2248 " + std::to_string(raw_m) +
-            " tokens; your summary must be \u2264 " + std::to_string(raw_m) +
-            " tokens.";
+        const std::string budget_line = "Budget: children total \u2248 " + std::to_string(raw_m) +
+                                        " tokens; your summary must be \u2264 " +
+                                        std::to_string(raw_m) + " tokens.";
         CHECK(contains(user, budget_line),
-              "the Budget line must keep the RAW children total, not the cap",
-              "cap-a");
-        for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2),
-                                            core::NodeId(3)}) {
+              "the Budget line must keep the RAW children total, not the cap", "cap-a");
+        for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2), core::NodeId(3)}) {
             CHECK(contains(user, tree.node(child_id).text),
                   "every child's text must appear FULL — the cap never truncates "
                   "inputs",
@@ -978,11 +958,11 @@ void run_token_cap_engaged() {
         FakeLLM llm_uncapped({"concise summary"});
         (void)maintain::summarize_subtree(
             tree_capped, emb_capped, llm_capped,
-            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
-                                       .summary_token_cap = kCapTokens},
+            maintain::SummarizeOptions{
+                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
             0);
-        (void)maintain::summarize_subtree(tree_uncapped, emb_uncapped, llm_uncapped,
-                                          kDefaultOpts, 0);
+        (void)maintain::summarize_subtree(tree_uncapped, emb_uncapped, llm_uncapped, kDefaultOpts,
+                                          0);
         CHECK(llm_capped.requests()[0].messages[1].content ==
                   llm_uncapped.requests()[0].messages[1].content,
               "the engaged cap must assemble the user content byte-identically to "
@@ -990,8 +970,7 @@ void run_token_cap_engaged() {
               "cap-a");
         CHECK(llm_capped.requests()[0].messages[0].content !=
                   llm_uncapped.requests()[0].messages[0].content,
-              "only the system rule's output budget differs when the cap engages",
-              "cap-a");
+              "only the system rule's output budget differs when the cap engages", "cap-a");
     }
 
     // (b) tiny cap (below the child count): still no input truncation — the soft
@@ -1004,22 +983,20 @@ void run_token_cap_engaged() {
 
         (void)maintain::summarize_subtree(
             tree, emb, llm,
-            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
-                                       .summary_token_cap = 2},
+            maintain::SummarizeOptions{
+                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = 2},
             0);
 
-        CHECK(llm.call_count() == 1,
-              "a tiny cap still needs exactly one in-budget call", "cap-tiny");
+        CHECK(llm.call_count() == 1, "a tiny cap still needs exactly one in-budget call",
+              "cap-tiny");
         const std::string user = llm.requests()[0].messages[1].content;
-        for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2),
-                                            core::NodeId(3)}) {
+        for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2), core::NodeId(3)}) {
             CHECK(contains(user, tree.node(child_id).text),
                   "a cap below the child count must STILL send every child's text "
                   "full",
                   "cap-tiny");
         }
-        CHECK(contains(llm.requests()[0].messages[0].content,
-                       "no more than 2 tokens."),
+        CHECK(contains(llm.requests()[0].messages[0].content, "no more than 2 tokens."),
               "Rule 5 must ask for the tiny cap", "cap-tiny");
     }
 }
@@ -1047,8 +1024,7 @@ void run_token_cap_off_byte_identical() {
     // explicit cap=0 below pins the OFF path (raw M as the output budget).
     CHECK(maintain::kDefaultSummaryTokenCap == 100,
           "the ship-default soft output budget must be 100 tokens", "cap-default");
-    CHECK(maintain::SummarizeOptions{}.summary_token_cap ==
-              maintain::kDefaultSummaryTokenCap,
+    CHECK(maintain::SummarizeOptions{}.summary_token_cap == maintain::kDefaultSummaryTokenCap,
           "the field default must be the shared constant", "cap-default");
 
     core::Tree tree = make_epsilon_tree();
@@ -1063,14 +1039,12 @@ void run_token_cap_off_byte_identical() {
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F,
-                                   .summary_token_cap = 0},
+        maintain::SummarizeOptions{
+            .epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = 0},
         0);
 
-    CHECK(llm.call_count() == 1,
-          "cap=0 must keep the pre-cap call count", "cap-off");
-    CHECK(!res.truncated,
-          "cap=0 must keep the pre-cap truncation behavior", "cap-off");
+    CHECK(llm.call_count() == 1, "cap=0 must keep the pre-cap call count", "cap-off");
+    CHECK(!res.truncated, "cap=0 must keep the pre-cap truncation behavior", "cap-off");
     CHECK(llm.requests()[0].messages[1].content == epsilon_expected_prompt(),
           "cap=0 must reproduce the pre-cap prompt byte-for-byte", "cap-off");
     CHECK(contains(llm.requests()[0].messages[0].content, "no more than 8 tokens."),
@@ -1095,8 +1069,8 @@ void run_token_cap_ceiling() {
 
     (void)maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F,
-                                   .summary_token_cap = 100},
+        maintain::SummarizeOptions{
+            .epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = 100},
         0);
 
     CHECK(llm.requests()[0].messages[1].content == epsilon_expected_prompt(),
@@ -1110,8 +1084,7 @@ void run_token_cap_ceiling() {
           "floor)",
           "cap-ceiling");
     CHECK(llm.requests()[0].max_tokens == 8 * 2 + 64,
-          "a cap above the raw Σ must leave the transport bound at 2M + 64",
-          "cap-ceiling");
+          "a cap above the raw Σ must leave the transport bound at 2M + 64", "cap-ceiling");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1136,19 +1109,17 @@ void run_token_cap_size_enforcement() {
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
-                                   .summary_token_cap = kCapTokens},
+        maintain::SummarizeOptions{
+            .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
         0);
 
-    CHECK(llm.call_count() == 2,
-          "a draft over the cap must trigger exactly one re-prompt", "cap-e4");
-    CHECK(res.truncated,
-          "two over-cap drafts must hard-truncate", "cap-e4");
+    CHECK(llm.call_count() == 2, "a draft over the cap must trigger exactly one re-prompt",
+          "cap-e4");
+    CHECK(res.truncated, "two over-cap drafts must hard-truncate", "cap-e4");
     CHECK(core::estimate_tokens(tree.node(0).text) <= kCapTokens,
           "the truncated summary must fit the capped budget", "cap-e4");
-    CHECK(tree.node(0).text ==
-              "still far too long and exceeding the capped output limit again and "
-              "again with many",
+    CHECK(tree.node(0).text == "still far too long and exceeding the capped output limit again and "
+                               "again with many",
           "truncation must cut at the last boundary before 4·cap + 3 "
           "(deterministic)",
           "cap-e4");
@@ -1171,8 +1142,7 @@ void run_token_cap_size_enforcement() {
         " tokens, keeping the same coverage.";
     CHECK(llm.requests().size() == 2, "two recorded requests", "cap-e4");
     CHECK(contains(llm.requests()[1].messages[1].content, correction),
-          "the re-prompt must carry the E4 correction line naming the capped limit",
-          "cap-e4");
+          "the re-prompt must carry the E4 correction line naming the capped limit", "cap-e4");
     CHECK(contains(llm.requests()[1].messages[1].content, tree.node(1).text) &&
               contains(llm.requests()[1].messages[1].content, tree.node(2).text) &&
               contains(llm.requests()[1].messages[1].content, tree.node(3).text),
@@ -1195,8 +1165,8 @@ CapOutcome run_token_cap_scenario() {
     FakeLLM llm({"concise summary"});
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F,
-                                   .summary_token_cap = kCapTokens},
+        maintain::SummarizeOptions{
+            .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
         0);
     return {llm.requests()[0].messages[1].content, res.truncated};
 }
@@ -1205,11 +1175,9 @@ void run_token_cap_determinism() {
     const CapOutcome first = run_token_cap_scenario();
     const CapOutcome second = run_token_cap_scenario();
     CHECK(first.user_content == second.user_content,
-          "two identical capped runs must assemble byte-identical prompts",
-          "cap-determinism");
+          "two identical capped runs must assemble byte-identical prompts", "cap-determinism");
     CHECK(first.truncated == second.truncated,
-          "two identical capped runs must agree on the truncated flag",
-          "cap-determinism");
+          "two identical capped runs must agree on the truncated flag", "cap-determinism");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1223,7 +1191,7 @@ struct ParityOutcome {
     maintain::SummarizeDraft draft;
     std::string committed_text;
     core::Embedding committed_embedding;
-    std::string draft_tree_text;  // P's text on the summarize_draft side (must be untouched)
+    std::string draft_tree_text;   // P's text on the summarize_draft side (must be untouched)
     bool draft_tree_dp_untouched;  // P + children fidelity/loss unchanged by the draft phase
     std::size_t subtree_calls;
     std::size_t draft_calls;
@@ -1231,8 +1199,8 @@ struct ParityOutcome {
     std::vector<maintain::ChatParams> draft_requests;
 };
 
-bool requests_identical(const std::vector<maintain::ChatParams>& a,
-                        const std::vector<maintain::ChatParams>& b) {
+bool requests_identical(const std::vector<maintain::ChatParams> &a,
+                        const std::vector<maintain::ChatParams> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -1251,7 +1219,7 @@ bool requests_identical(const std::vector<maintain::ChatParams>& a,
     return true;
 }
 
-ParityOutcome run_draft_parity(const std::vector<std::string>& script) {
+ParityOutcome run_draft_parity(const std::vector<std::string> &script) {
     core::Tree subtree_tree = make_size_tree();
     core::Tree draft_tree = make_size_tree();
     core::compute_fidelity_loss(subtree_tree, 2);
@@ -1272,10 +1240,9 @@ ParityOutcome run_draft_parity(const std::vector<std::string>& script) {
     const float c2_loss = draft_tree.node(2).loss;
 
     ParityOutcome out;
-    out.result = maintain::summarize_subtree(subtree_tree, emb_subtree, llm_subtree,
-                                             kDefaultOpts, 0);
-    out.draft = maintain::summarize_draft(draft_tree, emb_draft, llm_draft, kDefaultOpts,
-                                          0);
+    out.result =
+        maintain::summarize_subtree(subtree_tree, emb_subtree, llm_subtree, kDefaultOpts, 0);
+    out.draft = maintain::summarize_draft(draft_tree, emb_draft, llm_draft, kDefaultOpts, 0);
     out.committed_text = subtree_tree.node(0).text;
     out.committed_embedding = subtree_tree.node(0).own_embedding;
     out.draft_tree_text = draft_tree.node(0).text;
@@ -1294,16 +1261,16 @@ void run_draft_subtree_parity() {
     // (a) In-budget draft: one call, no truncation.
     {
         const ParityOutcome out = run_draft_parity({"short ok"});
-        CHECK(out.draft.text == out.committed_text,
-              "draft text must equal the committed P.text", "parity-a");
+        CHECK(out.draft.text == out.committed_text, "draft text must equal the committed P.text",
+              "parity-a");
         CHECK(out.draft.truncated == out.result.truncated && !out.result.truncated,
               "draft and summarize must agree on the truncated flag", "parity-a");
         CHECK(out.draft.embedding == out.committed_embedding.values,
               "draft embedding must equal P.own_embedding BIT-EXACTLY", "parity-a");
         CHECK(out.subtree_calls == out.draft_calls && out.subtree_calls == 1,
               "both paths must make exactly the same LLM calls", "parity-a");
-        CHECK(out.draft_tree_text == "P",
-              "summarize_draft must leave the tree unmutated", "parity-a");
+        CHECK(out.draft_tree_text == "P", "summarize_draft must leave the tree unmutated",
+              "parity-a");
         CHECK(out.draft_tree_dp_untouched,
               "summarize_draft must leave P's and every child's fidelity/loss "
               "bit-identical",
@@ -1319,8 +1286,7 @@ void run_draft_subtree_parity() {
         const std::string second = "tight now";
         const ParityOutcome out = run_draft_parity({first, second});
         CHECK(out.draft.text == out.committed_text && out.committed_text == second,
-              "the corrected second draft must be the final text on both paths",
-              "parity-b");
+              "the corrected second draft must be the final text on both paths", "parity-b");
         CHECK(out.draft.truncated == out.result.truncated && !out.result.truncated,
               "a corrected draft must not be truncated on either path", "parity-b");
         CHECK(out.draft.embedding == out.committed_embedding.values,
@@ -1340,8 +1306,7 @@ void run_draft_subtree_parity() {
         const std::string second = "still far too long and exceeding the limit again";
         const ParityOutcome out = run_draft_parity({first, second});
         CHECK(out.draft.text == out.committed_text && out.committed_text == "still far",
-              "the deterministic truncation must be identical on both paths",
-              "parity-c");
+              "the deterministic truncation must be identical on both paths", "parity-c");
         CHECK(out.draft.truncated == out.result.truncated && out.result.truncated,
               "two oversized drafts must hard-truncate on both paths", "parity-c");
         CHECK(out.draft.embedding == out.committed_embedding.values,
@@ -1369,8 +1334,8 @@ void run_commit_subtree_scope() {
     FakeLLM llm({"P summary"});
     const maintain::SummarizeDraft draft =
         maintain::summarize_draft(draft_tree, emb, llm, kDefaultOpts, 1);
-    CHECK(draft.text == "P summary",
-          "the draft must be the scripted in-budget text", "subtree-seam");
+    CHECK(draft.text == "P summary", "the draft must be the scripted in-budget text",
+          "subtree-seam");
     CHECK(draft.embedding == std::vector<float>({1.25F, 0.5F}),
           "the draft must carry the overridden embedding", "subtree-seam");
 
@@ -1385,8 +1350,7 @@ void run_commit_subtree_scope() {
                                maintain::SummarizeDpScope::Subtree);
 
     // (1) P's text + own_embedding written from the draft.
-    CHECK(tree.node(1).text == draft.text,
-          "P.text must be the draft's final text", "subtree-seam");
+    CHECK(tree.node(1).text == draft.text, "P.text must be the draft's final text", "subtree-seam");
     CHECK(tree.node(1).own_embedding.values == draft.embedding,
           "P.own_embedding must be the draft's embedding, bit-exact", "subtree-seam");
 
@@ -1396,8 +1360,7 @@ void run_commit_subtree_scope() {
     recomputed.node(1).text = draft.text;
     recomputed.node(1).own_embedding = make_emb(draft.embedding);
     core::compute_fidelity_loss(recomputed, 2);
-    for (const core::NodeId in_subtree : {core::NodeId(1), core::NodeId(2),
-                                          core::NodeId(3)}) {
+    for (const core::NodeId in_subtree : {core::NodeId(1), core::NodeId(2), core::NodeId(3)}) {
         CHECK(tree.node(in_subtree).fidelity == recomputed.node(in_subtree).fidelity,
               "a Subtree commit must store the same fidelity as the whole-tree DP, "
               "bit-for-bit",
@@ -1411,11 +1374,9 @@ void run_commit_subtree_scope() {
     // (3) The ancestor (root 0) is OUTSIDE P's subtree: its fidelity/loss must
     // stay exactly the sentinel — stale by contract until a later pass.
     CHECK(tree.node(0).fidelity == std::vector<float>({42.0F, -7.0F}),
-          "an ancestor's fidelity must be left untouched by a Subtree commit",
-          "subtree-seam");
+          "an ancestor's fidelity must be left untouched by a Subtree commit", "subtree-seam");
     CHECK(tree.node(0).loss == 123.5F,
-          "an ancestor's loss must be left untouched by a Subtree commit",
-          "subtree-seam");
+          "an ancestor's loss must be left untouched by a Subtree commit", "subtree-seam");
 
     // (4) A wrong-size draft embedding must throw the original logic_error
     // message (the pre-split commit message, unchanged).
@@ -1425,7 +1386,7 @@ void run_commit_subtree_scope() {
     try {
         maintain::commit_summarize(tree, core::NodeId(1), std::move(bad), 2,
                                    maintain::SummarizeDpScope::Subtree);
-    } catch (const std::logic_error& error) {
+    } catch (const std::logic_error &error) {
         caught_original = contains(error.what(), "embedder returned 3 floats but dim()=2");
     }
     CHECK(caught_original,
@@ -1451,10 +1412,9 @@ int main() {
     run_commit_subtree_scope();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");
+        std::printf("setr-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-maintain-summarize-subtree-test: %d CHECK(S) FAILED\n",
-                 g_failures);
+    std::fprintf(stderr, "setr-maintain-summarize-subtree-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

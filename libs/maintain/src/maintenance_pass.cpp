@@ -1,4 +1,4 @@
-#include "tree_rag/maintain/maintenance_pass.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,21 +9,21 @@
 #include <utility>
 #include <vector>
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
 namespace {
 
-using tree_rag::core::Calibration;
-using tree_rag::core::Node;
-using tree_rag::core::NodeId;
-using tree_rag::core::Tree;
+using setr::core::Calibration;
+using setr::core::Node;
+using setr::core::NodeId;
+using setr::core::Tree;
 
 // DFS-from-root enumeration of every node in the arena (mirrors the store's
 // collect_all_ids): Tree exposes no size()/iteration API, so a well-formed tree
 // is enumerated by starting at root() and following children(), visiting each
 // node exactly once. The visited set guards a malformed cyclic arena from
 // infinite recursion.
-std::vector<NodeId> collect_all_ids(const Tree& tree) {
+std::vector<NodeId> collect_all_ids(const Tree &tree) {
     std::vector<NodeId> ids;
     std::unordered_set<NodeId> visited;
     std::function<void(NodeId)> visit = [&](NodeId id) {
@@ -51,7 +51,7 @@ float median(std::vector<float> values) {
 // same convention as needs_maintenance (leaves, and nodes whose DP has not run,
 // are never gated) — so the baseline walk is a pure read of stored state that
 // never throws.
-float fidelity_norm(const Node& node) {
+float fidelity_norm(const Node &node) {
     float norm_sq = 0.0F;
     for (const float v : node.fidelity) {
         norm_sq += v * v;
@@ -64,10 +64,10 @@ float fidelity_norm(const Node& node) {
 // post-order, children snapshotted BEFORE recursing, one sweep-local flagged set
 // shared across the whole walk.
 // ---------------------------------------------------------------------------
-void pass_from(Tree& tree, const tree_rag::core::Embedder& embedder,
-               const TargetLLM& llm, const Calibration& cal, const MaintainOptions& opts,
-               NodeId P, std::unordered_set<NodeId>& flagged, MaintainPassResult& result) {
-    const Node& p = tree.node(P);
+void pass_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+               const Calibration &cal, const MaintainOptions &opts, NodeId P,
+               std::unordered_set<NodeId> &flagged, MaintainPassResult &result) {
+    const Node &p = tree.node(P);
     if (p.is_leaf) {
         return;  // leaves are never maintained
     }
@@ -81,7 +81,7 @@ void pass_from(Tree& tree, const tree_rag::core::Embedder& embedder,
 
     // Process P iff the gate fires OR a flagged child must not be skipped because
     // its parent fails the gate.
-    const Node& p_now = tree.node(P);
+    const Node &p_now = tree.node(P);
     bool has_flagged_child = false;
     for (const NodeId child : children) {
         if (flagged.contains(child)) {
@@ -108,15 +108,15 @@ void pass_from(Tree& tree, const tree_rag::core::Embedder& embedder,
             result.restructure_pending = true;
             flagged.insert(P);
         }
-    } catch (const std::runtime_error&) {
+    } catch (const std::runtime_error &) {
         ++result.errors;
     }
 }
 
 }  // namespace
 
-Calibration refresh_baselines(const Tree& tree, tree_rag::core::TreeStore& store,
-                              const Calibration& cal) {
+Calibration refresh_baselines(const Tree &tree, setr::core::TreeStore &store,
+                              const Calibration &cal) {
     if (tree.empty()) {
         return cal;  // no root to walk — skip the store write entirely
     }
@@ -125,7 +125,7 @@ Calibration refresh_baselines(const Tree& tree, tree_rag::core::TreeStore& store
     std::vector<float> losses;
     std::vector<float> norms;
     for (const NodeId id : collect_all_ids(tree)) {
-        const Node& node = tree.node(id);
+        const Node &node = tree.node(id);
         if (node.is_leaf) {
             continue;  // leaves are 0/0 by definition; only internal nodes count
         }
@@ -144,14 +144,14 @@ Calibration refresh_baselines(const Tree& tree, tree_rag::core::TreeStore& store
     return Calibration{cal.beta, cal.tau, median_loss, median_fid};
 }
 
-std::vector<NodeId> due_for_maintenance(const Tree& tree, const Calibration& cal,
-                                        const MaintainOptions& opts) {
+std::vector<NodeId> due_for_maintenance(const Tree &tree, const Calibration &cal,
+                                        const MaintainOptions &opts) {
     if (tree.empty()) {
         return {};  // nothing to probe
     }
     std::vector<NodeId> due;
     for (const NodeId id : collect_all_ids(tree)) {
-        const Node& node = tree.node(id);
+        const Node &node = tree.node(id);
         if (node.is_leaf) {
             continue;  // leaves never pass the gate (loss 0, empty fidelity)
         }
@@ -163,9 +163,9 @@ std::vector<NodeId> due_for_maintenance(const Tree& tree, const Calibration& cal
     return due;
 }
 
-MaintainPassResult run_maintenance_pass(Tree& tree, const tree_rag::core::Embedder& embedder,
-                                        const TargetLLM& llm, tree_rag::core::TreeStore& store,
-                                        const Calibration& cal, const MaintainOptions& opts) {
+MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &embedder,
+                                        const TargetLLM &llm, setr::core::TreeStore &store,
+                                        const Calibration &cal, const MaintainOptions &opts) {
     MaintainPassResult result;
     if (tree.empty()) {
         store.save_tree(tree);  // an empty tree persists harmlessly (replace-all)
@@ -177,13 +177,13 @@ MaintainPassResult run_maintenance_pass(Tree& tree, const tree_rag::core::Embedd
     return result;
 }
 
-MaintainPassResult trigger_maintain(Tree& tree, const tree_rag::core::Embedder& embedder,
-                                    const TargetLLM& llm, tree_rag::core::TreeStore& store,
-                                    const Calibration& cal, const MaintainOptions& opts) {
+MaintainPassResult trigger_maintain(Tree &tree, const setr::core::Embedder &embedder,
+                                    const TargetLLM &llm, setr::core::TreeStore &store,
+                                    const Calibration &cal, const MaintainOptions &opts) {
     // Fresh baselines first: they drive the pass gates, so the pass must run
     // against the calibration the host just wrote (beta/tau preserved).
     const Calibration fresh = refresh_baselines(tree, store, cal);
     return run_maintenance_pass(tree, embedder, llm, store, fresh, opts);
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

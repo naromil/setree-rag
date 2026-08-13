@@ -1,4 +1,4 @@
-#include "tree_rag/maintain/maintain_subtree.hpp"
+#include "setr/maintain/maintain_subtree.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,22 +11,22 @@
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/fidelity.hpp"
-#include "tree_rag/maintain/clustering.hpp"
-#include "tree_rag/maintain/summarize_subtree.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/maintain/clustering.hpp"
+#include "setr/maintain/summarize_subtree.hpp"
 
-namespace tree_rag::maintain {
+namespace setr::maintain {
 
 namespace {
 
-using tree_rag::core::Calibration;
-using tree_rag::core::Embedding;
-using tree_rag::core::Node;
-using tree_rag::core::NodeId;
-using tree_rag::core::Tree;
+using setr::core::Calibration;
+using setr::core::Embedding;
+using setr::core::Node;
+using setr::core::NodeId;
+using setr::core::Tree;
 
-[[noreturn]] void malformed(const std::string& message) {
+[[noreturn]] void malformed(const std::string &message) {
     throw std::logic_error(message);
 }
 
@@ -45,12 +45,11 @@ float median(std::vector<float> values) {
 // The L2 norm of a node's stored fidelity, demanding the ambient dimension so an
 // empty/uncomputed fidelity is caught instead of silently treated as zero —
 // mirrors insert_leaf/summarize_subtree's fidelity-norm check (design (B)).
-float fidelity_norm(const Node& node, std::size_t d_emb, const char* context) {
+float fidelity_norm(const Node &node, std::size_t d_emb, const char *context) {
     if (node.fidelity.size() != d_emb) {
         malformed(std::string(context) + " node id=" + std::to_string(node.id) +
-                  " has no computed fidelity of dimension d_emb=" +
-                  std::to_string(d_emb) + " (got " +
-                  std::to_string(node.fidelity.size()) + ")");
+                  " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
+                  " (got " + std::to_string(node.fidelity.size()) + ")");
     }
     float norm_sq = 0.0F;
     for (const float v : node.fidelity) {
@@ -64,15 +63,13 @@ float fidelity_norm(const Node& node, std::size_t d_emb, const char* context) {
 // set own_embedding of exactly d_emb components (else std::logic_error); the
 // members are pre-existing nodes, so a mismatch is a corrupt arena, not a caller
 // bug.
-Embedding mean_embedding(const Tree& tree, const std::vector<NodeId>& members,
-                         std::size_t d_emb) {
+Embedding mean_embedding(const Tree &tree, const std::vector<NodeId> &members, std::size_t d_emb) {
     std::vector<float> sum(d_emb, 0.0F);
     for (const NodeId member : members) {
-        const Node& m = tree.node(member);
+        const Node &m = tree.node(member);
         if (m.own_embedding.values.size() != d_emb) {
-            malformed("maintain_subtree: regroup member id=" +
-                      std::to_string(member) + " own_embedding dimension " +
-                      std::to_string(m.own_embedding.values.size()) +
+            malformed("maintain_subtree: regroup member id=" + std::to_string(member) +
+                      " own_embedding dimension " + std::to_string(m.own_embedding.values.size()) +
                       " != d_emb=" + std::to_string(d_emb));
         }
         for (std::size_t k = 0; k < d_emb; ++k) {
@@ -109,13 +106,12 @@ constexpr std::string_view kClusterSystemPrompt =
 //   Child <n>: <id>: <text>
 // — <n> the 1-based index, <id> the numeric arena id, <text> the child's stored
 // text (a summary for an internal child, an atomic assertion for a leaf).
-std::string build_cluster_user_content(const Tree& tree,
-                                       const std::vector<NodeId>& members) {
+std::string build_cluster_user_content(const Tree &tree, const std::vector<NodeId> &members) {
     std::string content;
     std::size_t n = 1;
     for (const NodeId member : members) {
-        content += "Child " + std::to_string(n) + ": " + std::to_string(member) +
-                   ": " + tree.node(member).text + "\n";
+        content += "Child " + std::to_string(n) + ": " + std::to_string(member) + ": " +
+                   tree.node(member).text + "\n";
         ++n;
     }
     return content;
@@ -132,7 +128,7 @@ struct ClusterLine {
 // whitespace). Returns false on any deviation: missing "Group " prefix, a
 // non-positive or non-numeric group number, a missing ": " separator, a
 // non-numeric id, or a trailing token (e.g. a stray "; " at the end).
-bool parse_group_line(std::string_view line, ClusterLine& out) {
+bool parse_group_line(std::string_view line, ClusterLine &out) {
     constexpr std::string_view kGroupPrefix = "Group ";
     if (!line.starts_with(kGroupPrefix)) {
         return false;
@@ -193,16 +189,14 @@ bool parse_group_line(std::string_view line, ClusterLine& out) {
 // Returns false on any deviation (the caller retries once, then fails loud).
 // On success the output is normalized for determinism: members within each group
 // are sorted ascending and the groups are ordered by their lowest member id.
-bool parse_cluster_response(std::string_view content,
-                            const std::vector<NodeId>& members,
-                            std::vector<std::vector<NodeId>>& groups) {
+bool parse_cluster_response(std::string_view content, const std::vector<NodeId> &members,
+                            std::vector<std::vector<NodeId>> &groups) {
     std::vector<ClusterLine> lines;
     std::size_t pos = 0;
     while (pos < content.size()) {
         const std::size_t end = content.find('\n', pos);
         std::string_view line =
-            content.substr(pos, end == std::string_view::npos ? content.size() - pos
-                                                              : end - pos);
+            content.substr(pos, end == std::string_view::npos ? content.size() - pos : end - pos);
         pos = end == std::string_view::npos ? content.size() : end + 1;
 
         while (!line.empty() &&
@@ -229,7 +223,7 @@ bool parse_cluster_response(std::string_view content,
     // Group numbers must be exactly 1..G, each once.
     std::vector<std::size_t> numbers;
     numbers.reserve(lines.size());
-    for (const ClusterLine& l : lines) {
+    for (const ClusterLine &l : lines) {
         numbers.push_back(l.group_number);
     }
     std::sort(numbers.begin(), numbers.end());
@@ -244,7 +238,7 @@ bool parse_cluster_response(std::string_view content,
     for (const NodeId member : members) {
         assigned.emplace(member, 0);
     }
-    for (const ClusterLine& l : lines) {
+    for (const ClusterLine &l : lines) {
         if (l.members.size() > kDefaultArityCap) {
             return false;
         }
@@ -259,7 +253,7 @@ bool parse_cluster_response(std::string_view content,
             it->second = 1;
         }
     }
-    for (const auto& entry : assigned) {
+    for (const auto &entry : assigned) {
         if (entry.second != 1) {
             return false;  // missing member
         }
@@ -270,13 +264,13 @@ bool parse_cluster_response(std::string_view content,
     // id is unique per group).
     groups.clear();
     groups.reserve(lines.size());
-    for (const ClusterLine& l : lines) {
+    for (const ClusterLine &l : lines) {
         std::vector<NodeId> group_members = l.members;
         std::sort(group_members.begin(), group_members.end());
         groups.push_back(std::move(group_members));
     }
     std::sort(groups.begin(), groups.end(),
-              [](const std::vector<NodeId>& a, const std::vector<NodeId>& b) {
+              [](const std::vector<NodeId> &a, const std::vector<NodeId> &b) {
                   return a.front() < b.front();
               });
     return true;
@@ -302,8 +296,8 @@ std::string excerpt(std::string_view content) {
 // LLM calls total — then throws std::runtime_error with a bounded excerpt of the
 // final response. On success returns the deterministic group partition (each group
 // ≥ 1 member; members ascending; groups ordered by lowest member id).
-std::vector<std::vector<NodeId>> cluster_children_llm(
-    const Tree& tree, const TargetLLM& llm, const std::vector<NodeId>& members) {
+std::vector<std::vector<NodeId>> cluster_children_llm(const Tree &tree, const TargetLLM &llm,
+                                                      const std::vector<NodeId> &members) {
     if (members.empty()) {
         malformed("maintain_subtree: cluster_children_llm requires at least one member");
     }
@@ -329,14 +323,14 @@ std::vector<std::vector<NodeId>> cluster_children_llm(
 
 // The next arena id (the id add_node will assign): the arena ids are the dense
 // indices 0..N-1, so probe for the first out-of-range id. Mirrors insert_leaf.
-std::size_t next_free_id(const Tree& tree) {
+std::size_t next_free_id(const Tree &tree) {
     std::size_t id = 0;
     try {
         while (true) {
             (void)tree.node(static_cast<NodeId>(id));
             ++id;
         }
-    } catch (const std::out_of_range&) {
+    } catch (const std::out_of_range &) {
         return id;
     }
 }
@@ -349,10 +343,10 @@ std::size_t next_free_id(const Tree& tree) {
 // NaN similarity (the zero-mean case) ranks as 0 — mirroring knn_graph's
 // negative-sim clamping — so the merge-loop max-selection never sees an
 // unordered value and stays deterministic.
-float group_cosine(const Tree& tree, const std::vector<NodeId>& a,
-                   const std::vector<NodeId>& b, std::size_t d_emb) {
-    const float s = tree_rag::core::cosine_similarity(mean_embedding(tree, a, d_emb),
-                                                      mean_embedding(tree, b, d_emb));
+float group_cosine(const Tree &tree, const std::vector<NodeId> &a, const std::vector<NodeId> &b,
+                   std::size_t d_emb) {
+    const float s = setr::core::cosine_similarity(mean_embedding(tree, a, d_emb),
+                                                  mean_embedding(tree, b, d_emb));
     return s > 0.0F ? s : 0.0F;
 }
 
@@ -361,7 +355,7 @@ float group_cosine(const Tree& tree, const std::vector<NodeId>& a,
 // second-lowest member id. Groups are disjoint, so each group's front id is
 // unique and the key resolves every tie.
 bool pair_ranks_before(std::size_t i, std::size_t j, std::size_t k, std::size_t l,
-                       const std::vector<std::vector<NodeId>>& groups) {
+                       const std::vector<std::vector<NodeId>> &groups) {
     const NodeId a_low = std::min(groups[i].front(), groups[j].front());
     const NodeId a_high = std::max(groups[i].front(), groups[j].front());
     const NodeId b_low = std::min(groups[k].front(), groups[l].front());
@@ -382,7 +376,7 @@ bool pair_ranks_before(std::size_t i, std::size_t j, std::size_t k, std::size_t 
 // terminal fallback. There is deliberately NO forced over-cap merge: an
 // over-cap group would only oscillate with the split pass (merge [4,4] → 8 →
 // split → [4,4] → ...) on deterministic re-runs.
-void merge_groups_under_cap(const Tree& tree, std::vector<std::vector<NodeId>>& groups,
+void merge_groups_under_cap(const Tree &tree, std::vector<std::vector<NodeId>> &groups,
                             std::size_t d_emb, std::size_t arity_cap) {
     while (groups.size() > arity_cap) {
         bool found = false;
@@ -396,8 +390,7 @@ void merge_groups_under_cap(const Tree& tree, std::vector<std::vector<NodeId>>& 
                 }
                 const float cosine = group_cosine(tree, groups[i], groups[j], d_emb);
                 if (!found || cosine > best_cosine ||
-                    (cosine == best_cosine &&
-                     pair_ranks_before(i, j, best_i, best_j, groups))) {
+                    (cosine == best_cosine && pair_ranks_before(i, j, best_i, best_j, groups))) {
                     found = true;
                     best_i = i;
                     best_j = j;
@@ -456,9 +449,9 @@ void merge_groups_under_cap(const Tree& tree, std::vector<std::vector<NodeId>>& 
 // member must carry a set own_embedding of exactly d_emb components (both
 // malformed — the cluster_children_llm/mean_embedding mirrors), and
 // arity_cap >= 1 / resolution > 0 (invalid_argument — the build_tree contract).
-std::vector<std::vector<NodeId>> cluster_children_into_groups(
-    const Tree& tree, const std::vector<NodeId>& members, std::size_t d_emb,
-    std::size_t arity_cap, float resolution) {
+std::vector<std::vector<NodeId>>
+cluster_children_into_groups(const Tree &tree, const std::vector<NodeId> &members,
+                             std::size_t d_emb, std::size_t arity_cap, float resolution) {
     if (members.empty()) {
         malformed("maintain_subtree: cluster_children_into_groups requires at least "
                   "one member");
@@ -474,11 +467,10 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
     std::vector<Embedding> embs;
     embs.reserve(members.size());
     for (const NodeId member : members) {
-        const Node& m = tree.node(member);
+        const Node &m = tree.node(member);
         if (m.own_embedding.values.size() != d_emb) {
             malformed("maintain_subtree: regroup member id=" + std::to_string(member) +
-                      " own_embedding dimension " +
-                      std::to_string(m.own_embedding.values.size()) +
+                      " own_embedding dimension " + std::to_string(m.own_embedding.values.size()) +
                       " != d_emb=" + std::to_string(d_emb));
         }
         embs.push_back(m.own_embedding);
@@ -497,7 +489,7 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
         groups[community].push_back(members[i]);
     }
     std::sort(groups.begin(), groups.end(),
-              [](const std::vector<NodeId>& a, const std::vector<NodeId>& b) {
+              [](const std::vector<NodeId> &a, const std::vector<NodeId> &b) {
                   return a.front() < b.front();
               });
 
@@ -508,7 +500,7 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
     // community and replaced by its pieces.
     std::vector<std::vector<NodeId>> after_split;
     after_split.reserve(groups.size());
-    for (const std::vector<NodeId>& group : groups) {
+    for (const std::vector<NodeId> &group : groups) {
         if (group.size() <= arity_cap) {
             after_split.push_back(group);
             continue;
@@ -519,8 +511,7 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
             group_embs.push_back(tree.node(member).own_embedding);
         }
         const std::vector<std::size_t> pieces = enforce_arity_cap(
-            std::vector<std::size_t>(group.size(), 0), group_embs, arity_cap,
-            resolution);
+            std::vector<std::size_t>(group.size(), 0), group_embs, arity_cap, resolution);
         std::vector<std::vector<NodeId>> piece_groups;
         for (std::size_t i = 0; i < group.size(); ++i) {
             const std::size_t piece = pieces[i];
@@ -530,13 +521,13 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
             piece_groups[piece].push_back(group[i]);
         }
         std::sort(piece_groups.begin(), piece_groups.end(),
-                  [](const std::vector<NodeId>& a, const std::vector<NodeId>& b) {
+                  [](const std::vector<NodeId> &a, const std::vector<NodeId> &b) {
                       return a.front() < b.front();
                   });
         after_split.insert(after_split.end(), piece_groups.begin(), piece_groups.end());
     }
     std::sort(after_split.begin(), after_split.end(),
-              [](const std::vector<NodeId>& a, const std::vector<NodeId>& b) {
+              [](const std::vector<NodeId> &a, const std::vector<NodeId> &b) {
                   return a.front() < b.front();
               });
     groups = std::move(after_split);
@@ -557,7 +548,7 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
     if (groups.size() > arity_cap) {
         std::vector<NodeId> flat;
         flat.reserve(members.size());
-        for (const std::vector<NodeId>& group : groups) {
+        for (const std::vector<NodeId> &group : groups) {
             flat.insert(flat.end(), group.begin(), group.end());
         }
         groups.clear();
@@ -570,7 +561,7 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
         }
         // Groups ordered by their lowest member id (the helper convention).
         std::sort(groups.begin(), groups.end(),
-                  [](const std::vector<NodeId>& a, const std::vector<NodeId>& b) {
+                  [](const std::vector<NodeId> &a, const std::vector<NodeId> &b) {
                       return a.front() < b.front();
                   });
     }
@@ -582,11 +573,10 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(
 // maintenance_sweep recursion
 // ---------------------------------------------------------------------------
 
-void sweep_from(Tree& tree, const tree_rag::core::Embedder& embedder,
-                const TargetLLM& llm, const MaintainOptions& opts,
-                const Calibration& cal, NodeId P,
-                std::unordered_set<NodeId>& flagged) {
-    const Node& p = tree.node(P);
+void sweep_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+                const MaintainOptions &opts, const Calibration &cal, NodeId P,
+                std::unordered_set<NodeId> &flagged) {
+    const Node &p = tree.node(P);
     if (p.is_leaf) {
         return;  // leaves are never maintained
     }
@@ -600,7 +590,7 @@ void sweep_from(Tree& tree, const tree_rag::core::Embedder& embedder,
 
     // Process P iff the gate fires OR a flagged child must not be skipped because
     // its parent fails the gate.
-    const Node& p_now = tree.node(P);
+    const Node &p_now = tree.node(P);
     bool has_flagged_child = false;
     for (const NodeId child : children) {
         if (flagged.contains(child)) {
@@ -612,8 +602,7 @@ void sweep_from(Tree& tree, const tree_rag::core::Embedder& embedder,
         return;
     }
 
-    const MaintainResult result =
-        maintain_subtree(tree, embedder, llm, opts, P, flagged);
+    const MaintainResult result = maintain_subtree(tree, embedder, llm, opts, P, flagged);
     if (result.restructure_needed) {
         flagged.insert(P);
     }
@@ -621,8 +610,7 @@ void sweep_from(Tree& tree, const tree_rag::core::Embedder& embedder,
 
 }  // namespace
 
-bool needs_maintenance(const Node& node, const Calibration& cal,
-                       const MaintainOptions& opts) {
+bool needs_maintenance(const Node &node, const Calibration &cal, const MaintainOptions &opts) {
     // The RC4 gate (ADR-0006 §3): either metric leg breaching its calibrated
     // baseline, OR the structural arity leg: an internal node holding more than
     // opts.arity_cap children (ADR-0004 §2b) is ALWAYS due — the sweep must visit
@@ -639,14 +627,13 @@ bool needs_maintenance(const Node& node, const Calibration& cal,
            node.child_ids.size() > opts.arity_cap;
 }
 
-MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embedder,
-                                const TargetLLM& llm, const MaintainOptions& opts,
-                                NodeId P,
-                                const std::unordered_set<NodeId>& flagged_children) {
+MaintainResult maintain_subtree(Tree &tree, const setr::core::Embedder &embedder,
+                                const TargetLLM &llm, const MaintainOptions &opts, NodeId P,
+                                const std::unordered_set<NodeId> &flagged_children) {
     // Guard clauses, before any LLM call or tree mutation. P must exist:
     // Tree::node(P) throws std::out_of_range (a std::logic_error subclass) for a
     // nonexistent id — propagated as-is (documented in the header).
-    const Node& p = tree.node(P);
+    const Node &p = tree.node(P);
     if (p.is_leaf) {
         malformed("maintain_subtree: P id=" + std::to_string(P) +
                   " is a leaf; only internal nodes carry maintenance");
@@ -659,9 +646,8 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
     if (d_emb == 0) {
         throw std::logic_error("maintain_subtree: embedder.dim() must be positive");
     }
-    const SummarizeOptions summarize_opts{.epsilon = opts.epsilon,
-                                          .k_anchor = opts.k_anchor,
-                                          .alpha = opts.alpha};
+    const SummarizeOptions summarize_opts{
+        .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
 
     // -----------------------------------------------------------------------
     // Step 1 — depth anomaly → flatten (ADR-0005 §4.1, ADR-0006 §3). A child
@@ -684,7 +670,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
         NodeId breacher = 0;
         std::uint32_t breacher_depth = 0;
         for (const NodeId child : children) {
-            const Node& c = tree.node(child);
+            const Node &c = tree.node(child);
             if (static_cast<float>(c.subtree_depth) <=
                 depth_median + static_cast<float>(opts.delta)) {
                 continue;  // not breaching
@@ -697,7 +683,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             }
         }
         if (breaching) {
-            const Node& breacher_node = tree.node(breacher);
+            const Node &breacher_node = tree.node(breacher);
             // Promote only when the flatten is possible AND P has room under the
             // branching-factor cap (ADR-0004 §2b): appending G* to an
             // at-cap P would breach it. A promotion barred by the cap falls
@@ -709,8 +695,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
                 std::uint32_t gstar_depth = tree.node(gstar).subtree_depth;
                 for (const NodeId grandchild : breacher_node.child_ids) {
                     const std::uint32_t depth = tree.node(grandchild).subtree_depth;
-                    if (depth > gstar_depth ||
-                        (depth == gstar_depth && grandchild < gstar)) {
+                    if (depth > gstar_depth || (depth == gstar_depth && grandchild < gstar)) {
                         gstar = grandchild;
                         gstar_depth = depth;
                     }
@@ -718,10 +703,9 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
 
                 // Promote G*: remove it from C_k's children (remaining children
                 // keep their order) and append it to P's children.
-                std::vector<NodeId>& ck_children = tree.node(breacher).child_ids;
-                ck_children.erase(
-                    std::remove(ck_children.begin(), ck_children.end(), gstar),
-                    ck_children.end());
+                std::vector<NodeId> &ck_children = tree.node(breacher).child_ids;
+                ck_children.erase(std::remove(ck_children.begin(), ck_children.end(), gstar),
+                                  ck_children.end());
                 tree.node(P).child_ids.push_back(gstar);
 
                 // Re-summarize bottom-up: C_k, then P (each call recomputes the
@@ -729,7 +713,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
                 // invalidated.
                 (void)summarize_subtree(tree, embedder, llm, summarize_opts, breacher);
                 (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
-                tree_rag::core::compute_subtree_depths(tree);
+                setr::core::compute_subtree_depths(tree);
                 return MaintainResult{.flattened = true};
             }
             // Flatten impossible or barred: C_k has fewer than 2 children —
@@ -747,8 +731,8 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
     // the LLM clustering path cannot bound the count, so this path NEVER defers.
     // -----------------------------------------------------------------------
     if (children.size() > opts.arity_cap) {
-        const std::vector<std::vector<NodeId>> groups = cluster_children_into_groups(
-            tree, children, d_emb, opts.arity_cap, opts.resolution);
+        const std::vector<std::vector<NodeId>> groups =
+            cluster_children_into_groups(tree, children, d_emb, opts.arity_cap, opts.resolution);
 
         // Infeasible-packing guard: the helper cannot bound the group count when
         // m > arity_cap² children — degenerate-tree territory, cf. ADR-0014
@@ -765,7 +749,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
         // identical.)
         const bool all_singletons =
             std::all_of(groups.begin(), groups.end(),
-                        [](const std::vector<NodeId>& g) { return g.size() == 1; });
+                        [](const std::vector<NodeId> &g) { return g.size() == 1; });
         const bool one_group_holds_all =
             groups.size() == 1 && groups.front().size() == children.size();
         if (all_singletons || one_group_holds_all) {
@@ -780,7 +764,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
         std::vector<NodeId> reparented;
         reparented.reserve(groups.size());
         std::vector<NodeId> new_group_nodes;  // creation order
-        for (const std::vector<NodeId>& group : groups) {
+        for (const std::vector<NodeId> &group : groups) {
             if (group.size() == 1) {
                 reparented.push_back(group.front());
                 continue;
@@ -803,7 +787,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             (void)summarize_subtree(tree, embedder, llm, summarize_opts, new_node);
         }
         (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
-        tree_rag::core::compute_subtree_depths(tree);
+        setr::core::compute_subtree_depths(tree);
         return MaintainResult{.regrouped = true};
     }
 
@@ -824,7 +808,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
         bool found = false;
         NodeId candidate = 0;
         for (const NodeId child : children) {
-            const Node& c = tree.node(child);
+            const Node &c = tree.node(child);
             if (!flagged_children.contains(child) && c.loss <= anomaly_threshold) {
                 continue;  // not flagged, not anomalous
             }
@@ -836,16 +820,14 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
         if (found) {
             // A leaf can never breach the loss gate (its loss is 0) and has no
             // children to regroup — a flagged leaf is a malformed trigger.
-            const Node& ck = tree.node(candidate);
+            const Node &ck = tree.node(candidate);
             if (ck.is_leaf) {
-                malformed("maintain_subtree: regroup target C_k id=" +
-                          std::to_string(candidate) +
+                malformed("maintain_subtree: regroup target C_k id=" + std::to_string(candidate) +
                           " is a leaf; a flagged/anomalous child must be internal");
             }
             const std::vector<NodeId> s = tree.children(candidate);
             if (s.empty()) {
-                malformed("maintain_subtree: regroup target C_k id=" +
-                          std::to_string(candidate) +
+                malformed("maintain_subtree: regroup target C_k id=" + std::to_string(candidate) +
                           " has no children; a childless internal is malformed");
             }
 
@@ -856,8 +838,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             // |S| < k_min per ADR-0006 §3d.
             if (s.size() >= 5) {
                 const std::vector<std::vector<NodeId>> groups =
-                    cluster_children_into_groups(tree, s, d_emb, opts.arity_cap,
-                                                 opts.resolution);
+                    cluster_children_into_groups(tree, s, d_emb, opts.arity_cap, opts.resolution);
 
                 // Infeasible-packing guard: the helper cannot bound the group
                 // count when m > arity_cap² members — degenerate-tree territory,
@@ -873,9 +854,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
                 // LLM path's one_group_holds_all).
                 const bool all_singletons =
                     std::all_of(groups.begin(), groups.end(),
-                                [](const std::vector<NodeId>& g) {
-                                    return g.size() == 1;
-                                });
+                                [](const std::vector<NodeId> &g) { return g.size() == 1; });
                 const bool one_group_holds_all =
                     groups.size() == 1 && groups.front().size() == s.size();
                 if (all_singletons || one_group_holds_all) {
@@ -893,7 +872,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
                 std::vector<NodeId> regrouped_ck;
                 regrouped_ck.reserve(groups.size());
                 std::vector<NodeId> new_group_nodes;  // creation order
-                for (const std::vector<NodeId>& group : groups) {
+                for (const std::vector<NodeId> &group : groups) {
                     if (group.size() == 1) {
                         regrouped_ck.push_back(group.front());
                         continue;
@@ -914,12 +893,10 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
                 // C_k (P is untouched — its summary stays valid); then refresh
                 // depths.
                 for (const NodeId new_node : new_group_nodes) {
-                    (void)summarize_subtree(tree, embedder, llm, summarize_opts,
-                                            new_node);
+                    (void)summarize_subtree(tree, embedder, llm, summarize_opts, new_node);
                 }
-                (void)summarize_subtree(tree, embedder, llm, summarize_opts,
-                                        candidate);
-                tree_rag::core::compute_subtree_depths(tree);
+                (void)summarize_subtree(tree, embedder, llm, summarize_opts, candidate);
+                setr::core::compute_subtree_depths(tree);
                 return MaintainResult{.regrouped = true};
             }
 
@@ -929,7 +906,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             std::vector<std::vector<NodeId>> groups;
             try {
                 groups = cluster_children_llm(tree, llm, s);
-            } catch (const std::runtime_error&) {
+            } catch (const std::runtime_error &) {
                 return MaintainResult{.deferred = true};
             }
 
@@ -938,7 +915,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             // already one coherent block — re-materializing would reproduce C_k).
             const bool all_singletons =
                 std::all_of(groups.begin(), groups.end(),
-                            [](const std::vector<NodeId>& g) { return g.size() == 1; });
+                            [](const std::vector<NodeId> &g) { return g.size() == 1; });
             const bool one_group_holds_all =
                 groups.size() == 1 && groups.front().size() == s.size();
             if (all_singletons || one_group_holds_all) {
@@ -951,7 +928,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             // of C_k under P).
             const auto first_nonsingleton =
                 std::find_if(groups.begin(), groups.end(),
-                             [](const std::vector<NodeId>& g) { return g.size() >= 2; });
+                             [](const std::vector<NodeId> &g) { return g.size() >= 2; });
             if (first_nonsingleton == groups.end()) {
                 malformed("maintain_subtree: regroup short-circuit violated — no "
                           "non-singleton group materialized");
@@ -966,9 +943,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             // the gate is uniform and cheap.
             const std::size_t new_sibling_count = static_cast<std::size_t>(
                 std::count_if(std::next(first_nonsingleton), groups.end(),
-                              [](const std::vector<NodeId>& g) {
-                                  return g.size() >= 2;
-                              }));
+                              [](const std::vector<NodeId> &g) { return g.size() >= 2; }));
             if (tree.node(P).child_ids.size() + new_sibling_count > opts.arity_cap) {
                 return MaintainResult{.deferred = true};
             }
@@ -993,11 +968,10 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             // other non-singleton groups now live under their new group nodes).
             std::vector<NodeId> repurposed_ck = *first_nonsingleton;
             for (const NodeId member : s) {
-                const bool singleton = std::any_of(
-                    groups.begin(), groups.end(),
-                    [member](const std::vector<NodeId>& g) {
-                        return g.size() == 1 && g.front() == member;
-                    });
+                const bool singleton = std::any_of(groups.begin(), groups.end(),
+                                                   [member](const std::vector<NodeId> &g) {
+                                                       return g.size() == 1 && g.front() == member;
+                                                   });
                 if (singleton) {
                     repurposed_ck.push_back(member);
                 }
@@ -1006,9 +980,8 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
 
             // The other non-singleton groups' new nodes join P as new siblings
             // of C_k.
-            std::vector<NodeId>& p_children = tree.node(P).child_ids;
-            p_children.insert(p_children.end(), new_group_nodes.begin(),
-                              new_group_nodes.end());
+            std::vector<NodeId> &p_children = tree.node(P).child_ids;
+            p_children.insert(p_children.end(), new_group_nodes.begin(), new_group_nodes.end());
 
             // Summarize bottom-up: each new group node (creation order), then
             // C_k, then P (each call recomputes the whole-tree DP); then refresh
@@ -1018,7 +991,7 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
             }
             (void)summarize_subtree(tree, embedder, llm, summarize_opts, candidate);
             (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
-            tree_rag::core::compute_subtree_depths(tree);
+            setr::core::compute_subtree_depths(tree);
             return MaintainResult{.regrouped = true};
         }
     }
@@ -1033,29 +1006,23 @@ MaintainResult maintain_subtree(Tree& tree, const tree_rag::core::Embedder& embe
     std::vector<float> norms;
     norms.reserve(children.size());
     for (const NodeId child : children) {
-        norms.push_back(
-            fidelity_norm(tree.node(child), d_emb, "maintain_subtree: RC2 floor"));
+        norms.push_back(fidelity_norm(tree.node(child), d_emb, "maintain_subtree: RC2 floor"));
     }
     const float floor = 1.5F * median(std::move(norms));
 
-    const SummarizeResult first =
-        summarize_subtree(tree, embedder, llm, summarize_opts, P);
-    if (!first.truncated &&
-        fidelity_norm(tree.node(P), d_emb, "maintain_subtree: RC2") < floor) {
+    const SummarizeResult first = summarize_subtree(tree, embedder, llm, summarize_opts, P);
+    if (!first.truncated && fidelity_norm(tree.node(P), d_emb, "maintain_subtree: RC2") < floor) {
         return MaintainResult{};
     }
-    const SummarizeResult second =
-        summarize_subtree(tree, embedder, llm, summarize_opts, P);
-    if (!second.truncated &&
-        fidelity_norm(tree.node(P), d_emb, "maintain_subtree: RC2") < floor) {
+    const SummarizeResult second = summarize_subtree(tree, embedder, llm, summarize_opts, P);
+    if (!second.truncated && fidelity_norm(tree.node(P), d_emb, "maintain_subtree: RC2") < floor) {
         return MaintainResult{};  // truncated stays false here by the guard
     }
     return MaintainResult{.truncated = second.truncated, .restructure_needed = true};
 }
 
-void maintenance_sweep(Tree& tree, const tree_rag::core::Embedder& embedder,
-                       const TargetLLM& llm, const MaintainOptions& opts,
-                       const Calibration& cal) {
+void maintenance_sweep(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+                       const MaintainOptions &opts, const Calibration &cal) {
     if (tree.empty()) {
         return;  // an empty arena has no root to walk
     }
@@ -1063,4 +1030,4 @@ void maintenance_sweep(Tree& tree, const tree_rag::core::Embedder& embedder,
     sweep_from(tree, embedder, llm, opts, cal, tree.root(), flagged);
 }
 
-}  // namespace tree_rag::maintain
+}  // namespace setr::maintain

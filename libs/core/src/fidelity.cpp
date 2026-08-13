@@ -1,4 +1,4 @@
-#include "tree_rag/core/fidelity.hpp"
+#include "setr/core/fidelity.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -6,14 +6,14 @@
 #include <string>
 #include <vector>
 
-namespace tree_rag::core {
+namespace setr::core {
 namespace {
 
 // Post-order (children-before-parent) DP over the arena starting at `id`. Pure
 // arithmetic over stored state: every node's embedding comes from its own
 // `own_embedding`, read out of the arena (design decision (B)).
-void dp_walk(Tree& tree, NodeId id, std::size_t d_emb) {
-    Node& node = tree.node(id);
+void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
+    Node &node = tree.node(id);
 
     // Leaves are their own representative: zero fidelity and zero loss by definition.
     if (node.is_leaf) {
@@ -49,16 +49,16 @@ void dp_walk(Tree& tree, NodeId id, std::size_t d_emb) {
     float child_loss_sum = 0.0F;
 
     for (NodeId child_id : child_ids) {
-        const Node& child = tree.node(child_id);
+        const Node &child = tree.node(child_id);
 
         // Each child's own embedding emb(C_i) is its stored own_embedding; the DP
         // never consults an embedder, so a dimension mismatch here is a corrupt tree.
-        const std::vector<float>& child_emb = child.own_embedding.values;
+        const std::vector<float> &child_emb = child.own_embedding.values;
         if (child_emb.size() != d_emb) {
-            throw std::logic_error("compute_fidelity_loss: child id=" + std::to_string(child_id) +
-                                   " own_embedding dimension mismatch (expected d_emb=" +
-                                   std::to_string(d_emb) + ", got " +
-                                   std::to_string(child_emb.size()) + ")");
+            throw std::logic_error(
+                "compute_fidelity_loss: child id=" + std::to_string(child_id) +
+                " own_embedding dimension mismatch (expected d_emb=" + std::to_string(d_emb) +
+                ", got " + std::to_string(child_emb.size()) + ")");
         }
         for (std::size_t d = 0; d < d_emb; ++d) {
             centroid[d] += child_emb[d] + child.fidelity[d];
@@ -89,8 +89,8 @@ void dp_walk(Tree& tree, NodeId id, std::size_t d_emb) {
 // Pure arithmetic over stored structure: a leaf has no children and is 0; an
 // internal node is 1 + the largest of its children's depths. Mirrors the shape of
 // dp_walk so both passes share one structural guard.
-void depth_walk(Tree& tree, NodeId id) {
-    Node& node = tree.node(id);
+void depth_walk(Tree &tree, NodeId id) {
+    Node &node = tree.node(id);
 
     // Leaves hold no subtree: zero depth by definition.
     if (node.is_leaf) {
@@ -118,7 +118,7 @@ void depth_walk(Tree& tree, NodeId id) {
 
 }  // namespace
 
-void compute_fidelity_loss(Tree& tree, std::size_t d_emb) {
+void compute_fidelity_loss(Tree &tree, std::size_t d_emb) {
     if (d_emb == 0) {
         throw std::invalid_argument("compute_fidelity_loss: d_emb must be positive");
     }
@@ -129,7 +129,7 @@ void compute_fidelity_loss(Tree& tree, std::size_t d_emb) {
     dp_walk(tree, tree.root(), d_emb);
 }
 
-void compute_subtree_fidelity_loss(Tree& tree, NodeId id, std::size_t d_emb) {
+void compute_subtree_fidelity_loss(Tree &tree, NodeId id, std::size_t d_emb) {
     if (d_emb == 0) {
         throw std::invalid_argument("compute_subtree_fidelity_loss: d_emb must be positive");
     }
@@ -140,7 +140,7 @@ void compute_subtree_fidelity_loss(Tree& tree, NodeId id, std::size_t d_emb) {
     dp_walk(tree, id, d_emb);
 }
 
-void compute_subtree_depths(Tree& tree) {
+void compute_subtree_depths(Tree &tree) {
     // An empty arena has no root to walk — nothing to compute.
     if (tree.empty()) {
         return;
@@ -148,4 +148,4 @@ void compute_subtree_depths(Tree& tree) {
     depth_walk(tree, tree.root());
 }
 
-}  // namespace tree_rag::core
+}  // namespace setr::core

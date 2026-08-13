@@ -5,42 +5,42 @@
 // serialization is genuinely exercised, and includes a durability round-trip
 // across a fresh connection (close + reopen the same db path).
 
-#include <cstdio>
-#include <cstdlib>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
-#include "tree_rag/core/embedding.hpp"
-#include "tree_rag/core/tree.hpp"
-#include "tree_rag/core/tree_node.hpp"
-#include "tree_rag/store/sqlite_tree_store.hpp"
+#include "setr/core/embedding.hpp"
+#include "setr/core/tree.hpp"
+#include "setr/core/tree_node.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
-namespace core = tree_rag::core;
-namespace store = tree_rag::store;
+namespace core = setr::core;
+namespace store = setr::store;
 
 namespace {
 
 int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                           \
-    do {                                                                                \
-        if (!(cond)) {                                                                  \
-            ++g_failures;                                                               \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                    \
-        }                                                                               \
+#define CHECK(cond, msg, tag)                                                                      \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            ++g_failures;                                                                          \
+            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
+        }                                                                                          \
     } while (0)
 
 // A unique temp db path under the system temp dir; removed on destruction.
 struct TempDb {
     std::filesystem::path path;
     TempDb() {
-        const std::string name = "tree_rag_store_test_" +
-                                 std::to_string(static_cast<unsigned long long>(
-                                     ::getpid())) + "_" + std::to_string(g_serial++);
+        const std::string name = "setr_store_test_" +
+                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
+                                 std::to_string(g_serial++);
         path = std::filesystem::temp_directory_path() / name;
     }
     ~TempDb() {
@@ -136,20 +136,20 @@ core::Tree make_tree() {
 }
 
 // Number of nodes in the flat arena (probed by index until out of range).
-std::size_t node_count(const core::Tree& t) {
+std::size_t node_count(const core::Tree &t) {
     std::size_t n = 0;
     while (true) {
         try {
             (void)t.node(static_cast<core::NodeId>(n));
             ++n;
-        } catch (const std::out_of_range&) {
+        } catch (const std::out_of_range &) {
             break;
         }
     }
     return n;
 }
 
-bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -161,11 +161,11 @@ bool floats_approx(const std::vector<float>& a, const std::vector<float>& b) {
     return true;
 }
 
-bool embeddings_approx(const core::Embedding& a, const core::Embedding& b) {
+bool embeddings_approx(const core::Embedding &a, const core::Embedding &b) {
     return floats_approx(a.values, b.values);
 }
 
-bool nodes_equal(const core::Tree& x, const core::Tree& y) {
+bool nodes_equal(const core::Tree &x, const core::Tree &y) {
     if (node_count(x) != node_count(y)) {
         return false;
     }
@@ -174,8 +174,8 @@ bool nodes_equal(const core::Tree& x, const core::Tree& y) {
     }
     const std::size_t n = node_count(x);
     for (std::size_t i = 0; i < n; ++i) {
-        const core::Node& a = x.node(static_cast<core::NodeId>(i));
-        const core::Node& b = y.node(static_cast<core::NodeId>(i));
+        const core::Node &a = x.node(static_cast<core::NodeId>(i));
+        const core::Node &b = y.node(static_cast<core::NodeId>(i));
         if (a.text != b.text || a.is_leaf != b.is_leaf || a.loss != b.loss) {
             return false;
         }
@@ -225,8 +225,7 @@ void run_calibration_round_trip() {
     store.save_calibration_baselines(0.75F, 0.25F);
     {
         const auto [loss, fidelity] = store.load_calibration_baselines();
-        CHECK(loss == 0.75F && fidelity == 0.25F, "saved baselines must load back",
-              "calibration");
+        CHECK(loss == 0.75F && fidelity == 0.25F, "saved baselines must load back", "calibration");
     }
 
     // Overwrite (UPSERT) semantics.
@@ -266,7 +265,7 @@ void run_empty_throws() {
         bool threw = false;
         try {
             (void)store.load_tree();
-        } catch (const std::runtime_error&) {
+        } catch (const std::runtime_error &) {
             threw = true;
         }
         CHECK(threw, "load_tree on a never-saved db must throw runtime_error", "empty");
@@ -281,7 +280,7 @@ void run_empty_throws() {
         bool threw = false;
         try {
             (void)store.load_tree();
-        } catch (const std::runtime_error&) {
+        } catch (const std::runtime_error &) {
             threw = true;
         }
         CHECK(threw, "load_tree after saving an empty tree must throw runtime_error", "empty");
@@ -304,8 +303,7 @@ void run_embedding_integrity() {
 
     store.save_tree(t);
     const core::Tree loaded = store.load_tree();
-    CHECK(floats_approx(loaded.node(0).fidelity,
-                        std::vector<float>(kGolden, kGolden + 4)),
+    CHECK(floats_approx(loaded.node(0).fidelity, std::vector<float>(kGolden, kGolden + 4)),
           "fidelity vector must round-trip bit-consistently (float tolerance)",
           "embedding integrity");
     CHECK(embeddings_approx(loaded.node(0).own_embedding, t.node(0).own_embedding),
@@ -321,13 +319,13 @@ void run_read_only_open() {
         bool threw = false;
         try {
             store::SqliteTreeStore store(db.path, /*read_only=*/true);
-        } catch (const std::runtime_error&) {
+        } catch (const std::runtime_error &) {
             threw = true;
         }
         CHECK(threw, "read-only open of a nonexistent path must throw runtime_error",
               "read-only open");
-        CHECK(!std::filesystem::exists(db.path),
-              "read-only open must not create the database file", "read-only open");
+        CHECK(!std::filesystem::exists(db.path), "read-only open must not create the database file",
+              "read-only open");
     }
 
     // (b) A read-only store on an existing file loads the tree and the
@@ -343,8 +341,8 @@ void run_read_only_open() {
         CHECK(nodes_equal(make_tree(), loaded),
               "read-only store must load the saved tree identically", "read-only open");
         const auto [loss, fidelity] = reader.load_calibration_baselines();
-        CHECK(loss == 0.60F && fidelity == 0.40F,
-              "read-only store must load baselines identically", "read-only open");
+        CHECK(loss == 0.60F && fidelity == 0.40F, "read-only store must load baselines identically",
+              "read-only open");
     }
 
     // (c) save_tree on a read-only store throws runtime_error.
@@ -357,11 +355,10 @@ void run_read_only_open() {
         bool threw = false;
         try {
             reader.save_tree(make_tree());
-        } catch (const std::runtime_error&) {
+        } catch (const std::runtime_error &) {
             threw = true;
         }
-        CHECK(threw, "save_tree on a read-only store must throw runtime_error",
-              "read-only open");
+        CHECK(threw, "save_tree on a read-only store must throw runtime_error", "read-only open");
     }
 }
 
@@ -376,9 +373,9 @@ int main() {
     run_read_only_open();
 
     if (g_failures == 0) {
-        std::printf("tree-rag-store-test: ALL CHECKS PASSED\n");
+        std::printf("setr-store-test: ALL CHECKS PASSED\n");
         return EXIT_SUCCESS;
     }
-    std::fprintf(stderr, "tree-rag-store-test: %d CHECK(S) FAILED\n", g_failures);
+    std::fprintf(stderr, "setr-store-test: %d CHECK(S) FAILED\n", g_failures);
     return EXIT_FAILURE;
 }

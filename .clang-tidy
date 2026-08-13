@@ -1,12 +1,15 @@
-# TreeSE RAG project clang-tidy configuration.
+# SETree project clang-tidy configuration.
 # Mirrors the curated check selection from the global clangd config
 # (~/.config/clangd/config.yaml) plus this repo's naming conventions:
 #   - functions and variables: snake_case (lower_case)
 #   - classes and structs:     PascalCase (CamelCase)
 # Read by both clangd (merged with the global ClangTidy Add/Remove lists) and
-# the clang-tidy CLI. clang-analyzer-* checks are omitted here because clangd
-# cannot run them; run them from the CLI when needed
-# (clang-tidy --checks='clang-analyzer-*').
+# the clang-tidy CLI. clangd drops the clang-analyzer-* checks from its registry
+# ("check not found"), so they only fire when clang-tidy runs from the CLI; they
+# are listed anyway so CLI runs get the full curated set. The analyzer entries
+# are the quiet, high-value subset (null derefs, leaks, UB, buffer overflows);
+# the noisy alpha ones (UninitializedObject, UnreachableCode, ArrayBound) are
+# deliberately excluded.
 Checks: >-
   bugprone-*,
   -bugprone-easily-swappable-parameters,
@@ -26,6 +29,43 @@ Checks: >-
   cppcoreguidelines-no-malloc,
   cppcoreguidelines-slicing,
   cppcoreguidelines-virtual-class-destructor,
+  clang-analyzer-core.BoolAssignment,
+  clang-analyzer-core.CallAndMessage,
+  clang-analyzer-core.DivideZero,
+  clang-analyzer-core.NonNullParamChecker,
+  clang-analyzer-core.NullDereference,
+  clang-analyzer-core.StackAddressEscape,
+  clang-analyzer-core.UndefinedBinaryOperatorResult,
+  clang-analyzer-core.uninitialized.ArraySubscript,
+  clang-analyzer-core.uninitialized.Assign,
+  clang-analyzer-core.uninitialized.Branch,
+  clang-analyzer-core.uninitialized.UndefReturn,
+  clang-analyzer-core.uninitialized.VlaSize,
+  clang-analyzer-cplusplus.InnerPointer,
+  clang-analyzer-cplusplus.Move,
+  clang-analyzer-cplusplus.NewDeleteLeaks,
+  clang-analyzer-cplusplus.SelfAssignment,
+  clang-analyzer-cplusplus.SmartPtr,
+  clang-analyzer-cplusplus.StringChecker,
+  clang-analyzer-deadcode.DeadStores,
+  clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  clang-analyzer-security.insecureAPI.strcpy,
+  clang-analyzer-security.insecureAPI.strlen,
+  clang-analyzer-unix.API,
+  clang-analyzer-unix.Malloc,
+  clang-analyzer-unix.MallocSizeof,
+  clang-analyzer-unix.MismatchedDeallocator,
+  clang-analyzer-unix.cstring.BadSizeArg,
+  clang-analyzer-unix.cstring.NullArg,
+  clang-analyzer-valist.CopyToSelf,
+  clang-analyzer-valist.Uninitialized,
+  clang-analyzer-valist.Unterminated,
+  clang-analyzer-alpha.core.CastSize,
+  clang-analyzer-alpha.core.IdenticalExpr,
+  clang-analyzer-alpha.cplusplus.DeleteWithNonVirtualDtor,
+  clang-analyzer-alpha.cplusplus.EnumCastOutOfRange,
+  clang-analyzer-alpha.security.ArrayBoundV2,
+  clang-analyzer-alpha.security.MallocOverflow,
   misc-include-cleaner,
   misc-unused-parameters,
   misc-unused-using-decls,
