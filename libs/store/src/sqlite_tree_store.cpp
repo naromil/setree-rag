@@ -237,30 +237,59 @@ std::vector<NodeId> collect_all_ids(const Tree &tree) {
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
-SqliteTreeStore::SqliteTreeStore(const std::filesystem::path &db_path, bool read_only) {
+SqliteTreeStore::SqliteTreeStore(const std::filesystem::path &db_path, bool read_only)
+    : db_path_(db_path), read_only_(read_only) {
+    open_db();
+}
+
+void SqliteTreeStore::open_db() {
     // Read-only opens use SQLITE_OPEN_READONLY (never creates the file) and skip
     // the schema DDL; read-write opens create the file if needed and run the
-    // CREATE TABLE IF NOT EXISTS schema.
-    const int rc = read_only ? sqlite3_open_v2(db_path.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr)
-                             : sqlite3_open(db_path.c_str(), &db_);
+    // CREATE TABLE IF NOT EXISTS schema. `read_only_` is retained so a store
+    // reopened via reopen() stays in the ctor's mode.
+    const int rc = read_only_
+                       ? sqlite3_open_v2(db_path_.c_str(), &db_, SQLITE_OPEN_READONLY, nullptr)
+                       : sqlite3_open(db_path_.c_str(), &db_);
     if (rc != SQLITE_OK) {
         std::string msg = db_ != nullptr ? sqlite3_errmsg(db_) : "failed to open database";
         if (db_ != nullptr) {
             sqlite3_close(db_);
             db_ = nullptr;
         }
-        throw std::runtime_error("SqliteTreeStore: cannot open '" + db_path.string() + "': " + msg);
+        throw std::runtime_error("SqliteTreeStore: cannot open '" + db_path_.string() +
+                                 "': " + msg);
     }
-    if (!read_only) {
-        create_schema();
+    if (!read_only_) {
+        try {
+            create_schema();
+        } catch (...) {
+            close();
+            throw;
+        }
     }
 }
 
 SqliteTreeStore::~SqliteTreeStore() {
+    close();
+}
+
+void SqliteTreeStore::close() {
     if (db_ != nullptr) {
         sqlite3_close_v2(db_);
         db_ = nullptr;
     }
+}
+
+void SqliteTreeStore::reopen() {
+    close();
+    open_db();
+}
+
+std::string SqliteTreeStore::journal_mode() const {
+    Prepared st(db_, "PRAGMA journal_mode;", "query journal_mode");
+    step_to_row(st.get(), "query journal_mode", db_);
+    const auto *mode = sqlite3_column_text(st.get(), 0);
+    return mode != nullptr ? std::string(reinterpret_cast<const char *>(mode)) : std::string();
 }
 
 void SqliteTreeStore::exec(const char *sql, const char *what) const {

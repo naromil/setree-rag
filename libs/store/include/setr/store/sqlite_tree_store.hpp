@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <string>
 
 #include "setr/core/tree_store.hpp"
 #include "sqlite3.h"
@@ -31,6 +32,28 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     SqliteTreeStore(const SqliteTreeStore &) = delete;
     SqliteTreeStore &operator=(const SqliteTreeStore &) = delete;
 
+    // The db file path the store was opened on (retained across close/reopen).
+    const std::filesystem::path &db_path() const noexcept { return db_path_; }
+
+    // Whether the store was opened read-only. A read-only store stays read-only
+    // across reopen().
+    bool read_only() const noexcept { return read_only_; }
+
+    // Closes the connection; idempotent (a second close is a no-op). The store
+    // can be reopened afterwards via reopen().
+    void close();
+
+    // Re-opens the db file at db_path() in the ctor's mode (read-write creates
+    // the file/schema if needed; read-only stays read-only). Self-guarding:
+    // closes any existing connection first (close() is idempotent), so no
+    // closed-precondition is required. Throws std::runtime_error if the file
+    // cannot be opened; on failure the store stays closed.
+    void reopen();
+
+    // The active connection's journal mode as reported by `PRAGMA journal_mode`
+    // ("delete", "wal", ...). Requires an open connection.
+    std::string journal_mode() const;
+
     void save_tree(const setr::core::Tree &tree) override;
     setr::core::Tree load_tree() const override;
 
@@ -40,7 +63,10 @@ class SqliteTreeStore final : public setr::core::TreeStore {
   private:
     void create_schema();
     void exec(const char *sql, const char *what) const;
+    void open_db();
 
+    std::filesystem::path db_path_;
+    bool read_only_{false};
     sqlite3 *db_{nullptr};
 };
 

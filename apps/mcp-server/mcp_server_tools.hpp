@@ -11,6 +11,7 @@
 #include "setr/maintain/maintenance_pass.hpp"
 #include "setr/maintain/target_llm.hpp"
 #include "setr/mcp/mcp_server.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
 namespace setr::app {
 
@@ -90,5 +91,44 @@ void register_default_tools(
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
     setr::core::Calibration &calib, std::size_t default_budget, float alpha_1 = 1.0F,
     std::size_t max_concurrency = 0);
+
+// Registers the reset tool — the SIXTH tool, complementing the locked v0 five.
+// Registration order is retrieve, trigger_maintain, insert, build, stats, reset
+// (main.cpp calls register_reset_tool right after register_default_tools).
+// Takes the CONCRETE store::SqliteTreeStore (not the core::TreeStore interface)
+// because reset drives the store's lifecycle: close(), file deletion, reopen().
+//
+//   * reset(archive_path?) -> reset summary
+//     ADMIN surface — the client controls a filesystem write (the archive copy)
+//     and the store's deletion. Closes the store, deletes the db file (sidecars
+//     `-wal`/`-shm`/`-journal` FIRST, the db LAST), reopens a fresh empty store,
+//     replaces the in-memory `tree` with an empty arena, and reloads the
+//     calibration baselines from the fresh store (the (1.0, 1.0) defaults);
+//     beta/tau are untouched. The handler owns ALL boundary rejects as isError
+//     results:
+//       - read-only store      -> "reset requires a read-write store" (a
+//                                 read-only store stays read-only across
+//                                 reopen, so it can never be reset)
+//       - blank archive_path   -> usage error, mirroring the `--config ""`
+//                                 strictness in main.cpp
+//       - archive destination that is (canonically) the db or any of its
+//         `-wal`/`-shm`/`-journal` siblings -> refused (no self-clobber)
+//       - archive destination that already exists -> refused (no clobber)
+//       - archiving a WAL-mode store -> "reset supports rollback-journal dbs"
+//         (PRAGMA journal_mode check; archiving is only supported for
+//         rollback-journal dbs)
+//     Failure atomicity: the archive copy happens BEFORE any destructive step;
+//     a copy failure returns an isError with NOTHING destroyed and the store
+//     still open. Post-failure recovery: any real failure after close attempts
+//     a reopen of whatever remains (the old db is deleted LAST, so a
+//     mid-sequence failure leaves it intact and reopens it; the tree is NOT
+//     cleared); if the reopen itself fails, the store stays closed and the
+//     server MUST be restarted. On success the result reports the pre-reset
+//     tallies (nodes/leaves/root) and the archive destination, or the pinned
+//     "reset complete: tree was already empty" text when the store held no
+//     nodes. Handler exceptions match the other five tools (runtime_error and
+//     friends -> isError via the dispatch allowlist).
+void register_reset_tool(setr::mcp::McpServer &server, setr::core::Tree &tree,
+                         setr::store::SqliteTreeStore &store, setr::core::Calibration &calib);
 
 }  // namespace setr::app

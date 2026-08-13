@@ -309,6 +309,7 @@ int main(int argc, char *argv[]) {
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
                                           cfg.default_budget, cfg.alpha_1, cfg.max_concurrency);
+        setr::app::register_reset_tool(server, tree, tree_store, calib);
         mcp::serve_stdio(server, std::cin, std::cout);
         return EXIT_SUCCESS;
     } catch (const std::exception &ex) {

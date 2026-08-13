@@ -330,6 +330,7 @@ struct ServerFixture {
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           default_budget, alpha_1);
+        setr::app::register_reset_tool(server, tree, store, calib);
     }
 };
 
@@ -437,6 +438,7 @@ struct EpsilonFixture {
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           /*default_budget=*/4096, alpha_1);
+        setr::app::register_reset_tool(server, tree, store, calib);
     }
 };
 
@@ -648,6 +650,7 @@ template <typename EmbedderT> struct EmptyStoreFixture {
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           /*default_budget=*/4096,
                                           /*alpha_1=*/1.0F, max_concurrency);
+        setr::app::register_reset_tool(server, tree, store, calib);
     }
 };
 
@@ -898,7 +901,7 @@ void run_trigger_maintain_extra_arguments_ignored() {
 }
 
 // -----------------------------------------------------------------------------------
-// (Phase 2) tools/list: the five-tool surface pin
+// (Phase 2) tools/list: the six-tool surface pin
 // -----------------------------------------------------------------------------------
 
 void run_tools_list_surface() {
@@ -908,11 +911,11 @@ void run_tools_list_surface() {
     CHECK(!response.contains("error") && response["result"]["tools"].is_array(),
           "tools/list must return the tools array", "tools/list surface");
     const nlohmann::json &tools = response["result"]["tools"];
-    CHECK(tools.size() == 5, "exactly the five v0 tools must be registered", "tools/list surface");
+    CHECK(tools.size() == 6, "exactly the six v0 tools must be registered", "tools/list surface");
     CHECK(tools[0]["name"] == "retrieve" && tools[1]["name"] == "trigger_maintain" &&
               tools[2]["name"] == "insert" && tools[3]["name"] == "build" &&
-              tools[4]["name"] == "stats",
-          "the five tools must be listed in the locked registration order", "tools/list surface");
+              tools[4]["name"] == "stats" && tools[5]["name"] == "reset",
+          "the six tools must be listed in the locked registration order", "tools/list surface");
 
     const nlohmann::json &insert_schema = tools[2]["inputSchema"];
     CHECK(insert_schema["type"] == "object" &&
@@ -929,6 +932,12 @@ void run_tools_list_surface() {
     CHECK(stats_schema["type"] == "object" && stats_schema["properties"].empty() &&
               !stats_schema.contains("required"),
           "stats schema: no parameters", "tools/list surface");
+    const nlohmann::json &reset_schema = tools[5]["inputSchema"];
+    CHECK(reset_schema["type"] == "object" &&
+              reset_schema["properties"]["archive_path"]["type"] == "string" &&
+              !reset_schema.contains("required") && reset_schema["additionalProperties"] == false,
+          "reset schema: optional string archive_path, no additional properties",
+          "tools/list surface");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1627,6 +1636,457 @@ void run_stats_insert_only() {
           "the birth root's empty text must be tolerated and reported", "stats insert only");
 }
 
+// -----------------------------------------------------------------------------------
+// (Phase 3) reset: clear, archive round-trip, idempotence, guard atomicity,
+// read-only refusal
+// -----------------------------------------------------------------------------------
+
+// The two-tool-inserts precondition (the plan's "insert 2"): first the birth
+// root, then a second leaf. The pinned texts let the archive/guard checks
+// identify the leaves.
+void reset_insert_two(mcp::McpServer &server, const char *tag) {
+    const nlohmann::json first = send(
+        server,
+        R"({"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"reset alpha: the token rotates"}}})",
+        tag);
+    CHECK(!first.contains("error") && !is_tool_error(first),
+          "precondition: the first insert must succeed", tag);
+    const nlohmann::json second = send(
+        server,
+        R"({"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"reset beta: the socket binds"}}})",
+        tag);
+    CHECK(!second.contains("error") && !is_tool_error(second),
+          "precondition: the second insert must succeed", tag);
+}
+
+// True when a loaded tree is the post-two-inserts arena: the birth root plus
+// the two pinned leaf texts (the shape every reset guard must leave untouched).
+bool loaded_is_two_insert_arena(const core::Tree &loaded) {
+    if (node_count(loaded) != 3 || loaded.root() != 0 || loaded.node(0).is_leaf) {
+        return false;
+    }
+    const std::string &first = loaded.node(1).text;
+    const std::string &second = loaded.node(2).text;
+    return (first == "reset alpha: the token rotates" &&
+            second == "reset beta: the socket binds") ||
+           (first == "reset beta: the socket binds" && second == "reset alpha: the token rotates");
+}
+
+// The store's empty-store message, pinned like main.cpp does (the string is
+// inline in sqlite_tree_store.cpp's load_tree — the store exposes no named
+// constant for it).
+constexpr const char *kEmptyStoreMessage =
+    "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
+
+void run_reset_clears_store() {
+    // Insert 2 -> reset -> the store is empty on a fresh connection -> the same
+    // session keeps working (the 3.4 in-session loop).
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    reset_insert_two(fx.server, "reset clears");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"reset","arguments":{}}})",
+        "reset clears");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "reset on a populated store must succeed", "reset clears");
+    const std::string text = tool_text(response);
+    CHECK(text.find("reset complete: tree cleared") != std::string::npos &&
+              text.find("nodes=3") != std::string::npos &&
+              text.find("leaves=2") != std::string::npos,
+          "the reset result must report the cleared arena size", "reset clears");
+
+    // In-session: the in-memory tree is the empty arena again.
+    const nlohmann::json stats = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":53,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "reset clears");
+    CHECK(!is_tool_error(stats) &&
+              tool_text(stats).find("empty tree: 0 nodes") != std::string::npos,
+          "the in-session tree must be empty after reset", "reset clears");
+
+    // A FRESH connection on the same db file sees the empty store: load_tree
+    // throws the pinned empty-store message.
+    store::SqliteTreeStore reader(fx.db.path);
+    bool threw = false;
+    std::string message;
+    try {
+        (void)reader.load_tree();
+    } catch (const std::runtime_error &ex) {
+        threw = true;
+        message = ex.what();
+    }
+    CHECK(threw && message == kEmptyStoreMessage,
+          "a fresh connection must see the cleared store (pinned empty-store message)",
+          "reset clears");
+
+    // The in-session loop keeps working: a new insert succeeds on the reopened
+    // store (the reset must not have left the store unusable).
+    const nlohmann::json again = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":54,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"post-reset fact: the phoenix reboots"}}})",
+        "reset clears");
+    CHECK(!again.contains("error") && !is_tool_error(again) &&
+              tool_text(again).starts_with("inserted: id="),
+          "an insert after reset must succeed on the reopened store", "reset clears");
+}
+
+void run_reset_archive_round_trip() {
+    // Archive the pre-reset db, then reset: the archive holds the exact
+    // pre-reset arena and the live db is empty.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    reset_insert_two(fx.server, "reset archive");
+    const std::string archive = fx.db.path.string() + ".archive";
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"reset","arguments":{"archive_path":")" +
+            archive + R"("}}})",
+        "reset archive");
+    CHECK(!response.contains("error") && !is_tool_error(response), "an archived reset must succeed",
+          "reset archive");
+    const std::string text = tool_text(response);
+    CHECK(text.find("archived=" + archive) != std::string::npos,
+          "the reset result must report the archive path", "reset archive");
+    CHECK(std::filesystem::exists(archive), "the archive file must exist after the reset",
+          "reset archive");
+
+    // The archive holds the pre-reset arena: same shape, same leaf texts.
+    store::SqliteTreeStore archive_reader(archive);
+    const core::Tree archived = archive_reader.load_tree();
+    CHECK(node_count(archived) == 3 && archived.root() == 0,
+          "the archive must hold the pre-reset root-plus-two-leaves arena", "reset archive");
+    bool saw_alpha = false;
+    bool saw_beta = false;
+    for (std::size_t i = 1; i < 3; ++i) {
+        const std::string &leaf = archived.node(static_cast<core::NodeId>(i)).text;
+        saw_alpha = saw_alpha || leaf == "reset alpha: the token rotates";
+        saw_beta = saw_beta || leaf == "reset beta: the socket binds";
+    }
+    CHECK(saw_alpha && saw_beta, "both pre-reset leaf texts must round-trip through the archive",
+          "reset archive");
+
+    // The live db is empty after the reset.
+    store::SqliteTreeStore live_reader(fx.db.path);
+    bool threw = false;
+    try {
+        (void)live_reader.load_tree();
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    CHECK(threw, "the live db must be empty after the archived reset", "reset archive");
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove(archive, cleanup_ec);
+}
+
+void run_reset_idempotent_on_empty() {
+    // A fresh empty fixture: reset succeeds with the pinned already-empty
+    // message — never an error.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":56,"method":"tools/call","params":{"name":"reset","arguments":{}}})",
+        "reset empty");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "reset on an already-empty tree must succeed, not error", "reset empty");
+    CHECK(tool_text(response) == "reset complete: tree was already empty",
+          "the empty reset must report the pinned already-empty message", "reset empty");
+}
+
+void run_reset_reloads_baselines_keeps_beta_tau() {
+    // The reset reloads the fresh store's (1.0, 1.0) baseline defaults into
+    // calib; the in-memory beta/tau placeholders are untouched.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    fx.store.save_calibration_baselines(100.0F, 100.0F);
+    fx.calib.beta = 2.5F;
+    fx.calib.tau = 0.75F;
+
+    const nlohmann::json inserted = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":57,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"calib reset fact"}}})",
+        "reset calib");
+    CHECK(!is_tool_error(inserted), "precondition: the insert must succeed", "reset calib");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":58,"method":"tools/call","params":{"name":"reset","arguments":{}}})",
+        "reset calib");
+    CHECK(!response.contains("error") && !is_tool_error(response), "the reset must succeed",
+          "reset calib");
+    CHECK(floats_close(fx.calib.loss_baseline, 1.0F) &&
+              floats_close(fx.calib.fidelity_baseline, 1.0F),
+          "the fresh store's (1.0, 1.0) defaults must replace the saved baselines", "reset calib");
+    CHECK(floats_close(fx.calib.beta, 2.5F) && floats_close(fx.calib.tau, 0.75F),
+          "beta/tau are in-memory placeholders and must survive the reset untouched",
+          "reset calib");
+}
+
+void run_reset_guard_errors_leave_store_untouched() {
+    // Every guarded archive destination must be refused BEFORE any filesystem
+    // mutation: the store stays open and the pre-reset arena stays intact.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    reset_insert_two(fx.server, "reset guards");
+
+    // A sentinel archive target: a pre-existing file the reset must refuse to
+    // clobber (and must not touch).
+    const std::string sentinel = fx.db.path.string() + ".sentinel";
+    if (std::FILE *out = std::fopen(sentinel.c_str(), "w")) {
+        std::fprintf(out, "sentinel");
+        std::fclose(out);
+    }
+    CHECK(std::filesystem::exists(sentinel), "precondition: the sentinel file must exist",
+          "reset guards");
+
+    // The seven guarded destinations, each with its pinned rejection text. The
+    // "./" form resolves (weakly_canonical) to the db itself.
+    const std::string db = fx.db.path.string();
+    struct GuardCase {
+        const char *tag;
+        std::string archive_path;
+        const char *expected;
+    };
+    const std::vector<GuardCase> cases = {
+        {"reset guard db", db, "reset: archive_path must not be the store db file"},
+        {"reset guard exists", sentinel,
+         "reset: archive_path already exists — refusing to clobber"},
+        {"reset guard blank", "", "reset: archive_path must not be blank"},
+        {"reset guard wal", db + "-wal", "reset: archive_path must not be a store sidecar"},
+        {"reset guard shm", db + "-shm", "reset: archive_path must not be a store sidecar"},
+        {"reset guard journal", db + "-journal", "reset: archive_path must not be a store sidecar"},
+        {"reset guard relative",
+         (fx.db.path.parent_path() / ("./" + fx.db.path.filename().string())).string(),
+         "reset: archive_path must not be the store db file"},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const GuardCase &c = cases[i];
+        const nlohmann::json response = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"reset","arguments":{"archive_path":")" +
+                c.archive_path + R"("}}})",
+            c.tag);
+        CHECK(!response.contains("error") && is_tool_error(response),
+              "every guarded archive destination must be an isError refusal", c.tag);
+        CHECK(tool_text(response).find(c.expected) != std::string::npos,
+              "the refusal text must carry the pinned guard message", c.tag);
+        // A refused archive destination must not have been created — except when
+        // it canonically IS the live db (the "./" form) or the pre-existing
+        // sentinel (checked separately below).
+        const std::filesystem::path canonical_dest =
+            std::filesystem::weakly_canonical(c.archive_path);
+        const bool dest_is_live_db = canonical_dest == std::filesystem::weakly_canonical(db);
+        if (!c.archive_path.empty() && !dest_is_live_db && c.archive_path != sentinel) {
+            CHECK(!std::filesystem::exists(c.archive_path),
+                  "a guard refusal must not create the archive file", c.tag);
+        }
+
+        // The store is untouched: a fresh connection still sees the arena.
+        store::SqliteTreeStore reader(fx.db.path);
+        CHECK(loaded_is_two_insert_arena(reader.load_tree()),
+              "the pre-reset arena must survive every guard refusal", c.tag);
+    }
+
+    // The sentinel survived byte-identical (never clobbered, never deleted).
+    bool sentinel_intact = false;
+    if (std::FILE *in = std::fopen(sentinel.c_str(), "r")) {
+        char buf[16] = {0};
+        const std::size_t read = std::fread(buf, 1, sizeof(buf) - 1, in);
+        sentinel_intact = read == 8 && std::string(buf) == "sentinel";
+        std::fclose(in);
+    }
+    CHECK(sentinel_intact, "the pre-existing sentinel file must be untouched", "reset guards");
+
+    // The in-session store stayed open across every refusal.
+    const nlohmann::json stats = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":68,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "reset guards");
+    CHECK(!is_tool_error(stats) &&
+              parse_number_field(tool_text(stats), "nodes", "reset guards") == 3,
+          "the in-session store must stay open and serve the untouched arena", "reset guards");
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove(sentinel, cleanup_ec);
+}
+
+void run_reset_archive_copy_failure() {
+    // An archive whose parent directory does not exist: the copy fails before
+    // any destructive step — isError, nothing destroyed, store still open.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    reset_insert_two(fx.server, "reset copy fail");
+    const std::string missing_parent =
+        (fx.db.path.parent_path() / "no-such-reset-dir" / "archive.db").string();
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":69,"method":"tools/call","params":{"name":"reset","arguments":{"archive_path":")" +
+            missing_parent + R"("}}})",
+        "reset copy fail");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "an archive copy failure must be an isError result", "reset copy fail");
+    CHECK(tool_text(response).find("reset: archive copy failed: ") != std::string::npos,
+          "the isError text must carry the copy-failure guard message", "reset copy fail");
+    CHECK(!std::filesystem::exists(missing_parent),
+          "the failed copy must not create the destination or its parent", "reset copy fail");
+
+    // Nothing was destroyed and the store stayed open: a fresh connection still
+    // sees the arena, and the in-session stats call still works.
+    store::SqliteTreeStore reader(fx.db.path);
+    CHECK(loaded_is_two_insert_arena(reader.load_tree()),
+          "the pre-reset arena must survive the failed archive copy", "reset copy fail");
+    const nlohmann::json stats = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "reset copy fail");
+    CHECK(!is_tool_error(stats) &&
+              parse_number_field(tool_text(stats), "nodes", "reset copy fail") == 3,
+          "the store must stay open and serve the arena after the failed copy", "reset copy fail");
+}
+
+void run_reset_wal_archive_refused() {
+    // A WAL-mode db cannot be archived: the refusal fires before any mutation —
+    // isError, no archive created, the pre-reset arena stays readable. The
+    // journal mode is persistent in the db header, but the fixture store's
+    // connection caches its open-time mode, so the raw flip must be followed by
+    // a reopen for the tool's journal_mode() query to see "wal".
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    reset_insert_two(fx.server, "reset wal archive");
+    const std::string archive = fx.db.path.string() + ".wal-archive";
+
+    // Flip the db to WAL mode through a raw SQLite connection (sqlite3.h comes
+    // in transitively via sqlite_tree_store.hpp).
+    sqlite3 *raw = nullptr;
+    const int open_rc = sqlite3_open(fx.db.path.c_str(), &raw);
+    CHECK(open_rc == SQLITE_OK, "precondition: a raw connection must open the db",
+          "reset wal archive");
+    if (raw != nullptr) {
+        char *errmsg = nullptr;
+        const int pragma_rc =
+            sqlite3_exec(raw, "PRAGMA journal_mode=wal;", nullptr, nullptr, &errmsg);
+        if (errmsg != nullptr) {
+            sqlite3_free(errmsg);
+        }
+        CHECK(pragma_rc == SQLITE_OK, "precondition: WAL mode must be set", "reset wal archive");
+        sqlite3_close(raw);
+    }
+    fx.store.reopen();
+    CHECK(fx.store.journal_mode() == "wal", "precondition: the reopened store must report WAL mode",
+          "reset wal archive");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":75,"method":"tools/call","params":{"name":"reset","arguments":{"archive_path":")" +
+            archive + R"("}}})",
+        "reset wal archive");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "an archived reset on a WAL-mode db must be an isError refusal", "reset wal archive");
+    CHECK(tool_text(response) == "reset supports rollback-journal dbs",
+          "the refusal must carry the exact pinned WAL message", "reset wal archive");
+    CHECK(!std::filesystem::exists(archive), "the refused reset must not create the archive file",
+          "reset wal archive");
+
+    // Nothing was destroyed: a fresh connection still reads the pre-reset arena,
+    // and the in-session store stayed open.
+    store::SqliteTreeStore reader(fx.db.path);
+    CHECK(loaded_is_two_insert_arena(reader.load_tree()),
+          "the pre-reset arena must survive the WAL refusal", "reset wal archive");
+    const nlohmann::json stats = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":76,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "reset wal archive");
+    CHECK(!is_tool_error(stats) &&
+              parse_number_field(tool_text(stats), "nodes", "reset wal archive") == 3,
+          "the in-session store must stay open and serve the arena", "reset wal archive");
+}
+
+void run_reset_removes_stale_journal() {
+    // A stale rollback-journal sidecar next to the live db must be removed by
+    // the reset's sidecar sweep.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    const nlohmann::json inserted = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"journal reset fact"}}})",
+        "reset journal");
+    CHECK(!is_tool_error(inserted), "precondition: the insert must succeed", "reset journal");
+
+    const std::string journal = fx.db.path.string() + "-journal";
+    if (std::FILE *dummy = std::fopen(journal.c_str(), "w")) {
+        std::fprintf(dummy, "stale");
+        std::fclose(dummy);
+    }
+    CHECK(std::filesystem::exists(journal), "precondition: the dummy journal must exist",
+          "reset journal");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"reset","arguments":{}}})",
+        "reset journal");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "reset must succeed with a stale journal file present", "reset journal");
+    CHECK(!std::filesystem::exists(journal),
+          "the stale db-journal sidecar must be removed by the reset", "reset journal");
+
+    const nlohmann::json stats = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":73,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "reset journal");
+    CHECK(!is_tool_error(stats) &&
+              tool_text(stats).find("empty tree: 0 nodes") != std::string::npos,
+          "the reset must leave the in-session tree empty", "reset journal");
+}
+
+void run_reset_read_only_guard() {
+    // A read-only store can never be reset: the guard fires before any
+    // mutation and the db file stays in place with its data.
+    const TempDb db;
+    {
+        store::SqliteTreeStore writer(db.path);
+        core::Tree pre;
+        core::Node r;
+        r.text = "R";
+        r.is_leaf = false;
+        r.own_embedding = make_emb({0.5F, 0.5F});
+        pre.add_node(std::move(r));  // id 0
+        core::Node l1;
+        l1.text = "L1 fact";
+        l1.is_leaf = true;
+        l1.own_embedding = make_emb({1.0F, 0.0F});
+        pre.add_node(std::move(l1));  // id 1
+        core::Node l2;
+        l2.text = "L2 fact";
+        l2.is_leaf = true;
+        l2.own_embedding = make_emb({0.0F, 1.0F});
+        pre.add_node(std::move(l2));  // id 2
+        pre.node(0).child_ids = {1, 2};
+        pre.set_root(0);
+        core::compute_fidelity_loss(pre, kDim);
+        core::compute_subtree_depths(pre);
+        writer.save_tree(pre);
+    }  // writer closed; the file holds the saved tree
+
+    store::SqliteTreeStore read_only_store(db.path, /*read_only=*/true);
+    core::Tree tree;  // empty in-memory arena; the guard fires before it is used
+    core::Calibration calib = kRetrieveCal;
+    mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+    setr::app::register_reset_tool(server, tree, read_only_store, calib);
+
+    const nlohmann::json response = send(
+        server,
+        R"({"jsonrpc":"2.0","id":74,"method":"tools/call","params":{"name":"reset","arguments":{}}})",
+        "reset read-only");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "reset on a read-only store must be an isError refusal", "reset read-only");
+    CHECK(tool_text(response) == "reset requires a read-write store",
+          "the refusal must carry the pinned read-only message", "reset read-only");
+
+    CHECK(std::filesystem::exists(db.path), "the read-only guard must leave the db file in place",
+          "reset read-only");
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 3 && loaded.node(0).text == "R",
+          "the db file must still hold its data after the refused reset", "reset read-only");
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(bugprone-exception-escape) -- test main throws by design
@@ -1655,6 +2115,15 @@ int main() {
     run_stats_empty_tree();
     run_stats_built_tree();
     run_stats_insert_only();
+    run_reset_clears_store();
+    run_reset_archive_round_trip();
+    run_reset_idempotent_on_empty();
+    run_reset_reloads_baselines_keeps_beta_tau();
+    run_reset_guard_errors_leave_store_untouched();
+    run_reset_archive_copy_failure();
+    run_reset_wal_archive_refused();
+    run_reset_removes_stale_journal();
+    run_reset_read_only_guard();
 
     if (g_failures == 0) {
         std::printf("setr-mcp-tools-test: ALL CHECKS PASSED\n");

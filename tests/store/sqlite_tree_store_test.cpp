@@ -363,6 +363,111 @@ void run_read_only_open() {
     }
 }
 
+void run_close_reopen_round_trip() {
+    // close() + reopen() on the SAME connection: the saved tree and baselines
+    // must survive intact.
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    store.save_tree(make_tree());
+    store.save_calibration_baselines(0.30F, 0.70F);
+
+    store.close();
+    CHECK(store.db_path() == db.path && !store.read_only(),
+          "db_path/read_only must still be queryable after close", "close/reopen");
+
+    store.reopen();
+    CHECK(nodes_equal(make_tree(), store.load_tree()),
+          "the saved tree must round-trip across close()/reopen()", "close/reopen");
+    const auto [loss, fidelity] = store.load_calibration_baselines();
+    CHECK(loss == 0.30F && fidelity == 0.70F, "calibration baselines must survive close()/reopen()",
+          "close/reopen");
+}
+
+void run_reopen_after_delete() {
+    // Deleting the db file between close and reopen yields a FRESH empty store:
+    // reopen() recreates the file and schema, so load_tree throws the
+    // empty-store message until something is saved.
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    store.save_tree(make_tree());
+    store.close();
+
+    std::error_code remove_ec;
+    CHECK(std::filesystem::remove(db.path, remove_ec) && !remove_ec,
+          "precondition: the db file must be removable", "reopen delete");
+    store.reopen();
+    bool threw = false;
+    std::string message;
+    try {
+        (void)store.load_tree();
+    } catch (const std::runtime_error &ex) {
+        threw = true;
+        message = ex.what();
+    }
+    CHECK(threw, "reopen after delete must produce an empty store (load_tree throws)",
+          "reopen delete");
+    CHECK(message == "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)",
+          "the throw must carry the store's exact pinned empty-store message", "reopen delete");
+
+    // The reopened store is fully writable: save a new tree, close, reopen, load.
+    core::Tree fresh;
+    core::Node n;
+    n.text = "post-delete tree";
+    n.is_leaf = false;
+    n.own_embedding = make_emb({0.25F, 0.25F});
+    fresh.add_node(std::move(n));  // id 0
+    fresh.set_root(0);
+    store.save_tree(fresh);
+    store.close();
+    store.reopen();
+    const core::Tree loaded = store.load_tree();
+    CHECK(node_count(loaded) == 1 && loaded.node(0).text == "post-delete tree",
+          "the reopened store must accept and serve a new tree", "reopen delete");
+}
+
+void run_double_close_noop() {
+    // A second close() is a documented no-op; the store stays usable.
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    store.save_tree(make_tree());
+
+    store.close();
+    store.close();  // must be a no-op
+
+    CHECK(store.db_path() == db.path && !store.read_only(),
+          "db_path/read_only must still be queryable after a double close", "double close");
+    store.reopen();
+    CHECK(node_count(store.load_tree()) == 7, "the store must work normally after a double close",
+          "double close");
+}
+
+void run_read_only_preserved_across_reopen() {
+    // reopen() retains the ctor's mode: a read-only store stays read-only.
+    const TempDb db;
+    {
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(make_tree());
+    }
+    store::SqliteTreeStore store(db.path, /*read_only=*/true);
+    CHECK(store.read_only(), "precondition: the store must open read-only", "read-only reopen");
+
+    store.close();
+    store.reopen();
+    CHECK(store.read_only(), "read-only mode must survive close()/reopen()", "read-only reopen");
+    CHECK(node_count(store.load_tree()) == 7,
+          "the reopened read-only store must still load the tree", "read-only reopen");
+}
+
+void run_journal_mode_delete() {
+    // The default journal mode is the rollback journal ("delete"): committed
+    // data always lives in the main db file, which is what the reset tool's
+    // copy-while-open archive step assumes.
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    CHECK(store.journal_mode() == "delete",
+          "the default journal mode must be 'delete' (rollback journal)", "journal mode");
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +477,11 @@ int main() {
     run_empty_throws();
     run_embedding_integrity();
     run_read_only_open();
+    run_close_reopen_round_trip();
+    run_reopen_after_delete();
+    run_double_close_noop();
+    run_read_only_preserved_across_reopen();
+    run_journal_mode_delete();
 
     if (g_failures == 0) {
         std::printf("setr-store-test: ALL CHECKS PASSED\n");
