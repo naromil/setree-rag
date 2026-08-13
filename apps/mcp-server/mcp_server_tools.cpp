@@ -19,16 +19,13 @@
 #include "setr/maintain/insert_leaf.hpp"
 #include "setr/mcp/mcp_server.hpp"
 
-namespace core = setr::core;
-namespace maintain = setr::maintain;
-namespace mcp = setr::mcp;
-
 namespace setr::app {
 namespace {
 
 // The retrieve tool's input schema — PINNED for v0 (the tools/list contract).
 // `budget` carries `minimum: 1` but the dispatch layer never enforces ranges
 // (minimum is advisory): the handler owns the boundary reject.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- pinned schema; bad_alloc-only throw
 const nlohmann::json kRetrieveInputSchema = {
     {"type", "object"},
     {"properties",
@@ -42,6 +39,7 @@ const nlohmann::json kRetrieveInputSchema = {
 };
 
 // The trigger_maintain tool's input schema — no parameters.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- pinned schema; bad_alloc-only throw
 const nlohmann::json kTriggerMaintainInputSchema = {
     {"type", "object"},
     {"properties", nlohmann::json::object()},
@@ -49,6 +47,7 @@ const nlohmann::json kTriggerMaintainInputSchema = {
 };
 
 // The insert tool's input schema — a single required atomic assertion.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- pinned schema; bad_alloc-only throw
 const nlohmann::json kInsertInputSchema = {
     {"type", "object"},
     {"properties",
@@ -61,6 +60,7 @@ const nlohmann::json kInsertInputSchema = {
 // The build tool's input schema. `assertions` carries `minItems: 1` but the
 // dispatch layer never enforces array-length bounds (minimum is advisory): the
 // handler owns the boundary reject.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- pinned schema; bad_alloc-only throw
 const nlohmann::json kBuildInputSchema = {
     {"type", "object"},
     {"properties",
@@ -74,6 +74,7 @@ const nlohmann::json kBuildInputSchema = {
 };
 
 // The stats tool's input schema — no parameters.
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- pinned schema; bad_alloc-only throw
 const nlohmann::json kStatsInputSchema = {
     {"type", "object"},
     {"properties", nlohmann::json::object()},

@@ -11,6 +11,7 @@
 // deterministic on any machine (including 1 vCPU).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -306,7 +307,7 @@ void run_constructor_guard() {
 // -----------------------------------------------------------------------------------
 void run_cross_batch_epoch_hammer() {
     constexpr std::size_t kBatches = 500;
-    constexpr std::size_t kSizes[3] = {1, 8, 3};
+    constexpr std::array<std::size_t, 3> kSizes{1, 8, 3};
     constexpr std::size_t kMaxWorkers = 6;
     maintain::ThreadPool pool(kMaxWorkers);
 

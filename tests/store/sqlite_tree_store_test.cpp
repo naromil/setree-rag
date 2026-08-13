@@ -5,8 +5,8 @@
 // serialization is genuinely exercised, and includes a durability round-trip
 // across a fresh connection (close + reopen the same db path).
 
+#include <array>
 #include <cmath>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -288,7 +288,7 @@ void run_empty_throws() {
 }
 
 void run_embedding_integrity() {
-    const float kGolden[] = {0.1234567F, -0.7654321F, 3.14159265F, 2.7182818F};
+    const std::array<float, 4> kGolden{0.1234567F, -0.7654321F, 3.14159265F, 2.7182818F};
     const TempDb db;
     store::SqliteTreeStore store(db.path);
 
@@ -296,16 +296,17 @@ void run_embedding_integrity() {
     core::Node n;
     n.text = "embedding carrier";
     n.is_leaf = true;
-    n.fidelity = std::vector<float>(kGolden, kGolden + 4);
-    n.own_embedding = make_emb(std::vector<float>(kGolden, kGolden + 4));
+    n.fidelity = std::vector<float>(kGolden.begin(), kGolden.end());
+    n.own_embedding = make_emb(std::vector<float>(kGolden.begin(), kGolden.end()));
     t.add_node(std::move(n));  // id 0
     t.set_root(0);
 
     store.save_tree(t);
     const core::Tree loaded = store.load_tree();
-    CHECK(floats_approx(loaded.node(0).fidelity, std::vector<float>(kGolden, kGolden + 4)),
-          "fidelity vector must round-trip bit-consistently (float tolerance)",
-          "embedding integrity");
+    CHECK(
+        floats_approx(loaded.node(0).fidelity, std::vector<float>(kGolden.begin(), kGolden.end())),
+        "fidelity vector must round-trip bit-consistently (float tolerance)",
+        "embedding integrity");
     CHECK(embeddings_approx(loaded.node(0).own_embedding, t.node(0).own_embedding),
           "own_embedding must round-trip bit-consistently (float tolerance)",
           "embedding integrity");

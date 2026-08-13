@@ -18,7 +18,6 @@
 
 #include "setr/embed/wordpiece_tokenizer.hpp"
 
-#include <algorithm>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -80,8 +79,8 @@ char32_t decode_utf8(const char *&it, const char *end) {
     const std::size_t remaining = static_cast<std::size_t>(end - it);
     if (remaining == 0) return 0xFFFD;
     const unsigned char c0 = b[0];
-    char32_t cp;
-    std::size_t cont;
+    char32_t cp = 0;
+    std::size_t cont = 0;
     if (c0 < 0x80) {
         cp = c0;
         cont = 0;
@@ -285,7 +284,7 @@ void WordPieceTokenizer::wordpiece_encode(const std::string &word,
         std::size_t found_end = 0;
         while (start < end) {
             std::string piece = word.substr(start, end - start);
-            if (start > 0) piece = "##" + piece;
+            if (start > 0) piece.insert(0, "##");
             const auto it = vocab_.find(piece);
             if (it != vocab_.end()) {
                 found = it->second;
@@ -313,7 +312,7 @@ void WordPieceTokenizer::wordpiece_encode(const std::string &word,
     }
 }
 
-std::vector<std::string> WordPieceTokenizer::basic_tokenize(std::string_view text) const {
+std::vector<std::string> WordPieceTokenizer::basic_tokenize(std::string_view text) {
     // Pass 1: clean text (drop control chars, normalize whitespace to space) and
     // wrap CJK chars with spaces.
     std::string cleaned;

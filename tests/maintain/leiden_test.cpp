@@ -12,8 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <functional>
-#include <utility>
 #include <vector>
 
 #include "setr/maintain/leiden.hpp"

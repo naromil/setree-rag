@@ -524,8 +524,10 @@ void run_serve_stdio_round_trip() {
 
 }  // namespace
 
-int main() {
-    run_initialize_handshake();
+// cppcheck-suppress throwInEntryPoint -- failing CHECK throws; terminate is the fail-fast signal
+int main() {                     // NOLINT(bugprone-exception-escape)
+    run_initialize_handshake();  // cppcheck-suppress throwInEntryPoint -- failing CHECK throws;
+                                 // terminate is the fail-fast signal
     run_notifications_and_builtins();
     run_tools_call_success_and_exceptions();
     run_tools_call_validation();

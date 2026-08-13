@@ -16,6 +16,7 @@
 
 #include "setr/maintain/openai_compatible_llm.hpp"
 
+#include <array>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -30,7 +31,7 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr long kBackoffMs[] = {250, 500, 1000};  // per retry number: 1st 250, 2nd 500, 3rd+ 1000
+constexpr std::array<long, 3> kBackoffMs{250, 500, 1000};  // per retry: 1st 250, 2nd 500, 3rd+ 1000
 
 // Per-thread libcurl easy handle: lazily created on the thread's first use, reused
 // across all complete() calls on that thread, and freed exactly once at thread
@@ -79,12 +80,14 @@ std::string endpoint_url(const std::string &base_url) {
 }
 
 // A transient failure is one worth retrying (E2): connect refused/aborted or a read
-// timeout at transport level, or any HTTP 5xx server error.
+// timeout at transport level, or any HTTP 5xx server error. (http_code >= 500
+// already implies a non-zero response code, so no separate code != 0 check is
+// needed.)
 bool is_transient(CURLcode result, long http_code) {
     if (result == CURLE_COULDNT_CONNECT || result == CURLE_OPERATION_TIMEDOUT) {
         return true;
     }
-    return http_code >= 500 && http_code != 0;
+    return http_code >= 500;
 }
 
 std::string describe_failure(CURLcode result, long http_code, const std::string &http_body) {
@@ -112,7 +115,11 @@ std::string describe_failure(CURLcode result, long http_code, const std::string 
 }
 
 void sleep_backoff(int retry_number) {
-    const int idx = (retry_number - 1 < 3) ? retry_number - 1 : 2;
+    if (retry_number < 1) {
+        throw std::logic_error("OpenAiCompatibleLlm::sleep_backoff called with retry_number " +
+                               std::to_string(retry_number) + " (expected >= 1)");
+    }
+    const std::size_t idx = (retry_number <= 3) ? static_cast<std::size_t>(retry_number - 1) : 2;
     std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[idx]));
 }
 
@@ -219,12 +226,10 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams &params) const {
     curl_easy_setopt(handle, CURLOPT_WRITEDATA, std::addressof(context.response_body));
 
     const int max_attempts = (config_.max_retries < 1) ? 1 : config_.max_retries;
-    CURLcode result = CURLE_OK;
-    long http_code = 0;
     for (int attempt = 1; attempt <= max_attempts; ++attempt) {
         context.response_body.clear();
-        result = curl_easy_perform(handle);
-        http_code = 0;
+        const CURLcode result = curl_easy_perform(handle);
+        long http_code = 0;  // per-attempt: no stale code from a previous try
         (void)curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_code);
 
         if (result == CURLE_OK && http_code >= 200 && http_code < 300) {

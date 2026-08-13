@@ -43,7 +43,7 @@ struct BuildOptions {
 // root node.
 struct BuildResult {
     setr::core::Tree tree;
-    setr::core::NodeId root;
+    setr::core::NodeId root = 0;
 };
 
 // Full deterministic initial build (ADR-0004 §2a / TC4, ADR-0006 §7): exact-kNN

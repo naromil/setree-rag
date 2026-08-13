@@ -7,7 +7,6 @@
 // WordPiece continuations, CJK wrapping, and [CLS]/[SEP] specials.
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,12 +35,13 @@ bool eq(const std::vector<std::int32_t> &a, const std::vector<std::int32_t> &b) 
 }
 
 struct GoldenCase {
-    const char *text;
+    const char *text = nullptr;
     std::vector<std::int32_t> expected;  // includes [CLS] .. [SEP]
 };
 
 // Golden expectations, shared by the serial golden test and the concurrent
 // thread-safety test below (each thread must reproduce these byte-identically).
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- test fixture; bad_alloc-only
 const std::vector<GoldenCase> kGoldenCases = {
     // Lowercasing + punctuation splitting + specials.
     {"Hello world! This is a test.", {101, 7592, 2088, 999, 2023, 2003, 1037, 3231, 1012, 102}},

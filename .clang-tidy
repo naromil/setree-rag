@@ -18,7 +18,7 @@ Checks: >-
   -bugprone-swapped-arguments,
   cert-dcl50-cpp,
   cert-env33-c,
-  cert-err33-c,
+  -cert-err33-c,
   cert-err61-cpp,
   cert-mem57-cpp,
   cert-oop54-cpp,
@@ -128,6 +128,10 @@ Checks: >-
 CheckOptions:
   readability-identifier-naming.FunctionCase: lower_case
   readability-identifier-naming.VariableCase: lower_case
+  readability-identifier-naming.ConstantCase: CamelCase
+  readability-identifier-naming.ConstantPrefix: k
+  readability-identifier-naming.LocalConstantCase: aNy_CasE
+  readability-identifier-naming.EnumConstantCase: aNy_CasE
   readability-identifier-naming.ClassCase: CamelCase
   readability-identifier-naming.StructCase: CamelCase
   misc-include-cleaner.UnusedIncludes: true

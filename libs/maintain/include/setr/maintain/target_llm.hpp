@@ -17,8 +17,8 @@ struct ChatMessage {
 // chat-completions request fields `messages`, `temperature`, `max_tokens`.
 struct ChatParams {
     std::vector<ChatMessage> messages;
-    float temperature;
-    std::size_t max_tokens;
+    float temperature = 0.0F;
+    std::size_t max_tokens = 0;
 };
 
 // The single success payload of `complete()`: the assistant text.

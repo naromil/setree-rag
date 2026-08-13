@@ -211,11 +211,9 @@ void split_oversized(const std::vector<std::size_t> &members,
         }
         const float c1 = setr::core::cosine_similarity(local[li], local[seed1]);
         const float c2 = setr::core::cosine_similarity(local[li], local[seed2]);
-        if (c1 > c2) {
-            group1.push_back(members[li]);
-        } else if (c2 > c1) {
-            group2.push_back(members[li]);
-        } else if (seed1_is_lower) {
+        // Nearer seed wins; on a cosine tie the seed with the lower vertex id.
+        const bool join_group1 = (c1 > c2) || (c1 == c2 && seed1_is_lower);
+        if (join_group1) {
             group1.push_back(members[li]);
         } else {
             group2.push_back(members[li]);
@@ -255,7 +253,7 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = i + 1; j < n; ++j) {
                 if (sim[i][j] > 0.0F) {
-                    edge_set.push_back({i, j});
+                    edge_set.emplace_back(i, j);
                 }
             }
         }
@@ -276,7 +274,7 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
             });
             const std::size_t take = std::min(k, candidates.size());
             for (std::size_t t = 0; t < take; ++t) {
-                edge_set.push_back({std::min(i, candidates[t]), std::max(i, candidates[t])});
+                edge_set.emplace_back(std::min(i, candidates[t]), std::max(i, candidates[t]));
             }
         }
     }

@@ -389,7 +389,7 @@ std::vector<maintain::LeafInput> make_circle_corpus() {
 // LLM call count is per-build). The content fake replies with a leaf text, so
 // every embedded text (leaves AND drafts) hits the override map.
 struct ParallelBuild {
-    maintain::BuildResult result;
+    maintain::BuildResult result{};
     std::size_t llm_calls{0};
 };
 

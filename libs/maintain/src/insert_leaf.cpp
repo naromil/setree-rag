@@ -118,7 +118,7 @@ float marginal_attach_norm(const setr::core::Tree &tree, setr::core::NodeId pare
 // nearest children together with the new leaf under a new internal node) instead
 // of attaching.
 struct DescentResult {
-    setr::core::NodeId frame;
+    setr::core::NodeId frame = 0;
     bool split_needed{false};
 };
 

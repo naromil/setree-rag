@@ -23,18 +23,18 @@ struct Options {
 };
 
 struct NodeInfo {
-    std::uint64_t id;
+    std::uint64_t id = 0;
     std::string text;
-    bool is_leaf;
-    float loss;
-    float fidelity_norm;
-    std::uint32_t subtree_depth;
-    std::size_t arity;
-    std::size_t depth;
+    bool is_leaf = false;
+    float loss = 0.0F;
+    float fidelity_norm = 0.0F;
+    std::uint32_t subtree_depth = 0;
+    std::size_t arity = 0;
+    std::size_t depth = 0;
     std::optional<std::uint64_t> parent;
     std::vector<std::uint64_t> child_ids;
     std::vector<float> fidelity;
-    std::size_t embedding_dim;
+    std::size_t embedding_dim = 0;
     std::vector<float> embedding;
     std::vector<float> embedding_head;
 };
@@ -54,11 +54,11 @@ struct Inspection {
 };
 
 Options parse_args(int argc, char **argv);
-enum class ProbeStatus { Ok, NotSqlite, MissingTable };
+enum class ProbeStatus : std::uint8_t { Ok, NotSqlite, MissingTable };
 struct ProbeResult {
-    ProbeStatus status;
+    ProbeStatus status = ProbeStatus::Ok;
     std::string missing_table;
-    bool root_row_present;
+    bool root_row_present = false;
 };
 ProbeResult probe_readonly_db(const std::string &path);
 Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fidelity_baseline,

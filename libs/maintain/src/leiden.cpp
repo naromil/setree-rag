@@ -23,6 +23,7 @@ std::vector<std::size_t> renumber(const std::vector<std::size_t> &part) {
         if (c >= lowest.size()) {
             lowest.resize(c + 1, std::numeric_limits<std::size_t>::max());
         }
+        // cppcheck-suppress containerOutOfBounds -- resize guard guarantees c < size
         if (v < lowest[c]) {
             lowest[c] = v;
         }

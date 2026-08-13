@@ -453,7 +453,7 @@ nlohmann::json send(mcp::McpServer &server, std::string_view line, const char *t
     return nlohmann::json::parse(*response);
 }
 
-const std::string tool_text(const nlohmann::json &response) {
+std::string tool_text(const nlohmann::json &response) {
     return response["result"]["content"][0]["text"].get<std::string>();
 }
 
@@ -685,7 +685,7 @@ void run_retrieve_explicit_budget() {
     CHECK(!is_tool_error(response), "a bounded retrieve must not be an error result",
           "retrieve budget 2");
     const std::string context = tool_text(response);
-    CHECK(context.find("P") != std::string::npos,
+    CHECK(context.find('P') != std::string::npos,
           "budget 2 must collapse the root frame to the root representative", "retrieve budget 2");
     CHECK(context.find("L1 fact") == std::string::npos &&
               context.find("L2 fact") == std::string::npos &&
@@ -839,6 +839,7 @@ void run_trigger_maintain_epsilon_gate() {
               "P's RC2 must succeed on draft 1 (floor 1.5·5 = 7.5 > recomputed "
               "‖fid(P)‖ ≈ 0.707)",
               "maintain epsilon");
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- engage_llm fixture sets fx.llm
         const std::string user = fx.llm->requests()[0].messages[1].content;
         CHECK(user.find("Anchors for child 1: L1 fact; L2 fact") != std::string::npos,
               "ε = 1.0 must qualify A and emit its anchors in id-tie-break order",
@@ -869,6 +870,7 @@ void run_trigger_maintain_epsilon_gate() {
               "maintain epsilon stale");
         CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
               "P's RC2 must still succeed on draft 1", "maintain epsilon stale");
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- engage_llm fixture sets fx.llm
         const std::string user = fx.llm->requests()[0].messages[1].content;
         CHECK(user.find("Anchors for child") == std::string::npos,
               "ε = 100.0 must gate A and B out: no anchor block in the draft prompt",
@@ -945,7 +947,7 @@ void run_insert_into_empty_tree() {
     CHECK(!first.contains("error") && !is_tool_error(first),
           "the first insert into an empty tree must succeed", "insert first");
     const std::string first_text = tool_text(first);
-    CHECK(first_text.find("inserted: id=") == 0,
+    CHECK(first_text.starts_with("inserted: id="),
           "the insert result must start with the pinned prefix", "insert first");
     CHECK(first_text.find("affected_path=[0]") != std::string::npos,
           "the first insert's affected chain must be the birth root (id 0)", "insert first");
@@ -961,7 +963,7 @@ void run_insert_into_empty_tree() {
     CHECK(!second.contains("error") && !is_tool_error(second),
           "a second insert into the non-empty tree must succeed", "insert second");
     const std::string second_text = tool_text(second);
-    CHECK(second_text.find("inserted: id=") == 0,
+    CHECK(second_text.starts_with("inserted: id="),
           "the second insert must carry the pinned prefix too", "insert second");
     CHECK(affected_path_ends_with(second_text, std::to_string(fx.tree.root()), "insert second"),
           "the second insert's affected chain must end at the root", "insert second");
@@ -1100,8 +1102,8 @@ void run_build_success() {
     CHECK(!response.contains("error") && !is_tool_error(response),
           "a fresh-store build must succeed", "build success");
     const std::string text = tool_text(response);
-    CHECK(text.find("build complete: ") == 0, "the build result must start with the pinned prefix",
-          "build success");
+    CHECK(text.starts_with("build complete: "),
+          "the build result must start with the pinned prefix", "build success");
 
     const BuildSummary summary = parse_build_summary(text, "build success");
     CHECK(summary.leaves == assertions.size(), "every input assertion must become a leaf",
@@ -1142,6 +1144,7 @@ void run_build_success() {
 
     CHECK(fx.llm.has_value() && fx.llm->call_count() == internal,
           "every internal node must cost exactly one complete() call", "build success");
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- engage_llm fixture sets fx.llm
     CHECK(fx.llm->remaining() == 8 - internal,
           "the script must cover every draft (no 'ok' fallback used)", "build success");
 
@@ -1626,6 +1629,7 @@ void run_stats_insert_only() {
 
 }  // namespace
 
+// NOLINTNEXTLINE(bugprone-exception-escape) -- test main throws by design
 int main() {
     run_retrieve_happy_path();
     run_retrieve_explicit_budget();

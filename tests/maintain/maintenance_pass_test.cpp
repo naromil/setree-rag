@@ -21,6 +21,7 @@
 
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -246,13 +247,13 @@ struct TreeSnapshot {
     std::vector<float> losses;
 };
 
-TreeSnapshot snapshot_tree(const core::Tree &t, std::size_t node_count) {
+TreeSnapshot snapshot_tree(const core::Tree &t, std::size_t expected_count) {
     TreeSnapshot s;
-    s.child_ids.reserve(node_count);
-    s.texts.reserve(node_count);
-    s.fidelities.reserve(node_count);
-    s.losses.reserve(node_count);
-    for (std::size_t i = 0; i < node_count; ++i) {
+    s.child_ids.reserve(expected_count);
+    s.texts.reserve(expected_count);
+    s.fidelities.reserve(expected_count);
+    s.losses.reserve(expected_count);
+    for (std::size_t i = 0; i < expected_count; ++i) {
         s.child_ids.push_back(t.node(static_cast<core::NodeId>(i)).child_ids);
         s.texts.push_back(t.node(static_cast<core::NodeId>(i)).text);
         s.fidelities.push_back(t.node(static_cast<core::NodeId>(i)).fidelity);
@@ -671,7 +672,7 @@ core::Tree make_arity_due_tree() {
 
     // 8 leaves for node 1 (ids 4..11), 8 for node 2 (ids 12..19), 7 for node 3
     // (ids 20..26).
-    const std::size_t child_counts[3] = {8, 8, 7};
+    const std::array<std::size_t, 3> child_counts{8, 8, 7};
     std::size_t leaf_id = 4;
     for (std::size_t i = 0; i < 3; ++i) {
         std::vector<core::NodeId> children;

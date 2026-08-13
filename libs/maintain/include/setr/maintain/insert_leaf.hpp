@@ -17,7 +17,7 @@ namespace setr::maintain {
 // splits a full accepting frame the new internal node N (the leaf's parent) heads
 // the path: [N, accepting_parent, ..., root].
 struct InsertResult {
-    setr::core::NodeId new_node;                    // id of the newly created leaf
+    setr::core::NodeId new_node = 0;                // id of the newly created leaf
     std::vector<setr::core::NodeId> affected_path;  // [leaf_parent, ..., root]
 };
 

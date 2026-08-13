@@ -865,7 +865,7 @@ void run_fail_fast() {
 // -----------------------------------------------------------------------------------
 struct OverflowOutcome {
     std::string text;
-    bool truncated;
+    bool truncated = false;
 };
 
 OverflowOutcome run_size_overflow_scenario() {
@@ -1155,7 +1155,7 @@ void run_token_cap_size_enforcement() {
 // -----------------------------------------------------------------------------------
 struct CapOutcome {
     std::string user_content;
-    bool truncated;
+    bool truncated = false;
 };
 
 CapOutcome run_token_cap_scenario() {
@@ -1191,10 +1191,11 @@ struct ParityOutcome {
     maintain::SummarizeDraft draft;
     std::string committed_text;
     core::Embedding committed_embedding;
-    std::string draft_tree_text;   // P's text on the summarize_draft side (must be untouched)
-    bool draft_tree_dp_untouched;  // P + children fidelity/loss unchanged by the draft phase
-    std::size_t subtree_calls;
-    std::size_t draft_calls;
+    std::string draft_tree_text;  // P's text on the summarize_draft side (must be untouched)
+    bool draft_tree_dp_untouched =
+        false;  // P + children fidelity/loss unchanged by the draft phase
+    std::size_t subtree_calls = 0;
+    std::size_t draft_calls = 0;
     std::vector<maintain::ChatParams> subtree_requests;
     std::vector<maintain::ChatParams> draft_requests;
 };

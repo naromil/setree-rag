@@ -35,7 +35,7 @@ constexpr std::size_t kF32Bytes = 4;
 // RAII guard for a prepared statement; always finalized, even on early throw.
 class Prepared {
   public:
-    Prepared(sqlite3 *db, const char *sql, const char *what) : db_(db), stmt_(nullptr) {
+    Prepared(sqlite3 *db, const char *sql, const char *what) : db_(db) {
         const int rc = sqlite3_prepare_v2(db, sql, -1, &stmt_, nullptr);
         if (rc != SQLITE_OK) {
             if (stmt_ != nullptr) {
@@ -56,7 +56,7 @@ class Prepared {
 
   private:
     sqlite3 *db_;
-    sqlite3_stmt *stmt_;
+    sqlite3_stmt *stmt_{nullptr};
 };
 
 void bind_int64(sqlite3_stmt *stmt, int idx, std::int64_t v, const char *what, sqlite3 *db) {
@@ -164,7 +164,7 @@ float read_f32(const std::byte *p) {
 class BlobReader {
   public:
     BlobReader(const void *data, std::size_t len, const char *what)
-        : data_(static_cast<const std::byte *>(data)), len_(len), pos_(0), what_(what) {}
+        : data_(static_cast<const std::byte *>(data)), len_(len), what_(what) {}
 
     std::uint64_t take_u64() {
         require(kU64Bytes);
@@ -206,7 +206,7 @@ class BlobReader {
 
     const std::byte *data_;
     std::size_t len_;
-    std::size_t pos_;
+    std::size_t pos_{0};
     const char *what_;
 };
 
@@ -237,7 +237,7 @@ std::vector<NodeId> collect_all_ids(const Tree &tree) {
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
-SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path, bool read_only) : db_(nullptr) {
+SqliteTreeStore::SqliteTreeStore(const std::filesystem::path &db_path, bool read_only) {
     // Read-only opens use SQLITE_OPEN_READONLY (never creates the file) and skip
     // the schema DDL; read-write opens create the file if needed and run the
     // CREATE TABLE IF NOT EXISTS schema.
@@ -391,7 +391,7 @@ Tree SqliteTreeStore::load_tree() const {
         Node n;
         // add_node() reassigns id to the arena index, so the stored id is not written
         // here; nodes are read in ascending id order to keep id == arena index.
-        auto text_ptr = sqlite3_column_text(st_nodes.get(), col_text);
+        const auto *text_ptr = sqlite3_column_text(st_nodes.get(), col_text);
         if (text_ptr == nullptr) {
             n.text.clear();
         } else {

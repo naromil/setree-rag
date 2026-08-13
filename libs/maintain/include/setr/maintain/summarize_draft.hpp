@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,7 @@ struct SummarizeDraft {
 
 // The DP recompute scope of the post-success commit: the whole tree (the canonical
 // compute_fidelity_loss) or the subtree rooted at P (compute_subtree_fidelity_loss).
-enum class SummarizeDpScope { WholeTree, Subtree };
+enum class SummarizeDpScope : std::uint8_t { WholeTree, Subtree };
 
 // READ-ONLY over `tree`: all guards + prompt assembly + at most TWO LLM calls +
 // (E4) hard truncation + embedding of the final draft. Never mutates the tree,

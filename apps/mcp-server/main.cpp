@@ -108,6 +108,7 @@ bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) 
 // The CLI is parsed by hand (no new dependencies). Fail fast: an unknown flag, a
 // missing flag value, an invalid number, or a missing --db makes the parse invalid
 // (the caller prints usage and exits).
+// NOLINTNEXTLINE(modernize-avoid-c-arrays) -- canonical argv parameter (false positive)
 CliParse parse_cli(int argc, char *argv[]) {
     CliParse parsed;
     for (int i = 1; i < argc; ++i) {
@@ -120,7 +121,9 @@ CliParse parse_cli(int argc, char *argv[]) {
             if (i + 1 >= argc) {
                 return std::nullopt;
             }
-            return std::string_view(argv[++i]);
+            // The lambda captures argv by reference; the check misfires on the closure's
+            // implicit array-typed member.
+            return std::string_view(argv[++i]);  // NOLINT(modernize-avoid-c-arrays)
         };
         if (arg == "--db") {
             const std::optional<std::string_view> value = value_of();

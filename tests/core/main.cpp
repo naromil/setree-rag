@@ -13,6 +13,7 @@
 //
 // Token cost = max(1, text.size()/4); use exactly 4*N 'x' chars for N tokens.
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -49,7 +50,7 @@ int g_failures = 0;
     } while (0)
 
 constexpr std::size_t kDim = 4;  // ambient embedder dim (matches layout)
-constexpr std::size_t kBudgets[] = {1, 2, 3, 5, 10, 20, 50, 100, 200, 1000};
+constexpr std::array<std::size_t, 10> kBudgets{1, 2, 3, 5, 10, 20, 50, 100, 200, 1000};
 
 // A minimal fixed-dim embedder. On the query path `select_tree_cut` only queries
 // `dim()` (the per-node embed was removed — Major #3); `embed` is provided for
@@ -194,9 +195,12 @@ void run_aggregate_overflow_repro() {
     const core::NodeId Y = b.internal(5, 1.0F);
     const core::NodeId R = b.internal(5, 1.0F);
     const core::NodeId S = b.internal(5, 1.0F);
-    const core::NodeId r1 = b.leaf(10), r2 = b.leaf(10);
-    const core::NodeId s1 = b.leaf(10), s2 = b.leaf(10);
-    const core::NodeId y1 = b.leaf(10), y2 = b.leaf(10);
+    const core::NodeId r1 = b.leaf(10);
+    const core::NodeId r2 = b.leaf(10);
+    const core::NodeId s1 = b.leaf(10);
+    const core::NodeId s2 = b.leaf(10);
+    const core::NodeId y1 = b.leaf(10);
+    const core::NodeId y2 = b.leaf(10);
     b.link(R, {r1, r2});
     b.link(S, {s1, s2});
     b.link(X, {R, S});
@@ -225,9 +229,12 @@ void run_frame_collapse_to_x_continues_sibling() {
     const core::NodeId Y = b.internal(5, 1.0F);
     const core::NodeId A = b.internal(7, 1.0F);  // 7-token children make X's frame overflow
     const core::NodeId B = b.internal(7, 1.0F);
-    const core::NodeId a1 = b.leaf(10), a2 = b.leaf(10);
-    const core::NodeId b1 = b.leaf(10), b2 = b.leaf(10);
-    const core::NodeId y1 = b.leaf(10), y2 = b.leaf(10);
+    const core::NodeId a1 = b.leaf(10);
+    const core::NodeId a2 = b.leaf(10);
+    const core::NodeId b1 = b.leaf(10);
+    const core::NodeId b2 = b.leaf(10);
+    const core::NodeId y1 = b.leaf(10);
+    const core::NodeId y2 = b.leaf(10);
     b.link(A, {a1, a2});
     b.link(B, {b1, b2});
     b.link(X, {A, B});
@@ -258,8 +265,10 @@ void run_original_counterexample() {
     const core::NodeId root = b.internal(5, 1.0F);  // not capable
     const core::NodeId A = b.internal(5, 1.0F);     // not capable
     const core::NodeId B = b.internal(5, 1.0F);     // not capable
-    const core::NodeId a1 = b.leaf(10), a2 = b.leaf(10);
-    const core::NodeId b1 = b.leaf(40), b2 = b.leaf(10);
+    const core::NodeId a1 = b.leaf(10);
+    const core::NodeId a2 = b.leaf(10);
+    const core::NodeId b1 = b.leaf(40);
+    const core::NodeId b2 = b.leaf(10);
     b.link(A, {a1, a2});
     b.link(B, {b1, b2});
     b.link(root, {A, B});
@@ -297,6 +306,7 @@ void run_budget_spread() {
             const core::NodeId child = b.internal(1, 1.0F);
             kids.push_back(child);
             std::vector<core::NodeId> leaves;
+            leaves.reserve(5);
             for (std::size_t l = 0; l < 5; ++l) {
                 leaves.push_back(b.leaf(1));
             }
@@ -529,8 +539,10 @@ void run_retrieve_end_to_end() {
     const core::NodeId root = b.add("root!", /*leaf=*/false, 1.0F);
     const core::NodeId A = b.add("AAA", /*leaf=*/false, 0.2F);  // capable
     const core::NodeId B = b.add("BBB", /*leaf=*/false, 1.0F);  // not capable
-    const core::NodeId a1 = b.add("a1", true, 0.0F), a2 = b.add("a2", true, 0.0F);
-    const core::NodeId b1 = b.add("b1", true, 0.0F), b2 = b.add("b2", true, 0.0F);
+    const core::NodeId a1 = b.add("a1", true, 0.0F);
+    const core::NodeId a2 = b.add("a2", true, 0.0F);
+    const core::NodeId b1 = b.add("b1", true, 0.0F);
+    const core::NodeId b2 = b.add("b2", true, 0.0F);
     b.link(A, {a1, a2});
     b.link(B, {b1, b2});
     b.link(root, {A, B});
@@ -555,7 +567,9 @@ void run_retrieve_end_to_end() {
     CHECK(cut.token_count <= 100, "retrieve cut must respect the budget", "retrieve e2e");
 
     const std::string ctx = core::assemble_context(cut, 100);
-    const std::size_t pos_a = ctx.find("AAA"), pos_b1 = ctx.find("b1"), pos_b2 = ctx.find("b2");
+    const std::size_t pos_a = ctx.find("AAA");
+    const std::size_t pos_b1 = ctx.find("b1");
+    const std::size_t pos_b2 = ctx.find("b2");
     CHECK(pos_a != std::string::npos && pos_b1 != std::string::npos &&
               pos_b2 != std::string::npos && pos_a < pos_b1 && pos_b1 < pos_b2,
           "assembled context must contain the selected node texts in traversal order",
@@ -693,7 +707,7 @@ void run_assemble_context_budget_guard() {
         }
         CHECK(!threw, "degenerate single-representative over-budget cut must assemble",
               "assemble guard");
-        CHECK(ctx.find("X") != std::string::npos, "degenerate cut must serialize its node text",
+        CHECK(ctx.find('X') != std::string::npos, "degenerate cut must serialize its node text",
               "assemble guard");
     }
 }
@@ -734,23 +748,24 @@ void run_compute_subtree_depths() {
 
     core::compute_subtree_depths(b.tree);
 
-    const struct {
+    struct DepthExpect {
         core::NodeId id;
         std::uint32_t expected;
-    } kExpect[] = {
-        {root, 3},  // max(1, 1, 2, 2) + 1
-        {A, 1},
-        {a1, 0},
-        {a2, 0},  // parent of leaves / leaves
-        {two_level_root, 1},
-        {two_level_leaf, 0},
-        {three_level_root, 2},
-        {three_level_mid, 1},
-        {three_level_leaf, 0},
-        {mixed, 2},  // children of depths 0 (leaf) and 1 (chain)
-        {mixed_leaf, 0},
-        {mixed_chain, 1},
-        {mixed_chain_leaf, 0},
+    };
+    const std::array<DepthExpect, 13> kExpect = {
+        DepthExpect{root, 3},  // max(1, 1, 2, 2) + 1
+        DepthExpect{A, 1},
+        DepthExpect{a1, 0},
+        DepthExpect{a2, 0},  // parent of leaves / leaves
+        DepthExpect{two_level_root, 1},
+        DepthExpect{two_level_leaf, 0},
+        DepthExpect{three_level_root, 2},
+        DepthExpect{three_level_mid, 1},
+        DepthExpect{three_level_leaf, 0},
+        DepthExpect{mixed, 2},  // children of depths 0 (leaf) and 1 (chain)
+        DepthExpect{mixed_leaf, 0},
+        DepthExpect{mixed_chain, 1},
+        DepthExpect{mixed_chain_leaf, 0},
     };
     for (const auto &[id, expected] : kExpect) {
         CHECK(b.tree.node(id).subtree_depth == expected,
@@ -867,7 +882,7 @@ void run_compute_subtree_fidelity_loss() {
         core::Tree subtree = make_fidelity_tree();
         core::compute_fidelity_loss(whole, 2);
         core::compute_fidelity_loss(subtree, 2);
-        core::compute_subtree_fidelity_loss(subtree, /*P=*/4, 2);
+        core::compute_subtree_fidelity_loss(subtree, /*id=*/4, 2);
         for (core::NodeId i = 0; i < kFidelityNodes; ++i) {
             CHECK(subtree.node(i).fidelity == whole.node(i).fidelity,
                   "subtree pass must reproduce the whole-tree fidelity bit-exactly",

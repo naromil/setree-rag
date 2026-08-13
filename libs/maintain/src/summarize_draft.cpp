@@ -63,8 +63,8 @@ float fidelity_norm(const Node &node, std::size_t d_emb) {
 // One anchor candidate found by the (Fb″) subtree walk: `id` plus its
 // fidelity-corrected position score cos(emb(X) + fidelity(X), fidelity(C)).
 struct Anchor {
-    NodeId id;
-    float score;
+    NodeId id = 0;
+    float score = 0.0F;
 };
 
 // (Fb″) subtree anchor search (ADR-0005 §3; ADR-0006 §2b-§2c): walk every PROPER

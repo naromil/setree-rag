@@ -13,13 +13,16 @@
 // connection), so retry behavior is observable: a 4xx/permanent failure yields
 // exactly one request, a 5xx yields up to max_retries requests.
 
+// NOLINTNEXTLINE(misc-include-cleaner) -- htonl/ntohs live in arpa/inet.h per POSIX
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+// NOLINTNEXTLINE(misc-include-cleaner) -- timeval lives in sys/time.h per POSIX
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -178,18 +181,18 @@ std::string header_value(const std::string &headers, const std::string &want) {
 bool read_request(int fd, CapturedRequest &out) {
     const std::size_t kMaxRequest = 1u << 20;
     std::string raw;
-    char buf[4096];
+    std::array<char, 4096> buf{};
 
     std::size_t header_end = std::string::npos;
     while (header_end == std::string::npos) {
         if (raw.size() > kMaxRequest) {
             return false;
         }
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
         if (n <= 0) {
             return false;
         }
-        raw.append(buf, static_cast<std::size_t>(n));
+        raw.append(buf.data(), static_cast<std::size_t>(n));
         header_end = raw.find("\r\n\r\n");
     }
     if (raw.size() > kMaxRequest) {
@@ -220,11 +223,11 @@ bool read_request(int fd, CapturedRequest &out) {
     }
 
     while (body.size() < content_length) {
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
         if (n <= 0) {
             return false;
         }
-        body.append(buf, static_cast<std::size_t>(n));
+        body.append(buf.data(), static_cast<std::size_t>(n));
     }
     out.body = body.substr(0, content_length);
     out.authorization = header_value(headers_block, "authorization");
@@ -279,7 +282,7 @@ std::vector<CapturedRequest> MockServer::wait_for_requests(std::size_t n) {
 void MockServer::serve_loop() {
     std::vector<std::thread> handlers;
     handlers.reserve(responses_.size());
-    for (std::size_t i = 0; i < responses_.size(); ++i) {
+    for (const MockResponse &response_script : responses_) {
         // Poll for an incoming connection with a short tick so destructor's
         // stop_ flag is honored promptly. A poll timeout (pr==0) is NOT a failure:
         // it just means no connection has arrived yet, so keep waiting.
@@ -312,13 +315,13 @@ void MockServer::serve_loop() {
         }
 
         // Serve each connection on its own handler thread so concurrent clients
-        // never block each other. Response `i` goes to the i-th ACCEPTED connection
-        // (not the i-th request), preserving the sequential script semantics of the
-        // single-threaded loop for the retry tests. The handler body is
-        // exception-proofed: read_request can throw on a malformed request
-        // (std::stoul), and an uncaught exception in a std::thread would call
-        // std::terminate.
-        handlers.emplace_back([this, conn, response = responses_[i]] {
+        // never block each other. The k-th scripted response goes to the k-th
+        // ACCEPTED connection (not the k-th request), preserving the sequential
+        // script semantics of the single-threaded loop for the retry tests. The
+        // handler body is exception-proofed: read_request can throw on a
+        // malformed request (std::stoul), and an uncaught exception in a
+        // std::thread would call std::terminate.
+        handlers.emplace_back([this, conn, response = response_script] {
             try {
                 handle_connection(conn, response);
             } catch (const std::exception &e) {
@@ -416,7 +419,7 @@ maintain::OpenAiCompatibleLlmConfig client_config(const MockServer &server,
     return base;
 }
 
-bool throws_runtime_error(std::function<maintain::ChatResult()> call, std::string &message) {
+bool throws_runtime_error(const std::function<maintain::ChatResult()> &call, std::string &message) {
     try {
         (void)call();
     } catch (const std::runtime_error &e) {
@@ -546,7 +549,7 @@ void run_5xx_exhausts_retries_throws() {
     std::string message;
     CHECK(throws_runtime_error([&] { return llm.complete(sample_params()); }, message),
           "persistent 5xx must throw std::runtime_error after retries exhausted", "5xx-exhausted");
-    CHECK(message.find("3") != std::string::npos, "error must report the attempt count",
+    CHECK(message.find('3') != std::string::npos, "error must report the attempt count",
           "5xx-exhausted");
     const std::vector<CapturedRequest> reqs = server.wait_for_requests(3);
     CHECK(reqs.size() == 3, "three attempts total must be served for a persistent 5xx",
@@ -723,6 +726,7 @@ void run_concurrent_instances_no_leak() {
 
 }  // namespace
 
+// NOLINTNEXTLINE(bugprone-exception-escape) -- test main throws by design
 int main() {
     run_config_validation();
     run_golden_extract_and_request_shape();

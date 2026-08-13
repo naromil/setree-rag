@@ -25,7 +25,7 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     // the file must already exist with its schema in place (SQLITE_OPEN_READONLY)
     // and no DDL or write is ever issued. Throws std::runtime_error if the file
     // cannot be opened.
-    explicit SqliteTreeStore(std::filesystem::path db_path, bool read_only = false);
+    explicit SqliteTreeStore(const std::filesystem::path &db_path, bool read_only = false);
     ~SqliteTreeStore() override;
 
     SqliteTreeStore(const SqliteTreeStore &) = delete;
@@ -41,7 +41,7 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     void create_schema();
     void exec(const char *sql, const char *what) const;
 
-    sqlite3 *db_;
+    sqlite3 *db_{nullptr};
 };
 
 }  // namespace setr::store

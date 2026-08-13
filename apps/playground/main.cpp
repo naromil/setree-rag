@@ -1,3 +1,4 @@
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -129,7 +130,9 @@ int main() {
     tree.add_node(make_node("uses vim for edits", true));                 // id 6 (b2)
     tree.add_node(make_node("runs tests before each commit", true));      // id 7 (b3)
 
-    constexpr core::NodeId kRoot = 0, kA = 1, kB = 2;
+    constexpr core::NodeId kRoot = 0;
+    constexpr core::NodeId kA = 1;
+    constexpr core::NodeId kB = 2;
     tree.node(kA).child_ids = {3, 4};
     tree.node(kB).child_ids = {5, 6, 7};
     tree.node(kRoot).child_ids = {kA, kB};
@@ -175,7 +178,7 @@ int main() {
     // the DP reads every child's own_embedding out of the arena, so leaves and
     // internals alike carry their own vector. The A/B overrides above are honored
     // because embed() consults the override map by node text.
-    const core::NodeId all_ids[] = {kRoot, kA, kB, 3u, 4u, 5u, 6u, 7u};
+    const std::array<core::NodeId, 8> all_ids{kRoot, kA, kB, 3u, 4u, 5u, 6u, 7u};
     for (const core::NodeId id : all_ids) {
         core::Node &node = tree.node(id);
         node.own_embedding = core::Embedding{embedder.embed(node.text)};
@@ -238,6 +241,7 @@ int main() {
             tree, embedder, calib, "how does the user manage their developer tooling?", kMaxTokens);
         const std::string qcontext = core::assemble_context(qcut, kMaxTokens);
         const bool same_cut = (qcut.nodes.size() == cut.nodes.size()) && [&] {
+            // NOLINTNEXTLINE(bugprone-inc-dec-in-conditions) -- canonical for-loop (false positive)
             for (std::size_t i = 0; i < cut.nodes.size(); ++i) {
                 if (qcut.nodes[i].id != cut.nodes[i].id ||
                     qcut.nodes[i].depth != cut.nodes[i].depth) {

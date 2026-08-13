@@ -120,7 +120,7 @@ std::string build_cluster_user_content(const Tree &tree, const std::vector<NodeI
 // One parsed group line: a 1-based group number plus its member ids (as emitted,
 // order not yet normalized).
 struct ClusterLine {
-    std::size_t group_number;
+    std::size_t group_number = 0;
     std::vector<NodeId> members;
 };
 

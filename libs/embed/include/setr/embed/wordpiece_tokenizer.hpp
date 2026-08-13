@@ -49,7 +49,7 @@ class WordPieceTokenizer {
   private:
     // BasicTokenizer pass: clean text, add spaces around CJK, lowercase, split
     // on whitespace and punctuation. Returns whitespace-delimited word tokens.
-    std::vector<std::string> basic_tokenize(std::string_view text) const;
+    static std::vector<std::string> basic_tokenize(std::string_view text);
 
     // WordPiece pass over a single word token; emits ids (continuing pieces are
     // keyed as "##piece"). Falls back to [UNK] when no full split is found.

@@ -108,7 +108,7 @@ bool validate_arguments(const nlohmann::json &arguments, const nlohmann::json &s
 McpServer::McpServer(McpServerInfo info) : info_(std::move(info)) {
 }
 
-void McpServer::register_tool(std::string name, std::string description,
+void McpServer::register_tool(const std::string &name, std::string description,
                               nlohmann::json input_schema, McpToolHandler handler) {
     for (const ToolDescriptor &tool : tools_) {
         if (tool.name == name) {
@@ -205,13 +205,13 @@ std::optional<std::string> McpServer::handle_tools_list(const nlohmann::json &id
     // Single page by design: the cursor (if any) is ignored and nextCursor is
     // intentionally omitted — the v0 tool surface is five tools (retrieve,
     // trigger_maintain, insert, build, stats).
-    nlohmann::json tools = nlohmann::json::array();
+    nlohmann::json tool_list = nlohmann::json::array();
     for (const ToolDescriptor &tool : tools_) {
-        tools.push_back({{"name", tool.name},
-                         {"description", tool.description},
-                         {"inputSchema", tool.input_schema}});
+        tool_list.push_back({{"name", tool.name},
+                             {"description", tool.description},
+                             {"inputSchema", tool.input_schema}});
     }
-    return result_line({{"tools", std::move(tools)}}, id);
+    return result_line({{"tools", std::move(tool_list)}}, id);
 }
 
 std::optional<std::string> McpServer::handle_tools_call(const nlohmann::json &request,

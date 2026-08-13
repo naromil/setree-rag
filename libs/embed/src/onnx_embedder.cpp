@@ -12,8 +12,8 @@
 
 #include "setr/embed/onnx_embedder.hpp"
 
+#include <array>
 #include <cstdlib>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -109,11 +109,11 @@ std::vector<float> OnnxEmbedder::embed(std::string_view text) const {
 
     std::array<const char *, 3> input_names{kInputIds, kInputMask, kInputTypes};
     std::array<Ort::Value, 3> inputs{std::move(input_ids_t), std::move(mask_t), std::move(types_t)};
-    const char *output_names[] = {kOutput};
+    const std::array<const char *, 1> output_names{kOutput};
 
     Ort::RunOptions run_options;
     const auto outputs = session_->Run(run_options, input_names.data(), inputs.data(),
-                                       inputs.size(), output_names, 1);
+                                       inputs.size(), output_names.data(), output_names.size());
     if (outputs.size() != 1) {
         throw std::runtime_error("OnnxEmbedder: model returned an unexpected number of outputs.");
     }

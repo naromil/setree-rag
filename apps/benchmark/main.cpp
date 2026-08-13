@@ -184,6 +184,7 @@ bool parse_ladder(std::string_view text, std::vector<std::size_t> &out) {
 // The CLI is parsed by hand (no new dependencies), mirroring the mcp-server boot.
 // Fail fast: an unknown flag, a missing flag value, an invalid number, or an
 // invalid ladder makes the parse invalid (the caller prints usage and exits).
+// NOLINTNEXTLINE(modernize-avoid-c-arrays) -- canonical argv parameter (false positive)
 CliParse parse_cli(int argc, char *argv[]) {
     CliParse parsed;
     parsed.options.ladder.assign(kDefaultLadder.begin(), kDefaultLadder.end());
@@ -197,7 +198,9 @@ CliParse parse_cli(int argc, char *argv[]) {
             if (i + 1 >= argc) {
                 return std::nullopt;
             }
-            return std::string_view(argv[++i]);
+            // The lambda captures argv by reference; the check misfires on the closure's
+            // implicit array-typed member.
+            return std::string_view(argv[++i]);  // NOLINT(modernize-avoid-c-arrays)
         };
         if (arg == "--corpus-dir") {
             // Non-empty value required (mirrors --db "" strictness).
@@ -521,6 +524,7 @@ RungResult run_rung(std::size_t n, const std::vector<std::string> &corpus,
         maintain::build_tree(leaves, embedder, llm, tree_store, build_opts);
     const auto build_end = Clock::now();
     r.build_s = seconds_between(build_start, build_end);
+    // cppcheck-suppress duplicateExpression -- call_count() is not pure; the delta is real
     r.llm_calls = llm.call_count() - calls_before;
 
     // (d) tallies via the arena probe: nodes/leaves/internal, root id, subtree

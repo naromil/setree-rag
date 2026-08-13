@@ -108,8 +108,8 @@ class McpServer {
     // Registers a tool for tools/list and tools/call. Registration order is the
     // tools/list order. Throws std::invalid_argument on a duplicate tool name
     // (fail fast — two handlers for one name would make dispatch ambiguous).
-    void register_tool(std::string name, std::string description, nlohmann::json input_schema,
-                       McpToolHandler handler);
+    void register_tool(const std::string &name, std::string description,
+                       nlohmann::json input_schema, McpToolHandler handler);
 
     // Processes ONE newline-delimited protocol message and returns the response
     // line, or nullopt for notifications/ignored messages (a message without an

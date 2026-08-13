@@ -357,6 +357,7 @@ void run_full_vectors_full_dim() {
     root.text = "root";
     root.is_leaf = true;
     std::vector<float> values;
+    values.reserve(16);
     for (int i = 0; i < 16; ++i) {
         values.push_back(static_cast<float>(i) * 0.25F);
     }
@@ -397,10 +398,10 @@ void run_flat_order() {
 
     const std::vector<std::string> rows = non_empty_lines(inspect::format_flat(ins, 0));
     CHECK(rows.size() == 8, "flat output must have one line per node", "flat order");
-    const core::NodeId kPreorder[] = {0, 1, 2, 3, 7, 4, 5, 6};
+    const std::array<core::NodeId, 8> kPreorder{0, 1, 2, 3, 7, 4, 5, 6};
     bool in_order = true;
     for (std::size_t i = 0; i < rows.size(); ++i) {
-        if (rows[i].find("[" + std::to_string(kPreorder[i]) + "] ") != 0) {
+        if (!rows[i].starts_with("[" + std::to_string(kPreorder[i]) + "] ")) {
             in_order = false;
         }
     }
@@ -414,14 +415,15 @@ void run_top_loss() {
 
     const std::vector<std::string> top3 = non_empty_lines(inspect::format_top(ins, true, 3, 0));
     CHECK(top3.size() == 4, "top-3 output must have header + 3 rows", "top loss");
-    CHECK(top3[1].find("[0] INTERNAL loss=1.5") == 0, "top by loss starts with root (1.5)",
+    CHECK(top3[1].starts_with("[0] INTERNAL loss=1.5"), "top by loss starts with root (1.5)",
           "top loss");
-    CHECK(top3[2].find("[2] INTERNAL loss=0.9") == 0, "second row must be beta (0.9)", "top loss");
-    CHECK(top3[3].find("[6] LEAF loss=0.6") == 0, "third row must be zeta (0.6)", "top loss");
+    CHECK(top3[2].starts_with("[2] INTERNAL loss=0.9"), "second row must be beta (0.9)",
+          "top loss");
+    CHECK(top3[3].starts_with("[6] LEAF loss=0.6"), "third row must be zeta (0.6)", "top loss");
 
     const std::vector<std::string> top5 = non_empty_lines(inspect::format_top(ins, true, 5, 0));
     CHECK(top5.size() == 6, "top-5 output must have header + 5 rows", "top loss");
-    CHECK(top5[4].find("[3] ") == 0 && top5[5].find("[4] ") == 0,
+    CHECK(top5[4].starts_with("[3] ") && top5[5].starts_with("[4] "),
           "0.4 tie must order gamma (3) before delta (4)", "top loss");
 }
 
@@ -477,7 +479,7 @@ std::string blob_hex(const std::vector<unsigned char> &bytes) {
 // store's exact schema; every SQLite failure throws instead of being ignored.
 class RawDb {
   public:
-    explicit RawDb(const std::filesystem::path &path) : db_(nullptr) {
+    explicit RawDb(const std::filesystem::path &path) {
         if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
             const std::string detail = db_ != nullptr ? sqlite3_errmsg(db_) : "open failed";
             if (db_ != nullptr) {
@@ -507,7 +509,7 @@ class RawDb {
     }
 
   private:
-    sqlite3 *db_;
+    sqlite3 *db_{nullptr};
 };
 
 // The store's on-disk schema, verbatim (sqlite_tree_store.cpp::create_schema).
@@ -710,9 +712,10 @@ struct Argv {
     std::vector<char *> argv;
 
     explicit Argv(std::vector<std::string> args) {
-        storage.push_back("setr-inspect");
+        storage.emplace_back("setr-inspect");
         storage.insert(storage.end(), args.begin(), args.end());
         argv.reserve(storage.size());
+        // cppcheck-suppress constVariableReference -- data() must yield char* for the argv fixture
         for (std::string &s : storage) {
             argv.push_back(s.data());
         }
@@ -800,7 +803,8 @@ void run_format_warnings() {
 
 }  // namespace
 
-int main() {
+// cppcheck-suppress throwInEntryPoint -- failing CHECK throws; terminate is the fail-fast signal
+int main() {  // NOLINT(bugprone-exception-escape)
     run_summary_counts();
     run_dump_format();
     run_node_text();
@@ -812,7 +816,8 @@ int main() {
     run_top_loss();
     run_empty_tree();
     run_health_warnings();
-    run_cycle_detection();
+    run_cycle_detection();  // cppcheck-suppress throwInEntryPoint -- failing CHECK throws;
+                            // terminate is the fail-fast signal
     run_missing_root_row();
     run_out_of_bounds_child();
     run_parse_args();

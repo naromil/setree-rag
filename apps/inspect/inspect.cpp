@@ -5,6 +5,7 @@
 // formatters share the fmt_float/format_row/join_ids helpers below.
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -205,7 +207,7 @@ ProbeResult probe_readonly_db(const std::string &path) {
         sqlite3_close(db);
         return ProbeResult{ProbeStatus::NotSqlite, "", false};
     }
-    static constexpr const char *kTables[] = {"nodes", "edges", "root", "calibration"};
+    static constexpr std::array<const char *, 4> kTables{"nodes", "edges", "root", "calibration"};
     for (const char *table_name : kTables) {
         sqlite3_stmt *stmt = nullptr;
         const int prepare_rc = sqlite3_prepare_v2(
@@ -294,8 +296,8 @@ struct WalkState {
 // first child pops first, preserving recursive pre-order exactly.
 void walk_preorder(const core::Tree &tree, core::NodeId id, WalkState &state, Inspection &out) {
     struct Frame {
-        core::NodeId node_id;
-        std::size_t depth;
+        core::NodeId node_id = 0;
+        std::size_t depth = 0;
     };
 
     std::vector<Frame> stack;
@@ -337,9 +339,9 @@ void walk_preorder(const core::Tree &tree, core::NodeId id, WalkState &state, In
         // Push in reverse so child_ids[0] pops first; the parent recorded at
         // push time is the one the first pop sees (recursive first-encounter).
         const std::vector<core::NodeId> children = tree.children(frame.node_id);
-        for (auto it = children.rbegin(); it != children.rend(); ++it) {
-            state.parent_of[*it] = frame.node_id;
-            stack.push_back(Frame{*it, frame.depth + 1});
+        for (const core::NodeId child : std::views::reverse(children)) {
+            state.parent_of[child] = frame.node_id;
+            stack.emplace_back(child, frame.depth + 1);
         }
     }
 }
@@ -357,7 +359,7 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fi
     // A missing root table row still leaves the arena walkable, so we walk the
     // stored root id (node 0) and say so.
     if (!root_row_present && !tree.empty()) {
-        inspection.warnings.push_back("no root row; walking from node 0");
+        inspection.warnings.emplace_back("no root row; walking from node 0");
     }
 
     WalkState state;
@@ -412,9 +414,9 @@ std::string truncate_text(const std::string &s, std::size_t n) {
 
 // Formats a float with %.6g, matching the number rendering used for JSON.
 std::string fmt_float(float v) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.6g", static_cast<double>(v));
-    return std::string(buf);
+    std::array<char, 32> buf{};
+    std::snprintf(buf.data(), buf.size(), "%.6g", static_cast<double>(v));
+    return std::string(buf.data());
 }
 
 // One flat row, shared by format_dump and format_flat; the dump adds the
