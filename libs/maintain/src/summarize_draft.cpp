@@ -224,6 +224,19 @@ std::string hard_truncate(std::string_view draft, std::size_t budget) {
     return result;
 }
 
+// Whitespace predicate shared with hard_truncate (same unsigned-char cast as
+// hard_truncate: std::isspace must never see a negative char).
+bool is_space_like(const char c) {
+    return std::isspace(static_cast<unsigned char>(c)) != 0;
+}
+
+// All-whitespace or empty: a response that carries no draft text. content is
+// the ONLY summary source — the client's reasoning_content capture is never
+// consulted here (thinking is not a draft).
+bool is_blank(const std::string &s) {
+    return std::all_of(s.begin(), s.end(), is_space_like);
+}
+
 }  // namespace
 
 SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &embedder,
@@ -286,12 +299,32 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
     // LLM call, so a malformed tree throws with the tree unmutated.
     const std::string user_content = build_user_content(tree, P, d_emb, opts, m);
 
-    // (E4) Size enforcement with at most TWO LLM calls, keyed to the OUTPUT
-    // budget. max_tokens is a generous TRANSPORT bound — 2·output_budget + 64,
-    // far above any plausible draft — so the transport never truncates before our
-    // own estimate check; the real ≤ output_budget bound is enforced below with
-    // core::estimate_tokens, the shared measure of the Parent-Summary Size
-    // Constraint (PART 1). temperature 0.0: a deterministic maintenance rewrite.
+    // (E4)/(14) Draft production with at most TWO LLM calls, keyed to the OUTPUT
+    // budget. max_tokens is a TRANSPORT bound — 2·output_budget + 64 on the
+    // first call — NOT a size guarantee: a reasoning model's thinking tokens
+    // (reasoning_content) count against max_tokens too, so the model can
+    // saturate the bound and return content: "" with finish_reason "length".
+    // content is the ONLY summary source: the client captures reasoning_content
+    // for wire fidelity and diagnostics (ChatResult.reasoning), but it is NEVER
+    // used as summary text — thinking is not a draft, and harvesting it commits
+    // degenerate reasoning artifacts. When the first response's content is
+    // blank, the transport bound is raised ONCE to 4·output_budget + 256 — the
+    // raised bound gives a reasoning model room to finish thinking AND emit
+    // real content — and the call is retried with the same original user
+    // content (no correction line); never more than two calls total. The real
+    // ≤ output_budget bound is enforced below with core::estimate_tokens, the
+    // shared measure of the Parent-Summary Size Constraint (PART 1): an
+    // over-budget FIRST-call draft triggers one (E4) corrective re-prompt —
+    // and if that re-prompt comes back fully blank (the model re-saturated on
+    // thinking), the FIRST draft is hard-truncated instead: an over-budget but
+    // recoverable draft is never silently erased by an empty commit (still two
+    // calls, still no throw). An over-budget text from the raised-bound retry
+    // goes straight to deterministic hard truncation (no third call). If both
+    // calls still come back blank, the residual empty draft is committed —
+    // deliberately, WITHOUT throwing (the explicit no-fail-loud override for
+    // this residual case), so a maintenance pass survives a model that keeps
+    // thinking past its budget. temperature 0.0: a deterministic maintenance
+    // rewrite.
     ChatParams params;
     params.temperature = 0.0F;
     params.max_tokens = output_budget * 2 + 64;
@@ -300,14 +333,38 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
 
     SummarizeDraft draft;
     draft.text = llm.complete(params).content;
-    if (setr::core::estimate_tokens(draft.text) > output_budget) {
-        // Re-prompt ONCE with the same child/anchor content plus the correction
-        // line; never more than 2 LLM calls.
+    if (is_blank(draft.text)) {
+        // (14) The first response carried no summary at all: retry ONCE with
+        // the raised transport bound — a reasoning model that saturated
+        // max_tokens on thinking gets room to finish both the thought and the
+        // answer. Same original user content, no correction line. A retried
+        // text still over budget goes straight to hard truncation; a still-
+        // blank text commits as-is (no throw).
+        params.max_tokens = output_budget * 4 + 256;
+        draft.text = llm.complete(params).content;
+        if (setr::core::estimate_tokens(draft.text) > output_budget) {
+            draft.text = hard_truncate(draft.text, output_budget);
+            draft.truncated = true;
+        }
+    } else if (setr::core::estimate_tokens(draft.text) > output_budget) {
+        // (E4) Re-prompt ONCE with the same child/anchor content plus the
+        // correction line; never more than 2 LLM calls total. The raised-bound
+        // retry fires ONLY on a blank first response, so it and this corrective
+        // re-prompt are mutually exclusive — call 1 plus either the retry or
+        // this re-prompt, never both. The re-prompt's content passes the same
+        // blank check and size check; a fully-blank re-prompt (the model
+        // re-saturated on thinking) falls back to hard-truncating the FIRST
+        // draft — never an empty commit that silently erases P's existing
+        // over-budget-but-truncatable draft, and never a third call.
+        const std::string first_draft = draft.text;
         params.messages[1].content =
             user_content + "\n\n" +
             build_correction_line(setr::core::estimate_tokens(draft.text), output_budget);
         draft.text = llm.complete(params).content;
-        if (setr::core::estimate_tokens(draft.text) > output_budget) {
+        if (is_blank(draft.text)) {
+            draft.text = hard_truncate(first_draft, output_budget);
+            draft.truncated = true;
+        } else if (setr::core::estimate_tokens(draft.text) > output_budget) {
             draft.text = hard_truncate(draft.text, output_budget);
             draft.truncated = true;
         }

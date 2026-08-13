@@ -396,6 +396,21 @@ MockResponse ok_response(std::string content) {
     return r;
 }
 
+// A canned chat-completions response whose assistant message ALSO carries
+// `reasoning_content` — the shape a reasoning model (deepseek-v4-flash, ollama
+// qwen3) returns. `finish_reason` is "length" because a reasoning model that
+// saturates max_tokens is exactly the case these tests pin.
+MockResponse reasoning_response(std::string content, std::string reasoning) {
+    MockResponse r;
+    r.status = 200;
+    r.body = "{\"id\":\"cmpl-test\",\"object\":\"chat.completion\",\"created\":0,"
+             "\"model\":\"mock\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+             "\"content\":\"" +
+             std::move(content) + "\",\"reasoning_content\":\"" + std::move(reasoning) +
+             "\"},\"finish_reason\":\"length\"}]}";
+    return r;
+}
+
 MockResponse error_response(int status, std::string reason, std::string message) {
     MockResponse r;
     r.status = status;
@@ -490,6 +505,55 @@ void run_golden_extract_and_request_shape() {
     CHECK(std::fabs(body["temperature"].get<double>() - 0.7) < 1e-6,
           "temperature must be serialized", "golden");
     CHECK(body["max_tokens"] == 256, "max_tokens must be serialized", "golden");
+}
+
+void run_reasoning_content_capture() {
+    // A reasoning model's response carries message.reasoning_content alongside
+    // content: both must land in the ChatResult.
+    {
+        MockServer server({reasoning_response("the visible summary", "some thinking")});
+        maintain::OpenAiCompatibleLlmConfig base;
+        base.max_retries = 1;
+        maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+
+        const maintain::ChatResult res = llm.complete(sample_params());
+        CHECK(res.content == "the visible summary",
+              "content must be extracted as before when reasoning_content is present", "reasoning");
+        CHECK(res.reasoning == "some thinking",
+              "reasoning_content must be captured into ChatResult::reasoning", "reasoning");
+    }
+
+    // A non-reasoning model's response has no reasoning_content at all: content
+    // still parses, reasoning stays empty (missing field is NOT an error).
+    {
+        MockServer server({ok_response("plain answer")});
+        maintain::OpenAiCompatibleLlmConfig base;
+        base.max_retries = 1;
+        maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+
+        const maintain::ChatResult res = llm.complete(sample_params());
+        CHECK(res.content == "plain answer",
+              "content must still parse when reasoning_content is absent", "reasoning");
+        CHECK(res.reasoning.empty(),
+              "a missing reasoning_content must yield an empty reasoning string", "reasoning");
+    }
+
+    // A reasoning model that burned max_tokens on thinking: content "" with the
+    // chain of thought preserved in reasoning_content. Blank content is handled by
+    // the summarizer's single raised-bound retry; reasoning_content capture is for
+    // diagnostics only, never summary text.
+    {
+        MockServer server({reasoning_response("", "deep thinking that consumed the budget")});
+        maintain::OpenAiCompatibleLlmConfig base;
+        base.max_retries = 1;
+        maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+
+        const maintain::ChatResult res = llm.complete(sample_params());
+        CHECK(res.content.empty(),
+              "empty content must be accepted (finish_reason length, not an error)", "reasoning");
+        CHECK(res.reasoning == "deep thinking that consumed the budget",
+              "reasoning must be captured even when content is empty", "reasoning");
+    }
 }
 
 void run_no_auth_and_model_omitted() {
@@ -730,6 +794,7 @@ void run_concurrent_instances_no_leak() {
 int main() {
     run_config_validation();
     run_golden_extract_and_request_shape();
+    run_reasoning_content_capture();
     run_no_auth_and_model_omitted();
     run_http_400_throws_no_retry();
     run_5xx_retries_then_success();

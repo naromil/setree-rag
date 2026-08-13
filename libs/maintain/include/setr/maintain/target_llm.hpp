@@ -21,9 +21,15 @@ struct ChatParams {
     std::size_t max_tokens = 0;
 };
 
-// The single success payload of `complete()`: the assistant text.
+// The single success payload of `complete()`: the assistant text, plus the
+// reasoning model's `reasoning_content` when the model emits one.
 struct ChatResult {
     std::string content;
+    // `message.reasoning_content` from reasoning models (deepseek-v4-flash, ollama
+    // qwen3); empty when the response carries none. Captured for wire fidelity and
+    // diagnostics only — it is never used as summary text: content is the sole
+    // summary source (see ADR-0012).
+    std::string reasoning{};
 };
 
 // Abstract Target LLM — the model that consumes tree cuts as context. It is the

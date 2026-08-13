@@ -89,6 +89,7 @@ class FakeEmbedder : public core::Embedder {
 
     std::vector<float> embed(std::string_view text) const override {
         const std::string key(text);
+        embedded_texts.push_back(key);  // recorded so tests can assert WHAT was embedded
         const auto it = overrides.find(key);
         if (it != overrides.end()) {
             return it->second;
@@ -111,6 +112,12 @@ class FakeEmbedder : public core::Embedder {
     // embedder-contract corruption the fail-fast tests rely on.
     std::map<std::string, std::vector<float>> overrides;
 
+    // Every text embed() has been asked for, in call order (the maintenance path
+    // embeds exactly the final draft, so a one-element history is the norm).
+    // Single-threaded-only: no lock guards this vector (unlike FakeLLM's
+    // requests_).
+    mutable std::vector<std::string> embedded_texts;
+
   private:
     std::size_t dim_;
 };
@@ -120,7 +127,7 @@ class FakeEmbedder : public core::Embedder {
 // is copied so the tests can assert prompt shape and the (E4) correction line.
 class FakeLLM : public maintain::TargetLLM {
   public:
-    explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
+    explicit FakeLLM(std::vector<maintain::ChatResult> script) : script_(std::move(script)) {}
 
     maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
@@ -129,9 +136,7 @@ class FakeLLM : public maintain::TargetLLM {
         if (i >= script_.size()) {
             throw std::runtime_error("FakeLLM: unexpected call #" + std::to_string(i));
         }
-        maintain::ChatResult result;
-        result.content = script_[i];
-        return result;
+        return script_[i];
     }
 
     std::size_t call_count() const { return call_count_.load(); }
@@ -143,7 +148,7 @@ class FakeLLM : public maintain::TargetLLM {
     }
 
   private:
-    std::vector<std::string> script_;
+    std::vector<maintain::ChatResult> script_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
     mutable std::mutex requests_mutex_;
@@ -487,7 +492,7 @@ void run_basic_rewrite_reembed_dp() {
     core::compute_fidelity_loss(tree, 2);  // canonical state (as in production)
     FakeEmbedder emb(2);
     emb.overrides["coherent parent summary"] = {3.5F, -1.5F};
-    FakeLLM llm({"coherent parent summary"});
+    FakeLLM llm({maintain::ChatResult{.content = "coherent parent summary"}});
 
     const maintain::SummarizeResult res =
         maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4);
@@ -572,7 +577,7 @@ void run_epsilon_gate() {
     tree.node(4).fidelity = {0.0F, 0.0F};
     tree.node(0).fidelity = {0.0F, 0.0F};
     FakeEmbedder emb(2);
-    FakeLLM llm({"accepted"});
+    FakeLLM llm({maintain::ChatResult{.content = "accepted"}});
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm, maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F},
@@ -622,7 +627,7 @@ void run_anchor_walk_alpha_gate() {
           "X2 would be the top-scoring anchor if it were eligible", "alpha");
 
     FakeEmbedder emb(2);
-    FakeLLM llm({"ok draft"});
+    FakeLLM llm({maintain::ChatResult{.content = "ok draft"}});
 
     const maintain::SummarizeResult res =
         maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
@@ -654,7 +659,7 @@ void run_size_enforcement() {
         core::Tree tree = make_size_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"short ok"});
+        FakeLLM llm({maintain::ChatResult{.content = "short ok"}});
 
         const maintain::SummarizeResult res =
             maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
@@ -674,7 +679,8 @@ void run_size_enforcement() {
         const std::string first =
             "this is a very long draft that definitely exceeds the token budget by a large margin";
         const std::string second = "tight now";
-        FakeLLM llm({first, second});
+        FakeLLM llm(
+            {maintain::ChatResult{.content = first}, maintain::ChatResult{.content = second}});
 
         const maintain::SummarizeResult res =
             maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
@@ -708,9 +714,10 @@ void run_size_enforcement() {
         core::Tree tree = make_size_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"way too long first draft with lots of words exceeding the budget "
-                     "entirely",
-                     "still far too long and exceeding the limit again"});
+        FakeLLM llm({maintain::ChatResult{.content = "way too long first draft with lots of words "
+                                                     "exceeding the budget entirely"},
+                     maintain::ChatResult{.content = "still far too long and exceeding the limit "
+                                                     "again"}});
 
         const maintain::SummarizeResult res =
             maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
@@ -737,7 +744,7 @@ void run_fail_fast() {
         core::Tree tree = make_summarize_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"whatever"});
+        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const std::string before = tree.node(5).text;
         const bool threw = throws_logic_error(
             [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 5); });
@@ -757,7 +764,7 @@ void run_fail_fast() {
         tree.add_node(std::move(p));
         tree.set_root(0);
         FakeEmbedder emb(2);
-        FakeLLM llm({"whatever"});
+        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const std::string before = tree.node(0).text;
         const bool threw = throws_logic_error(
             [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0); });
@@ -773,7 +780,7 @@ void run_fail_fast() {
         core::Tree tree = make_summarize_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"whatever"});
+        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const bool threw = throws_invalid_argument([&] {
             (void)maintain::summarize_subtree(
                 tree, emb, llm,
@@ -788,7 +795,7 @@ void run_fail_fast() {
         core::Tree tree = make_summarize_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"whatever"});
+        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const bool threw_zero = throws_invalid_argument([&] {
             (void)maintain::summarize_subtree(
                 tree, emb, llm,
@@ -809,7 +816,7 @@ void run_fail_fast() {
         core::Tree tree = make_summarize_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"whatever"});
+        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const bool threw = throws_invalid_argument([&] {
             (void)maintain::summarize_subtree(
                 tree, emb, llm,
@@ -825,7 +832,7 @@ void run_fail_fast() {
         core::compute_fidelity_loss(tree, 2);
         tree.node(5).own_embedding = core::Embedding{};  // corrupt b1's embedding
         FakeEmbedder emb(2);
-        FakeLLM llm({"whatever"});
+        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const std::string before = tree.node(4).text;
         const bool threw = throws_logic_error(
             [&] { (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 4); });
@@ -844,7 +851,7 @@ void run_fail_fast() {
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
         emb.overrides["draft text"] = {1.0F, 0.0F, 9.0F};  // size 3 != dim() 2
-        FakeLLM llm({"draft text"});
+        FakeLLM llm({maintain::ChatResult{.content = "draft text"}});
         const std::string before_text = tree.node(4).text;
         const core::Embedding before_emb = tree.node(4).own_embedding;
         const bool threw = throws_logic_error(
@@ -872,9 +879,10 @@ OverflowOutcome run_size_overflow_scenario() {
     core::Tree tree = make_size_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
-    FakeLLM llm({"way too long first draft with lots of words exceeding the budget "
-                 "entirely",
-                 "still far too long and exceeding the limit again"});
+    FakeLLM llm({maintain::ChatResult{.content = "way too long first draft with lots of words "
+                                                 "exceeding the budget entirely"},
+                 maintain::ChatResult{.content = "still far too long and exceeding the limit "
+                                                 "again"}});
     const maintain::SummarizeResult res =
         maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
     return {tree.node(0).text, res.truncated};
@@ -903,7 +911,7 @@ void run_token_cap_engaged() {
         core::Tree tree = make_cap_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"concise summary"});
+        FakeLLM llm({maintain::ChatResult{.content = "concise summary"}});
 
         const maintain::SummarizeResult res = maintain::summarize_subtree(
             tree, emb, llm,
@@ -954,8 +962,8 @@ void run_token_cap_engaged() {
         core::compute_fidelity_loss(tree_uncapped, 2);
         FakeEmbedder emb_capped(2);
         FakeEmbedder emb_uncapped(2);
-        FakeLLM llm_capped({"concise summary"});
-        FakeLLM llm_uncapped({"concise summary"});
+        FakeLLM llm_capped({maintain::ChatResult{.content = "concise summary"}});
+        FakeLLM llm_uncapped({maintain::ChatResult{.content = "concise summary"}});
         (void)maintain::summarize_subtree(
             tree_capped, emb_capped, llm_capped,
             maintain::SummarizeOptions{
@@ -979,7 +987,7 @@ void run_token_cap_engaged() {
         core::Tree tree = make_cap_tree();
         core::compute_fidelity_loss(tree, 2);
         FakeEmbedder emb(2);
-        FakeLLM llm({"ok"});
+        FakeLLM llm({maintain::ChatResult{.content = "ok"}});
 
         (void)maintain::summarize_subtree(
             tree, emb, llm,
@@ -1035,7 +1043,7 @@ void run_token_cap_off_byte_identical() {
     tree.node(4).fidelity = {0.0F, 0.0F};
     tree.node(0).fidelity = {0.0F, 0.0F};
     FakeEmbedder emb(2);
-    FakeLLM llm({"accepted"});
+    FakeLLM llm({maintain::ChatResult{.content = "accepted"}});
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
@@ -1065,7 +1073,7 @@ void run_token_cap_ceiling() {
     tree.node(4).fidelity = {0.0F, 0.0F};
     tree.node(0).fidelity = {0.0F, 0.0F};
     FakeEmbedder emb(2);
-    FakeLLM llm({"accepted"});
+    FakeLLM llm({maintain::ChatResult{.content = "accepted"}});
 
     (void)maintain::summarize_subtree(
         tree, emb, llm,
@@ -1105,7 +1113,7 @@ void run_token_cap_size_enforcement() {
     const std::string second =
         "still far too long and exceeding the capped output limit again and again "
         "with many more words than allowed";
-    FakeLLM llm({first, second});
+    FakeLLM llm({maintain::ChatResult{.content = first}, maintain::ChatResult{.content = second}});
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
@@ -1162,7 +1170,7 @@ CapOutcome run_token_cap_scenario() {
     core::Tree tree = make_cap_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
-    FakeLLM llm({"concise summary"});
+    FakeLLM llm({maintain::ChatResult{.content = "concise summary"}});
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
         maintain::SummarizeOptions{
@@ -1220,7 +1228,7 @@ bool requests_identical(const std::vector<maintain::ChatParams> &a,
     return true;
 }
 
-ParityOutcome run_draft_parity(const std::vector<std::string> &script) {
+ParityOutcome run_draft_parity(const std::vector<maintain::ChatResult> &script) {
     core::Tree subtree_tree = make_size_tree();
     core::Tree draft_tree = make_size_tree();
     core::compute_fidelity_loss(subtree_tree, 2);
@@ -1261,7 +1269,7 @@ ParityOutcome run_draft_parity(const std::vector<std::string> &script) {
 void run_draft_subtree_parity() {
     // (a) In-budget draft: one call, no truncation.
     {
-        const ParityOutcome out = run_draft_parity({"short ok"});
+        const ParityOutcome out = run_draft_parity({maintain::ChatResult{.content = "short ok"}});
         CHECK(out.draft.text == out.committed_text, "draft text must equal the committed P.text",
               "parity-a");
         CHECK(out.draft.truncated == out.result.truncated && !out.result.truncated,
@@ -1285,7 +1293,8 @@ void run_draft_subtree_parity() {
         const std::string first =
             "this is a very long draft that definitely exceeds the token budget by a large margin";
         const std::string second = "tight now";
-        const ParityOutcome out = run_draft_parity({first, second});
+        const ParityOutcome out = run_draft_parity(
+            {maintain::ChatResult{.content = first}, maintain::ChatResult{.content = second}});
         CHECK(out.draft.text == out.committed_text && out.committed_text == second,
               "the corrected second draft must be the final text on both paths", "parity-b");
         CHECK(out.draft.truncated == out.result.truncated && !out.result.truncated,
@@ -1305,7 +1314,8 @@ void run_draft_subtree_parity() {
         const std::string first =
             "way too long first draft with lots of words exceeding the budget entirely";
         const std::string second = "still far too long and exceeding the limit again";
-        const ParityOutcome out = run_draft_parity({first, second});
+        const ParityOutcome out = run_draft_parity(
+            {maintain::ChatResult{.content = first}, maintain::ChatResult{.content = second}});
         CHECK(out.draft.text == out.committed_text && out.committed_text == "still far",
               "the deterministic truncation must be identical on both paths", "parity-c");
         CHECK(out.draft.truncated == out.result.truncated && out.result.truncated,
@@ -1332,7 +1342,7 @@ void run_commit_subtree_scope() {
     core::compute_fidelity_loss(draft_tree, 2);
     FakeEmbedder emb(2);
     emb.overrides["P summary"] = {1.25F, 0.5F};
-    FakeLLM llm({"P summary"});
+    FakeLLM llm({maintain::ChatResult{.content = "P summary"}});
     const maintain::SummarizeDraft draft =
         maintain::summarize_draft(draft_tree, emb, llm, kDefaultOpts, 1);
     CHECK(draft.text == "P summary", "the draft must be the scripted in-budget text",
@@ -1395,6 +1405,216 @@ void run_commit_subtree_scope() {
           "subtree-seam");
 }
 
+// -----------------------------------------------------------------------------------
+// (14) Reasoning-model blank content (deepseek-v4-flash contract): a reasoning
+// model that saturates max_tokens on thinking returns content: "". content is
+// the ONLY summary source — reasoning_content (ChatResult.reasoning) is
+// captured by the client for wire fidelity and diagnostics but is NEVER used as
+// summary text (thinking is not a draft). The draft phase must (a) retry once
+// with a raised transport bound (4M + 256, same user content) when the first
+// response's content is blank, (b) run the (E4) size check on the retried
+// content, and (c) commit the residual empty draft WITHOUT throwing (no
+// fail-loud).
+// -----------------------------------------------------------------------------------
+void run_blank_content_retries_with_raised_bound() {
+    // content "" AND reasoning "": the draft phase must retry ONCE with a raised
+    // transport bound (4M + 256); the second call's content is committed.
+    core::Tree tree = make_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    const std::string second_content =
+        "March 7th called the Antimatter Legion Destruction's goons.";
+    FakeLLM llm({maintain::ChatResult{.content = "", .reasoning = ""},
+                 maintain::ChatResult{.content = second_content, .reasoning = "whatever"}});
+
+    const maintain::SummarizeResult res =
+        maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+    const std::vector<maintain::ChatParams> reqs = llm.requests();
+    CHECK(llm.call_count() == 2,
+          "an empty first response must trigger exactly one raised-bound retry", "blank-retry");
+    CHECK(!res.truncated, "the retried draft fits: no hard truncation", "blank-retry");
+    CHECK(tree.node(0).text == second_content,
+          "the committed text must be the second call's content", "blank-retry");
+    const std::size_t m = core::estimate_tokens(tree.node(1).text) +
+                          core::estimate_tokens(tree.node(2).text) +
+                          core::estimate_tokens(tree.node(3).text);
+    // Unconditional: call_count() == 2 is asserted above and requests_ is pushed
+    // under the same lock before the counter increments, so reqs.size() == 2 is
+    // guaranteed — a silent guard here could never fire.
+    CHECK(reqs[1].max_tokens == m * 4 + 256, "the retry must raise the transport bound to 4M + 256",
+          "blank-retry");
+}
+
+void run_blank_content_twice_commits_empty() {
+    // BOTH calls come back empty (content and reasoning): the residual empty
+    // draft is committed WITHOUT throwing — the explicit NO-FAIL-LOUD contract,
+    // so a maintenance pass never dies on a model that keeps thinking past its
+    // budget.
+    core::Tree tree = make_size_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    FakeLLM llm({maintain::ChatResult{.content = "", .reasoning = ""},
+                 maintain::ChatResult{.content = "", .reasoning = ""}});
+
+    bool threw = false;
+    try {
+        (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw, "two empty responses must NOT throw (no fail-loud)", "blank-empty");
+    CHECK(tree.node(0).text.empty(), "the residual empty draft must be committed, not rejected",
+          "blank-empty");
+    CHECK(llm.call_count() == 2,
+          "the raised-bound retry must happen even when both calls come back empty", "blank-empty");
+}
+
+void run_max_tokens_first_call_is_2m_plus_64() {
+    // The FIRST call's transport bound stays 2M + 64 on the reasoning path too —
+    // only the RETRY raises it to 4M + 256. Pins the unchanged first-call bound.
+    core::Tree tree = make_size_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    FakeLLM llm({maintain::ChatResult{.content = "short ok", .reasoning = "thinking first"}});
+
+    (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+    const std::size_t m =
+        core::estimate_tokens(tree.node(1).text) + core::estimate_tokens(tree.node(2).text);
+    CHECK(llm.call_count() == 1, "a non-empty in-budget draft must need exactly one call",
+          "first-bound");
+    CHECK(llm.requests()[0].max_tokens == m * 2 + 64,
+          "the first call must keep the transport bound 2M + 64", "first-bound");
+}
+
+void run_raised_bound_retry_truncates_over_budget() {
+    // Raised-bound-retry text over budget: call1 blank (no content),
+    // call2 content well over the capped output budget — the retry's recovered
+    // text goes straight to deterministic hard truncation (no third call, no
+    // E4 re-prompt).
+    core::Tree tree = make_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    const std::string over_budget =
+        "this is an extremely long draft recovered from the raised transport bound retry "
+        "that far exceeds the tiny capped output budget of twenty tokens by a wide margin";
+    const std::string expected =
+        "this is an extremely long draft recovered from the raised transport bound retry";
+    FakeLLM llm({maintain::ChatResult{.content = "", .reasoning = ""},
+                 maintain::ChatResult{.content = over_budget, .reasoning = ""}});
+
+    const maintain::SummarizeResult res = maintain::summarize_subtree(
+        tree, emb, llm,
+        maintain::SummarizeOptions{
+            .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+        0);
+
+    CHECK(core::estimate_tokens(over_budget) > kCapTokens,
+          "fixture sanity: the retried text must exceed the capped budget", "retry-trunc");
+    CHECK(llm.call_count() == 2,
+          "a blank first call plus an over-budget retry must need exactly two calls",
+          "retry-trunc");
+    CHECK(res.truncated, "an over-budget retry text must hard-truncate (no third call)",
+          "retry-trunc");
+    CHECK(tree.node(0).text == expected,
+          "the retry's over-budget text must be cut at the last boundary before "
+          "4·cap + 3 (deterministic)",
+          "retry-trunc");
+    CHECK(emb.embedded_texts.size() == 1 && emb.embedded_texts[0] == expected,
+          "the truncated text must be what gets embedded (S1)", "retry-trunc");
+}
+
+void run_e4_blank_reprompt_truncates_first_draft() {
+    // First-call content OVER budget with the (E4) corrective re-prompt coming
+    // back fully BLANK (the model re-saturated max_tokens on thinking): the
+    // (M1) fallback must commit the hard-truncated FIRST draft (truncated =
+    // true) — never an empty commit that silently erases the over-budget-but-
+    // truncatable draft — with exactly two calls and no throw.
+    core::Tree tree = make_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    const std::string over_budget =
+        "this is an excessively verbose first draft that clearly exceeds the capped output "
+        "budget by a wide margin";
+    const std::string expected =
+        "this is an excessively verbose first draft that clearly exceeds the capped output";
+    FakeLLM llm({maintain::ChatResult{.content = over_budget, .reasoning = ""},
+                 maintain::ChatResult{.content = "", .reasoning = ""}});
+
+    bool threw = false;
+    maintain::SummarizeResult res;
+    try {
+        res = maintain::summarize_subtree(
+            tree, emb, llm,
+            maintain::SummarizeOptions{
+                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+            0);
+    } catch (...) {
+        threw = true;
+    }
+    CHECK(!threw, "a blank (E4) re-prompt must NOT throw (no fail-loud)", "e4-blank-fallback");
+
+    CHECK(core::estimate_tokens(over_budget) > kCapTokens,
+          "fixture sanity: the first draft must exceed the capped budget", "e4-blank-fallback");
+    CHECK(llm.call_count() == 2,
+          "an over-budget first draft plus a blank re-prompt must need exactly two calls",
+          "e4-blank-fallback");
+    CHECK(llm.requests().size() >= 2 && llm.requests()[1].max_tokens == kCapTokens * 2 + 64,
+          "the (E4) re-prompt must keep the first-call transport bound 2·cap + 64 — "
+          "only the blank retry raises it to 4·cap + 256",
+          "e4-blank-fallback");
+    CHECK(res.truncated, "a blank (E4) re-prompt must fall back to hard-truncating the FIRST draft",
+          "e4-blank-fallback");
+    CHECK(tree.node(0).text == expected,
+          "the committed text must be the hard-truncated first draft, not the "
+          "empty re-prompt",
+          "e4-blank-fallback");
+    CHECK(emb.embedded_texts.size() == 1 && emb.embedded_texts[0] == expected,
+          "the truncated first draft must be what gets embedded (S1)", "e4-blank-fallback");
+}
+
+void run_blank_content_with_reasoning_still_retries() {
+    // THE corrected-contract pin: reasoning_content is NEVER summary text — not
+    // even when it carries a plausible "Draft:" marker. Call 1 returns blank
+    // content with a summary-looking draft stranded inside reasoning (the exact
+    // shape the pre-fix code harvested); the draft phase must STILL treat the
+    // response as blank, retry once with the raised transport bound (4M + 256),
+    // and commit the second call's CONTENT — thinking must never leak into the
+    // tree text or the embedding.
+    core::Tree tree = make_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    const std::string reasoning_draft =
+        "March 7th likened the Antimatter Legion to goons of the Destruction, "
+        "rampaging through the space station like wolves.";
+    const std::string second_content =
+        "March 7th called the Antimatter Legion Destruction's goons.";
+    FakeLLM llm({maintain::ChatResult{
+                     .content = "", .reasoning = "We need to summarize. Draft: " + reasoning_draft},
+                 maintain::ChatResult{.content = second_content, .reasoning = "whatever"}});
+
+    const maintain::SummarizeResult res =
+        maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+    const std::vector<maintain::ChatParams> reqs = llm.requests();
+    const std::size_t m = core::estimate_tokens(tree.node(1).text) +
+                          core::estimate_tokens(tree.node(2).text) +
+                          core::estimate_tokens(tree.node(3).text);
+    CHECK(llm.call_count() == 2,
+          "blank content must retry once even when reasoning carries a plausible draft",
+          "reasoning-ignored");
+    CHECK(reqs.size() >= 2 && reqs[1].max_tokens == m * 4 + 256,
+          "the retry must raise the transport bound to 4M + 256", "reasoning-ignored");
+    CHECK(tree.node(0).text == second_content,
+          "the committed text must be the retry's content — never the reasoning draft",
+          "reasoning-ignored");
+    CHECK(emb.embedded_texts.size() == 1 && emb.embedded_texts[0] == second_content,
+          "the embedded text must be the retry's content, not the reasoning draft (S1)",
+          "reasoning-ignored");
+    CHECK(!res.truncated, "the retried draft fits: no hard truncation", "reasoning-ignored");
+}
+
 }  // namespace
 
 int main() {
@@ -1411,6 +1631,12 @@ int main() {
     run_token_cap_determinism();
     run_draft_subtree_parity();
     run_commit_subtree_scope();
+    run_blank_content_retries_with_raised_bound();
+    run_blank_content_twice_commits_empty();
+    run_max_tokens_first_call_is_2m_plus_64();
+    run_raised_bound_retry_truncates_over_budget();
+    run_e4_blank_reprompt_truncates_first_draft();
+    run_blank_content_with_reasoning_still_retries();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");

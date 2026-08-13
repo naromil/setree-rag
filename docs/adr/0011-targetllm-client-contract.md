@@ -37,3 +37,12 @@ One `OpenAiCompatibleLlm` instance is constructed per maintenance pass (the 5-mi
 2. The bounded-retry contract makes all maintenance callers simple and deterministic.
 3. The client is tested against an in-process POSIX-socket TCP mock server (8 tests: golden request shape, auth/omitted-model variants, 4xx no-retry, 5xx retry-then-success, retry exhaustion, malformed JSON, connection-refused retry) — no external network in ctest.
 4. Timeouts and retries protect the maintenance pass against a dead or slow model server without blocking the 5-minute cadence indefinitely.
+
+## Amendment (reasoning capture): `ChatResult` gains optional `reasoning` — §1 wire format
+
+Date: 2026-08-13
+
+`ChatResult` gained a second field, `reasoning{}` (`libs/maintain/include/setr/maintain/target_llm.hpp`): the client now also captures the reasoning model's `choices[0].message.reasoning_content` at the same boundary. The field is OPTIONAL — missing or non-string `reasoning_content` leaves it empty and never throws — and Decision 1's `content` well-formedness rule is unchanged (`choices[0].message.content` present and a string is still the sole wire requirement; malformed JSON or missing content still throws immediately). `reasoning` is captured for wire fidelity and diagnostics only: summaries never use it — `content` is the sole summary source (thinking is not a draft). The blank-content retry mechanism (raised transport bound) lives in ADR-0012 §3. No earlier decision text is rewritten.
+
+1. **Capture rule.** `parse_response` reads `reasoning_content` only when present AND a string; absent or non-string → `reasoning` stays empty, never an error, never retried (same single boundary parse as §1).
+2. **Result shape.** `ChatResult{content, reasoning{}}` — `content` is still the only required field; `reasoning` is the model's chain of thought, never the assistant answer.

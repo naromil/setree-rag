@@ -158,6 +158,14 @@ ChatResult parse_response(const std::string &body) {
 
     ChatResult result;
     result.content = doc["choices"][0]["message"]["content"].get<std::string>();
+    // `reasoning_content` is OPTIONAL: reasoning models expose their chain of
+    // thought under it, plain models omit it. Missing or non-string -> stays
+    // empty; only `content` is required by the wire contract, so an absent
+    // reasoning field is never an error.
+    const json &message = doc["choices"][0]["message"];
+    if (message.contains("reasoning_content") && message["reasoning_content"].is_string()) {
+        result.reasoning = message["reasoning_content"].get<std::string>();
+    }
     return result;
 }
 
