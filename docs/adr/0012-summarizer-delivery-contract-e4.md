@@ -56,3 +56,33 @@ Date: 2026-08-10
 1. **Engagement rule — output_budget = min(M, cap).** When `summary_token_cap > 0` and smaller than the children's raw total M = Σ estimate_tokens(child_i.text), the cap replaces M as the output budget; with cap = 0 or cap ≥ M the output budget IS M — byte-identical to the pre-cap behavior.
 2. **Four keyed sites.** The output budget drives (i) system rule 5's length limit, (ii) the E4 draft-vs-budget comparison and its correction line, (iii) the hard-truncate floor (character limit 4·cap + 3), and (iv) the transport `max_tokens = 2·cap + 64` on the first call; the one blank-content retry (Decision 3: content-only, no reasoning harvesting) raises it to `4·cap + 256` — still ≤ 2 calls total.
 3. **Inputs are never touched.** Children's texts are always sent FULL — the cap is an output ASK, not an input truncation — and the `Budget: children total ≈ M tokens` line keeps the raw M per Decision 2 item 1 (§2.1). The soft-budget prompt of §2, the one corrective re-prompt, the hard-truncate floor, and the ≤ 2 LLM-call bound are unchanged; only the number the model is asked to hit changes.
+
+## Amendment (no wire cap): identical-request blank retry — replaces Decision 3's raised-bound contract
+
+Date: 2026-08-14
+
+The client no longer sends `max_tokens` on the wire at all (ADR-0011 amendment): the request body is `{model, messages, temperature}`, the summarizer sets no first-call transport bound `2M + 64`, and the blank-content retry no longer raises a bound to `4M + 256`. Length is enforced exactly as Decision 2's E4 chain describes — soft ask in the prompt → ONE corrective re-prompt → hard-truncate floor — plus the identical-request blank retry below; the wire never truncates. Thinking (`reasoning_content`) is unbounded and never counted, so "thinking does not count towards the budget" holds by construction. Decision 3's raised-bound text above is superseded by this amendment; no earlier decision text is rewritten.
+
+1. **Blank content → ONE byte-identical-request retry.** When the first response's content is blank (a model stall — the wire cannot truncate), the draft phase retries ONCE with a byte-identical request: same messages, same temperature, no bound to raise. A retried text still over budget goes straight to deterministic hard truncation (no third call, no E4 re-prompt); a still-blank text commits as-is without throwing (Decision 3's no-fail-loud override, unchanged). Still ≤ 2 LLM calls total.
+2. **C1-cap keyed sites, revised.** The earlier amendment's item 2(iv) — transport `max_tokens = 2·cap + 64` on the first call raised to `4·cap + 256` on the blank retry — is replaced by nothing: with no wire cap, the output budget keys only (i) system rule 5's length limit, (ii) the E4 draft-vs-budget comparison and its correction line, and (iii) the hard-truncate floor (character limit 4·cap + 3). The engagement rule (output_budget = min(M, cap)) and the byte-identical-uncapped behavior when the cap is off or non-binding are unchanged.
+
+## Amendment (effective budget line): the user budget line states min(M, cap)
+
+Date: 2026-08-14
+
+The C1-cap amendment's item 3 said the `Budget: children total ≈ M tokens` line keeps the raw M "per Decision 2 item 1 (§2.1)". That wording was the bug: when the cap engages (upper tree levels, M ≈ 150-325, cap 100), the user line demanded "≤ M tokens" while system rule 5 and the (E4) machinery keyed to the cap — the model targets M, overproduces, the E4 re-prompt fails, and the hard-truncate floor cuts mid-sentence (observed in rebuild #6: root and both depth-1 nodes truncated at the 4·100+3 char limit). The soft ask must match what E4 enforces.
+
+1. **The requirement clause states the EFFECTIVE budget.** The budget line reads `Budget: children total ≈ M tokens; your summary must be ≤ B tokens.` where B = output_budget = min(M, cap) — the SAME figure system rule 5, the E4 draft-vs-budget comparison, the correction line, and the hard-truncate floor key to. System rule 5 is unchanged.
+2. **The context clause keeps the raw M.** "children total ≈ M tokens" still describes the SOURCE size (M = Σ estimate_tokens of the children, computed by the guard pass); the cap never rewrites it and never truncates inputs — children are still always sent full.
+3. **Uncapped behavior unchanged.** When the cap is off (cap = 0) or non-binding (cap ≥ M), output_budget == M and the line reads byte-identically to the pre-cap wording ("your summary must be ≤ M tokens"). The C1-cap amendment's item 3 is superseded only where it said the requirement clause keeps the raw M; its engagement rule and byte-identical-uncapped claim are unchanged.
+
+## Amendment (E4 threshold = M): enforcement keys to the raw children total, never the cap
+
+Date: 2026-08-14
+
+The C1-cap amendment's item 2 keyed the E4 machinery to the output budget min(M, cap). That coupling was the bug: with the cap engaged, a draft that still FIT the raw children total M — and therefore satisfied the Parent-Summary Size Constraint — was compared against the cap, re-prompted with a correction line naming the cap, and finally truncated at the 4·cap + 3 floor. The enforcement threshold is now the raw children total M, exactly the figure the Parent-Summary Size Constraint is stated against. No earlier decision text is rewritten.
+
+1. **Enforcement keys to M alone.** The E4 draft-vs-budget comparison (`estimate_tokens(draft) > M`), the correction line, and the hard-truncate floor (character limit 4·M + 3) all key to the raw children total M = Σ estimate_tokens(child_i.text) — never min(M, cap). The C1-cap amendment's item 2 keyed-sites list — and the effective-budget amendment's item 1 clause restating the same keyed sites — is superseded for the comparison, correction-line, and floor sites.
+2. **The cap is soft-only.** `summary_token_cap` remains the optimistic ask in system rule 5 and the budget line's requirement clause (the effective-budget amendment's requirement-clause wording is unchanged), but it never triggers a re-prompt, never appears in the correction line, and never lowers the truncation floor.
+3. **Invariants preserved.** The Parent-Summary Size Constraint (summary ≤ M) remains mechanically guaranteed: the 4·M + 3 hard-truncate floor still bounds every committed draft at ≤ M, so the hierarchy stays budget-monotone. The ≤ 2 LLM-call bound, the identical-request blank retry, and the no-fail-loud residual-blank commit are unchanged.
+4. **The no-wire-cap amendment (2026-08-14) is unaffected.** With no `max_tokens` on the wire, M is the single in-process enforcement threshold; the soft cap only shapes the ask.

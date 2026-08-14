@@ -2,7 +2,9 @@
 //
 // One generic complete() (M1) speaking the OpenAI chat-completions wire format:
 //   POST {base_url}/chat/completions
-//   body:  {"model", "messages", "temperature", "max_tokens"}
+//   body:  {"model", "messages", "temperature"} — NEVER a max_tokens key: the
+//          length constraint is a SOFT ask in the prompt and the ALGORITHM is
+//          the only truncator; the wire never caps output (ADR-0011 amendment).
 //   hdrs:  Content-Type: application/json [+ Authorization: Bearer <key> iff set]
 //
 // Retry policy (E2), owned entirely here — callers see success-or-throw:
@@ -180,7 +182,6 @@ json serialize_request(const ChatParams &params, const std::string &model) {
     }
     request["messages"] = std::move(messages);
     request["temperature"] = params.temperature;
-    request["max_tokens"] = params.max_tokens;
     return request;
 }
 

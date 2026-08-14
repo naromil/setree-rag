@@ -30,9 +30,11 @@ std::optional<std::string_view> child_text(std::string_view line) {
 }
 
 // The summarize prompt's closing line shape: "Budget: children total ≈ <M>
-// tokens; your summary must be ≤ <M> tokens." Returns the parsed M, or nullopt
-// when the line is not the budget line. A budget line that carries no number
-// throws — the prompt shape changed.
+// tokens; your summary must be ≤ <B> tokens." — the context clause keeps the
+// raw M, the requirement clause states the effective budget B = min(M,
+// summary_token_cap). Returns the parsed M, or nullopt when the line is not
+// the budget line. A budget line that carries no number throws — the prompt
+// shape changed.
 std::optional<std::size_t> budget_m(std::string_view line) {
     constexpr std::string_view kPrefix = "Budget: children total";
     if (line.size() < kPrefix.size() || line.substr(0, kPrefix.size()) != kPrefix) {
@@ -104,8 +106,10 @@ maintain::ChatResult StubLlm::complete(const maintain::ChatParams &params) const
     }
 
     // (Soft output budget, mirroring summarize_subtree.cpp): the stub drafts to
-    // the same budget the summarizer asks for — the raw children total M, or
-    // `summary_token_cap_` when engaged (cap > 0) and smaller than M.
+    // the effective budget min(M, summary_token_cap_) — the same figure the
+    // prompt's requirement clause states (output_budget); with the benchmark's
+    // ship-default cap wired (kDefaultSummaryTokenCap) this equals the
+    // summarizer's output_budget exactly.
     const std::size_t output_budget =
         summary_token_cap_ > 0 && summary_token_cap_ < m ? summary_token_cap_ : m;
 

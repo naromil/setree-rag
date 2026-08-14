@@ -424,7 +424,6 @@ maintain::ChatParams sample_params() {
     params.messages = {{"system", "You are the offset-aware summarizer."},
                        {"user", "Summarize this subtree."}};
     params.temperature = 0.7F;
-    params.max_tokens = 256;
     return params;
 }
 
@@ -504,7 +503,36 @@ void run_golden_extract_and_request_shape() {
           "messages must round-trip role/content pairs in order", "golden");
     CHECK(std::fabs(body["temperature"].get<double>() - 0.7) < 1e-6,
           "temperature must be serialized", "golden");
-    CHECK(body["max_tokens"] == 256, "max_tokens must be serialized", "golden");
+    CHECK(!body.contains("max_tokens"),
+          "the request body must NOT carry a max_tokens key (no wire cap)", "golden");
+}
+
+void run_serialize_omits_max_tokens() {
+    // THE wire-contract pin (user-mandated): the client NEVER sends a hard
+    // max_tokens in the request body — the length constraint is ONLY the soft
+    // ask in the prompt, and the ALGORITHM is the only truncator. ChatParams
+    // no longer even carries a max_tokens member; the body is
+    // model/messages/temperature and nothing else.
+    MockServer server({ok_response("ok")});
+    maintain::OpenAiCompatibleLlmConfig base;
+    base.model = "wire-model";
+    base.max_retries = 1;
+    maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+
+    (void)llm.complete(sample_params());  // the full ChatParams surface: model/messages/temperature
+
+    const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
+    CHECK(reqs.size() == 1, "exactly one request served", "no-max-tokens");
+    const json_ns::json body = json_ns::json::parse(reqs[0].body);
+    CHECK(!body.contains("max_tokens"),
+          "the request body must NOT contain a max_tokens key (soft-ask contract)",
+          "no-max-tokens");
+    CHECK(body.contains("model") && body["model"] == "wire-model",
+          "the model field must still be serialized", "no-max-tokens");
+    CHECK(body.contains("messages") && body["messages"].is_array() && body["messages"].size() == 2,
+          "the messages field must still be serialized", "no-max-tokens");
+    CHECK(body.contains("temperature"), "the temperature field must still be serialized",
+          "no-max-tokens");
 }
 
 void run_reasoning_content_capture() {
@@ -540,8 +568,8 @@ void run_reasoning_content_capture() {
 
     // A reasoning model that burned max_tokens on thinking: content "" with the
     // chain of thought preserved in reasoning_content. Blank content is handled by
-    // the summarizer's single raised-bound retry; reasoning_content capture is for
-    // diagnostics only, never summary text.
+    // the summarizer's single identical-request retry; reasoning_content capture is
+    // for diagnostics only, never summary text.
     {
         MockServer server({reasoning_response("", "deep thinking that consumed the budget")});
         maintain::OpenAiCompatibleLlmConfig base;
@@ -794,6 +822,7 @@ void run_concurrent_instances_no_leak() {
 int main() {
     run_config_validation();
     run_golden_extract_and_request_shape();
+    run_serialize_omits_max_tokens();
     run_reasoning_content_capture();
     run_no_auth_and_model_omitted();
     run_http_400_throws_no_retry();

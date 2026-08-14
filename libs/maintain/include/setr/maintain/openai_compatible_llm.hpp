@@ -26,8 +26,10 @@ struct OpenAiCompatibleLlmConfig {
 // Concrete local OpenAI-compatible REST client for the TargetLLM interface.
 //
 // Speaks the OpenAI chat-completions wire format: POST {base_url}/chat/completions
-// with a JSON {"model", "messages", "temperature", "max_tokens"} body, headers
-// Content-Type: application/json and (iff api_key is set) Authorization: Bearer <key>.
+// with a JSON {"model", "messages", "temperature"} body — the client NEVER sends
+// max_tokens (length constraints are a soft prompt ask, never a wire cap;
+// ADR-0011 amendment) — and headers Content-Type: application/json and (iff
+// api_key is set) Authorization: Bearer <key>.
 //
 // Lifecycle: construct ONCE per maintenance pass and reuse the instance across all
 // subtree operations in that pass. Connection reuse is per-thread: each thread that

@@ -46,3 +46,9 @@ Date: 2026-08-13
 
 1. **Capture rule.** `parse_response` reads `reasoning_content` only when present AND a string; absent or non-string → `reasoning` stays empty, never an error, never retried (same single boundary parse as §1).
 2. **Result shape.** `ChatResult{content, reasoning{}}` — `content` is still the only required field; `reasoning` is the model's chain of thought, never the assistant answer.
+
+## Amendment (no wire max_tokens): the client never sends a hard length cap — supersedes §1 body shape
+
+Date: 2026-08-14
+
+`ChatParams` lost its `max_tokens` member (`libs/maintain/include/setr/maintain/target_llm.hpp`) and `serialize_request` no longer writes a `max_tokens` key: the request body is now exactly `{model, messages, temperature}` — `model` is omitted when empty, unchanged from Decision 1/§2 (the endpoint's default model then applies). The client NEVER sends a hard length cap to the endpoint — the length constraint is a SOFT ask in the prompt plus the ALGORITHM's own truncation (E4, ADR-0012 §2), never a wire limit. Thinking (`reasoning_content`) is unbounded and never counted, which is what makes "thinking does not count towards the budget" true by construction: the wire never truncates, so the endpoint always returns a complete answer. Decision 1's `ChatParams{messages, temperature, max_tokens}` and `{model?, messages, temperature, max_tokens}` listings above are superseded by this amendment; no earlier decision text is rewritten. The summarizer's blank-content retry — previously a raised transport bound (ADR-0012 §3) — is now a byte-identical-request retry (ADR-0012 amendment).

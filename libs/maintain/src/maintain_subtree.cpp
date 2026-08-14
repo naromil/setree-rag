@@ -93,14 +93,17 @@ Embedding mean_embedding(const Tree &tree, const std::vector<NodeId> &members, s
 // boundary. The "at most 7 children per group" bound below is the LLM-facing
 // mirror of kDefaultArityCap (arity.hpp); it stays a LITERAL because it is prompt
 // prose, not code — parse_cluster_response enforces the same bound with
-// kDefaultArityCap at the boundary.
+// kDefaultArityCap at the boundary. The "no more than 512 tokens" length ask is
+// likewise prompt prose — a SOFT ask, never a wire max_tokens (ADR-0011
+// amendment); the parse is the only strict gate on the response.
 constexpr std::string_view kClusterSystemPrompt =
     "You are the tree-maintenance clustering assistant for a hierarchical "
     "knowledge base. Group the given child nodes into coherent clusters by "
     "semantic similarity. Rules: assign every child to exactly one group; a group "
     "may contain a single child; at most 7 children per group; output ONLY lines "
     "of the form `Group <n>: <id>; <id>; ...` where <n> is a 1-based group number "
-    "and <id> is a numeric child id from the input.";
+    "and <id> is a numeric child id from the input; Length: the response must be "
+    "no more than 512 tokens.";
 
 // (C1) The clustering user message: one labeled line per child,
 //   Child <n>: <id>: <text>
@@ -291,11 +294,14 @@ std::string excerpt(std::string_view content) {
     return result;
 }
 
-// Clusters `members` via the Target LLM (temperature 0, max_tokens 512): ONE
-// initial call, ONE retry on a malformed/incomplete response — never more than 2
-// LLM calls total — then throws std::runtime_error with a bounded excerpt of the
-// final response. On success returns the deterministic group partition (each group
-// ≥ 1 member; members ascending; groups ordered by lowest member id).
+// Clusters `members` via the Target LLM (temperature 0): ONE initial call, ONE
+// retry on a malformed/incomplete response — never more than 2 LLM calls total —
+// then throws std::runtime_error with a bounded excerpt of the final response.
+// The ≤ 512-token length constraint is a SOFT ask in the system prompt, never a
+// wire max_tokens (ADR-0011 amendment): the wire carries no hard cap and the
+// parse below is the only strict gate. On success returns the deterministic
+// group partition (each group ≥ 1 member; members ascending; groups ordered by
+// lowest member id).
 std::vector<std::vector<NodeId>> cluster_children_llm(const Tree &tree, const TargetLLM &llm,
                                                       const std::vector<NodeId> &members) {
     if (members.empty()) {
@@ -304,7 +310,6 @@ std::vector<std::vector<NodeId>> cluster_children_llm(const Tree &tree, const Ta
 
     ChatParams params;
     params.temperature = 0.0F;
-    params.max_tokens = 512;
     params.messages = {ChatMessage{"system", std::string(kClusterSystemPrompt)},
                        ChatMessage{"user", build_cluster_user_content(tree, members)}};
 

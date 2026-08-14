@@ -31,20 +31,24 @@ struct SummarizeOptions {
     // Soft OUTPUT budget (future-work item 12): when engaged (> 0) and smaller
     // than the children's raw total M = Σ estimate_tokens(child.text), the
     // summarizer is ASKED to output at most `summary_token_cap` tokens — the
-    // system prompt's "≤ X tokens" rule, the (E4) draft-vs-budget comparison,
-    // the correction line, and the hard-truncate character limit 4·cap + 3 all
-    // key to it. It is NOT a hard limit and NEVER truncates inputs: children's
-    // texts are sent full, and the Budget line keeps the raw M. 0 = off — the
-    // output budget is M and behavior is byte-identical to the uncapped path.
+    // optimistic ask B = min(M, cap) filling system rule 5's "≤ X tokens"
+    // length limit and the budget line's requirement clause. SOFT ask only:
+    // the (E4) draft-vs-budget comparison, the correction line, and the
+    // hard-truncate floor (char limit 4·M + 3) key to the raw M, never the
+    // cap — never a hard limit: inputs are NEVER truncated, and the budget
+    // line's "children total ≈ M" context clause keeps the raw M (only the
+    // requirement clause states the ask). 0 = off — the output budget is M
+    // and behavior is byte-identical to the uncapped path.
     // Ship default: kDefaultSummaryTokenCap (100).
     std::size_t summary_token_cap{kDefaultSummaryTokenCap};
 };
 
 // The outcome of one subtree summarization. `truncated` is true iff the final
-// summary was hard-truncated (the second draft still exceeded the output budget) — the
+// summary was hard-truncated (the second draft still exceeded the raw children total M) — the
 // (E4) fallback, never a first choice.
 struct SummarizeResult {
-    bool truncated{false};  // true iff final summary was hard-truncated to fit the budget
+    // true iff the final summary was hard-truncated to fit the raw children total M
+    bool truncated{false};
 };
 
 // Offset-aware subtree summarization (ADR-0001 §3 consequence; ADR-0005 §3 (Fb″);
@@ -57,15 +61,18 @@ struct SummarizeResult {
 //      cos(emb(X) + fidelity(X), fidelity(C)) (internal X gated strictly by
 //      ||fidelity(X)|| < alpha·||fidelity(C)||; leaves always eligible);
 //   2. calls the Target LLM (temperature 0.0, deterministic rewrite) at most TWICE:
-//      accept the draft iff estimate_tokens(draft) ≤ B where B is the OUTPUT
-//      budget: the children's raw total M = Σ estimate_tokens(child.text),
-//      except that opts.summary_token_cap — when engaged (> 0) and smaller than
-//      M — replaces M as B. The cap is SOFT: children's texts are ALWAYS sent
-//      full (never truncated) and the Budget line keeps the raw M; only the
-//      output ask changes. Otherwise re-prompt once with a correction line; if
-//      the second draft still exceeds B, hard-truncate it to the longest prefix
-//      within B at the last whitespace/sentence boundary (char limit 4·B + 3,
-//      truncated = true);
+//      accept the draft iff estimate_tokens(draft) ≤ M, the raw children total
+//      Σ estimate_tokens(child.text): the (E4) draft-vs-budget comparison, the
+//      correction line, and the hard-truncate floor (char limit 4·M + 3) all
+//      key to M, so the Parent-Summary Size Constraint (summary ≤ M) is
+//      mechanically guaranteed. opts.summary_token_cap, when engaged (> 0) and
+//      smaller than M, replaces M only in the SOFT ask: system rule 5's length
+//      limit and the budget line's requirement clause (B = min(M, cap));
+//      children's texts are ALWAYS sent full (never truncated) and the budget
+//      line's context clause keeps the raw M. Otherwise re-prompt once with a
+//      correction line; if the second draft still exceeds M, hard-truncate it
+//      to the longest prefix within M at the last whitespace/sentence boundary
+//      (char limit 4·M + 3, truncated = true);
 //   3. on success mutates P in place: P.text = final summary,
 //      P.own_embedding = Embedding{embedder.embed(final)} (validated against
 //      embedder.dim()), then recomputes fidelity/loss on the WHOLE tree via the

@@ -445,9 +445,9 @@ core::Tree make_commit_subtree_tree() {
     return t;
 }
 
-// P(0) with three leaf children whose texts are long (each ~26 estimate tokens,
-// so the raw budget Σ ≈ 78): the soft-output-budget arena — a cap of kCapTokens
-// must engage, and every child must appear FULL in the prompt regardless.
+// P(0) with three leaf children whose texts are long (c1 = 110c → 27, c2 = 103c → 25,
+// c3 = 110c → 27, so the raw budget M = 79): the soft-output-budget arena — a cap of
+// kCapTokens must engage, and every child must appear FULL in the prompt regardless.
 core::Tree make_cap_tree() {
     core::Tree t;
     core::Node p;
@@ -471,6 +471,50 @@ core::Tree make_cap_tree() {
     core::Node c3;
     c3.text = "gamma fact one gamma fact two gamma fact three gamma fact four "
               "gamma fact five gamma fact six gamma fact seven";
+    c3.is_leaf = true;
+    c3.own_embedding = make_emb({3.0F, 0.0F});
+    t.add_node(std::move(c3));
+
+    t.node(0).child_ids = {1, 2, 3};
+
+    t.set_root(0);
+    return t;
+}
+
+// P(0) with three leaf children whose texts are LONG (each ~58 estimate tokens, so
+// the raw budget Σ ≈ 174): the SHIP-DEFAULT cap (kDefaultSummaryTokenCap = 100)
+// engages — the real upper-tree scenario (M ≈ 150-325) where the contradictory
+// budget line bit (rebuild #6: root and both depth-1 nodes truncated). Children
+// are still sent full; only the output ask drops to the cap.
+core::Tree make_over_cap_tree() {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));
+
+    core::Node c1;
+    c1.text = "alpha fact one alpha fact two alpha fact three alpha fact four "
+              "alpha fact five alpha fact six alpha fact seven alpha fact eight "
+              "alpha fact nine alpha fact ten alpha fact eleven alpha fact twelve "
+              "alpha fact thirteen alpha fact fourteen";
+    c1.is_leaf = true;
+    c1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(c1));
+    core::Node c2;
+    c2.text = "beta fact one beta fact two beta fact three beta fact four "
+              "beta fact five beta fact six beta fact seven beta fact eight "
+              "beta fact nine beta fact ten beta fact eleven beta fact twelve "
+              "beta fact thirteen beta fact fourteen";
+    c2.is_leaf = true;
+    c2.own_embedding = make_emb({2.0F, 0.0F});
+    t.add_node(std::move(c2));
+    core::Node c3;
+    c3.text = "gamma fact one gamma fact two gamma fact three gamma fact four "
+              "gamma fact five gamma fact six gamma fact seven gamma fact eight "
+              "gamma fact nine gamma fact ten gamma fact eleven gamma fact twelve "
+              "gamma fact thirteen gamma fact fourteen";
     c3.is_leaf = true;
     c3.own_embedding = make_emb({3.0F, 0.0F});
     t.add_node(std::move(c3));
@@ -508,7 +552,7 @@ void run_basic_rewrite_reembed_dp() {
     CHECK(llm.call_count() == 1, "an in-budget draft must need exactly one call", "basic");
     CHECK(!res.truncated, "an in-budget draft must not be truncated", "basic");
 
-    // Request shape: one system + one user message, temperature 0, transport bound 2M+64.
+    // Request shape: one system + one user message, temperature 0 (no wire bound).
     CHECK(llm.requests().size() == 1, "exactly one recorded request", "basic");
     const maintain::ChatParams req = llm.requests()[0];
     CHECK(req.messages.size() == 2 && req.messages[0].role == "system" &&
@@ -516,8 +560,6 @@ void run_basic_rewrite_reembed_dp() {
           "the request must carry one system + one user message", "basic");
     CHECK(req.temperature == 0.0F,
           "the summarization call must be temperature 0 (deterministic rewrite)", "basic");
-    CHECK(req.max_tokens == m * 2 + 64,
-          "max_tokens must be the transport bound 2M + 64, far above the real limit", "basic");
 
     // C1 prompt shape: labeled child summaries, the budget line with the real M, and
     // the system prompt's rule-5 token cap.
@@ -901,12 +943,12 @@ void run_truncation_determinism() {
 // -----------------------------------------------------------------------------------
 // (7) Soft output budget (C1-cap; future-work item 12): opts.summary_token_cap is
 // an OUTPUT ask, not an input truncation. When the raw children total Σ exceeds
-// the cap, the children are still sent FULL, the Budget line keeps the raw Σ, and
-// only the output budget the model is asked for — system rule 5, the transport
-// bound — drops to the cap.
+// the cap, the children are still sent FULL and the budget line's context clause
+// keeps the raw Σ, but its REQUIREMENT clause — like system rule 5 — drops to
+// the cap: the soft ask must match what (E4) enforces.
 // -----------------------------------------------------------------------------------
 void run_token_cap_engaged() {
-    // (a) cap < Σ: full child texts, raw-Σ Budget line, capped system rule.
+    // (a) cap < Σ: full child texts, raw-Σ context clause, capped requirement + rule.
     {
         core::Tree tree = make_cap_tree();
         core::compute_fidelity_loss(tree, 2);
@@ -935,9 +977,13 @@ void run_token_cap_engaged() {
         const std::string user = llm.requests()[0].messages[1].content;
         const std::string budget_line = "Budget: children total \u2248 " + std::to_string(raw_m) +
                                         " tokens; your summary must be \u2264 " +
-                                        std::to_string(raw_m) + " tokens.";
+                                        std::to_string(kCapTokens) + " tokens.";
         CHECK(contains(user, budget_line),
-              "the Budget line must keep the RAW children total, not the cap", "cap-a");
+              "the budget line must state the EFFECTIVE output budget (the cap) — "
+              "the context clause keeps the raw children total",
+              "cap-a");
+        CHECK(contains(user, "children total \u2248 " + std::to_string(raw_m) + " tokens;"),
+              "the children-total context clause must keep the raw Σ", "cap-a");
         for (const core::NodeId child_id : {core::NodeId(1), core::NodeId(2), core::NodeId(3)}) {
             CHECK(contains(user, tree.node(child_id).text),
                   "every child's text must appear FULL — the cap never truncates "
@@ -947,14 +993,11 @@ void run_token_cap_engaged() {
         CHECK(contains(llm.requests()[0].messages[0].content,
                        "no more than " + std::to_string(kCapTokens) + " tokens."),
               "Rule 5's output rule must ask for the cap", "cap-a");
-        CHECK(llm.requests()[0].max_tokens == kCapTokens * 2 + 64,
-              "max_tokens must be the transport bound 2·cap + 64 over the capped "
-              "output budget",
-              "cap-a");
     }
 
-    // The capped run's user content must be byte-identical to the uncapped run's:
-    // the cap is an OUTPUT ask, never an input filter.
+    // The capped run's user content must differ from the uncapped run's in the
+    // budget line's REQUIREMENT clause only — the cap is an OUTPUT ask, never an
+    // input filter, so the children-total context clause stays byte-identical.
     {
         core::Tree tree_capped = make_cap_tree();
         core::Tree tree_uncapped = make_cap_tree();
@@ -971,14 +1014,23 @@ void run_token_cap_engaged() {
             0);
         (void)maintain::summarize_subtree(tree_uncapped, emb_uncapped, llm_uncapped, kDefaultOpts,
                                           0);
-        CHECK(llm_capped.requests()[0].messages[1].content ==
+        CHECK(llm_capped.requests()[0].messages[1].content !=
                   llm_uncapped.requests()[0].messages[1].content,
-              "the engaged cap must assemble the user content byte-identically to "
-              "the uncapped run",
+              "the engaged cap must rewrite the budget line's requirement clause "
+              "in the user content",
+              "cap-a");
+        const std::size_t raw_m = core::estimate_tokens(tree_capped.node(1).text) +
+                                  core::estimate_tokens(tree_capped.node(2).text) +
+                                  core::estimate_tokens(tree_capped.node(3).text);
+        const std::string context = "children total \u2248 " + std::to_string(raw_m) + " tokens;";
+        CHECK(contains(llm_capped.requests()[0].messages[1].content, context) &&
+                  contains(llm_uncapped.requests()[0].messages[1].content, context),
+              "both runs must keep the raw-Σ context clause byte-identical — only "
+              "the requirement clause differs",
               "cap-a");
         CHECK(llm_capped.requests()[0].messages[0].content !=
                   llm_uncapped.requests()[0].messages[0].content,
-              "only the system rule's output budget differs when the cap engages", "cap-a");
+              "the system rule's output budget must differ when the cap engages", "cap-a");
     }
 
     // (b) tiny cap (below the child count): still no input truncation — the soft
@@ -1006,6 +1058,49 @@ void run_token_cap_engaged() {
         }
         CHECK(contains(llm.requests()[0].messages[0].content, "no more than 2 tokens."),
               "Rule 5 must ask for the tiny cap", "cap-tiny");
+    }
+
+    // (c) NEW contract: the cap is SOFT-ONLY. A draft over the cap (20) but under
+    // the raw children total M (~79) must be COMMITTED AS-IS — the cap never fires
+    // (E4), never re-prompts, never truncates. The second scripted response exists
+    // only so the OLD cap-keyed code completes instead of throwing on call #2; the
+    // new contract must never consume it (exactly 1 call is asserted below).
+    {
+        core::Tree tree = make_cap_tree();
+        core::compute_fidelity_loss(tree, 2);
+        FakeEmbedder emb(2);
+        const std::string over_cap_under_m =
+            "this draft exceeds the soft cap of twenty tokens yet stays comfortably under "
+            "the raw children total of the fixture";
+        FakeLLM llm({maintain::ChatResult{.content = over_cap_under_m},
+                     maintain::ChatResult{.content = "concise summary"}});
+
+        const maintain::SummarizeResult res = maintain::summarize_subtree(
+            tree, emb, llm,
+            maintain::SummarizeOptions{
+                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+            0);
+
+        const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
+                                  core::estimate_tokens(tree.node(2).text) +
+                                  core::estimate_tokens(tree.node(3).text);
+        CHECK(core::estimate_tokens(over_cap_under_m) > kCapTokens &&
+                  core::estimate_tokens(over_cap_under_m) <= raw_m,
+              "fixture sanity: the draft must exceed the cap yet fit the raw children "
+              "total M",
+              "cap-commit");
+        CHECK(llm.call_count() == 1,
+              "a draft over the soft cap but under M must be committed with exactly "
+              "one call — the cap is an ask, never an (E4) trigger",
+              "cap-commit");
+        CHECK(tree.node(0).text == over_cap_under_m,
+              "an over-cap-under-M draft must be committed AS-IS, untruncated", "cap-commit");
+        CHECK(!res.truncated, "the cap must never trigger hard truncation", "cap-commit");
+        for (const maintain::ChatParams &req : llm.requests()) {
+            CHECK(!contains(req.messages[1].content, "Rewrite the summary so it is at most"),
+                  "no request may carry an (E4) correction line — the cap is soft-only",
+                  "cap-commit");
+        }
     }
 }
 
@@ -1091,28 +1186,27 @@ void run_token_cap_ceiling() {
           "a cap above the raw Σ must leave Rule 5 at the raw M (a ceiling, not a "
           "floor)",
           "cap-ceiling");
-    CHECK(llm.requests()[0].max_tokens == 8 * 2 + 64,
-          "a cap above the raw Σ must leave the transport bound at 2M + 64", "cap-ceiling");
 }
 
 // -----------------------------------------------------------------------------------
-// (10) (E4) with the soft output budget engaged: drafts that FIT the raw children
-// total but EXCEED the cap are rejected against the capped budget — exactly one
-// corrective re-prompt naming the cap, then deterministic hard truncation to the
-// 4·cap + 3 char limit when the corrected draft is still over the cap.
+// (10) (E4) keyed to the raw children total M (NEW contract): with the soft cap
+// engaged, a first draft OVER M triggers exactly one corrective re-prompt whose
+// correction line names M — never the cap. The cap is a prompt ask only; the (E4)
+// size check compares against M and M alone.
 // -----------------------------------------------------------------------------------
-void run_token_cap_size_enforcement() {
+void run_draft_over_m_fires_e4_naming_m() {
     core::Tree tree = make_cap_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
-    // Both drafts exceed the 20-token cap (~34 and ~26 tokens) yet FIT the raw
-    // children total (~78 tokens) — the E4 machinery must key to the cap, not M.
     const std::string first =
-        "this is an extremely long first draft that far exceeds the capped output "
-        "budget of twenty tokens while still fitting the raw children total";
-    const std::string second =
-        "still far too long and exceeding the capped output limit again and again "
-        "with many more words than allowed";
+        "this is an extremely verbose first draft that far exceeds the raw children "
+        "total of the fixture by a wide margin "
+        "this is an extremely verbose first draft that far exceeds the raw children "
+        "total of the fixture by a wide margin "
+        "so it clearly needs the corrective re-prompt to bring it down to "
+        "size before it can be committed as the new parent summary "
+        "of this subtree in the knowledge base";
+    const std::string second = "short and tight";
     FakeLLM llm({maintain::ChatResult{.content = first}, maintain::ChatResult{.content = second}});
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
@@ -1121,40 +1215,20 @@ void run_token_cap_size_enforcement() {
             .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
         0);
 
-    CHECK(llm.call_count() == 2, "a draft over the cap must trigger exactly one re-prompt",
-          "cap-e4");
-    CHECK(res.truncated, "two over-cap drafts must hard-truncate", "cap-e4");
-    CHECK(core::estimate_tokens(tree.node(0).text) <= kCapTokens,
-          "the truncated summary must fit the capped budget", "cap-e4");
-    CHECK(tree.node(0).text == "still far too long and exceeding the capped output limit again and "
-                               "again with many",
-          "truncation must cut at the last boundary before 4·cap + 3 "
-          "(deterministic)",
-          "cap-e4");
-
     const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
                               core::estimate_tokens(tree.node(2).text) +
                               core::estimate_tokens(tree.node(3).text);
-    CHECK(core::estimate_tokens(first) <= raw_m,
-          "fixture sanity: the first draft fits the RAW children total — the (E4) "
-          "fire is the cap's doing",
-          "cap-e4");
-    CHECK(core::estimate_tokens(second) <= raw_m,
-          "fixture sanity: the second draft fits the RAW children total — the (E4) "
-          "fire is the cap's doing",
-          "cap-e4");
-    const std::string correction =
-        "Your previous response was " + std::to_string(core::estimate_tokens(first)) +
-        " tokens; the limit is " + std::to_string(kCapTokens) +
-        ". Rewrite the summary so it is at most " + std::to_string(kCapTokens) +
-        " tokens, keeping the same coverage.";
-    CHECK(llm.requests().size() == 2, "two recorded requests", "cap-e4");
-    CHECK(contains(llm.requests()[1].messages[1].content, correction),
-          "the re-prompt must carry the E4 correction line naming the capped limit", "cap-e4");
-    CHECK(contains(llm.requests()[1].messages[1].content, tree.node(1).text) &&
-              contains(llm.requests()[1].messages[1].content, tree.node(2).text) &&
-              contains(llm.requests()[1].messages[1].content, tree.node(3).text),
-          "the re-prompt must keep the same FULL child content", "cap-e4");
+    CHECK(core::estimate_tokens(first) > raw_m,
+          "fixture sanity: the first draft must exceed the raw children total M", "cap-m-e4");
+    CHECK(llm.call_count() == 2, "a draft over M must trigger exactly one (E4) re-prompt",
+          "cap-m-e4");
+    CHECK(tree.node(0).text == second, "the corrected second draft must be committed", "cap-m-e4");
+    CHECK(!res.truncated, "the corrected draft fits M: no hard truncation", "cap-m-e4");
+    CHECK(contains(llm.requests()[1].messages[1].content,
+                   "at most " + std::to_string(raw_m) + " tokens"),
+          "the (E4) correction line must name the raw children total M — never the "
+          "cap",
+          "cap-m-e4");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1214,8 +1288,7 @@ bool requests_identical(const std::vector<maintain::ChatParams> &a,
         return false;
     }
     for (std::size_t i = 0; i < a.size(); ++i) {
-        if (a[i].temperature != b[i].temperature || a[i].max_tokens != b[i].max_tokens ||
-            a[i].messages.size() != b[i].messages.size()) {
+        if (a[i].temperature != b[i].temperature || a[i].messages.size() != b[i].messages.size()) {
             return false;
         }
         for (std::size_t j = 0; j < a[i].messages.size(); ++j) {
@@ -1223,6 +1296,21 @@ bool requests_identical(const std::vector<maintain::ChatParams> &a,
                 a[i].messages[j].content != b[i].messages[j].content) {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+// Element-wise role/content equality of two message lists (ChatMessage has no
+// operator==, so the comparison is explicit).
+bool messages_identical(const std::vector<maintain::ChatMessage> &a,
+                        const std::vector<maintain::ChatMessage> &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].role != b[i].role || a[i].content != b[i].content) {
+            return false;
         }
     }
     return true;
@@ -1406,19 +1494,22 @@ void run_commit_subtree_scope() {
 }
 
 // -----------------------------------------------------------------------------------
-// (14) Reasoning-model blank content (deepseek-v4-flash contract): a reasoning
-// model that saturates max_tokens on thinking returns content: "". content is
-// the ONLY summary source — reasoning_content (ChatResult.reasoning) is
-// captured by the client for wire fidelity and diagnostics but is NEVER used as
-// summary text (thinking is not a draft). The draft phase must (a) retry once
-// with a raised transport bound (4M + 256, same user content) when the first
-// response's content is blank, (b) run the (E4) size check on the retried
-// content, and (c) commit the residual empty draft WITHOUT throwing (no
-// fail-loud).
+// (14) Reasoning-model blank content (deepseek-v4-flash contract): thinking is
+// FREE to run unbounded — the client NEVER sends a hard max_tokens (the wire
+// pin — "no max_tokens key in the request body" — lives in
+// openai_compatible_llm_test), so the endpoint always returns a complete
+// answer and the ALGORITHM is the only truncator. content is the ONLY summary
+// source — reasoning_content (ChatResult.reasoning) is captured by the client
+// for wire fidelity and diagnostics but is NEVER used as summary text (thinking
+// is not a draft). The draft phase must (a) retry ONCE with an IDENTICAL
+// request (same messages, no bound to raise) when the first response's content
+// is blank, (b) run the (E4) size check on the retried content, and (c) commit
+// the residual empty draft WITHOUT throwing (no fail-loud).
 // -----------------------------------------------------------------------------------
-void run_blank_content_retries_with_raised_bound() {
-    // content "" AND reasoning "": the draft phase must retry ONCE with a raised
-    // transport bound (4M + 256); the second call's content is committed.
+void run_blank_content_retries_identically() {
+    // content "" AND reasoning "": the draft phase must retry ONCE with an
+    // IDENTICAL request (same messages, same temperature — there is no bound to
+    // raise); the second call's content is committed.
     core::Tree tree = make_cap_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
@@ -1431,26 +1522,29 @@ void run_blank_content_retries_with_raised_bound() {
         maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
     const std::vector<maintain::ChatParams> reqs = llm.requests();
-    CHECK(llm.call_count() == 2,
-          "an empty first response must trigger exactly one raised-bound retry", "blank-retry");
-    CHECK(!res.truncated, "the retried draft fits: no hard truncation", "blank-retry");
-    CHECK(tree.node(0).text == second_content,
-          "the committed text must be the second call's content", "blank-retry");
-    const std::size_t m = core::estimate_tokens(tree.node(1).text) +
-                          core::estimate_tokens(tree.node(2).text) +
-                          core::estimate_tokens(tree.node(3).text);
+    CHECK(llm.call_count() == 2, "an empty first response must trigger exactly one retry",
+          "blank-retry");
     // Unconditional: call_count() == 2 is asserted above and requests_ is pushed
     // under the same lock before the counter increments, so reqs.size() == 2 is
     // guaranteed — a silent guard here could never fire.
-    CHECK(reqs[1].max_tokens == m * 4 + 256, "the retry must raise the transport bound to 4M + 256",
+    CHECK(messages_identical(reqs[1].messages, reqs[0].messages),
+          "the retry must send the SAME messages — no correction line, no bound "
+          "to raise",
           "blank-retry");
+    CHECK(requests_identical({reqs[0]}, {reqs[1]}),
+          "the retry must be an IDENTICAL request (no bound to raise)", "blank-retry");
+    CHECK(!res.truncated, "the retried draft fits: no hard truncation", "blank-retry");
+    CHECK(tree.node(0).text == second_content,
+          "the committed text must be the second call's content", "blank-retry");
+    CHECK(emb.embedded_texts.size() == 1 && emb.embedded_texts[0] == second_content,
+          "the second call's content must be what gets embedded (S1)", "blank-retry");
 }
 
 void run_blank_content_twice_commits_empty() {
     // BOTH calls come back empty (content and reasoning): the residual empty
     // draft is committed WITHOUT throwing — the explicit NO-FAIL-LOUD contract,
-    // so a maintenance pass never dies on a model that keeps thinking past its
-    // budget.
+    // so a maintenance pass never dies on a model whose response exceeds the
+    // raw children total M.
     core::Tree tree = make_size_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
@@ -1467,12 +1561,19 @@ void run_blank_content_twice_commits_empty() {
     CHECK(tree.node(0).text.empty(), "the residual empty draft must be committed, not rejected",
           "blank-empty");
     CHECK(llm.call_count() == 2,
-          "the raised-bound retry must happen even when both calls come back empty", "blank-empty");
+          "the identical-request retry must happen even when both calls come back empty",
+          "blank-empty");
 }
 
-void run_max_tokens_first_call_is_2m_plus_64() {
-    // The FIRST call's transport bound stays 2M + 64 on the reasoning path too —
-    // only the RETRY raises it to 4M + 256. Pins the unchanged first-call bound.
+void run_first_call_has_no_max_tokens() {
+    // The first (and only) call carries NO transport bound: the length
+    // constraint is ONLY the soft ask in the prompt, and the ALGORITHM is the
+    // only truncator. ChatParams.max_tokens is a plain value that the GREEN
+    // phase removes, so the absence pin lives at the WIRE level in
+    // openai_compatible_llm_test (the request body must not contain the
+    // "max_tokens" key); here the recorded request must be the minimal
+    // {temperature 0, system + user} shape — with no bound, there is nothing
+    // the retry could raise.
     core::Tree tree = make_size_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
@@ -1480,27 +1581,36 @@ void run_max_tokens_first_call_is_2m_plus_64() {
 
     (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
-    const std::size_t m =
-        core::estimate_tokens(tree.node(1).text) + core::estimate_tokens(tree.node(2).text);
     CHECK(llm.call_count() == 1, "a non-empty in-budget draft must need exactly one call",
           "first-bound");
-    CHECK(llm.requests()[0].max_tokens == m * 2 + 64,
-          "the first call must keep the transport bound 2M + 64", "first-bound");
+    const std::vector<maintain::ChatParams> reqs = llm.requests();
+    CHECK(reqs.size() == 1, "exactly one recorded request", "first-bound");
+    CHECK(reqs[0].temperature == 0.0F && reqs[0].messages.size() == 2 &&
+              reqs[0].messages[0].role == "system" && reqs[0].messages[1].role == "user",
+          "the first call must be the plain {temperature 0, system + user} request", "first-bound");
 }
 
-void run_raised_bound_retry_truncates_over_budget() {
-    // Raised-bound-retry text over budget: call1 blank (no content),
-    // call2 content well over the capped output budget — the retry's recovered
-    // text goes straight to deterministic hard truncation (no third call, no
-    // E4 re-prompt).
+void run_blank_retry_truncates_over_budget() {
+    // Retry text over the raw children total M (NEW contract): call1 blank (no
+    // content), call2 content well over M — the retry's recovered text goes
+    // straight to deterministic hard truncation at 4·M + 3 chars (no third call,
+    // no E4 re-prompt; the cap is an ask, not a truncation bound).
     core::Tree tree = make_cap_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
     const std::string over_budget =
-        "this is an extremely long draft recovered from the raised transport bound retry "
-        "that far exceeds the tiny capped output budget of twenty tokens by a wide margin";
+        "this is an extremely long draft recovered from the identical-request "
+        "retry that far exceeds the raw children total of the fixture "
+        "this is an extremely long draft recovered from the identical-request "
+        "retry that far exceeds the raw children total of the fixture "
+        "so it must be hard truncated straight away without any corrective "
+        "re-prompt on this path of the knowledge base";
     const std::string expected =
-        "this is an extremely long draft recovered from the raised transport bound retry";
+        "this is an extremely long draft recovered from the identical-request "
+        "retry that far exceeds the raw children total of the fixture "
+        "this is an extremely long draft recovered from the identical-request "
+        "retry that far exceeds the raw children total of the fixture "
+        "so it must be hard truncated straight away without any";
     FakeLLM llm({maintain::ChatResult{.content = "", .reasoning = ""},
                  maintain::ChatResult{.content = over_budget, .reasoning = ""}});
 
@@ -1510,35 +1620,48 @@ void run_raised_bound_retry_truncates_over_budget() {
             .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
         0);
 
-    CHECK(core::estimate_tokens(over_budget) > kCapTokens,
-          "fixture sanity: the retried text must exceed the capped budget", "retry-trunc");
+    const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
+                              core::estimate_tokens(tree.node(2).text) +
+                              core::estimate_tokens(tree.node(3).text);
+    CHECK(core::estimate_tokens(over_budget) > raw_m,
+          "fixture sanity: the retried text must exceed the raw children total M", "retry-trunc");
     CHECK(llm.call_count() == 2,
-          "a blank first call plus an over-budget retry must need exactly two calls",
-          "retry-trunc");
-    CHECK(res.truncated, "an over-budget retry text must hard-truncate (no third call)",
-          "retry-trunc");
+          "a blank first call plus an over-M retry must need exactly two calls", "retry-trunc");
+    CHECK(res.truncated, "an over-M retry text must hard-truncate (no third call)", "retry-trunc");
     CHECK(tree.node(0).text == expected,
-          "the retry's over-budget text must be cut at the last boundary before "
-          "4·cap + 3 (deterministic)",
+          "the retry's over-M text must be cut at the last boundary before "
+          "4·M + 3 (deterministic)",
           "retry-trunc");
     CHECK(emb.embedded_texts.size() == 1 && emb.embedded_texts[0] == expected,
           "the truncated text must be what gets embedded (S1)", "retry-trunc");
 }
 
 void run_e4_blank_reprompt_truncates_first_draft() {
-    // First-call content OVER budget with the (E4) corrective re-prompt coming
-    // back fully BLANK (the model re-saturated max_tokens on thinking): the
-    // (M1) fallback must commit the hard-truncated FIRST draft (truncated =
-    // true) — never an empty commit that silently erases the over-budget-but-
-    // truncatable draft — with exactly two calls and no throw.
+    // First-call content OVER the raw children total M with the (E4) corrective
+    // re-prompt coming back fully BLANK (NEW contract): the (M1) fallback must
+    // commit the hard-truncated FIRST draft at 4·M + 3 chars (truncated = true)
+    // — never an empty commit that silently erases the over-M-but-truncatable
+    // draft — with exactly two calls and no throw. The second call being the E4
+    // re-prompt (not the blank-content retry) is proven by the correction line
+    // in its user message.
     core::Tree tree = make_cap_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
     const std::string over_budget =
-        "this is an excessively verbose first draft that clearly exceeds the capped output "
-        "budget by a wide margin";
+        "this is an excessively verbose first draft that clearly exceeds the raw "
+        "children total by a wide margin "
+        "this is an excessively verbose first draft that clearly exceeds the raw "
+        "children total by a wide margin "
+        "so it clearly needs the corrective re-prompt to bring it down to "
+        "size before it can be committed as the parent summary "
+        "of this subtree in the knowledge base";
     const std::string expected =
-        "this is an excessively verbose first draft that clearly exceeds the capped output";
+        "this is an excessively verbose first draft that clearly exceeds the raw "
+        "children total by a wide margin "
+        "this is an excessively verbose first draft that clearly exceeds the raw "
+        "children total by a wide margin "
+        "so it clearly needs the corrective re-prompt to bring it down to "
+        "size before it can be committed as the parent";
     FakeLLM llm({maintain::ChatResult{.content = over_budget, .reasoning = ""},
                  maintain::ChatResult{.content = "", .reasoning = ""}});
 
@@ -1555,20 +1678,26 @@ void run_e4_blank_reprompt_truncates_first_draft() {
     }
     CHECK(!threw, "a blank (E4) re-prompt must NOT throw (no fail-loud)", "e4-blank-fallback");
 
-    CHECK(core::estimate_tokens(over_budget) > kCapTokens,
-          "fixture sanity: the first draft must exceed the capped budget", "e4-blank-fallback");
-    CHECK(llm.call_count() == 2,
-          "an over-budget first draft plus a blank re-prompt must need exactly two calls",
+    const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
+                              core::estimate_tokens(tree.node(2).text) +
+                              core::estimate_tokens(tree.node(3).text);
+    CHECK(core::estimate_tokens(over_budget) > raw_m,
+          "fixture sanity: the first draft must exceed the raw children total M",
           "e4-blank-fallback");
-    CHECK(llm.requests().size() >= 2 && llm.requests()[1].max_tokens == kCapTokens * 2 + 64,
-          "the (E4) re-prompt must keep the first-call transport bound 2·cap + 64 — "
-          "only the blank retry raises it to 4·cap + 256",
+    CHECK(llm.call_count() == 2,
+          "an over-M first draft plus a blank re-prompt must need exactly two calls",
+          "e4-blank-fallback");
+    const std::vector<maintain::ChatParams> reqs = llm.requests();
+    CHECK(reqs.size() == 2, "two recorded requests", "e4-blank-fallback");
+    CHECK(contains(reqs[1].messages[1].content, "Rewrite the summary so it is at most"),
+          "the second call must be the (E4) corrective re-prompt — it carries the "
+          "correction line, which the identical blank-content retry never does",
           "e4-blank-fallback");
     CHECK(res.truncated, "a blank (E4) re-prompt must fall back to hard-truncating the FIRST draft",
           "e4-blank-fallback");
     CHECK(tree.node(0).text == expected,
-          "the committed text must be the hard-truncated first draft, not the "
-          "empty re-prompt",
+          "the committed text must be the hard-truncated first draft at 4·M + 3, "
+          "not the empty re-prompt",
           "e4-blank-fallback");
     CHECK(emb.embedded_texts.size() == 1 && emb.embedded_texts[0] == expected,
           "the truncated first draft must be what gets embedded (S1)", "e4-blank-fallback");
@@ -1579,9 +1708,9 @@ void run_blank_content_with_reasoning_still_retries() {
     // even when it carries a plausible "Draft:" marker. Call 1 returns blank
     // content with a summary-looking draft stranded inside reasoning (the exact
     // shape the pre-fix code harvested); the draft phase must STILL treat the
-    // response as blank, retry once with the raised transport bound (4M + 256),
-    // and commit the second call's CONTENT — thinking must never leak into the
-    // tree text or the embedding.
+    // response as blank, retry once with an IDENTICAL request, and commit the
+    // second call's CONTENT — thinking must never leak into the tree text or
+    // the embedding.
     core::Tree tree = make_cap_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
@@ -1598,14 +1727,15 @@ void run_blank_content_with_reasoning_still_retries() {
         maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
 
     const std::vector<maintain::ChatParams> reqs = llm.requests();
-    const std::size_t m = core::estimate_tokens(tree.node(1).text) +
-                          core::estimate_tokens(tree.node(2).text) +
-                          core::estimate_tokens(tree.node(3).text);
     CHECK(llm.call_count() == 2,
           "blank content must retry once even when reasoning carries a plausible draft",
           "reasoning-ignored");
-    CHECK(reqs.size() >= 2 && reqs[1].max_tokens == m * 4 + 256,
-          "the retry must raise the transport bound to 4M + 256", "reasoning-ignored");
+    CHECK(messages_identical(reqs[1].messages, reqs[0].messages),
+          "the retry must send the SAME messages — no correction line, no bound "
+          "to raise",
+          "reasoning-ignored");
+    CHECK(requests_identical({reqs[0]}, {reqs[1]}),
+          "the retry must be an IDENTICAL request (no bound to raise)", "reasoning-ignored");
     CHECK(tree.node(0).text == second_content,
           "the committed text must be the retry's content — never the reasoning draft",
           "reasoning-ignored");
@@ -1613,6 +1743,51 @@ void run_blank_content_with_reasoning_still_retries() {
           "the embedded text must be the retry's content, not the reasoning draft (S1)",
           "reasoning-ignored");
     CHECK(!res.truncated, "the retried draft fits: no hard truncation", "reasoning-ignored");
+}
+
+// -----------------------------------------------------------------------------------
+// (15) The budget line states the EFFECTIVE output budget (C1-cap contract): when
+// the cap engages below the raw children total M, the user message's REQUIREMENT
+// clause must name the cap — the output budget the (E4) machinery actually
+// enforces — never the raw M. The "children total ≈ M" clause keeps describing
+// the SOURCE size; only the requirement changes. When the cap does not engage
+// (output_budget == M) the line is byte-identical to the pre-cap wording (pinned
+// by cap-off/cap-ceiling).
+// -----------------------------------------------------------------------------------
+void run_budget_line_states_effective_budget() {
+    // The ship-default cap (100) engages below this fixture's raw Σ (> 100) — the
+    // exact upper-tree shape of rebuild #6, where the raw-M user line made the
+    // model target M while system rule 5 and (E4) keyed to the cap.
+    core::Tree tree = make_over_cap_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    FakeLLM llm({maintain::ChatResult{.content = "concise summary"}});
+
+    (void)maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+    CHECK(llm.call_count() == 1, "an in-budget draft needs exactly one call", "budget-line");
+
+    const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
+                              core::estimate_tokens(tree.node(2).text) +
+                              core::estimate_tokens(tree.node(3).text);
+    CHECK(raw_m > maintain::kDefaultSummaryTokenCap,
+          "fixture sanity: the raw children total must exceed the ship-default cap", "budget-line");
+
+    const std::string user = llm.requests()[0].messages[1].content;
+    const std::string effective_line = "Budget: children total \u2248 " + std::to_string(raw_m) +
+                                       " tokens; your summary must be \u2264 " +
+                                       std::to_string(maintain::kDefaultSummaryTokenCap) +
+                                       " tokens.";
+    CHECK(contains(user, effective_line),
+          "the budget line must state the EFFECTIVE budget (min(cap, M)), never raw M",
+          "budget-line");
+    CHECK(!contains(user, "your summary must be \u2264 " + std::to_string(raw_m) + " tokens."),
+          "the requirement clause must never state the raw children total M", "budget-line");
+    CHECK(
+        contains(llm.requests()[0].messages[0].content,
+                 "no more than " + std::to_string(maintain::kDefaultSummaryTokenCap) + " tokens."),
+        "system rule 5 and the user budget line must agree on the same output budget",
+        "budget-line");
 }
 
 }  // namespace
@@ -1627,16 +1802,17 @@ int main() {
     run_token_cap_engaged();
     run_token_cap_off_byte_identical();
     run_token_cap_ceiling();
-    run_token_cap_size_enforcement();
+    run_draft_over_m_fires_e4_naming_m();
     run_token_cap_determinism();
     run_draft_subtree_parity();
     run_commit_subtree_scope();
-    run_blank_content_retries_with_raised_bound();
+    run_blank_content_retries_identically();
     run_blank_content_twice_commits_empty();
-    run_max_tokens_first_call_is_2m_plus_64();
-    run_raised_bound_retry_truncates_over_budget();
+    run_first_call_has_no_max_tokens();
+    run_blank_retry_truncates_over_budget();
     run_e4_blank_reprompt_truncates_first_draft();
     run_blank_content_with_reasoning_still_retries();
+    run_budget_line_states_effective_budget();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");

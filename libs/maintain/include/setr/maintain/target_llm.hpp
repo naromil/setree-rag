@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -14,11 +13,14 @@ struct ChatMessage {
 };
 
 // The request shape of a single `complete()` call. Mirrors the OpenAI
-// chat-completions request fields `messages`, `temperature`, `max_tokens`.
+// chat-completions request fields `messages` and `temperature`; it carries NO
+// `max_tokens` — the client NEVER sends a hard length cap to the endpoint
+// (ADR-0011 amendment). Length constraints are a SOFT ask in the prompt plus
+// the ALGORITHM's own truncation; thinking (reasoning_content) is unbounded
+// and never counted.
 struct ChatParams {
     std::vector<ChatMessage> messages;
     float temperature = 0.0F;
-    std::size_t max_tokens = 0;
 };
 
 // The single success payload of `complete()`: the assistant text, plus the
