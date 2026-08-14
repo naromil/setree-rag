@@ -86,3 +86,9 @@ The C1-cap amendment's item 2 keyed the E4 machinery to the output budget min(M,
 2. **The cap is soft-only.** `summary_token_cap` remains the optimistic ask in system rule 5 and the budget line's requirement clause (the effective-budget amendment's requirement-clause wording is unchanged), but it never triggers a re-prompt, never appears in the correction line, and never lowers the truncation floor.
 3. **Invariants preserved.** The Parent-Summary Size Constraint (summary ≤ M) remains mechanically guaranteed: the 4·M + 3 hard-truncate floor still bounds every committed draft at ≤ M, so the hierarchy stays budget-monotone. The ≤ 2 LLM-call bound, the identical-request blank retry, and the no-fail-loud residual-blank commit are unchanged.
 4. **The no-wire-cap amendment (2026-08-14) is unaffected.** With no `max_tokens` on the wire, M is the single in-process enforcement threshold; the soft cap only shapes the ask.
+
+## Amendment (transport timeout is not size machinery): pointer only
+
+Date: 2026-08-14
+
+The client's whole-request transport timeout (`--llm-timeout`, default 600s, `CURLOPT_TIMEOUT_MS` — ADR-0011 amendment) is a wall-clock TIME bound on a single request, entirely outside E4: it bounds how long the endpoint may take, never what it may emit, and it never changes the size chain — soft ask → one corrective re-prompt → hard-truncate floor at 4·M + 3, all keyed to M. The no-wire-cap contract and the identical-request blank retry are unchanged. The algorithm (E4 at M) remains the sole size truncator; the timeout only decides when a too-slow response is retried (transient) and, after retry exhaustion, throws.

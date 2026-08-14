@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,12 @@ void print_usage(std::ostream &out) {
            "environments only\n"
         << "                       (default: env SETR_LLM_API_KEY; never echoed "
            "in usage or errors)\n"
+        << "  --llm-timeout <s>    whole-request wall-clock transport bound, "
+           "seconds\n"
+        << "                       (default: 600; a TIME bound, never a SIZE "
+           "bound — the\n"
+        << "                       algorithm alone truncates size; 0/negative/"
+           "non-numeric is an error)\n"
         << "  --beta <float>       capability beta (default: 1.0)\n"
         << "  --tau <float>        capability tau (default: 0.5)\n"
         << "  --default-budget <n> retrieve token budget when the tool omits it "
@@ -102,6 +109,35 @@ bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) 
         return false;
     }
     out = static_cast<std::size_t>(value);
+    return true;
+}
+
+// Parses a positive whole-second count into the Target LLM's timeout type
+// (long): --llm-timeout is a wall-clock TRANSPORT bound, so it parses straight
+// into the lib's `long timeout_s` at the boundary (Parse, Don't Validate) —
+// not through parse_size's size_t, which could overflow long on LP64. Mirrors
+// parse_size's fail-fast shape: empty, signed, non-numeric, out-of-range, and
+// 0/negative values are all usage errors. The out-of-range cap is LONG_MAX / 1000,
+// not LONG_MAX: complete() computes CURLOPT_TIMEOUT_MS = timeout_s * 1000, so a
+// larger value would overflow signed long (UB) in that computation.
+bool parse_positive_long(std::string_view text, long &out) {
+    if (text.empty() || text.front() == '-' || text.front() == '+') {
+        return false;
+    }
+    std::string owned(text);
+    char *end = nullptr;
+    errno = 0;  // strtoll's ERANGE is the ONLY way an overflow is reported
+    const long long value = std::strtoll(owned.c_str(), &end, 10);
+    if (end == owned.c_str() || *end != '\0' || errno == ERANGE) {
+        return false;
+    }
+    // The bound that matters for the wire option: LONG_MAX / 1000 (see the
+    // contract comment above) is the largest second-count whose millisecond
+    // product fits in long; anything above is a usage error at the boundary.
+    if (value < 1 || value > std::numeric_limits<long>::max() / 1000) {
+        return false;
+    }
+    out = static_cast<long>(value);
     return true;
 }
 
@@ -167,6 +203,14 @@ CliParse parse_cli(int argc, char *argv[]) {
                 return parsed;
             }
             parsed.options.llm_api_key = std::string(*value);
+        } else if (arg == "--llm-timeout") {
+            const std::optional<std::string_view> value = value_of();
+            long parsed_timeout = 0;
+            if (!value.has_value() || !parse_positive_long(*value, parsed_timeout)) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.llm_timeout_s = parsed_timeout;
         } else if (arg == "--beta") {
             const std::optional<std::string_view> value = value_of();
             float parsed_beta = 0.0F;
@@ -291,7 +335,9 @@ int main(int argc, char *argv[]) {
 
         // The Target LLM is OPTIONAL: built only when --llm-base-url is present.
         // The API key is env-first (SETR_LLM_API_KEY); --llm-api-key is an
-        // explicit override for non-shell environments only.
+        // explicit override for non-shell environments only. The transport
+        // timeout defaults to kDefaultLlmTimeoutS (600) unless --llm-timeout
+        // was given — a WALL-CLOCK bound on one request, never a size bound.
         std::optional<maintain::OpenAiCompatibleLlm> llm;
         if (!opts.llm_base_url.empty()) {
             maintain::OpenAiCompatibleLlmConfig config;
@@ -299,7 +345,8 @@ int main(int argc, char *argv[]) {
             config.model = opts.llm_model;
             config.api_key =
                 opts.llm_api_key.empty() ? env_or_empty("SETR_LLM_API_KEY") : opts.llm_api_key;
-            llm.emplace(std::move(config));
+            llm.emplace(std::move(config),
+                        opts.llm_timeout_s.value_or(maintain::kDefaultLlmTimeoutS));
         }
         std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
         if (llm.has_value()) {

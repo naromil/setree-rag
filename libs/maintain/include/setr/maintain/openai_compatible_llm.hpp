@@ -17,11 +17,17 @@ struct OpenAiCompatibleLlmConfig {
                            // "Authorization: Bearer <key>".
     std::string model;     // e.g. "qwen2.5-7b" / "gpt-4o-mini". Empty => endpoint
                            // default (the "model" field is omitted from the request).
-    long timeout_s{60};    // Whole-request timeout; long summaries are expected.
     int max_retries{3};    // Bounded retry: max total attempts (including the first),
                            // backoff 250ms / 500ms / 1000ms between retries. Values
                            // < 1 are treated as 1 (a single attempt, never retried).
 };
+
+// The default whole-request transport bound, in seconds (CURLOPT_TIMEOUT_MS =
+// timeout_s * 1000): 600s. A WALL-CLOCK TIME bound — never a size bound: the
+// wire never carries max_tokens, and the algorithm (E4, ADR-0012) is the sole
+// size truncator. apps/mcp-server's --llm-timeout default and the constructor
+// default share this constant (one default, no drift).
+constexpr long kDefaultLlmTimeoutS = 600;
 
 // Concrete local OpenAI-compatible REST client for the TargetLLM interface.
 //
@@ -46,12 +52,22 @@ struct OpenAiCompatibleLlmConfig {
 //   * after retries are exhausted: throw std::runtime_error with the last error
 // Callers see a single success-or-throw contract; no retry logic anywhere else.
 //
-// Errors: constructor throws std::invalid_argument on an empty base_url, or
+// The whole-request transport timeout (timeout_s, CURLOPT_TIMEOUT_MS = timeout_s *
+// 1000, default kDefaultLlmTimeoutS = 600) is a WALL-CLOCK bound on one request:
+// it bounds TIME, never SIZE — a slow response is a retried/eventually-throwing
+// transport failure, while output length is governed only by the algorithm's E4
+// chain (soft ask -> one corrective re-prompt -> hard-truncate floor; ADR-0012).
+//
+// Errors: constructor throws std::invalid_argument on an empty base_url or a
+// timeout_s < 1 (CURLOPT_TIMEOUT_MS 0 would silently mean "never time out"), or
 // std::runtime_error if libcurl cannot create the constructing thread's easy
 // handle; `complete()` throws std::runtime_error on transport/HTTP/parse failures.
 class OpenAiCompatibleLlm final : public TargetLLM {
   public:
-    explicit OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config);
+    // timeout_s: whole-request wall-clock transport bound in seconds; must be
+    // >= 1 (0 or negative throws std::invalid_argument).
+    explicit OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config,
+                                 long timeout_s = kDefaultLlmTimeoutS);
     ~OpenAiCompatibleLlm() override;
 
     OpenAiCompatibleLlm(const OpenAiCompatibleLlm &) = delete;
@@ -61,6 +77,7 @@ class OpenAiCompatibleLlm final : public TargetLLM {
 
   private:
     OpenAiCompatibleLlmConfig config_;  // read-only after construction
+    long timeout_s_;                    // wall-clock bound, read-only after construction
 };
 
 }  // namespace setr::maintain

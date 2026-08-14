@@ -7,6 +7,12 @@
 //          the only truncator; the wire never caps output (ADR-0011 amendment).
 //   hdrs:  Content-Type: application/json [+ Authorization: Bearer <key> iff set]
 //
+// The whole-request timeout (timeout_s, CURLOPT_TIMEOUT_MS) is a WALL-CLOCK
+// bound on one request — it bounds TIME, never SIZE: a response that takes
+// longer than timeout_s trips CURLE_OPERATION_TIMEDOUT and follows the retry
+// path below; output length is governed solely by the algorithm (E4,
+// ADR-0012 §2), never by this bound.
+//
 // Retry policy (E2), owned entirely here — callers see success-or-throw:
 //   * retry ONLY on CURLE_COULDNT_CONNECT, CURLE_OPERATION_TIMEDOUT, HTTP 5xx
 //   * permanent (throw immediately): HTTP 4xx and malformed response JSON
@@ -187,11 +193,18 @@ json serialize_request(const ChatParams &params, const std::string &model) {
 
 }  // namespace
 
-OpenAiCompatibleLlm::OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config)
-    : config_(std::move(config)) {
+OpenAiCompatibleLlm::OpenAiCompatibleLlm(OpenAiCompatibleLlmConfig config, long timeout_s)
+    : config_(std::move(config)), timeout_s_(timeout_s) {
     if (config_.base_url.empty()) {
         throw std::invalid_argument("OpenAiCompatibleLlmConfig::base_url is required (e.g. "
                                     "\"http://localhost:8080/v1\")");
+    }
+    // Fail fast on a non-positive timeout: CURLOPT_TIMEOUT_MS 0 would silently
+    // mean "never time out", so the invalid state is rejected here, at the
+    // boundary, instead of disabling the wall-clock bound deep in complete().
+    if (timeout_s_ < 1) {
+        throw std::invalid_argument("OpenAiCompatibleLlm timeout_s must be >= 1 (got " +
+                                    std::to_string(timeout_s_) + ")");
     }
     // Fail fast on curl init: create the constructing thread's handle NOW, so a
     // broken curl environment surfaces at construction, not on the first call.
@@ -228,7 +241,7 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams &params) const {
     curl_easy_setopt(handle, CURLOPT_POST, 1L);
     curl_easy_setopt(handle, CURLOPT_COPYPOSTFIELDS, body.c_str());  // copied by libcurl
     curl_easy_setopt(handle, CURLOPT_HTTPHEADER, headers.list);
-    curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, config_.timeout_s * 1000L);
+    curl_easy_setopt(handle, CURLOPT_TIMEOUT_MS, timeout_s_ * 1000L);
     curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT_MS, 10L * 1000L);
     curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, on_write);

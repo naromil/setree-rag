@@ -52,6 +52,11 @@ struct CliOptions {
     std::string llm_base_url;
     std::string llm_model;
     std::string llm_api_key;  // explicit override of SETR_LLM_API_KEY
+    // --llm-timeout: whole-request WALL-CLOCK transport bound for the Target
+    // LLM, seconds (OpenAiCompatibleLlm's timeout_s, CURLOPT_TIMEOUT_MS; never
+    // a size bound). Absent -> kDefaultLlmTimeoutS (600). std::optional: an
+    // absent flag must be distinguishable from a present one.
+    std::optional<long> llm_timeout_s;
     std::filesystem::path config_path;
     bool config_given{false};
     std::optional<float> beta;

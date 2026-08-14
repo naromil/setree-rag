@@ -75,6 +75,11 @@ struct MockResponse {
     std::string reason{"OK"};
     std::string content_type{"application/json"};
     std::string body;
+    // Transport-timeout tests: the handler sleeps this long AFTER reading (and
+    // capturing) the request and BEFORE writing the response, so a stalled
+    // server still shows up in the capture while its reply arrives past the
+    // client's wall-clock bound. Zero = reply immediately (unchanged).
+    std::chrono::milliseconds delay{0};
 };
 
 class MockServer {
@@ -355,6 +360,9 @@ void MockServer::handle_connection(int conn, const MockResponse &response) {
         requests_.push_back(std::move(req));
         captured_.notify_all();
     }
+    if (response.delay.count() > 0) {
+        std::this_thread::sleep_for(response.delay);
+    }
     (void)mock::send_all(conn, mock::build_response(response));
     mock::close_fd(conn);
 }
@@ -470,6 +478,33 @@ void run_config_validation() {
         }
         CHECK(constructed, "valid base_url must construct (no network touched)", "config");
     }
+    // timeout_s < 1 must fail fast with std::invalid_argument: CURLOPT_TIMEOUT_MS
+    // 0 would silently mean "never time out" (locked design, ctor guard).
+    {
+        maintain::OpenAiCompatibleLlmConfig cfg;
+        cfg.base_url = "http://127.0.0.1:1/v1";
+        bool threw = false;
+        try {
+            maintain::OpenAiCompatibleLlm llm(cfg, /*timeout_s=*/0);
+            (void)llm;
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw, "timeout_s = 0 must throw std::invalid_argument", "config");
+    }
+    // The positive control: timeout_s = 1 (the minimum legal value) constructs.
+    {
+        maintain::OpenAiCompatibleLlmConfig cfg;
+        cfg.base_url = "http://127.0.0.1:1/v1";
+        bool constructed = true;
+        try {
+            maintain::OpenAiCompatibleLlm llm(cfg, /*timeout_s=*/1);
+            (void)llm;
+        } catch (...) {
+            constructed = false;
+        }
+        CHECK(constructed, "timeout_s = 1 must construct (minimum legal bound)", "config");
+    }
 }
 
 void run_golden_extract_and_request_shape() {
@@ -477,9 +512,8 @@ void run_golden_extract_and_request_shape() {
     maintain::OpenAiCompatibleLlmConfig base;
     base.api_key = "secret-key";
     base.model = "qwen2.5-7b";
-    base.timeout_s = 5;
     base.max_retries = 1;
-    maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+    maintain::OpenAiCompatibleLlm llm(client_config(server, base), /*timeout_s=*/5);
 
     const maintain::ChatResult res = llm.complete(sample_params());
     CHECK(res.content == "Hello from the mock LLM",
@@ -680,6 +714,35 @@ void run_connection_refused_retries_then_throws() {
           "conn-refused");
 }
 
+void run_short_timeout_times_out() {
+    // The transport timeout is a WALL-CLOCK bound (CURLOPT_TIMEOUT_MS), not a
+    // size bound: a server that stalls past the configured 1s bound must trip
+    // CURLE_OPERATION_TIMEDOUT, retry (transient), and finally throw once the
+    // bounded retries are exhausted — with no max_tokens anywhere on the wire.
+    std::vector<MockResponse> slow;
+    slow.reserve(3);
+    for (int i = 0; i < 3; ++i) {
+        MockResponse stalled = ok_response("too late");
+        stalled.delay = std::chrono::seconds(2);
+        slow.push_back(std::move(stalled));
+    }
+    MockServer server(std::move(slow));
+    maintain::OpenAiCompatibleLlmConfig base;
+    base.max_retries = 3;
+    maintain::OpenAiCompatibleLlm llm(client_config(server, base), /*timeout_s=*/1);
+
+    std::string message;
+    CHECK(throws_runtime_error([&] { return llm.complete(sample_params()); }, message),
+          "a response slower than the 1s transport bound must throw after retry exhaustion",
+          "short-timeout");
+    CHECK(message.find("attempt") != std::string::npos,
+          "the error must describe the failed attempts", "short-timeout");
+    const std::vector<CapturedRequest> reqs = server.wait_for_requests(3);
+    CHECK(reqs.size() == 3,
+          "a timed-out attempt is transient: all 3 attempts must reach the server",
+          "short-timeout");
+}
+
 // Runs `calls_per_thread` complete() calls on `worker_count` threads and reports
 // any exception that escapes. `call(i)` is invoked once per iteration with the
 // per-thread call index, so a worker can alternate between callables on EVERY
@@ -721,8 +784,7 @@ void run_concurrent_complete_many_threads() {
     base.api_key = "concurrent-key";
     base.model = "concurrent-model";
     base.max_retries = 1;
-    base.timeout_s = 30;
-    maintain::OpenAiCompatibleLlm llm(client_config(server, base));
+    maintain::OpenAiCompatibleLlm llm(client_config(server, base), /*timeout_s=*/30);
 
     std::atomic<int> failures{0};
     run_workers(
@@ -775,15 +837,13 @@ void run_concurrent_instances_no_leak() {
     cfg_a.api_key = "key-A";
     cfg_a.model = "model-a";
     cfg_a.max_retries = 1;
-    cfg_a.timeout_s = 30;
-    maintain::OpenAiCompatibleLlm llm_a(client_config(server_a, cfg_a));
+    maintain::OpenAiCompatibleLlm llm_a(client_config(server_a, cfg_a), /*timeout_s=*/30);
 
     maintain::OpenAiCompatibleLlmConfig cfg_b;
     cfg_b.api_key = "key-B";
     cfg_b.model = "model-b";
     cfg_b.max_retries = 1;
-    cfg_b.timeout_s = 30;
-    maintain::OpenAiCompatibleLlm llm_b(client_config(server_b, cfg_b));
+    maintain::OpenAiCompatibleLlm llm_b(client_config(server_b, cfg_b), /*timeout_s=*/30);
 
     std::atomic<int> failures{0};
     run_workers(
@@ -830,6 +890,7 @@ int main() {
     run_5xx_exhausts_retries_throws();
     run_malformed_json_throws_no_retry();
     run_connection_refused_retries_then_throws();
+    run_short_timeout_times_out();
     run_concurrent_complete_many_threads();
     run_concurrent_instances_no_leak();
 
