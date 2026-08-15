@@ -193,9 +193,10 @@ std::string build_system_prompt(std::size_t output_budget) {
            "2. For any child with anchors, the summary must account for the anchored "
            "content: that child's summary under-represents those facts, so reflect "
            "them in the new summary.\n"
-           "3. Write a representative rewrite of the children's content, not a "
-           "verbatim restatement.\n"
-           "4. Invent no facts that are not supported by the given content.\n"
+           "3. Write a synthetic and representative rewrite of all the children's content, "
+           "not a verbatim restatement.\n"
+           "4. Invent no facts that are not supported by the given content. Conservative "
+           "ones are better than wrong ones, which lead the algorithm to the children.\n"
            "5. Length: the summary must be no more than " +
            std::to_string(output_budget) + " tokens.";
 }
