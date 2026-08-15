@@ -294,11 +294,10 @@ body::after {
   display: flex; align-items: center; gap: 10px;
   width: 100%;
   padding: 4px 10px;
-  border: 0; border-bottom: 1px solid rgba(124, 199, 255, 0.04);
-  background: none;
+  min-height: 30px;
+  border-bottom: 1px solid rgba(124, 199, 255, 0.04);
   color: var(--dim);
   font: inherit; font-size: 12.5px;
-  text-align: left;
   cursor: pointer;
 }
 .tree-row:hover { background: rgba(124, 199, 255, 0.04); color: var(--ink); }
@@ -329,6 +328,7 @@ body::after {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   min-width: 0;
 }
+.tree-text.full { white-space: pre-wrap; word-break: break-word; }
 
 /* --- node ----------------------------------------------------------------- */
 .node-controls { display: flex; align-items: center; gap: 14px; padding: 18px 24px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
@@ -374,6 +374,19 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
   cursor: pointer;
 }
 .chip-btn:hover { background: var(--accent); color: var(--accent-contrast); }
+.spec-val-peek { display: flex; align-items: center; flex-wrap: wrap; }
+.peek-btn {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 9px;
+  border: 1px solid var(--line);
+  background: none;
+  color: var(--dim);
+  font: inherit; font-size: 10px; letter-spacing: 1.2px; text-transform: uppercase;
+  cursor: pointer;
+}
+.peek-btn:hover { color: var(--accent); border-color: var(--line-strong); background: rgba(124, 199, 255, 0.05); }
+.peek-btn.open { color: var(--accent); border-color: var(--accent); }
 .num-strip { font-size: 11.5px; color: var(--ink); line-height: 1.7; word-break: break-all; }
 .num-strip.long { color: var(--dim); }
 .sparkline { display: block; width: 100%; height: 72px; }
@@ -604,6 +617,9 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
         </div>
         <div class="panel-meta">lazy · one level per expand</div>
       </div>
+      <div class="node-controls">
+        <button class="btn" id="tree-truncate-btn">text: 60 chars</button>
+      </div>
       <div class="panel-status" id="tree-status" aria-live="polite" hidden></div>
       <div class="panel-body" id="tree-body"></div>
     </section>
@@ -721,7 +737,7 @@ const state = {
   active: "overview",
   stats: null,
   reloading: false,
-  tree: { root: null, cache: new Map(), expanded: new Set() },
+  tree: { root: null, cache: new Map(), expanded: new Set(), truncate: 60 },
   flat: { truncate: 60, key: "id", asc: true, rows: [] },
   top: { by: "loss", n: 10 },
   node: { id: "" },
@@ -988,6 +1004,7 @@ async function loadTree() {
 function renderTree() {
   const body = $("tree-body");
   clear(body);
+  $("tree-truncate-btn").textContent = state.tree.truncate === 0 ? "text: full" : "text: 60 chars";
   if (!state.tree.root) return;
 
   const walk = (node) => {
@@ -1004,10 +1021,11 @@ function makeTreeRow(node) {
   const row = el("div", "tree-row");
   row.setAttribute("role", "button");
   row.tabIndex = 0;
-  row.style.paddingLeft = (10 + node.depth * 18) + "px";
   row.setAttribute("aria-label", node.type === "internal"
     ? "toggle children of node " + node.id
     : "preview node " + node.id);
+
+  row.style.paddingLeft = (10 + node.depth * 18) + "px";
 
   if (node.type === "internal") {
     const twist = el("button", "twist", state.tree.expanded.has(node.id) ? "▾" : "▸");
@@ -1025,7 +1043,11 @@ function makeTreeRow(node) {
   row.appendChild(el("span", "tree-id", String(node.id)));
   row.appendChild(el("span", "glyph " + node.type, node.type === "internal" ? "◆" : "○"));
   row.appendChild(el("span", "arity-chip", "a" + node.arity));
-  row.appendChild(el("span", "tree-text", truncateText(node.text, 60) || "—"));
+
+  const text = el("span", "tree-text", truncateText(node.text, state.tree.truncate) || "—");
+  if (state.tree.truncate === 0) text.classList.add("full");
+  row.appendChild(text);
+
   const viewBtn = el("button", "row-view", "view");
   viewBtn.type = "button";
   viewBtn.setAttribute("aria-label", "preview node " + node.id);
@@ -1119,12 +1141,12 @@ function renderNode(node, ownEmbedding) {
   body.appendChild(textCard);
 
   const grid = el("div", "node-grid");
-  grid.appendChild(makeSpecList(node));
+  grid.appendChild(makeSpecList(node, body));
   grid.appendChild(makeNodeVisuals(node, ownEmbedding));
   body.appendChild(grid);
 }
 
-function makeSpecList(node) {
+function makeSpecList(node, body) {
   const card = el("div", "node-card");
   card.appendChild(el("div", "card-label", "Spec"));
   const addRow = (key, value) => {
@@ -1145,11 +1167,64 @@ function makeSpecList(node) {
   addRow("subtree_depth", node.subtree_depth);
   addRow("arity", node.arity);
   addRow("embedding_dim", node.embedding_dim);
-  addRow("child_ids", node.child_ids.length === 0 ? "none" : node.child_ids.map((id) => chipBtn(id)).reduce((acc, chip) => {
-    acc.appendChild(chip);
-    return acc;
-  }, el("span", "")));
+  if (node.child_ids.length === 0) {
+    addRow("child_ids", "none");
+  } else {
+    const row = el("div", "spec");
+    row.appendChild(el("span", "spec-key", "child_ids"));
+    const cell = el("span", "spec-val spec-val-peek");
+    const chips = el("span", "chip-wrap");
+    for (const id of node.child_ids) chips.appendChild(chipBtn(id));
+    cell.appendChild(chips);
+    cell.appendChild(makeChildrenPeekButton(node, body));
+    row.appendChild(cell);
+    card.appendChild(row);
+  }
   return card;
+}
+
+function makeChildrenPeekButton(node, body) {
+  const btn = el("button", "peek-btn", "peek (" + node.child_ids.length + ")");
+  btn.type = "button";
+  btn.setAttribute("aria-label", "show full texts of the children of node " + node.id);
+  btn.setAttribute("aria-expanded", "false");
+  btn.setAttribute("aria-controls", "children-peek");
+  let panel = null;
+  let loading = false;
+  btn.addEventListener("click", async () => {
+    if (loading) return;
+    if (panel !== null) {
+      if (panel.isConnected) body.removeChild(panel);
+      panel = null;
+      btn.classList.remove("open");
+      btn.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const seq = nodeRequestSeq; // stale guard: repaint only while this node is current
+    loading = true;
+    panel = el("div", "node-card");
+    panel.id = "children-peek";
+    panel.appendChild(el("div", "card-label", "Children · Full texts"));
+    const status = el("div", "panel-status busy", "loading children…");
+    panel.appendChild(status);
+    body.appendChild(panel);
+    btn.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+    try {
+      const res = await api("/api/node/" + node.id + "/children");
+      if (seq !== nodeRequestSeq || !panel.isConnected) return;
+      status.remove();
+      panel.appendChild(makeDataTable(parseChildren(res), false));
+    } catch (err) {
+      if (seq !== nodeRequestSeq || !panel.isConnected) return;
+      status.classList.remove("busy");
+      status.classList.add("error");
+      status.textContent = err instanceof Error ? err.message : String(err);
+    } finally {
+      loading = false;
+    }
+  });
+  return btn;
 }
 
 function makeNodeVisuals(node, ownEmbedding) {
@@ -1612,6 +1687,11 @@ function bindControls() {
   $("flat-truncate-btn").addEventListener("click", () => {
     state.flat.truncate = state.flat.truncate === 0 ? 60 : 0;
     loadFlat();
+  });
+
+  $("tree-truncate-btn").addEventListener("click", () => {
+    state.tree.truncate = state.tree.truncate === 0 ? 60 : 0;
+    renderTree();
   });
 
   $("top-fetch").addEventListener("click", loadTop);
