@@ -1,7 +1,7 @@
 # SETree — The Algorithm, Top to Bottom
 
 **Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
-**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0015 (decisions), architecture.md (modules).
+**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0016 (decisions), architecture.md (modules).
 
 This document states the SETree algorithm end to end. At every point where the design had genuine room for debate — where a reasonable person could have chosen differently — the alternatives considered are recorded next to the choice that shipped. Decisions that were automatic (forced by a constraint) are marked *automatic*.
 

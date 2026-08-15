@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 17 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 18 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
 
@@ -87,13 +87,13 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
-apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, calibration baselines, health diagnostics (never writes)
+apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, calibration baselines, health diagnostics; `host` mode serves the same data as a web UI (never writes)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cut, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
 libs/maintain/       offline: insert_leaf, summarizer, RC4 state machine, maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
-docs/adr/            decision records 0001–0015
+docs/adr/            decision records 0001–0016
 docs/algorithm.md    the algorithm top to bottom, with every debated decision
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
@@ -101,13 +101,15 @@ scripts/             asset fetch script
 tests/               zero-dependency test harnesses per target
 ```
 
+`setr-inspect --db <path> host` serves an interactive web UI — Overview, Tree, Node, Flat, Top, and JSON tabs over the same read-only inspection data — on a loopback-only HTTP server (default port 8123; `--port <n>` and `--no-open` adjust it). Reload re-reads the DB into a fresh snapshot; the DB is never written.
+
 ## Documentation
 
 - **CONTEXT.md** — canonical glossary (Tree Cut, Capable, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/benchmarks.md** — the E15/E14 benchmark harness: corpus, CLI reference, ladder semantics, outputs, memory.
-- **docs/adr/0001–0015** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
+- **docs/adr/0001–0016** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
 - [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
 
 ## Status

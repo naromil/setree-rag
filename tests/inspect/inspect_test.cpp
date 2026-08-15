@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -427,6 +428,88 @@ void run_top_loss() {
           "0.4 tie must order gamma (3) before delta (4)", "top loss");
 }
 
+// Group — top_indices: score-descending index order with ascending-id ties,
+// bounded by n. Canonical tree losses by pre-order index (0,1,2,3,7,4,5,6):
+// 1.5, 0.2, 0.9, 0.4, 0.3, 0.4, 0.1, 0.6.
+void run_top_indices() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    const std::vector<std::size_t> all = inspect::top_indices(ins, true, 8);
+    const std::array<std::size_t, 8> kByLoss{0, 2, 7, 3, 5, 4, 1, 6};
+    bool in_order = all.size() == 8;
+    for (std::size_t i = 0; in_order && i < 8; ++i) {
+        in_order = all[i] == kByLoss[i];
+    }
+    CHECK(in_order, "top_indices must order nodes by loss descending", "top indices");
+    CHECK(all[3] == 3 && all[4] == 5, "0.4 loss tie must order gamma (id 3) before delta (id 4)",
+          "top indices");
+
+    const std::vector<std::size_t> top3 = inspect::top_indices(ins, true, 3);
+    CHECK(top3.size() == 3 && top3[0] == 0 && top3[1] == 2 && top3[2] == 7,
+          "top_indices(3) must take the three highest-loss nodes", "top indices");
+
+    const std::vector<std::size_t> many = inspect::top_indices(ins, true, 100);
+    CHECK(many.size() == 8, "n larger than the node count must return all nodes", "top indices");
+
+    const std::vector<std::size_t> none = inspect::top_indices(ins, true, 0);
+    CHECK(none.empty(), "n=0 must return an empty result", "top indices");
+}
+
+// Group — NaN safety: under the only-< comparator a NaN score ties with
+// everything, so a NaN node can never outrank a node with a strictly greater
+// score; with the highest ids it falls through to the ascending-id tie break
+// and lands last. The contract under test: never crash, always return.
+void run_top_indices_nan() {
+    inspect::Inspection ins;
+    for (const std::uint64_t id : {std::uint64_t(1), std::uint64_t(2), std::uint64_t(3)}) {
+        inspect::NodeInfo node;
+        node.id = id;
+        if (id == 1) {
+            node.fidelity_norm = 0.5F;
+        } else {
+            node.fidelity_norm = std::numeric_limits<float>::quiet_NaN();
+        }
+        ins.nodes.push_back(std::move(node));
+    }
+
+    const std::vector<std::size_t> order = inspect::top_indices(ins, false, 3);
+    CHECK(order.size() == 3, "NaN sort must still return every requested node", "top indices NaN");
+    CHECK(order[0] == 0, "the only non-NaN fidelity node (id 1) must sort first",
+          "top indices NaN");
+    CHECK(order[1] == 1 && order[2] == 2, "NaN fidelity nodes must sort last by ascending id",
+          "top indices NaN");
+
+    inspect::Inspection all_nan;
+    for (std::uint64_t id = 0; id < 4; ++id) {
+        inspect::NodeInfo node;
+        node.id = id;
+        node.fidelity_norm = std::numeric_limits<float>::quiet_NaN();
+        all_nan.nodes.push_back(std::move(node));
+    }
+    const std::vector<std::size_t> all_nan_order = inspect::top_indices(all_nan, false, 4);
+    CHECK(all_nan_order.size() == 4, "all-NaN scores must not crash and must return every node",
+          "top indices NaN");
+}
+
+// Group — node-only JSON with full_vectors=true must add own_embedding; the
+// full_vectors=false case is pinned by run_json_node_only (line 313-314).
+void run_json_node_only_full_vectors() {
+    const core::Tree loaded = load_saved_tree();
+    const inspect::Inspection ins =
+        inspect::load_inspection(loaded, 1.0F, 1.0F, std::nullopt, true);
+
+    const nlohmann::json j = nlohmann::json::parse(
+        inspect::format_json(ins, /*full_vectors=*/true, std::optional<std::uint64_t>(3)));
+    CHECK(j["node"]["own_embedding"].size() == 2,
+          "node-only JSON with full vectors must expose own_embedding", "json node-only full");
+    CHECK(std::fabs(j["node"]["own_embedding"][0].get<double>() - 0.2) < 1e-6,
+          "gamma own_embedding[0] must be ~0.2", "json node-only full");
+    CHECK(std::fabs(j["node"]["own_embedding"][1].get<double>() - 0.4) < 1e-6,
+          "gamma own_embedding[1] must be ~0.4", "json node-only full");
+}
+
 void run_empty_tree() {
     const inspect::Inspection ins =
         inspect::load_inspection(core::Tree(), 1.0F, 1.0F, std::nullopt, true);
@@ -783,6 +866,155 @@ void run_parse_args() {
     }
 }
 
+// Group — host-mode CLI surface: positional "host", --port/--no-open, and the
+// formatting-flag rejection.
+void run_parse_args_host() {
+    {
+        Argv argv({"--db", "x.db", "host"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.host, "positional 'host' must set host=true", "parse args host");
+        CHECK(opts.port == 8123, "default port must be 8123", "parse args host");
+        CHECK(opts.open_browser, "browser opening must default to true", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--port", "9000"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.host && opts.port == 9000, "--port 9000 must parse into port",
+              "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--no-open"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.host && !opts.open_browser, "--no-open must set open_browser=false",
+              "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--port", "0"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.host && opts.port == 0, "--port 0 must be accepted", "parse args host");
+    }
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--json"}), "host + --json must throw",
+          "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--flat"}), "host + --flat must throw",
+          "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--node", "3"}),
+          "host + --node must throw", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--top-loss", "2"}),
+          "host + --top-loss must throw", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--truncate", "10"}),
+          "host + --truncate must throw", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--port", "70000"}),
+          "--port 70000 must throw (> 65535)", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--port", "-1"}),
+          "negative --port must throw", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--port", "abc"}),
+          "non-numeric --port must throw", "parse args host");
+
+    {
+        Argv argv({"--db", "x.db", "serve"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("unknown argument: serve") != std::string::npos,
+              "unknown positional must name the argument in its message", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--json"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("option --json cannot be combined with host mode") !=
+                           std::string::npos,
+              "host + --json message must name the offending flag", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--top-fidelity", "2"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("option --top-fidelity cannot be combined with host mode") !=
+                           std::string::npos,
+              "host + --top-fidelity message must name the offending flag", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--full-vectors"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("option --full-vectors cannot be combined with host mode") !=
+                           std::string::npos,
+              "host + --full-vectors (without --json) must name --full-vectors", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--json", "--full-vectors"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("option --json cannot be combined with host mode") !=
+                           std::string::npos,
+              "host + --json + --full-vectors must name --json (checked first)", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "--port", "9000"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("option --port requires host mode") != std::string::npos,
+              "--port without host must fail loud", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "--no-open"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw && message.find("option --no-open requires host mode") != std::string::npos,
+              "--no-open without host must fail loud", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--port", "65535"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.host && opts.port == 65535, "--port 65535 must be accepted in host mode",
+              "parse args host");
+    }
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--port", "65536"}),
+          "--port 65536 must throw (> 65535)", "parse args host");
+}
+
 void run_format_warnings() {
     inspect::Inspection quiet;
     CHECK(inspect::format_warnings(quiet).empty(), "no warnings must format to empty output",
@@ -814,6 +1046,9 @@ int main() {  // NOLINT(bugprone-exception-escape)
     run_full_vectors_full_dim();
     run_flat_order();
     run_top_loss();
+    run_top_indices();
+    run_top_indices_nan();
+    run_json_node_only_full_vectors();
     run_empty_tree();
     run_health_warnings();
     run_cycle_detection();  // cppcheck-suppress throwInEntryPoint -- failing CHECK throws;
@@ -821,6 +1056,7 @@ int main() {  // NOLINT(bugprone-exception-escape)
     run_missing_root_row();
     run_out_of_bounds_child();
     run_parse_args();
+    run_parse_args_host();
     run_format_warnings();
 
     if (g_failures == 0) {

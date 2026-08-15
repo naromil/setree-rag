@@ -4,7 +4,7 @@ SETree (short for Selective Expansion Tree) is a retrieval algorithm for LLMs th
 
 ## Code mapping
 
-The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed.
+The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed. In `apps/inspect`, the web host lives in `host.hpp`/`host.cpp` (loopback HTTP server + JSON API) and `web_page.hpp` (the embedded single-page UI, `kWebPage`), alongside the inspect seam `inspect.hpp`/`inspect.cpp`.
 
 ## Language
 
@@ -103,4 +103,4 @@ _Avoid_: HTTP transport, TCP socket, pipes (the transport term is "stdio").
 ### Diagnostics
 
 **setr-inspect**:
-A read-only diagnostics app that dumps tree shape, per-node properties, calibration baselines, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store.
+A read-only diagnostics app that dumps tree shape, per-node properties, calibration baselines, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store. The `host` subcommand (`setr-inspect --db <path> host`) serves the same data as an interactive web UI over a loopback-only HTTP server (default port 8123; ADR-0016); Reload re-reads the DB into a fresh in-memory snapshot, and the store stays read-only throughout.

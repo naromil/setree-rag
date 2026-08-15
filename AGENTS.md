@@ -45,7 +45,7 @@ Remaining findings are deliberate — leave them alone:
 
 ## Tests
 
-17 total: 16 registered in tests/ (core 1, embed 2, store 1, maintain 8, mcp 3, inspect 1) + setr_benchmark_smoke from apps/benchmark.
+18 total: 17 registered in tests/ (core 1, embed 2, store 1, maintain 8, mcp 3, inspect 2) + setr_benchmark_smoke from apps/benchmark.
 
 - Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (SKIP_RETURN_CODE 77): setr_embed_onnx_smoke and the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
 - LLM tests need NO API key: the OpenAiCompatibleLlm test exercises the real libcurl+JSON wire path against an in-process TCP mock server (loopback only, no external network).
@@ -60,9 +60,9 @@ Remaining findings are deliberate — leave them alone:
 ## Structure
 
 - `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cut.hpp).
-- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint.
+- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
 - `generated/setr/embed/` is BUILD-TIME ONLY (embed_config.h configured into the build tree via SETR_EMBED_CONFIG_DIR) — never create it in the source tree.
-- Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0015 (living docs — update the relevant ADR when a decision changes).
+- Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0016 (living docs — update the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
 
 ## Git hygiene

@@ -20,6 +20,9 @@ struct Options {
     std::optional<std::size_t> top_fidelity;
     std::size_t truncate = 60;
     bool help = false;
+    bool host = false;
+    std::uint16_t port = 8123;
+    bool open_browser = true;
 };
 
 struct NodeInfo {
@@ -69,6 +72,7 @@ std::string format_flat(const Inspection &in, std::size_t truncate);
 std::string format_json(const Inspection &in, bool full_vectors,
                         std::optional<std::uint64_t> node_only);
 std::string format_top(const Inspection &in, bool by_loss, std::size_t n, std::size_t truncate);
+std::vector<std::size_t> top_indices(const Inspection &inspection, bool by_loss, std::size_t n);
 std::string format_warnings(const Inspection &in);
 
 }  // namespace setr::inspect

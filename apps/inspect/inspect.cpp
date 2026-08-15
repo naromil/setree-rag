@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <map>
 #include <optional>
@@ -73,6 +74,13 @@ bool parse_node_id(std::string_view text, std::uint64_t &out) {
 
 Options parse_args(int argc, char **argv) {
     Options opts;
+    // --truncate has a non-zero default, so explicitness (not the value) is
+    // what host-mode rejection must see; tracked here, not in Options.
+    bool truncate_explicit = false;
+    // --port/--no-open are host-only flags, so presence (not the value) is
+    // what the non-host rejection must see; tracked here, not in Options.
+    bool port_explicit = false;
+    bool no_open_explicit = false;
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
         if (arg == "--help") {
@@ -141,12 +149,72 @@ Options parse_args(int argc, char **argv) {
                 throw std::invalid_argument("invalid value for --truncate: " + std::string(*value));
             }
             opts.truncate = count;
-        } else {
+            truncate_explicit = true;
+        } else if (arg == "--port") {
+            const std::optional<std::string_view> value = value_of();
+            std::size_t port = 0;
+            if (!value.has_value()) {
+                throw std::invalid_argument("missing value for --port");
+            }
+            if (!parse_size(*value, /*min_value=*/0, port)) {
+                throw std::invalid_argument("invalid value for --port: " + std::string(*value));
+            }
+            if (port > 65535) {
+                throw std::invalid_argument("invalid value for --port: " + std::string(*value) +
+                                            " (must be <= 65535)");
+            }
+            opts.port = static_cast<std::uint16_t>(port);
+            port_explicit = true;
+        } else if (arg == "--no-open") {
+            opts.open_browser = false;
+            no_open_explicit = true;
+        } else if (arg == "host") {
+            opts.host = true;
+        } else if (arg.starts_with("-")) {
             throw std::invalid_argument("unknown option: " + std::string(arg));
+        } else {
+            throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
     }
     if (opts.db_path.empty()) {
         throw std::invalid_argument("--db is required");
+    }
+
+    // host mode owns the CLI surface: every formatting flag would silently
+    // change nothing, so each one fails loud with its own name. This runs
+    // BEFORE the non-host combination rules below, which stay valid only
+    // outside host mode — otherwise the dead `--full-vectors` branch would
+    // never fire ("--full-vectors requires --json" would claim it first).
+    if (opts.host) {
+        const char *offending_flag = nullptr;
+        if (opts.node_id.has_value()) {
+            offending_flag = "--node";
+        } else if (opts.flat) {
+            offending_flag = "--flat";
+        } else if (opts.json) {
+            offending_flag = "--json";
+        } else if (opts.full_vectors) {
+            offending_flag = "--full-vectors";
+        } else if (opts.top_loss.has_value()) {
+            offending_flag = "--top-loss";
+        } else if (opts.top_fidelity.has_value()) {
+            offending_flag = "--top-fidelity";
+        } else if (truncate_explicit) {
+            offending_flag = "--truncate";
+        }
+        if (offending_flag != nullptr) {
+            throw std::invalid_argument(std::string("option ") + offending_flag +
+                                        " cannot be combined with host mode");
+        }
+    }
+    // Host-only flags are equally meaningless outside host mode: --port and
+    // --no-open fail loud instead of being silently accepted and ignored.
+    // --db stays valid in both modes.
+    if (!opts.host && port_explicit) {
+        throw std::invalid_argument("option --port requires host mode");
+    }
+    if (!opts.host && no_open_explicit) {
+        throw std::invalid_argument("option --no-open requires host mode");
     }
 
     // Combination rules, checked once at the end so each error reads clearly.
@@ -171,18 +239,22 @@ Options parse_args(int argc, char **argv) {
     if (opts.full_vectors && opts.node_id.has_value()) {
         throw std::invalid_argument("--full-vectors cannot be combined with --node");
     }
+
     return opts;
 }
 
 // Human-readable flag reference for --help (main.cpp prints it).
 std::string usage_text() {
-    return std::string("Usage: setr-inspect --db <path> [options]\n"
+    return std::string("Usage: setr-inspect --db <path> [host] [options]\n"
                        "\n"
                        "Required:\n"
                        "  --db <path>          SQLite database holding the tree (required, "
                        "non-empty)\n"
                        "\n"
                        "Options:\n"
+                       "  host                 serve the tree over HTTP\n"
+                       "  --port <n>           HTTP port for host mode, 0-65535 (default: 8123)\n"
+                       "  --no-open            do not auto-open a browser in host mode\n"
                        "  --node <id>          inspect a single node by id\n"
                        "  --flat               flat listing of all nodes\n"
                        "  --json               JSON output\n"
@@ -197,7 +269,9 @@ std::string usage_text() {
                        "  --top-loss/--top-fidelity, and --top-loss is exclusive with "
                        "--top-fidelity.\n"
                        "  --node is exclusive with --flat and --top-loss/--top-fidelity.\n"
-                       "  --full-vectors requires --json and is exclusive with --node.\n");
+                       "  --full-vectors requires --json and is exclusive with --node.\n"
+                       "  host mode is exclusive with --node/--flat/--json/--full-vectors/\n"
+                       "  --top-loss/--top-fidelity/--truncate.\n");
 }
 
 ProbeResult probe_readonly_db(const std::string &path) {
@@ -521,33 +595,40 @@ std::string format_flat(const Inspection &ins, std::size_t truncate) {
     return out;
 }
 
-std::string format_top(const Inspection &ins, bool by_loss, std::size_t n, std::size_t truncate) {
+std::vector<std::size_t> top_indices(const Inspection &inspection, bool by_loss, std::size_t n) {
     // Index sort keeps the inspection read-only; the score comparison uses
     // only < so NaNs stay a strict weak ordering and fall through to the
     // ascending-id tie break.
     std::vector<std::size_t> order;
-    order.reserve(ins.nodes.size());
-    for (std::size_t i = 0; i < ins.nodes.size(); ++i) {
+    order.reserve(inspection.nodes.size());
+    for (std::size_t i = 0; i < inspection.nodes.size(); ++i) {
         order.push_back(i);
     }
     std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
-        const float lhs_score = by_loss ? ins.nodes[lhs].loss : ins.nodes[lhs].fidelity_norm;
-        const float rhs_score = by_loss ? ins.nodes[rhs].loss : ins.nodes[rhs].fidelity_norm;
+        const float lhs_score =
+            by_loss ? inspection.nodes[lhs].loss : inspection.nodes[lhs].fidelity_norm;
+        const float rhs_score =
+            by_loss ? inspection.nodes[rhs].loss : inspection.nodes[rhs].fidelity_norm;
         if (lhs_score > rhs_score) {
             return true;
         }
         if (rhs_score > lhs_score) {
             return false;
         }
-        return ins.nodes[lhs].id < ins.nodes[rhs].id;
+        return inspection.nodes[lhs].id < inspection.nodes[rhs].id;
     });
+    if (order.size() > n) {
+        order.resize(n);
+    }
+    return order;
+}
 
+std::string format_top(const Inspection &ins, bool by_loss, std::size_t n, std::size_t truncate) {
     std::string out = "top " + std::to_string(n) + " by ";
     out += by_loss ? "loss" : "fidelity";
     out += ":\n";
-    const std::size_t count = std::min(n, order.size());
-    for (std::size_t i = 0; i < count; ++i) {
-        out += format_row(ins.nodes[order[i]], truncate);
+    for (const std::size_t index : top_indices(ins, by_loss, n)) {
+        out += format_row(ins.nodes[index], truncate);
     }
     return out;
 }
@@ -616,6 +697,9 @@ std::string format_json(const Inspection &ins, bool full_vectors,
         node["child_ids"] = found->child_ids;
         node["fidelity"] = found->fidelity;
         node["embedding_head"] = found->embedding_head;
+        if (full_vectors) {
+            node["own_embedding"] = found->embedding;
+        }
         output["node"] = std::move(node);
     } else {
         nlohmann::json nodes = nlohmann::json::array();

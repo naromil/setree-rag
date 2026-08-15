@@ -11,3 +11,18 @@ target_link_libraries(setr_inspect_test PRIVATE
 set_target_properties(setr_inspect_test PROPERTIES OUTPUT_NAME "setr-inspect-test")
 setr_configure_target(setr_inspect_test)
 add_test(NAME setr_inspect_test COMMAND setr_inspect_test)
+
+# Host server tests (Phase 5): host.cpp + the inspect seam compiled directly
+# into the test, the same documented deviation as setr_inspect_test above. The
+# server runs std::threads -> Threads.
+find_package(Threads REQUIRED)
+add_executable(setr_host_test host_test.cpp
+    ../../apps/inspect/inspect.cpp
+    ../../apps/inspect/host.cpp)
+target_include_directories(setr_host_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/inspect)
+target_link_libraries(setr_host_test PRIVATE
+    setr_core setr_store PkgConfig::NLOHMANN_JSON Threads::Threads)
+set_target_properties(setr_host_test PROPERTIES OUTPUT_NAME "setr-host-test")
+setr_configure_target(setr_host_test)
+add_test(NAME setr_host_test COMMAND setr_host_test)
