@@ -24,23 +24,24 @@ const std::string_view kWebPage = R"setr_web(
 <title>SETR · Inspect</title>
 <style>
 :root {
-  --bg0: #050704;
-  --bg1: #090d08;
-  --bg2: #0c110b;
-  --ink: #d8e8d4;
-  --dim: #7c8f76;
-  --faint: #4c5b48;
-  --accent: #86ff5c;
+  --bg0: #05070b;
+  --bg1: #090c11;
+  --bg2: #0b0f15;
+  --ink: #dfe7ec;
+  --dim: #8a9aa8;
+  --faint: #56677a;
+  --accent: #7cc7ff;
+  --accent-contrast: #04131f;
   --amber: #ffb03a;
   --red: #ff6a5a;
-  --line: rgba(134, 255, 92, 0.16);
-  --line-strong: rgba(134, 255, 92, 0.34);
+  --line: rgba(124, 199, 255, 0.12);
+  --line-strong: rgba(124, 199, 255, 0.22);
   --serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, serif;
   --mono: "SF Mono", "Cascadia Mono", "DejaVu Sans Mono", monospace;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { scrollbar-width: thin; scrollbar-color: #1c2518 transparent; }
+html { scrollbar-width: thin; scrollbar-color: #1b2530 transparent; }
 body {
   margin: 0;
   background: var(--bg0);
@@ -54,24 +55,24 @@ body::before {
   content: "";
   position: fixed; inset: 0; z-index: 0; pointer-events: none;
   background:
-    repeating-linear-gradient(0deg, rgba(134, 255, 92, 0.03) 0 1px, transparent 1px 48px),
-    repeating-linear-gradient(90deg, rgba(134, 255, 92, 0.03) 0 1px, transparent 1px 48px);
+    repeating-linear-gradient(0deg, rgba(124, 199, 255, 0.02) 0 1px, transparent 1px 48px),
+    repeating-linear-gradient(90deg, rgba(124, 199, 255, 0.02) 0 1px, transparent 1px 48px);
 }
 body::after {
   content: "";
   position: fixed; inset: 0; z-index: 0; pointer-events: none;
   background:
-    radial-gradient(ellipse 90% 60% at 6% -12%, rgba(134, 255, 92, 0.07), transparent 60%),
-    radial-gradient(ellipse 50% 40% at 112% 112%, rgba(134, 255, 92, 0.05), transparent 60%),
-    radial-gradient(circle at 25% 40%, rgba(134, 255, 92, 0.03) 0 1px, transparent 1.4px),
-    radial-gradient(circle at 75% 70%, rgba(134, 255, 92, 0.02) 0 1px, transparent 1.4px),
+    radial-gradient(ellipse 90% 60% at 6% -12%, rgba(124, 199, 255, 0.05), transparent 60%),
+    radial-gradient(ellipse 50% 40% at 112% 112%, rgba(124, 199, 255, 0.035), transparent 60%),
+    radial-gradient(circle at 25% 40%, rgba(124, 199, 255, 0.02) 0 1px, transparent 1.4px),
+    radial-gradient(circle at 75% 70%, rgba(124, 199, 255, 0.015) 0 1px, transparent 1.4px),
     radial-gradient(ellipse 130% 95% at 50% 50%, transparent 55%, rgba(0, 0, 0, 0.5));
   background-size: auto, auto, 3px 3px, 4px 4px, auto;
 }
-::selection { background: rgba(134, 255, 92, 0.3); }
+::selection { background: rgba(124, 199, 255, 0.22); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 *::-webkit-scrollbar { width: 10px; height: 10px; }
-*::-webkit-scrollbar-thumb { background: #1c2518; border-radius: 5px; }
+*::-webkit-scrollbar-thumb { background: #1b2530; border-radius: 5px; }
 *::-webkit-scrollbar-track { background: transparent; }
 
 .app {
@@ -116,11 +117,11 @@ body::after {
   text-align: left;
   cursor: pointer;
 }
-.tab:hover { color: var(--ink); background: rgba(134, 255, 92, 0.05); }
+.tab:hover { color: var(--ink); background: rgba(124, 199, 255, 0.04); }
 .tab.active {
   color: var(--accent);
   border-left-color: var(--accent);
-  background: linear-gradient(90deg, rgba(134, 255, 92, 0.12), rgba(134, 255, 92, 0) 75%);
+  background: linear-gradient(90deg, rgba(124, 199, 255, 0.08), rgba(124, 199, 255, 0) 75%);
 }
 .tab-idx { font-size: 10px; color: var(--faint); }
 .tab.active .tab-idx { color: var(--accent); }
@@ -132,7 +133,7 @@ body::after {
   margin-bottom: 14px;
 }
 .led { width: 8px; height: 8px; border-radius: 50%; }
-.led-ok { background: var(--accent); box-shadow: 0 0 9px var(--accent); }
+.led-ok { background: var(--accent); box-shadow: 0 0 7px var(--accent); }
 .led-busy { background: var(--amber); box-shadow: 0 0 9px var(--amber); }
 .led-fault { background: var(--red); box-shadow: 0 0 9px var(--red); }
 .clock { margin-top: 12px; font-size: 10px; letter-spacing: 1.5px; color: var(--faint); }
@@ -146,11 +147,11 @@ body::after {
   font: inherit; font-size: 11px; letter-spacing: 1.5px; text-transform: uppercase;
   cursor: pointer;
 }
-.btn:hover { background: var(--accent); color: #051004; border-color: var(--accent); }
+.btn:hover { background: var(--accent); color: var(--accent-contrast); border-color: var(--accent); }
 .btn:disabled { opacity: 0.35; cursor: default; }
 .btn:disabled:hover { background: transparent; color: var(--ink); }
 .btn-accent { border-color: var(--accent); color: var(--accent); }
-.btn-accent:hover { background: var(--accent); color: #051004; }
+.btn-accent:hover { background: var(--accent); color: var(--accent-contrast); }
 .reload { width: 100%; padding: 12px 16px; }
 
 /* --- main column ---------------------------------------------------------- */
@@ -182,9 +183,9 @@ body::after {
 /* --- panels --------------------------------------------------------------- */
 .panel {
   border: 1px solid var(--line);
-  border-top: 2px solid rgba(134, 255, 92, 0.5);
+  border-top: 2px solid rgba(124, 199, 255, 0.28);
   background:
-    linear-gradient(180deg, rgba(134, 255, 92, 0.03), rgba(134, 255, 92, 0) 42%),
+    linear-gradient(180deg, rgba(124, 199, 255, 0.02), rgba(124, 199, 255, 0) 42%),
     var(--bg2);
   box-shadow: 0 26px 60px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.03);
   margin-bottom: 28px;
@@ -232,12 +233,12 @@ body::after {
   grid-column: span 3;
   padding: 16px 18px;
   border: 1px solid var(--line);
-  background: rgba(134, 255, 92, 0.02);
+  background: rgba(124, 199, 255, 0.015);
 }
 .stat.hero {
   grid-column: span 6;
   border-color: var(--line-strong);
-  background: linear-gradient(160deg, rgba(134, 255, 92, 0.12), rgba(134, 255, 92, 0.02));
+  background: linear-gradient(160deg, rgba(124, 199, 255, 0.07), rgba(124, 199, 255, 0.015));
 }
 .stat-label {
   font-size: 10px; letter-spacing: 2px; text-transform: uppercase; color: var(--dim);
@@ -251,8 +252,8 @@ body::after {
 }
 .stat.hero .stat-value {
   font-size: 64px;
-  color: var(--accent);
-  text-shadow: 0 0 26px rgba(134, 255, 92, 0.45);
+  color: var(--ink);
+  text-shadow: 0 0 26px rgba(124, 199, 255, 0.2);
 }
 .badge-row { margin: 18px 0 0 12.5%; display: flex; gap: 12px; }
 .badge {
@@ -284,7 +285,7 @@ body::after {
   font-style: italic;
   font-size: 30px;
   color: var(--accent);
-  text-shadow: 0 0 22px rgba(134, 255, 92, 0.35);
+  text-shadow: 0 0 22px rgba(124, 199, 255, 0.18);
 }
 .empty-note { margin-top: 10px; font-size: 12px; color: var(--dim); max-width: 62ch; }
 
@@ -293,14 +294,14 @@ body::after {
   display: flex; align-items: center; gap: 10px;
   width: 100%;
   padding: 4px 10px;
-  border: 0; border-bottom: 1px solid rgba(134, 255, 92, 0.06);
+  border: 0; border-bottom: 1px solid rgba(124, 199, 255, 0.04);
   background: none;
   color: var(--dim);
   font: inherit; font-size: 12.5px;
   text-align: left;
   cursor: pointer;
 }
-.tree-row:hover { background: rgba(134, 255, 92, 0.06); color: var(--ink); }
+.tree-row:hover { background: rgba(124, 199, 255, 0.04); color: var(--ink); }
 .tree-row:focus-visible { outline-offset: -2px; }
 .twist {
   flex: none;
@@ -312,11 +313,11 @@ body::after {
   font-size: 9px; line-height: 1;
   cursor: pointer;
 }
-.twist:hover { background: var(--accent); color: #051004; }
+.twist:hover { background: var(--accent); color: var(--accent-contrast); }
 .twist-spacer { flex: none; width: 18px; }
-.tree-id { flex: none; min-width: 58px; color: var(--accent); }
+.tree-id { flex: none; min-width: 58px; color: var(--ink); }
 .glyph { flex: none; width: 14px; text-align: center; }
-.glyph.internal { color: rgba(134, 255, 92, 0.7); }
+.glyph.internal { color: var(--dim); }
 .glyph.leaf { color: var(--faint); }
 .arity-chip {
   flex: none;
@@ -334,7 +335,7 @@ body::after {
 .field {
   padding: 8px 12px;
   border: 1px solid var(--line);
-  background: #060906;
+  background: #070a0e;
   color: var(--ink);
   font: inherit; font-size: 12.5px;
 }
@@ -351,14 +352,14 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
   padding: 14px;
   max-height: 240px; overflow: auto;
   border: 1px solid var(--line);
-  background: #060906;
+  background: #070a0e;
   font: inherit; font-size: 12.5px; color: var(--ink);
 }
 .node-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; margin-top: 4px; }
 .spec {
   display: grid; grid-template-columns: 150px minmax(0, 1fr);
   padding: 7px 0;
-  border-bottom: 1px solid rgba(134, 255, 92, 0.07);
+  border-bottom: 1px solid rgba(124, 199, 255, 0.05);
   font-size: 12.5px;
 }
 .spec-key { color: var(--faint); }
@@ -368,17 +369,93 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
   margin-right: 7px;
   border: 1px solid var(--line-strong);
   background: none;
-  color: var(--accent);
+  color: var(--ink);
   font: inherit; font-size: 12px;
   cursor: pointer;
 }
-.chip-btn:hover { background: var(--accent); color: #051004; }
+.chip-btn:hover { background: var(--accent); color: var(--accent-contrast); }
 .num-strip { font-size: 11.5px; color: var(--ink); line-height: 1.7; word-break: break-all; }
 .num-strip.long { color: var(--dim); }
 .sparkline { display: block; width: 100%; height: 72px; }
-.spark-grid { stroke: rgba(134, 255, 92, 0.12); stroke-width: 1; }
+.spark-grid { stroke: rgba(124, 199, 255, 0.08); stroke-width: 1; }
 .spark-poly { fill: none; stroke: var(--accent); stroke-width: 1.5; }
 .spark-dot { fill: var(--accent); }
+
+/* --- node preview ---------------------------------------------------------- */
+.preview {
+  position: fixed; top: 0; right: 0; bottom: 0; z-index: 40;
+  width: min(430px, 92vw);
+  display: flex; flex-direction: column;
+  border-left: 1px solid var(--line-strong);
+  background:
+    linear-gradient(180deg, rgba(124, 199, 255, 0.03), rgba(124, 199, 255, 0) 34%),
+    var(--bg1);
+  box-shadow: -30px 0 70px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  animation: previewIn 0.3s cubic-bezier(0.2, 0.7, 0.3, 1) both;
+}
+@keyframes previewIn {
+  from { opacity: 0; transform: translateX(24px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.preview-head {
+  display: flex; align-items: center; gap: 14px;
+  padding: 16px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.preview-kicker { font-size: 10px; letter-spacing: 2.5px; text-transform: uppercase; color: var(--dim); }
+.preview-title {
+  font-family: var(--serif);
+  font-style: italic;
+  font-weight: 400;
+  font-size: 22px;
+  line-height: 1.1;
+  margin: 2px 0 0;
+  color: var(--ink);
+}
+.preview-close {
+  margin-left: auto;
+  width: 30px; height: 30px;
+  border: 1px solid var(--line-strong);
+  background: none;
+  color: var(--dim);
+  font: inherit; font-size: 13px;
+  cursor: pointer;
+}
+.preview-close:hover { color: var(--red); border-color: rgba(255, 106, 90, 0.5); }
+.preview-status {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px; letter-spacing: 0.5px;
+}
+.preview-status.busy { color: var(--amber); }
+.preview-status.error { color: var(--red); background: rgba(255, 106, 90, 0.06); }
+.preview-body { flex: 1; overflow: auto; padding: 18px; }
+.preview-text {
+  white-space: pre-wrap; word-break: break-word;
+  margin: 0;
+  padding: 14px;
+  max-height: 42vh; overflow: auto;
+  border: 1px solid var(--line);
+  background: #070a0e;
+  font: inherit; font-size: 12.5px; color: var(--ink);
+}
+.preview-spec {
+  display: grid; grid-template-columns: 130px minmax(0, 1fr);
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(124, 199, 255, 0.05);
+  font-size: 12px;
+}
+.preview-actions { display: flex; gap: 10px; margin-top: 16px; }
+.row-view {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--faint);
+  font: inherit; font-size: 9px; letter-spacing: 1.2px; text-transform: uppercase;
+  cursor: pointer;
+}
+.row-view:hover { color: var(--accent); border-color: var(--line); }
 
 /* --- tables --------------------------------------------------------------- */
 .table-wrap { overflow: auto; max-height: 62vh; border: 1px solid var(--line); }
@@ -392,14 +469,15 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
   color: var(--dim);
   text-align: left;
 }
-.data-table td { padding: 7px 10px; border-bottom: 1px solid rgba(134, 255, 92, 0.05); overflow-wrap: anywhere; vertical-align: top; }
+.data-table td { padding: 7px 10px; border-bottom: 1px solid rgba(124, 199, 255, 0.035); overflow-wrap: anywhere; vertical-align: top; }
 .data-table tbody tr { cursor: pointer; }
-.data-table tbody tr:hover { background: rgba(134, 255, 92, 0.05); }
+.data-table tbody tr:hover { background: rgba(124, 199, 255, 0.04); }
 .c-id { width: 64px; }
 .c-type { width: 100px; }
 .c-num { width: 92px; }
 .c-depth { width: 66px; }
 .c-arity { width: 62px; }
+.c-view { width: 56px; }
 .c-text { color: var(--dim); }
 .th-sort {
   padding: 0;
@@ -428,7 +506,7 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
   padding: 16px;
   max-height: 64vh; overflow: auto;
   border: 1px solid var(--line);
-  background: #060906;
+  background: #070a0e;
   font: inherit; font-size: 12px; line-height: 1.6;
   color: var(--ink);
 }
@@ -439,7 +517,7 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
   to { opacity: 1; transform: translateX(0); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .rail, .masthead, .panel { animation: none; }
+  .rail, .masthead, .panel, .preview { animation: none; }
 }
 @media (max-width: 900px) {
   .app { grid-template-columns: 1fr; }
@@ -619,6 +697,19 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
       </div>
     </section>
   </main>
+
+  <aside class="preview" id="preview" aria-label="node preview" hidden>
+    <div class="preview-head">
+      <div class="panel-idx">PV</div>
+      <div>
+        <div class="preview-kicker">Node Preview</div>
+        <div class="preview-title" id="preview-title">—</div>
+      </div>
+      <button class="preview-close" id="preview-close" aria-label="close preview">✕</button>
+    </div>
+    <div class="preview-status" id="preview-status" aria-live="polite" hidden></div>
+    <div class="preview-body" id="preview-body"></div>
+  </aside>
 </div>
 <script>
 "use strict";
@@ -634,9 +725,12 @@ const state = {
   flat: { truncate: 60, key: "id", asc: true, rows: [] },
   top: { by: "loss", n: 10 },
   node: { id: "" },
+  preview: { id: null },
   json: { full: false, payload: null },
 };
 let nodeRequestSeq = 0; // stale node fetches must not paint over newer ones
+let previewRequestSeq = 0; // stale preview fetches must not paint over newer ones
+let previewOpener = null; // element to refocus when the preview closes (null = none)
 
 // --- small DOM helpers ------------------------------------------------------
 const $ = (id) => document.getElementById(id);
@@ -907,10 +1001,13 @@ function renderTree() {
 }
 
 function makeTreeRow(node) {
-  const row = el("button", "tree-row");
-  row.type = "button";
+  const row = el("div", "tree-row");
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
   row.style.paddingLeft = (10 + node.depth * 18) + "px";
-  row.setAttribute("aria-label", "open node " + node.id);
+  row.setAttribute("aria-label", node.type === "internal"
+    ? "toggle children of node " + node.id
+    : "preview node " + node.id);
 
   if (node.type === "internal") {
     const twist = el("button", "twist", state.tree.expanded.has(node.id) ? "▾" : "▸");
@@ -929,7 +1026,31 @@ function makeTreeRow(node) {
   row.appendChild(el("span", "glyph " + node.type, node.type === "internal" ? "◆" : "○"));
   row.appendChild(el("span", "arity-chip", "a" + node.arity));
   row.appendChild(el("span", "tree-text", truncateText(node.text, 60) || "—"));
-  row.addEventListener("click", () => openNode(node.id));
+  const viewBtn = el("button", "row-view", "view");
+  viewBtn.type = "button";
+  viewBtn.setAttribute("aria-label", "preview node " + node.id);
+  const previewRow = () => openPreview(node.id, viewBtn);
+  viewBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    previewRow();
+  });
+  row.appendChild(viewBtn);
+
+  const activateRow = () => {
+    if (node.type === "internal") {
+      toggleNodeChildren(node.id);
+      return;
+    }
+    previewRow();
+  };
+  row.addEventListener("click", activateRow);
+  row.addEventListener("keydown", (ev) => {
+    if (ev.target !== row) return;
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      activateRow();
+    }
+  });
   return row;
 }
 
@@ -1112,6 +1233,98 @@ function sparkline(values) {
   return svg;
 }
 
+// --- node preview -------------------------------------------------------------
+function setPreviewStatus(kind, text) {
+  const line = $("preview-status");
+  line.classList.remove("busy", "error");
+  if (kind) line.classList.add(kind);
+  line.hidden = !kind;
+  line.textContent = kind ? text : "";
+}
+
+function openPreview(id, opener) {
+  state.preview.id = String(id);
+  previewOpener = opener || null;
+  $("preview").hidden = false;
+  $("preview-title").textContent = "id " + state.preview.id;
+  loadPreview();
+}
+
+function closePreview(restoreFocus) {
+  if (state.preview.id === null && previewOpener === null) return;
+  previewRequestSeq++;
+  state.preview.id = null;
+  const opener = previewOpener;
+  previewOpener = null;
+  $("preview").hidden = true;
+  clear($("preview-body"));
+  setPreviewStatus("", "");
+  if (restoreFocus && opener !== null && opener.isConnected) opener.focus();
+}
+
+async function loadPreview() {
+  const id = state.preview.id;
+  if (id === null) return;
+  const seq = ++previewRequestSeq;
+  clear($("preview-body"));
+  setPreviewStatus("busy", "loading…");
+  try {
+    const body = await api("/api/node/" + id);
+    if (seq !== previewRequestSeq) return;
+    renderPreviewNode(parseNode(body.node));
+    setPreviewStatus("", "");
+  } catch (err) {
+    if (seq !== previewRequestSeq) return;
+    setPreviewStatus("error", err instanceof Error ? err.message : String(err));
+  }
+}
+
+function renderPreviewNode(node) {
+  const body = $("preview-body");
+  clear(body);
+
+  const textCard = el("div", "node-card");
+  textCard.appendChild(el("div", "card-label", "Text · Full"));
+  const pre = el("pre", "preview-text");
+  pre.textContent = node.text || "(no text)";
+  textCard.appendChild(pre);
+  body.appendChild(textCard);
+
+  const specCard = el("div", "node-card");
+  specCard.appendChild(el("div", "card-label", "Key Values"));
+  const addRow = (key, value) => {
+    const row = el("div", "preview-spec");
+    row.appendChild(el("span", "spec-key", key));
+    const cell = el("span", "spec-val");
+    if (value instanceof Node) cell.appendChild(value);
+    else cell.textContent = String(value);
+    row.appendChild(cell);
+    specCard.appendChild(row);
+  };
+  addRow("id", node.id);
+  addRow("type", node.type);
+  addRow("loss", fmtValue(node.loss));
+  addRow("fidelity_norm", fmtValue(node.fidelity_norm));
+  addRow("depth", node.depth);
+  addRow("subtree depth", node.subtree_depth);
+  addRow("arity", node.arity);
+  addRow("parent", node.parent === null ? "none" : chipBtn(node.parent, "→ "));
+  addRow("child ids", node.child_ids.length === 0 ? "none" : node.child_ids.map((id) => chipBtn(id)).reduce((acc, chip) => {
+    acc.appendChild(chip);
+    return acc;
+  }, el("span", "")));
+  addRow("embedding dim", node.embedding_dim);
+  addRow("embedding head", node.embedding_head.map(fmtValue).join(" ") || "—");
+  body.appendChild(specCard);
+
+  const actions = el("div", "preview-actions");
+  const openBtn = el("button", "btn btn-accent", "Open in Node view");
+  openBtn.type = "button";
+  openBtn.addEventListener("click", () => openNode(node.id));
+  actions.appendChild(openBtn);
+  body.appendChild(actions);
+}
+
 // --- flat --------------------------------------------------------------------
 const FLAT_COLUMNS = [
   { key: "id", label: "id", cls: "c-id" },
@@ -1121,6 +1334,7 @@ const FLAT_COLUMNS = [
   { key: "depth", label: "depth", cls: "c-depth" },
   { key: "arity", label: "arity", cls: "c-arity" },
   { key: "text", label: "text", cls: "c-text" },
+  { key: "view", label: "", cls: "c-view" },
 ];
 
 async function loadFlat() {
@@ -1161,7 +1375,7 @@ function makeDataTable(rows, sortable) {
   const headRow = el("tr");
   for (const col of FLAT_COLUMNS) {
     const th = el("th", col.cls);
-    if (sortable && col.key !== "text" && col.key !== "type") {
+    if (sortable && col.key !== "view" && col.key !== "text" && col.key !== "type") {
       const arrow = state.flat.key === col.key ? (state.flat.asc ? " ▲" : " ▼") : "";
       const btn = el("button", "th-sort", col.label + arrow);
       btn.type = "button";
@@ -1192,7 +1406,18 @@ function makeDataTable(rows, sortable) {
     tr.appendChild(el("td", "c-depth", String(row.depth)));
     tr.appendChild(el("td", "c-arity", String(row.arity)));
     tr.appendChild(el("td", "c-text", row.text || "—"));
-    tr.addEventListener("click", () => openNode(row.id));
+    const viewTd = el("td", "c-view");
+    const viewBtn = el("button", "row-view", "view");
+    viewBtn.type = "button";
+    viewBtn.setAttribute("aria-label", "preview node " + row.id);
+    const previewRow = () => openPreview(row.id, viewBtn);
+    viewBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      previewRow();
+    });
+    viewTd.appendChild(viewBtn);
+    tr.appendChild(viewTd);
+    tr.addEventListener("click", previewRow);
     tbody.appendChild(tr);
   }
   table.appendChild(tbody);
@@ -1304,6 +1529,7 @@ const loaders = {
 };
 
 function showTab(name) {
+  closePreview();
   state.active = name;
   for (const tab of Object.keys(loaders)) {
     const on = tab === name;
@@ -1395,6 +1621,12 @@ function bindControls() {
   $("json-fetch").addEventListener("click", loadJson);
   $("json-copy").addEventListener("click", copyJson);
   $("json-full").addEventListener("change", handleJsonFullChange);
+  $("preview-close").addEventListener("click", () => closePreview(true));
+  document.addEventListener("keydown", (ev) => {
+    if (state.preview.id === null) return; // preview closed: Escape does nothing
+    if (ev.key !== "Escape") return;
+    closePreview(true);
+  });
 }
 
 startClock();
