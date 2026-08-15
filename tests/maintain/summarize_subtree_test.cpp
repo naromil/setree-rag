@@ -1514,7 +1514,7 @@ void run_blank_content_retries_identically() {
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
     const std::string second_content =
-        "March 7th called the Antimatter Legion Destruction's goons.";
+        "The quarterly report summarized the team's budget review findings.";
     FakeLLM llm({maintain::ChatResult{.content = "", .reasoning = ""},
                  maintain::ChatResult{.content = second_content, .reasoning = "whatever"}});
 
@@ -1715,10 +1715,10 @@ void run_blank_content_with_reasoning_still_retries() {
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
     const std::string reasoning_draft =
-        "March 7th likened the Antimatter Legion to goons of the Destruction, "
-        "rampaging through the space station like wolves.";
+        "The quarterly report summarized the team's budget review findings, "
+        "projecting higher spending across all departments.";
     const std::string second_content =
-        "March 7th called the Antimatter Legion Destruction's goons.";
+        "The quarterly report summarized the team's budget review findings.";
     FakeLLM llm({maintain::ChatResult{
                      .content = "", .reasoning = "We need to summarize. Draft: " + reasoning_draft},
                  maintain::ChatResult{.content = second_content, .reasoning = "whatever"}});

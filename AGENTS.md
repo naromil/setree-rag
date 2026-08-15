@@ -65,6 +65,15 @@ Remaining findings are deliberate — leave them alone:
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0016 (living docs — update the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
 
+## Documentation literacy
+
+- Before designing or adding anything, search for and read the local `/docs` folders — especially the ADRs — plus CONTEXT.md and architecture.md. Base future decisions on the existing architecture and recorded decisions; do not reinvent or contradict them.
+- If the docs seem stale or conflicting, do not guess — actively ask for clarification before proceeding.
+
+## Code maintainability
+
+- Before writing code, the coder subagent must output a 2-sentence summary proving it read the relevant documentation (what was read, and how the design follows it) and explaining how the design preserves code maintainability.
+
 ## Git hygiene
 
-Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, tests/real-case/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `tests/real-case/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest.
+Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `tests/real-case/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `tests/real-case/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
