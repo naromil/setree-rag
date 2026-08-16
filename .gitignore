@@ -41,7 +41,7 @@ bench-out/
 
 # User-specific files
 archive/
-tests/real-case/*
-!tests/real-case/prompts
-!tests/real-case/README.md
+tests/real_case/*
+!tests/real_case/prompts
+!tests/real_case/README.md
 

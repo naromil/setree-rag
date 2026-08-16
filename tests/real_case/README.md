@@ -23,7 +23,7 @@ The shared resources should not contain any information regarding these user-spe
 ## Components
 
 - **`setr-tester`** — subagent defined in agent file `agents/setr-tester.md` + harness configuration. It is a blank "random end-user agent": no skills, no web, no repo knowledge; it only executes the task prompt it is given. Its permission block is an allow-list (`"*": "deny"` catch-all + explicit allows), so every tool not explicitly allowed — including plugin tools and the other MCP servers — is denied.
-- **MCP server `setr`** — local stdio server `setr-mcp-server`, spawned by your harness at session start, pointing at `tests/real-case/setr.db`. Tools, in registration order: `setr_retrieve`, `setr_trigger_maintain`, `setr_insert`, `setr_build`, `setr_stats`, `setr_reset`. LLM endpoint: any OpenAI-compatible endpoint of your choice (hosted or local), selected via `--llm-base-url` / `--llm-model` / `--max-concurrency` (see Prerequisites).
+- **MCP server `setr`** — local stdio server `setr-mcp-server`, spawned by your harness at session start, pointing at `tests/real_case/setr.db`. Tools, in registration order: `setr_retrieve`, `setr_trigger_maintain`, `setr_insert`, `setr_build`, `setr_stats`, `setr_reset`. LLM endpoint: any OpenAI-compatible endpoint of your choice (hosted or local), selected via `--llm-base-url` / `--llm-model` / `--max-concurrency` (see Prerequisites).
 
 ## Prerequisites
 
@@ -51,7 +51,7 @@ The shared resources should not contain any information regarding these user-spe
    - **Build**: ask the subagent to call `setr_build` after mass extractions or when a rebuild is needed (needs the LLM; requires ≥2 assertions).
    - **Retrieve**: ask a question, e.g. "Using `setr_retrieve`, answer: [question] — quote the retrieved assertions".
    - **Maintain**: ask the subagent to call `setr_trigger_maintain`, then `setr_stats` again.
-6. Ask the subagent to generate a read-only snapshot after any major step: `build/apps/inspect/setr-inspect --db tests/real-case/setr.db --json`. Note the flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. The subagent should report honestly and without inference because it might not understand the task purpose.
+6. Ask the subagent to generate a read-only snapshot after any major step: `build/apps/inspect/setr-inspect --db tests/real_case/setr.db --json`. Note the flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. The subagent should report honestly and without inference because it might not understand the task purpose.
 
 ## Pitfalls
 
