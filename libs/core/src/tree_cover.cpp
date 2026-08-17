@@ -138,15 +138,19 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
             parent_newly_carried = all_children_selected;
         }
 
-        // Pre-commit carry-aware delta (ADR-0017 §4): selecting C_i adds its tokens, but
-        // if P is newly carried its tokens are removed from the non-carried total.
-        const std::size_t delta =
-            tokens_ci - (parent_newly_carried ? estimate_tokens(parent_node.text) : 0);
+        // Pre-commit carry-aware check (ADR-0017 §4): selecting C_i adds its tokens, but
+        // if P is newly carried its tokens are removed from the non-carried total. P's
+        // tokens are already in result_tokens (P was selected, not yet carried), so
+        // result_tokens >= tokens(P) and the subtraction cannot underflow — a child
+        // smaller than its newly-carried parent correctly REDUCES the result.
+        const std::size_t new_result =
+            parent_newly_carried ? result_tokens - estimate_tokens(parent_node.text) + tokens_ci
+                                 : result_tokens + tokens_ci;
 
-        if (result_tokens + delta <= max_tokens) {
+        if (new_result <= max_tokens) {
             // Commit C_i.
             selected.insert(child_id);
-            result_tokens += delta;
+            result_tokens = new_result;
             if (parent_newly_carried) {
                 carried.insert(parent_id);
             }

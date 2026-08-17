@@ -819,7 +819,47 @@ void run_overlap() {
 }
 
 // -----------------------------------------------------------------------------------
-// (s) Quality floor: with tau set, popping stops when the best remaining heap child
+// (s) Carry-delta with a child SMALLER than its newly-carried parent (ADR-0017 §4
+//     underflow regression). root(5)->P(15)->C1(10),C2(10), max=50. Heap trace (all
+//     scores = loss(parent) = 1.0, tie-break child_id asc):
+//       select root (5). Pop P (root newly carried since P is root's only child;
+//       new_result = 5-5+15 = 15; commit P; push C1,C2).
+//       Pop C1 (P not carried; new_result = 15+10 = 25 <= 50; commit).
+//       Pop C2 (P newly carried; new_result = 25-15+10 = 20 <= 50; commit; P carried).
+//     Result {C1, C2} at 20 tokens — P carried and hidden, root carried and hidden.
+//     The OLD delta code computed `tokens_ci - tokens(P) = 10 - 15` as unsigned, which
+//     UNDERFLOWED to a huge number; the check only survived because `result_tokens +
+//     delta` wrapped around (modular arithmetic) to the correct value. The fix makes the
+//     carry-aware computation explicit and robust instead of relying on that wraparound.
+// -----------------------------------------------------------------------------------
+void run_carry_delta_smaller_child() {
+    Builder b;
+    const core::NodeId root = b.internal(5, 1.0F);  // id 0
+    const core::NodeId P = b.internal(15, 1.0F);    // id 1
+    const core::NodeId C1 = b.leaf(10);             // id 2
+    const core::NodeId C2 = b.leaf(10);             // id 3
+    b.link(P, {C1, C2});
+    b.link(root, {P});
+    b.tree.set_root(root);
+
+    TestEmbedder emb;
+    const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
+    const core::Calibration cal{1.0F, std::nullopt, 1.0F};  // no quality floor
+
+    const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 50);
+    assert_valid_within_budget(b.tree, cover, 50, "carry delta smaller child");
+    const std::vector<core::NodeId> ids = selected_ids(cover);
+    CHECK(contains(ids, C1) && contains(ids, C2),
+          "both children must be selected (committing C2 carries P and REDUCES the result)",
+          "carry delta smaller child");
+    CHECK(!contains(ids, P), "the carried parent P must be hidden from the cover",
+          "carry delta smaller child");
+    CHECK(cover.token_count == 20, "token_count = C1 + C2 = 20 (P carried and hidden)",
+          "carry delta smaller child");
+}
+
+// -----------------------------------------------------------------------------------
+// (t) Quality floor: with tau set, popping stops when the best remaining heap child
 //     scores below tau (ADR-0017 §4). root(loss 1.0)->A,B(loss 0.1); A->a1,a2; B->b1,b2,
 //     all 1 token, max=100 (generous — only the floor stops it). A's and B's children
 //     score loss(parent)=0.1 < 0.5, so they are never popped. Result {A, B} at 2 tokens.
@@ -853,7 +893,7 @@ void run_quality_floor() {
 }
 
 // -----------------------------------------------------------------------------------
-// (t) compute_subtree_depths: the whole-tree post-order depth pass must fill every
+// (u) compute_subtree_depths: the whole-tree post-order depth pass must fill every
 //     node's subtree_depth as max root-to-leaf path below it in edges — leaves 0,
 //     parents of leaves 1, a 3-level chain root 2, and a node with children of
 //     different depths takes the max+1. Empty tree is a no-op; a non-leaf node
@@ -942,7 +982,7 @@ void run_compute_subtree_depths() {
 }
 
 // -----------------------------------------------------------------------------------
-// (u) compute_subtree_fidelity_loss: the subtree-scoped DP must reproduce the
+// (v) compute_subtree_fidelity_loss: the subtree-scoped DP must reproduce the
 // canonical whole-tree pass bit-exactly over P's subtree (and leave nodes outside
 // it untouched), the wrapper at the root must equal compute_fidelity_loss
 // bit-exactly, and the guard cases fail fast (nonexistent id -> std::out_of_range,
@@ -1114,6 +1154,7 @@ int main() {
     run_carry_model();
     run_tie_break();
     run_overlap();
+    run_carry_delta_smaller_child();
     run_quality_floor();
     run_compute_subtree_depths();
     run_compute_subtree_fidelity_loss();
