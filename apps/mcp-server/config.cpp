@@ -55,12 +55,12 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
         config_error(path, "top level must be a JSON object");
     }
 
-    // Strict top level: only "calibration", "default_budget", and
-    // "max_concurrency" are known; a typo must fail the boot, not silently
-    // degrade every request.
+    // Strict top level: only "calibration", "default_budget",
+    // "max_concurrency", and "context_window" are known; a typo must fail the
+    // boot, not silently degrade every request.
     for (auto it = doc.begin(); it != doc.end(); ++it) {
         if (it.key() != "calibration" && it.key() != "default_budget" &&
-            it.key() != "max_concurrency") {
+            it.key() != "max_concurrency" && it.key() != "context_window") {
             config_error(path, "unknown key \"" + it.key() + "\"");
         }
     }
@@ -144,6 +144,31 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
         }
     }
 
+    if (const auto window_it = doc.find("context_window"); window_it != doc.end()) {
+        // Integers only (the CLI parse is integer-only too); 0 is technically
+        // accepted here (a window too small to fit any child fails fast at
+        // summarize time) so the only rejections are negatives and
+        // non-integers. Same unsigned-first dispatch as max_concurrency:
+        // is_number_integer() also matches number_unsigned, so the unsigned
+        // branch MUST come first (get<std::int64_t>() would wrap 2^63 into a
+        // negative); the only range check is the size_t cap.
+        if (window_it->is_number_unsigned()) {
+            const std::uint64_t value = window_it->get<std::uint64_t>();
+            if (value > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                config_error(path, "context_window is too large");
+            }
+            cfg.context_window = static_cast<std::size_t>(value);
+        } else if (window_it->is_number_integer()) {
+            const std::int64_t value = window_it->get<std::int64_t>();
+            if (value < 0) {
+                config_error(path, "context_window must be >= 0");
+            }
+            cfg.context_window = static_cast<std::size_t>(value);
+        } else {
+            config_error(path, "context_window must be an integer");
+        }
+    }
+
     return cfg;
 }
 
@@ -159,6 +184,9 @@ void apply_cli_overrides(ServerConfig &cfg, const CliOptions &cli) {
     }
     if (cli.max_concurrency.has_value()) {
         cfg.max_concurrency = *cli.max_concurrency;
+    }
+    if (cli.context_window.has_value()) {
+        cfg.context_window = *cli.context_window;
     }
 }
 

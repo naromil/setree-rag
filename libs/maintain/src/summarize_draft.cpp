@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,14 @@ using setr::core::Embedding;
 using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
+
+// (ADR-0017 §8) The fixed token reserve for the per-child framing, anchor blocks,
+// and budget line when the children TEXTS are hard-truncated to fit the LLM
+// context window. The window is the TOTAL input (system + user + output); the
+// children texts are truncated to fit (context_window - system_prompt - this
+// reserve). 256 tokens is a generous fixed allowance for the "Child N: " lines,
+// anchor blocks, and the budget line — an approximation, documented as such.
+constexpr std::size_t kContextFramingOverheadTokens = 256;
 
 [[noreturn]] void malformed(const std::string &message) {
     throw std::logic_error(message);
@@ -133,47 +142,62 @@ void collect_anchors(const Tree &tree, NodeId child_id, std::size_t d_emb,
 //   Child <n>: <C.text>                     (n = 1-based index)
 // — plus, per child whose ||fidelity(C)|| ≥ opts.epsilon, the anchor block
 //   Anchors for child <n>: <t1>; <t2>; <t3>
-// built from the top-k (Fb″) walk, and the budget line. `m` is the RAW children
-// total (Σ estimate_tokens, computed by the caller's guard pass) — the budget
-// line's informative context clause "children total ≈ m", describing the SOURCE
-// size; `output_budget` is the EFFECTIVE output budget (m, or
-// opts.summary_token_cap when engaged and smaller) — the REQUIREMENT clause
-// "your summary must be ≤ output_budget" and system rule 5's length limit, the
-// SOFT ask only: the (E4) machinery keys to the raw `m`, never to
-// output_budget. A soft output budget never truncates inputs and never
-// rewrites the children-total clause; with the cap disengaged output_budget == m
-// and the line is byte-identical to the pre-cap wording. A child with no
+// built from the top-k (Fb″) walk, and the budget line. `m_sent` is the SENT
+// children total (Σ estimate_tokens of the texts actually sent — the raw total
+// M when no input truncation, or the truncated total M_sent under ADR-0017 §8)
+// — the budget line's informative context clause "children total ≈ m_sent",
+// describing the SOURCE size; `output_budget` is the EFFECTIVE output budget
+// (m_sent, or opts.summary_token_cap when engaged and smaller) — the
+// REQUIREMENT clause "your summary must be ≤ output_budget" and system rule 5's
+// length limit, the SOFT ask only: the (E4) machinery keys to `m_sent`, never
+// to output_budget. A soft output budget never truncates inputs and never
+// rewrites the children-total clause; with the cap disengaged output_budget ==
+// m_sent and the line is byte-identical to the pre-cap wording. A child with no
 // qualifying descendants emits no anchor block; leaves appear ONLY as anchors
 // (full subtrees are never dumped).
+//
+// `truncated_child_texts`, when non-null, holds the per-child texts to send in
+// child_ids order (the input-truncation copies, ADR-0017 §8); a child whose
+// truncated text is EMPTY was omitted by the truncation and its line (and
+// anchors) are skipped entirely — the summary only needs to cover what was
+// sent. When null, every child's stored text is sent in full.
 std::string build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
-                               const SummarizeOptions &opts, std::size_t m,
-                               std::size_t output_budget) {
+                               const SummarizeOptions &opts, std::size_t m_sent,
+                               std::size_t output_budget,
+                               const std::vector<std::string> *truncated_child_texts) {
     const Node &p = tree.node(P);
     std::string content;
     std::size_t n = 1;
+    std::size_t i = 0;  // index into truncated_child_texts (parallel to child_ids)
     for (const NodeId child_id : p.child_ids) {
         const Node &child = tree.node(child_id);
+        const std::string &child_text =
+            (truncated_child_texts != nullptr) ? (*truncated_child_texts)[i] : child.text;
+        ++i;
+        if (child_text.empty()) {
+            continue;  // omitted by input truncation (ADR-0017 §8)
+        }
         require_own_embedding(child, d_emb, "child");
         const float child_fid_norm = fidelity_norm(child, d_emb);
 
-        content += "Child " + std::to_string(n) + ": " + child.text + "\n";
+        content += "Child " + std::to_string(n) + ": " + child_text + "\n";
         if (child_fid_norm >= opts.epsilon) {
             std::vector<Anchor> anchors;
             collect_anchors(tree, child_id, d_emb, opts, anchors);
             if (!anchors.empty()) {
                 content += "Anchors for child " + std::to_string(n) + ": ";
-                for (std::size_t i = 0; i < anchors.size(); ++i) {
-                    if (i > 0) {
+                for (std::size_t k = 0; k < anchors.size(); ++k) {
+                    if (k > 0) {
                         content += "; ";
                     }
-                    content += tree.node(anchors[i].id).text;
+                    content += tree.node(anchors[k].id).text;
                 }
                 content += "\n";
             }
         }
         ++n;
     }
-    content += "Budget: children total \u2248 " + std::to_string(m) +
+    content += "Budget: children total \u2248 " + std::to_string(m_sent) +
                " tokens; your summary must be \u2264 " + std::to_string(output_budget) +
                " tokens.\n";
     return content;
@@ -181,8 +205,8 @@ std::string build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
 
 // The system message: the 5 locked summarization rules. Structure locked by the
 // offset-aware template (ADR-0005 §3); wording is an internal constant. Rule 5's
-// token limit is filled with the concrete OUTPUT budget (the raw children total
-// M, or opts.summary_token_cap when engaged and smaller).
+// token limit is filled with the concrete OUTPUT budget (the sent children total
+// M_sent, or opts.summary_token_cap when engaged and smaller).
 std::string build_system_prompt(std::size_t output_budget) {
     return "You are the tree-maintenance summarizer for a hierarchical knowledge "
            "base. Given the summaries of the children of one parent node — and, for "
@@ -202,7 +226,7 @@ std::string build_system_prompt(std::size_t output_budget) {
 }
 
 // The (E4) correction line appended to the user message on the ONE re-prompt: the
-// previous draft measured X tokens against the raw children total M.
+// previous draft measured X tokens against the sent children total M_sent.
 std::string build_correction_line(std::size_t draft_tokens, std::size_t m) {
     return "Your previous response was " + std::to_string(draft_tokens) + " tokens; the limit is " +
            std::to_string(m) + ". Rewrite the summary so it is at most " + std::to_string(m) +
@@ -210,7 +234,7 @@ std::string build_correction_line(std::size_t draft_tokens, std::size_t m) {
 }
 
 // (E4) deterministic hard truncation, applied only when the draft exceeds the
-// raw children total M — the caller passes M as `budget`: the longest prefix of
+// sent children total M_sent — the caller passes M_sent as `budget`: the longest prefix of
 // `draft` whose token estimate stays ≤ budget, cut at the last
 // whitespace/sentence boundary before the limit (no ellipsis).
 // estimate_tokens(p) = max(1, p.size()/4) ≤ budget holds exactly while
@@ -220,7 +244,7 @@ std::string build_correction_line(std::size_t draft_tokens, std::size_t m) {
 // Trailing whitespace left by a boundary cut is trimmed — trimming never
 // increases the token estimate.
 std::string hard_truncate(std::string_view draft, std::size_t budget) {
-    const std::size_t hard_limit = 4 * budget + 3;
+    const std::size_t hard_limit = std::min(4 * budget + 3, draft.size());
     std::size_t cut = hard_limit;  // fallback: raw cut at the limit (mid-word)
     for (std::size_t i = 0; i < hard_limit; ++i) {
         const char c = draft[i];
@@ -280,66 +304,127 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
     }
 
     // Every child of P must carry a set, ambient-dimension own_embedding and a
-    // computed fidelity (stored-state design decision (B)); their token budget M is
-    // summed in the same boundary pass. estimate_tokens floors at 1, so with ≥ 1
-    // child M is already positive — the M == 0 guard below is belt-and-braces.
-    std::size_t m = 0;
+    // computed fidelity (stored-state design decision (B)); their token budget
+    // M_raw is summed in the same boundary pass. estimate_tokens floors at 1, so
+    // with ≥ 1 child M_raw is already positive — the M_raw == 0 guard below is
+    // belt-and-braces.
+    std::size_t m_raw = 0;
     for (const NodeId child_id : p.child_ids) {
         const Node &child = tree.node(child_id);
         require_own_embedding(child, d_emb, "child");
         (void)fidelity_norm(child, d_emb);
-        m += setr::core::estimate_tokens(child.text);
+        m_raw += setr::core::estimate_tokens(child.text);
     }
-    if (m == 0) {
+    if (m_raw == 0) {
         malformed("summarize_subtree: children token budget M is zero");
     }
 
+    // (ADR-0017 §8) Input truncation: when the children's total tokens exceed the
+    // LLM context window, hard-truncate the children TEXTS (the inputs) to fit —
+    // greedy in child creation order: full text until the budget is exhausted,
+    // the boundary child truncated to the remaining budget, later children
+    // omitted. The ARENA is unchanged: only the texts SENT to the LLM are
+    // truncated. M_sent (the truncated total) replaces M_raw at every site that
+    // keys to it (budget line, (E4) comparison, correction line, hard-truncate
+    // floor, output_budget). When the window is SIZE_MAX (the default for every
+    // stub) or the full input fits, M_sent == M_raw and behavior is byte-identical
+    // to the pre-truncation path.
+    std::size_t m_sent = m_raw;
+    std::vector<std::string> truncated_child_texts;
+    const std::size_t context_window = llm.context_window();
+    if (context_window != std::numeric_limits<std::size_t>::max()) {
+        // Reserve space for the system prompt + per-child framing/anchor/budget
+        // overhead. The system prompt is estimated with the RAW M_raw as the
+        // budget number — the concrete output_budget differs by < 1 token's
+        // worth of digits, so the estimate is stable. The children texts are
+        // truncated to fit (context_window - overhead).
+        const std::size_t overhead =
+            setr::core::estimate_tokens(build_system_prompt(m_raw)) + kContextFramingOverheadTokens;
+        const std::size_t children_budget =
+            (context_window > overhead) ? (context_window - overhead) : 0;
+        if (m_raw > children_budget) {
+            std::size_t remaining = children_budget;
+            for (const NodeId child_id : p.child_ids) {
+                const std::string &text = tree.node(child_id).text;
+                if (remaining == 0) {
+                    truncated_child_texts.push_back(std::string());  // omitted
+                    continue;
+                }
+                const std::size_t child_tokens = setr::core::estimate_tokens(text);
+                if (child_tokens <= remaining) {
+                    truncated_child_texts.push_back(text);  // full
+                    remaining -= child_tokens;
+                } else {
+                    truncated_child_texts.push_back(hard_truncate(text, remaining));  // boundary
+                    remaining = 0;
+                }
+            }
+            m_sent = 0;
+            for (const std::string &text : truncated_child_texts) {
+                if (!text.empty()) {
+                    m_sent += setr::core::estimate_tokens(text);
+                }
+            }
+            if (m_sent == 0) {
+                malformed("summarize_subtree: LLM context window is too small to fit any "
+                          "child text (context_window=" +
+                          std::to_string(context_window) + ")");
+            }
+        }
+    }
+
     // (C1-cap) Soft OUTPUT budget (future-work item 12): opts.summary_token_cap
-    // is an ASK, not an input truncation. Children are sent full and the budget
-    // line's context clause keeps the raw children total M while its REQUIREMENT
-    // clause states the EFFECTIVE output budget (see build_user_content). The
-    // cap is SOFT-ONLY: it shapes system rule 5 and the budget line's
-    // requirement clause, but the (E4) enforcement — the draft-vs-M comparison,
-    // the correction line, and the hard-truncate floor 4·M + 3 — keys to the
-    // raw children total M, never to the cap, so the cap can never fire a
-    // re-prompt or a truncation. When engaged (cap > 0) and smaller than M, the
-    // cap replaces M as the output budget the model is ASKED for. With cap = 0
-    // or cap ≥ M the output budget IS M: byte-identical to the uncapped
-    // behavior.
-    const std::size_t output_budget =
-        opts.summary_token_cap > 0 && opts.summary_token_cap < m ? opts.summary_token_cap : m;
+    // is an ASK, not an input truncation. Children are sent full (or truncated
+    // only by the context window, ADR-0017 §8) and the budget line's context
+    // clause keeps the SENT children total M_sent while its REQUIREMENT clause
+    // states the EFFECTIVE output budget (see build_user_content). The cap is
+    // SOFT-ONLY: it shapes system rule 5 and the budget line's requirement
+    // clause, but the (E4) enforcement — the draft-vs-M_sent comparison, the
+    // correction line, and the hard-truncate floor 4·M_sent + 3 — keys to the
+    // sent children total M_sent, never to the cap, so the cap can never fire a
+    // re-prompt or a truncation. When engaged (cap > 0) and smaller than M_sent,
+    // the cap replaces M_sent as the output budget the model is ASKED for. With
+    // cap = 0 or cap ≥ M_sent the output budget IS M_sent: byte-identical to the
+    // uncapped behavior.
+    const std::size_t output_budget = opts.summary_token_cap > 0 && opts.summary_token_cap < m_sent
+                                          ? opts.summary_token_cap
+                                          : m_sent;
 
     // Context assembly (C1) — children summaries + ε-gated anchors ONLY. The anchor
     // walks validate every descendant they touch; all of this happens before any
     // LLM call, so a malformed tree throws with the tree unmutated.
-    const std::string user_content = build_user_content(tree, P, d_emb, opts, m, output_budget);
+    const std::string user_content =
+        build_user_content(tree, P, d_emb, opts, m_sent, output_budget,
+                           truncated_child_texts.empty() ? nullptr : &truncated_child_texts);
 
-    // (E4)/(14) Draft production with at most TWO LLM calls, keyed to the RAW
-    // children total M (Σ estimate_tokens, computed above): a draft is "over
-    // budget" exactly when estimate_tokens(draft) > M, whatever the soft cap.
-    // There is NO wire cap: the client never sends max_tokens (ADR-0011
-    // amendment), so the endpoint always returns a complete answer and the
-    // ALGORITHM is the only truncator. A reasoning model's thinking
-    // (reasoning_content) is unbounded and never counted — it is captured for
-    // wire fidelity and diagnostics (ChatResult.reasoning) but is NEVER used as
-    // summary text: content is the ONLY summary source, thinking is not a
-    // draft, and harvesting it would commit degenerate reasoning artifacts.
-    // The cap (summary_token_cap) is SOFT-ONLY: it stays in system rule 5 and
-    // the budget line's requirement clause as the optimistic ask, but it never
-    // keys the (E4) comparison, the correction line, or the hard-truncate floor
-    // — all of which key to M, the shared measure of the Parent-Summary Size
-    // Constraint (PART 1). When the first response's content is blank, the
-    // call is retried ONCE with an IDENTICAL request (same messages, no bound
-    // to raise); never more than two calls total. An over-M FIRST-call draft
-    // triggers one (E4) corrective re-prompt — and if that re-prompt comes
-    // back fully blank, the FIRST draft is hard-truncated instead: an over-M
-    // but recoverable draft is never silently erased by an empty commit (still
-    // two calls, still no throw). An over-M retry text goes straight to
-    // deterministic hard truncation at the 4·M + 3 floor (no third call). If
-    // both calls still come back blank, the residual empty draft is committed —
-    // deliberately, WITHOUT throwing (the explicit no-fail-loud override for
-    // this residual case), so a maintenance pass survives a model that keeps
-    // thinking. temperature 0.0: a deterministic maintenance rewrite.
+    // (E4)/(14) Draft production with at most TWO LLM calls, keyed to the SENT
+    // children total M_sent (Σ estimate_tokens of the texts actually sent —
+    // the raw M when no input truncation, the truncated total under ADR-0017
+    // §8): a draft is "over budget" exactly when estimate_tokens(draft) >
+    // M_sent, whatever the soft cap. There is NO wire cap: the client never
+    // sends max_tokens (ADR-0011 amendment), so the endpoint always returns a
+    // complete answer and the ALGORITHM is the only truncator. A reasoning
+    // model's thinking (reasoning_content) is unbounded and never counted — it
+    // is captured for wire fidelity and diagnostics (ChatResult.reasoning) but
+    // is NEVER used as summary text: content is the ONLY summary source,
+    // thinking is not a draft, and harvesting it would commit degenerate
+    // reasoning artifacts. The cap (summary_token_cap) is SOFT-ONLY: it stays
+    // in system rule 5 and the budget line's requirement clause as the
+    // optimistic ask, but it never keys the (E4) comparison, the correction
+    // line, or the hard-truncate floor — all of which key to M_sent, the shared
+    // measure of the Parent-Summary Size Constraint (PART 1). When the first
+    // response's content is blank, the call is retried ONCE with an IDENTICAL
+    // request (same messages, no bound to raise); never more than two calls
+    // total. An over-M_sent FIRST-call draft triggers one (E4) corrective
+    // re-prompt — and if that re-prompt comes back fully blank, the FIRST draft
+    // is hard-truncated instead: an over-M_sent but recoverable draft is never
+    // silently erased by an empty commit (still two calls, still no throw). An
+    // over-M_sent retry text goes straight to deterministic hard truncation at
+    // the 4·M_sent + 3 floor (no third call). If both calls still come back
+    // blank, the residual empty draft is committed — deliberately, WITHOUT
+    // throwing (the explicit no-fail-loud override for this residual case), so
+    // a maintenance pass survives a model that keeps thinking. temperature 0.0:
+    // a deterministic maintenance rewrite.
     ChatParams params;
     params.temperature = 0.0F;
     params.messages = {ChatMessage{"system", build_system_prompt(output_budget)},
@@ -355,11 +440,11 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         // straight to hard truncation; a still-blank text commits as-is (no
         // throw).
         draft.text = llm.complete(params).content;
-        if (setr::core::estimate_tokens(draft.text) > m) {
-            draft.text = hard_truncate(draft.text, m);
+        if (setr::core::estimate_tokens(draft.text) > m_sent) {
+            draft.text = hard_truncate(draft.text, m_sent);
             draft.truncated = true;
         }
-    } else if (setr::core::estimate_tokens(draft.text) > m) {
+    } else if (setr::core::estimate_tokens(draft.text) > m_sent) {
         // (E4) Re-prompt ONCE with the same child/anchor content plus the
         // correction line; never more than 2 LLM calls total. The blank-content
         // retry fires ONLY on a blank first response, so it and this corrective
@@ -367,18 +452,18 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         // this re-prompt, never both. The re-prompt's content passes the same
         // blank check and size check; a fully-blank re-prompt falls back to
         // hard-truncating the FIRST draft — never an empty commit that silently
-        // erases P's existing over-M-but-truncatable draft, and never a third
-        // call.
+        // erases P's existing over-M_sent-but-truncatable draft, and never a
+        // third call.
         const std::string first_draft = draft.text;
         params.messages[1].content =
             user_content + "\n\n" +
-            build_correction_line(setr::core::estimate_tokens(draft.text), m);
+            build_correction_line(setr::core::estimate_tokens(draft.text), m_sent);
         draft.text = llm.complete(params).content;
         if (is_blank(draft.text)) {
-            draft.text = hard_truncate(first_draft, m);
+            draft.text = hard_truncate(first_draft, m_sent);
             draft.truncated = true;
-        } else if (setr::core::estimate_tokens(draft.text) > m) {
-            draft.text = hard_truncate(draft.text, m);
+        } else if (setr::core::estimate_tokens(draft.text) > m_sent) {
+            draft.text = hard_truncate(draft.text, m_sent);
             draft.truncated = true;
         }
     }

@@ -22,16 +22,11 @@ namespace setr::maintain {
 struct MaintainPassResult {
     std::size_t nodes_processed{0};   // nodes the gate-or-flag fired on (leaves never counted)
     std::size_t flattened{0};         // depth-anomaly flattens performed (step 1)
-    std::size_t regrouped{0};         // clustering regroups materialized (step 3)
-    std::size_t deferred{0};          // regroups deferred — (a) the LLM clustering
-                                      // failed after its internal retry, (b) the
-                                      // LLM-path P-capacity gate fired (step 3
-                                      // would push P past arity_cap), or (c) the
-                                      // child set is an infeasible packing (m >
-                                      // arity_cap²). The step-2/step-3 repairs are
-                                      // deterministic and never defer on arity
-                                      // alone.
-    std::size_t truncated{0};         // RC2 attempts that hard-truncated (E4, step 4)
+    std::size_t regrouped{0};         // clustering regroups materialized (step 2)
+    std::size_t deferred{0};          // regroups deferred — the LLM clustering
+                                      // failed after its internal retry. The
+                                      // deterministic regroup never defers.
+    std::size_t truncated{0};         // RC2 attempts that hard-truncated (E4, step 3)
     std::size_t errors{0};            // maintain_subtree calls that threw std::runtime_error
     bool restructure_pending{false};  // any node asked its parent to regroup it
 };

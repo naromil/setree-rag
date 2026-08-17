@@ -570,7 +570,7 @@ RungResult run_rung(std::size_t n, const std::vector<std::string> &corpus,
 
         for (std::size_t repeat = 0; repeat < opts.repeat; ++repeat) {
             const auto query_start = Clock::now();
-            const core::TreeCut cut =
+            const core::TreeCover cut =
                 core::retrieve(build.tree, embedder, calib, query, opts.budget);
             const std::string context = core::assemble_context(cut, opts.budget);
             const auto query_end = Clock::now();

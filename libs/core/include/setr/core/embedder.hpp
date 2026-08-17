@@ -19,7 +19,7 @@ class Embedder {
 
     // The ambient embedding dimensionality d_emb, shared by every embedding this
     // embedder produces. Exposed so a consumer can validate stored fidelity against
-    // it ONCE at the boundary (see tree_cut.cpp) instead of embedding per node on the
+    // it ONCE at the boundary (see tree_cover.cpp) instead of embedding per node on the
     // query path (ADR-0007's 1000ms budget). Must be overridden.
     virtual std::size_t dim() const = 0;
 

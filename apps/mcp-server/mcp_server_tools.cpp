@@ -212,7 +212,7 @@ void register_default_tools(
                 budget = static_cast<std::size_t>(requested);
             }
 
-            const core::TreeCut cut = core::retrieve(tree, embedder, calib, prompt, budget);
+            const core::TreeCover cut = core::retrieve(tree, embedder, calib, prompt, budget);
             const std::string context = core::assemble_context(cut, budget);
             return mcp::McpToolResult{context, /*is_error=*/false};
         });

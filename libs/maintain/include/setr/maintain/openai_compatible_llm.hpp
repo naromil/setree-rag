@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <limits>
 #include <string>
 
 #include "setr/maintain/target_llm.hpp"
@@ -20,6 +22,10 @@ struct OpenAiCompatibleLlmConfig {
     int max_retries{3};    // Bounded retry: max total attempts (including the first),
                            // backoff 250ms / 500ms / 1000ms between retries. Values
                            // < 1 are treated as 1 (a single attempt, never retried).
+    // The model's input context-window size in tokens (ADR-0017 §8): the
+    // summarizer hard-truncates the children TEXTS to fit when their total
+    // exceeds it. SIZE_MAX (the default) = unknown/unbounded — no truncation.
+    std::size_t context_window{std::numeric_limits<std::size_t>::max()};
 };
 
 // The default whole-request transport bound, in seconds (CURLOPT_TIMEOUT_MS =
@@ -74,6 +80,9 @@ class OpenAiCompatibleLlm final : public TargetLLM {
     OpenAiCompatibleLlm &operator=(const OpenAiCompatibleLlm &) = delete;
 
     ChatResult complete(const ChatParams &params) const override;
+
+    // The configured context-window size (SIZE_MAX default = no truncation).
+    std::size_t context_window() const override { return config_.context_window; }
 
   private:
     OpenAiCompatibleLlmConfig config_;  // read-only after construction

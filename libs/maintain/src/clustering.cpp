@@ -72,13 +72,6 @@ Embedding mean_of_members(const std::vector<Embedding> &embeddings,
     return Embedding{std::move(acc)};
 }
 
-// Mean of EVERY embedding (all indices), unnormalized.
-Embedding mean_of_all(const std::vector<Embedding> &embeddings) {
-    std::vector<std::size_t> all(embeddings.size());
-    std::iota(all.begin(), all.end(), std::size_t{0});
-    return mean_of_members(embeddings, all);
-}
-
 // Renumber a partition to dense ids 0..K-1, ordered by the lowest member id.
 // Deterministic: a community's rank is its smallest vertex. Community ids that no
 // vertex references (e.g. communities emptied by a merge) are dropped.
@@ -115,16 +108,12 @@ std::vector<std::size_t> renumber_by_lowest_member(const std::vector<std::size_t
     return out;
 }
 
-// Recursively split one community (member vertex ids, ascending) until every
-// piece fits under `arity_cap`. Final pieces are appended to `out`; each piece
-// stays in ascending vertex order, so a piece's front() is its lowest member.
-void split_oversized(const std::vector<std::size_t> &members,
-                     const std::vector<Embedding> &embeddings, std::size_t arity_cap,
-                     float resolution, std::vector<std::vector<std::size_t>> &out) {
-    if (members.size() <= arity_cap) {
-        out.push_back(members);
-        return;
-    }
+// Recursively sub-cluster one community (member vertex ids, ascending) while
+// Leiden makes progress. Final pieces are appended to `out`; each piece stays in
+// ascending vertex order, so a piece's front() is its lowest member.
+void natural_subcluster(const std::vector<std::size_t> &members,
+                        const std::vector<Embedding> &embeddings, float resolution,
+                        std::vector<std::vector<std::size_t>> &out) {
     // Induced kNN graph over the members' embeddings (k = member_count - 1, so
     // the complete graph on positive-sim pairs), then Leiden at `resolution`.
     std::vector<Embedding> local;
@@ -158,69 +147,15 @@ void split_oversized(const std::vector<std::size_t> &members,
                     sub_members.push_back(members[li]);
                 }
             }
-            split_oversized(sub_members, embeddings, arity_cap, resolution, out);
+            natural_subcluster(sub_members, embeddings, resolution, out);
         }
         return;
     }
 
-    // No progress: similarity-greedy bisection. members.size() > arity_cap >= 1
-    // means at least two members, so both seeds always exist, and each half keeps
-    // at least its seed — the recursion strictly shrinks and terminates.
-    const Embedding centroid = mean_of_all(local);
-
-    // seed1 = the member least similar to the centroid; ties -> lowest vertex id
-    // (iteration over ascending members with a strict < keeps the lowest).
-    std::size_t seed1 = 0;
-    float seed1_cos = std::numeric_limits<float>::infinity();
-    for (std::size_t li = 0; li < local.size(); ++li) {
-        const float c = setr::core::cosine_similarity(local[li], centroid);
-        if (c < seed1_cos) {
-            seed1_cos = c;
-            seed1 = li;
-        }
-    }
-
-    // seed2 = the member (other than seed1) least similar to seed1; same ties.
-    std::size_t seed2 = 0;
-    float seed2_cos = std::numeric_limits<float>::infinity();
-    for (std::size_t li = 0; li < local.size(); ++li) {
-        if (li == seed1) {
-            continue;
-        }
-        const float c = setr::core::cosine_similarity(local[li], local[seed1]);
-        if (c < seed2_cos) {
-            seed2_cos = c;
-            seed2 = li;
-        }
-    }
-
-    // Every other member joins the nearer seed; on a cosine tie the seed with the
-    // lower vertex id wins.
-    const std::size_t seed1_vertex = members[seed1];
-    const std::size_t seed2_vertex = members[seed2];
-    const bool seed1_is_lower = seed1_vertex < seed2_vertex;
-    std::vector<std::size_t> group1;
-    std::vector<std::size_t> group2;
-    group1.reserve(local.size());
-    group2.reserve(local.size());
-    group1.push_back(seed1_vertex);
-    group2.push_back(seed2_vertex);
-    for (std::size_t li = 0; li < local.size(); ++li) {
-        if (li == seed1 || li == seed2) {
-            continue;
-        }
-        const float c1 = setr::core::cosine_similarity(local[li], local[seed1]);
-        const float c2 = setr::core::cosine_similarity(local[li], local[seed2]);
-        // Nearer seed wins; on a cosine tie the seed with the lower vertex id.
-        const bool join_group1 = (c1 > c2) || (c1 == c2 && seed1_is_lower);
-        if (join_group1) {
-            group1.push_back(members[li]);
-        } else {
-            group2.push_back(members[li]);
-        }
-    }
-    split_oversized(group1, embeddings, arity_cap, resolution, out);
-    split_oversized(group2, embeddings, arity_cap, resolution, out);
+    // No progress: Leiden cannot separate the cluster — it is genuinely one
+    // category. Keep it flat (a wide node is not a budget hazard under the heap
+    // retrieval model, ADR-0017 §7).
+    out.push_back(members);
 }
 
 }  // namespace
@@ -386,24 +321,21 @@ std::vector<std::size_t> merge_small_communities(const std::vector<std::size_t> 
     return renumber_by_lowest_member(comm);
 }
 
-std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t> &partition,
-                                           const std::vector<Embedding> &embeddings,
-                                           std::size_t arity_cap, float resolution) {
+std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &partition,
+                                            const std::vector<Embedding> &embeddings,
+                                            float resolution) {
     const std::size_t n = partition.size();
     if (n == 0) {
         return {};
     }
     if (partition.size() != embeddings.size()) {
-        throw std::invalid_argument("enforce_arity_cap: partition and embeddings must have "
+        throw std::invalid_argument("natural_subcluster: partition and embeddings must have "
                                     "the same size");
     }
-    if (arity_cap == 0) {
-        throw std::invalid_argument("enforce_arity_cap: arity_cap must be >= 1");
-    }
     if (resolution <= 0.0F) {
-        throw std::invalid_argument("enforce_arity_cap: resolution must be > 0");
+        throw std::invalid_argument("natural_subcluster: resolution must be > 0");
     }
-    require_same_dimensions(embeddings, "enforce_arity_cap");
+    require_same_dimensions(embeddings, "natural_subcluster");
 
     std::size_t K = 0;
     for (const std::size_t c : partition) {
@@ -418,7 +350,7 @@ std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t> &parti
         if (members[c].empty()) {
             continue;
         }
-        split_oversized(members[c], embeddings, arity_cap, resolution, pieces);
+        natural_subcluster(members[c], embeddings, resolution, pieces);
     }
 
     // Dense renumbering ordered by each piece's lowest member id.

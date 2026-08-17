@@ -16,12 +16,14 @@
 // them again).
 
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -125,9 +127,13 @@ class FakeEmbedder : public core::Embedder {
 // A scripted TargetLLM: call i returns script[i]; a call past the end of the script
 // throws (a test that overshoots the intended call count fails loudly). Every request
 // is copied so the tests can assert prompt shape and the (E4) correction line.
+// `context_window` defaults to SIZE_MAX (no input truncation) so existing tests are
+// byte-identical; a truncation test passes a small window.
 class FakeLLM : public maintain::TargetLLM {
   public:
-    explicit FakeLLM(std::vector<maintain::ChatResult> script) : script_(std::move(script)) {}
+    explicit FakeLLM(std::vector<maintain::ChatResult> script,
+                     std::size_t context_window = std::numeric_limits<std::size_t>::max())
+        : script_(std::move(script)), context_window_(context_window) {}
 
     maintain::ChatResult complete(const maintain::ChatParams &params) const override {
         std::lock_guard<std::mutex> lock(requests_mutex_);
@@ -139,6 +145,8 @@ class FakeLLM : public maintain::TargetLLM {
         return script_[i];
     }
 
+    std::size_t context_window() const override { return context_window_; }
+
     std::size_t call_count() const { return call_count_.load(); }
     // Copies of every request, in call order, taken under the same lock that
     // guards complete()'s push (by value: a copy is the safe surface).
@@ -149,6 +157,7 @@ class FakeLLM : public maintain::TargetLLM {
 
   private:
     std::vector<maintain::ChatResult> script_;
+    std::size_t context_window_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
     mutable std::mutex requests_mutex_;
@@ -189,6 +198,23 @@ std::size_t node_count(const core::Tree &t) {
 
 bool contains(const std::string &haystack, std::string_view needle) {
     return haystack.find(needle) != std::string::npos;
+}
+
+// Extracts the "children total ≈ N tokens" value from a user content string —
+// the budget line's context clause, which reports M_sent (the SENT children
+// total) under input truncation (ADR-0017 §8). Returns 0 when absent.
+std::size_t parse_children_total(const std::string &user) {
+    const std::string marker = "children total \u2248 ";
+    const std::size_t pos = user.find(marker);
+    if (pos == std::string::npos) {
+        return 0;
+    }
+    const std::size_t start = pos + marker.size();
+    std::size_t end = start;
+    while (end < user.size() && std::isdigit(static_cast<unsigned char>(user[end]))) {
+        ++end;
+    }
+    return static_cast<std::size_t>(std::stoull(user.substr(start, end - start)));
 }
 
 float norm2(const std::vector<float> &v) {
@@ -525,8 +551,105 @@ core::Tree make_over_cap_tree() {
     return t;
 }
 
-// -----------------------------------------------------------------------------------
-// (1) Basic rewrite + re-embed + DP (C1/S1/S2-b): an in-budget draft is accepted on
+// Repeats `phrase` until the result is at least `target_chars` long — a compact
+// way to build long, distinct child texts for the input-truncation fixture.
+std::string repeat_phrase(const std::string &phrase, std::size_t target_chars) {
+    std::string out;
+    while (out.size() < target_chars) {
+        out += phrase;
+    }
+    return out;
+}
+
+// A string of EXACTLY `n` characters (repeat `phrase`, then truncate) — lets a
+// fixture pin an exact estimate_tokens count (estimate_tokens = max(1, n/4)).
+std::string exact_text(const std::string &phrase, std::size_t n) {
+    std::string out = repeat_phrase(phrase, n);
+    out.resize(n);
+    return out;
+}
+
+// P(0) with three leaf children: c1 and c2 are SHORT (~30 estimate tokens each),
+// c3 is LONG (~300 estimate tokens), so the raw budget M_raw ≈ 360. The
+// input-truncation arena (ADR-0017 §8): a small LLM context window must
+// hard-truncate the children TEXTS (the inputs) to fit — greedy in child order,
+// so c1 and c2 fit fully and c3 is the boundary child (truncated) — while the
+// arena is unchanged.
+core::Tree make_truncation_tree() {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));
+
+    core::Node c1;
+    c1.text = repeat_phrase("alpha fact one two three four five six seven eight nine ten ", 120);
+    c1.is_leaf = true;
+    c1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(c1));
+    core::Node c2;
+    c2.text = repeat_phrase("beta fact one two three four five six seven eight nine ten ", 120);
+    c2.is_leaf = true;
+    c2.own_embedding = make_emb({2.0F, 0.0F});
+    t.add_node(std::move(c2));
+    core::Node c3;
+    c3.text = repeat_phrase("gamma fact one two three four five six seven eight nine ten ", 1200);
+    c3.is_leaf = true;
+    c3.own_embedding = make_emb({3.0F, 0.0F});
+    t.add_node(std::move(c3));
+
+    t.node(0).child_ids = {1, 2, 3};
+
+    t.set_root(0);
+    return t;
+}
+
+// P(0) with five leaf children: c1 = 30 tokens (120 chars), c2 = 40 tokens (160
+// chars), c3/c4/c5 = 30 tokens each (120 chars), so the raw budget M_raw = 160.
+// The input-truncation arena for the OMITTED-children path (ADR-0017 §8): a
+// context window whose children budget exactly fits c1+c2 (70) leaves
+// `remaining == 0` after child 2, so children 3-5 are OMITTED (empty strings
+// pushed) — the boundary-child branch never fires. The arena is unchanged.
+core::Tree make_omission_tree() {
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(p));
+
+    core::Node c1;
+    c1.text = exact_text("alpha fact one two three four five six seven eight nine ten ", 120);
+    c1.is_leaf = true;
+    c1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(c1));
+    core::Node c2;
+    c2.text = exact_text("beta fact one two three four five six seven eight nine ten ", 160);
+    c2.is_leaf = true;
+    c2.own_embedding = make_emb({2.0F, 0.0F});
+    t.add_node(std::move(c2));
+    core::Node c3;
+    c3.text = exact_text("gamma fact one two three four five six seven eight nine ten ", 120);
+    c3.is_leaf = true;
+    c3.own_embedding = make_emb({3.0F, 0.0F});
+    t.add_node(std::move(c3));
+    core::Node c4;
+    c4.text = exact_text("delta fact one two three four five six seven eight nine ten ", 120);
+    c4.is_leaf = true;
+    c4.own_embedding = make_emb({4.0F, 0.0F});
+    t.add_node(std::move(c4));
+    core::Node c5;
+    c5.text = exact_text("epsilon fact one two three four five six seven eight nine ten ", 120);
+    c5.is_leaf = true;
+    c5.own_embedding = make_emb({5.0F, 0.0F});
+    t.add_node(std::move(c5));
+
+    t.node(0).child_ids = {1, 2, 3, 4, 5};
+
+    t.set_root(0);
+    return t;
+}
 // the first call, P's text/own_embedding are updated, the prompt carries the labeled
 // child summaries + budget line (and never dumps full subtrees), and the post-call
 // fidelity/loss equal the canonical whole-tree DP.
@@ -1790,6 +1913,159 @@ void run_budget_line_states_effective_budget() {
         "budget-line");
 }
 
+// -----------------------------------------------------------------------------------
+// (16) Input truncation (ADR-0017 §8): when the children's total tokens exceed
+// the LLM context window, the children TEXTS (the inputs) are hard-truncated to
+// fit — greedy in child creation order — while the arena is unchanged. M_sent
+// (the truncated total) replaces M at every site that keys to it: the budget
+// line's context clause reports M_sent, and the (E4) draft-vs-budget
+// comparison, correction line, and hard-truncate floor key to M_sent.
+// -----------------------------------------------------------------------------------
+void run_input_truncation() {
+    // (a) Truncation + budget line: a small context window hard-truncates the
+    // children texts; the budget line reports M_sent < M_raw; the arena keeps
+    // the full child texts.
+    {
+        core::Tree tree = make_truncation_tree();
+        core::compute_fidelity_loss(tree, 2);
+        FakeEmbedder emb(2);
+        FakeLLM llm({maintain::ChatResult{.content = "concise summary"}}, /*context_window=*/700);
+
+        const maintain::SummarizeResult res =
+            maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+        CHECK(llm.call_count() == 1, "an in-budget draft needs exactly one call", "trunc-a");
+        CHECK(!res.truncated, "an in-budget draft is never hard-truncated", "trunc-a");
+
+        const std::size_t m_raw = core::estimate_tokens(tree.node(1).text) +
+                                  core::estimate_tokens(tree.node(2).text) +
+                                  core::estimate_tokens(tree.node(3).text);
+        const std::string user = llm.requests()[0].messages[1].content;
+        const std::size_t m_sent = parse_children_total(user);
+        CHECK(m_sent > 0 && m_sent < m_raw,
+              "the budget line must report M_sent, strictly below the raw M_raw", "trunc-a");
+        // Greedy in child order: c1 and c2 (the first two) fit fully; c3 is the
+        // boundary child (truncated, full text absent).
+        CHECK(contains(user, "Child 1: " + tree.node(1).text),
+              "the first child's full text must fit the window", "trunc-a");
+        CHECK(contains(user, "Child 2: " + tree.node(2).text),
+              "the second child's full text must fit the window", "trunc-a");
+        CHECK(contains(user, "Child 3: ") && !contains(user, tree.node(3).text),
+              "the boundary child must be truncated (full text absent)", "trunc-a");
+        // The arena is unchanged: the stored child texts are still the full ones.
+        CHECK(contains(tree.node(1).text, "alpha fact") &&
+                  contains(tree.node(2).text, "beta fact") &&
+                  contains(tree.node(3).text, "gamma fact"),
+              "the arena must keep the full child texts (only the SENT copies are "
+              "truncated)",
+              "trunc-a");
+    }
+
+    // (b) (E4) keys to M_sent: a first draft over M_sent but under M_raw must
+    // trigger exactly one corrective re-prompt whose correction line names
+    // M_sent — never M_raw. If (E4) keyed to M_raw the draft would be accepted
+    // on the first call.
+    {
+        // Probe run: determine M_sent for this fixture + window.
+        core::Tree probe = make_truncation_tree();
+        core::compute_fidelity_loss(probe, 2);
+        FakeEmbedder probe_emb(2);
+        FakeLLM probe_llm({maintain::ChatResult{.content = "ok"}}, /*context_window=*/700);
+        (void)maintain::summarize_subtree(probe, probe_emb, probe_llm, kDefaultOpts, 0);
+        const std::size_t m_sent =
+            parse_children_total(probe_llm.requests()[0].messages[1].content);
+        const std::size_t m_raw = core::estimate_tokens(probe.node(1).text) +
+                                  core::estimate_tokens(probe.node(2).text) +
+                                  core::estimate_tokens(probe.node(3).text);
+        CHECK(m_sent > 0 && m_sent < m_raw, "fixture sanity: M_sent < M_raw", "trunc-b");
+
+        // A draft strictly between M_sent and M_raw: over the sent total (so (E4)
+        // fires) but under the raw total (so it would NOT fire if (E4) keyed to
+        // M_raw).
+        const std::size_t draft_tokens = m_sent + (m_raw - m_sent) / 2;
+        const std::string first(draft_tokens * 4, 'x');  // estimate_tokens = draft_tokens
+        const std::string second = "tight now";
+        core::Tree tree = make_truncation_tree();
+        core::compute_fidelity_loss(tree, 2);
+        FakeEmbedder emb(2);
+        FakeLLM llm(
+            {maintain::ChatResult{.content = first}, maintain::ChatResult{.content = second}},
+            /*context_window=*/700);
+
+        const maintain::SummarizeResult res =
+            maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+        CHECK(core::estimate_tokens(first) > m_sent && core::estimate_tokens(first) < m_raw,
+              "fixture sanity: the draft must be over M_sent but under M_raw", "trunc-b");
+        CHECK(llm.call_count() == 2,
+              "a draft over M_sent (but under M_raw) must trigger exactly one (E4) "
+              "re-prompt — proving (E4) keys to M_sent",
+              "trunc-b");
+        CHECK(tree.node(0).text == second, "the corrected second draft must be committed",
+              "trunc-b");
+        CHECK(!res.truncated, "the corrected draft fits M_sent: no hard truncation", "trunc-b");
+        const std::string correction =
+            "Your previous response was " + std::to_string(core::estimate_tokens(first)) +
+            " tokens; the limit is " + std::to_string(m_sent) +
+            ". Rewrite the summary so it is at most " + std::to_string(m_sent) +
+            " tokens, keeping the same coverage.";
+        CHECK(contains(llm.requests()[1].messages[1].content, correction),
+              "the (E4) correction line must name M_sent — never M_raw", "trunc-b");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (17) Input truncation — OMITTED-children path (ADR-0017 §8): when the children
+// budget exactly fits the first two children, `remaining` hits 0 after child 2
+// and children 3-5 are OMITTED (empty strings pushed) — the boundary-child
+// branch never fires. The omitted children's lines are absent from the sent
+// content, M_sent is the TRUE sent total (c1+c2, with NO phantom tokens from
+// the empty entries — the M1 regression guard), and the arena keeps all five
+// full texts (truncation is read-only over the tree).
+// -----------------------------------------------------------------------------------
+void run_input_truncation_omits_children() {
+    core::Tree tree = make_omission_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    // children_budget = context_window - overhead = 534 - 464 = 70 == c1+c2, so
+    // remaining hits 0 exactly after child 2 and children 3-5 are omitted.
+    FakeLLM llm({maintain::ChatResult{.content = "concise summary"}}, /*context_window=*/534);
+
+    const maintain::SummarizeResult res =
+        maintain::summarize_subtree(tree, emb, llm, kDefaultOpts, 0);
+
+    CHECK(llm.call_count() == 1, "an in-budget draft needs exactly one call", "trunc-omit");
+    CHECK(!res.truncated, "an in-budget draft is never hard-truncated", "trunc-omit");
+
+    const std::size_t m_sent =
+        core::estimate_tokens(tree.node(1).text) + core::estimate_tokens(tree.node(2).text);
+    const std::string user = llm.requests()[0].messages[1].content;
+
+    // (a) children 3-5 are OMITTED: no labeled lines, and their full texts never
+    // appear in the sent content.
+    CHECK(contains(user, "Child 1: " + tree.node(1).text),
+          "the first child's full text must fit the window", "trunc-omit");
+    CHECK(contains(user, "Child 2: " + tree.node(2).text),
+          "the second child's full text must fit the window", "trunc-omit");
+    CHECK(!contains(user, "Child 3:") && !contains(user, "Child 4:") && !contains(user, "Child 5:"),
+          "children 3-5 must be omitted entirely (no labeled lines)", "trunc-omit");
+    CHECK(!contains(user, tree.node(3).text) && !contains(user, tree.node(4).text) &&
+              !contains(user, tree.node(5).text),
+          "the omitted children's full texts must never appear in the sent content", "trunc-omit");
+
+    // (b) M1 regression guard: the budget line reports M_sent = c1+c2 EXACTLY —
+    // no phantom tokens from the omitted (empty) entries.
+    CHECK(parse_children_total(user) == m_sent,
+          "the budget line must report M_sent = c1+c2 exactly (no phantom tokens)", "trunc-omit");
+
+    // (c) the arena is unchanged: all 5 children keep their full texts.
+    CHECK(contains(tree.node(1).text, "alpha fact") && contains(tree.node(2).text, "beta fact") &&
+              contains(tree.node(3).text, "gamma fact") &&
+              contains(tree.node(4).text, "delta fact") &&
+              contains(tree.node(5).text, "epsilon fact"),
+          "the arena must keep all 5 full child texts (truncation is read-only)", "trunc-omit");
+}
+
 }  // namespace
 
 int main() {
@@ -1813,6 +2089,8 @@ int main() {
     run_e4_blank_reprompt_truncates_first_draft();
     run_blank_content_with_reasoning_still_retries();
     run_budget_line_states_effective_budget();
+    run_input_truncation();
+    run_input_truncation_omits_children();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-summarize-subtree-test: ALL CHECKS PASSED\n");

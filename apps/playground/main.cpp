@@ -22,7 +22,7 @@
 #include "setr/core/fidelity.hpp"
 #include "setr/core/query.hpp"
 #include "setr/core/tree.hpp"
-#include "setr/core/tree_cut.hpp"
+#include "setr/core/tree_cover.hpp"
 #include "setr/core/tree_node.hpp"
 #include "setr/embed/onnx_embedder.hpp"
 
@@ -198,28 +198,45 @@ int main() {
     core::Calibration calib{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
     constexpr std::size_t kMaxTokens = 4096;
 
-    std::cout << "\n=== Query path: select_tree_cut + assemble_context (direct) ===\n";
+    std::cout << "\n=== Query path: select_tree_cover + assemble_context (direct) ===\n";
     Timer timer;
-    const core::TreeCut cut = core::select_tree_cut(tree, embedder, q_unit, calib, kMaxTokens);
+    const core::TreeCover cut = core::select_tree_cover(tree, embedder, q_unit, calib, kMaxTokens);
     const std::string context = core::assemble_context(cut, kMaxTokens);
     const double elapsed = timer.elapsed();
 
-    std::cout << "calibration: beta=" << calib.beta << " tau=" << calib.tau
-              << " loss_baseline=" << calib.loss_baseline << '\n';
+    std::cout << "calibration: beta=" << calib.beta;
+    if (calib.tau.has_value()) {
+        std::cout << " tau=" << *calib.tau;
+    }
+    std::cout << " loss_baseline=" << calib.loss_baseline << '\n';
     std::cout << "max_tokens=" << kMaxTokens << " selected=" << cut.nodes.size()
               << " token_count=" << cut.token_count << '\n';
     std::cout << "query path (embed+traverse+assemble): " << timer << '\n';
 
-    std::cout << "\n--- Selected nodes (antichain: one per root-to-leaf path) ---\n";
+    // Per-child capability needs each node's parent; build a parent map once.
+    std::unordered_map<core::NodeId, core::NodeId> parent_of;
+    std::function<void(core::NodeId)> build_parents = [&](core::NodeId id) {
+        for (core::NodeId child : tree.children(id)) {
+            parent_of[child] = id;
+            build_parents(child);
+        }
+    };
+    build_parents(kRoot);
+
+    std::cout << "\n--- Selected nodes (tree cover: every leaf covered at least once) ---\n";
     for (const core::SelectedNode &selected : cut.nodes) {
         const core::Node &node = *selected.node;
-        const float score = core::capability_score(node, q_unit, calib);
+        const auto parent_it = parent_of.find(selected.id);
+        const float score =
+            parent_it == parent_of.end()
+                ? 0.0F  // the root has no parent — no per-child score
+                : core::capability_score(tree.node(parent_it->second), node, q_unit, calib);
         // Annotate which traversal behaviour led to each selection.
         std::string_view behaviour = "leaf (always selected)";
         if (selected.id == kA) {
-            behaviour = "A: capable -> halts branch";
+            behaviour = "A: internal, selected";
         } else if (selected.id == kB) {
-            behaviour = "B: not capable -> would descend";
+            behaviour = "B: internal, selected";
         }
         std::cout << "  depth=" << selected.depth << " id=" << selected.id
                   << (node.is_leaf ? " LEAF " : " INTR ") << " capability=" << std::fixed
@@ -237,7 +254,7 @@ int main() {
     std::cout << "\n=== Public query surface: retrieve + assemble_context ===\n";
     {
         Timer qtimer;
-        const core::TreeCut qcut = core::retrieve(
+        const core::TreeCover qcut = core::retrieve(
             tree, embedder, calib, "how does the user manage their developer tooling?", kMaxTokens);
         const std::string qcontext = core::assemble_context(qcut, kMaxTokens);
         const bool same_cut = (qcut.nodes.size() == cut.nodes.size()) && [&] {

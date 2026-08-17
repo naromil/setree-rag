@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -14,7 +15,8 @@ namespace setr::app {
 //   {
 //     "calibration": { "beta": 1.0, "tau": 0.5, "alpha_1": 1.0 },  // all optional
 //     "default_budget": 4096,                                      // optional
-//     "max_concurrency": 0                                         // optional
+//     "max_concurrency": 0,                                        // optional
+//     "context_window": 8192                                       // optional
 //   }
 //
 // The dynamic baselines (loss_baseline, fidelity_baseline) are NOT config — they
@@ -30,13 +32,19 @@ namespace setr::app {
 // ""` is a parse error (mirrors --db), while an EMPTY SETR_CONFIG env value
 // means "not given".
 struct ServerConfig {
-    float beta{1.0F};                  // capability loss-vs-direction weight (ADR-0006 §1)
-    float tau{0.5F};                   // capability threshold (ADR-0006 §1)
+    float beta{1.0F};  // capability loss-vs-direction weight (ADR-0006 §1)
+    // Optional per-child capability threshold (ADR-0017 §4, §9). Default nullopt: no
+    // quality floor — budget-only stopping.
+    std::optional<float> tau{std::nullopt};
     float alpha_1{1.0F};               // ε = α₁ · fidelity_baseline (ADR-0006 §2a)
     std::size_t default_budget{4096};  // retrieve budget when the tool omits it
     // In-flight LLM summarization calls per build level (ADR-0015 §1). 0 = auto =
     // up to 256; 1 = serial (the determinism oracle); >= 2 = an explicit cap.
     std::size_t max_concurrency{0};
+    // The Target LLM's input context-window size in tokens (ADR-0017 §8): the
+    // summarizer hard-truncates the children TEXTS to fit when their total
+    // exceeds it. SIZE_MAX (the default) = unknown/unbounded — no truncation.
+    std::size_t context_window{std::numeric_limits<std::size_t>::max()};
 };
 
 // The app's full CLI surface (parse_cli lives in main.cpp; declared here so
@@ -63,6 +71,7 @@ struct CliOptions {
     std::optional<float> tau;
     std::optional<std::size_t> default_budget;
     std::optional<std::size_t> max_concurrency;  // 0 = auto, 1 = serial, >= 2 = cap
+    std::optional<std::size_t> context_window;   // --context-window; absent = SIZE_MAX
     bool show_help{false};
 };
 
@@ -72,7 +81,9 @@ struct CliOptions {
 // level or inside calibration — the error names the key), wrong-typed value,
 // non-finite float (1e999 parses to +inf and must not reach the gates),
 // alpha_1 < 0, default_budget < 1 or beyond size_t (mirrors the CLI cap),
-// max_concurrency < 0, non-integer, or beyond size_t (0 = auto is valid).
+// max_concurrency < 0, non-integer, or beyond size_t (0 = auto is valid),
+// context_window < 0, non-integer, or beyond size_t (0 is technically accepted;
+// a window too small to fit any child fails fast at summarize time).
 // Everything is validated BEFORE returning: a partially-valid file never yields a
 // partial config.
 ServerConfig load_config_file(const std::filesystem::path &path);

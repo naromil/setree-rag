@@ -31,7 +31,7 @@ std::optional<std::string_view> child_text(std::string_view line) {
 
 // The summarize prompt's closing line shape: "Budget: children total ≈ <M>
 // tokens; your summary must be ≤ <B> tokens." — the context clause keeps the
-// raw M, the requirement clause states the effective budget B = min(M,
+// sent children total M_sent, the requirement clause states the effective budget B = min(M_sent,
 // summary_token_cap). Returns the parsed M, or nullopt when the line is not
 // the budget line. A budget line that carries no number throws — the prompt
 // shape changed.

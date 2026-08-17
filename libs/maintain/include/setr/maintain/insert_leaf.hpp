@@ -7,53 +7,38 @@
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
 #include "setr/core/tree_store.hpp"
-#include "setr/maintain/arity.hpp"
 
 namespace setr::maintain {
 
 // The outcome of a single deterministic leaf insertion (intake-α, ADR-0007 §9;
 // ADR-0004 §3a). `affected_path` lists, first-to-last, the ancestors whose
-// fidelity/loss were recomputed: [accepting_parent, ..., root]; when the insertion
-// splits a full accepting frame the new internal node N (the leaf's parent) heads
-// the path: [N, accepting_parent, ..., root].
+// fidelity/loss were recomputed: [accepting_parent, ..., root].
 struct InsertResult {
     setr::core::NodeId new_node = 0;                // id of the newly created leaf
     std::vector<setr::core::NodeId> affected_path;  // [leaf_parent, ..., root]
 };
 
 // Insertion knobs of the deterministic leaf-insertion path (intake-α, ADR-0007 §9).
-// `arity_cap` is the hard branching-factor cap (ADR-0004 §2b): the descent never
-// attaches a new leaf to a frame that already holds `arity_cap` children — an
-// over-full frame is repaired BY the insertion itself (its m = min(2, arity_cap − 1)
-// nearest children are folded under a new internal node together with the new
-// leaf, so the fold node holds m + 1 ≤ arity_cap children for every legal cap),
-// so every tree mutation enforces the cap.
-struct InsertOptions {
-    std::size_t arity_cap{kDefaultArityCap};
-};
+// Currently empty: the hard arity cap was removed (ADR-0017 §7) — insert never
+// creates internal nodes, so there is nothing to tune.
+struct InsertOptions {};
 
 // Deterministic leaf insertion — the synchronous, no-LLM part of maintenance. It
 // embeds the assertion once, places the leaf by a top-down greedy descent (P2/D1/S1:
 // descend into the internal child that strictly least increases the attachment
-// fidelity — CAPACITY-AWARE: a frame already holding `options.arity_cap` children
-// is FULL and never accepts; the descent is forced into its best internal child,
-// and an all-leaf-children full frame is SPLIT), attaches it to the accepting
-// frame (or, on a split, folds it with the frame's min(2, arity_cap − 1) nearest
-// children under a NEW internal node), DP-propagates fidelity/loss to the root
-// (PD1, via the canonical whole-tree `core::compute_fidelity_loss`), and persists
-// the mutated tree through `store` (R2-a). Purely arithmetic + one embedder call
-// + one save: NO TargetLLM and NO conflict resolution — refuting-fact
-// reconciliation happens at maintenance time in the RC4 state-machine, never here
-// (ADR-0004 §1b amendment, ADR-0007 §9). See insert_leaf.cpp for the propagation
-// rationale.
+// fidelity; if no internal child exists, attaches to the current frame — insert
+// never creates internal nodes, only build does), attaches it to the accepting
+// frame, DP-propagates fidelity/loss to the root (PD1, via the canonical whole-tree
+// `core::compute_fidelity_loss`), and persists the mutated tree through `store`
+// (R2-a). Purely arithmetic + one embedder call + one save: NO TargetLLM and NO
+// conflict resolution — refuting-fact reconciliation happens at maintenance time in
+// the RC4 state-machine, never here (ADR-0004 §1b amendment, ADR-0007 §9). See
+// insert_leaf.cpp for the propagation rationale.
 //
 // Contracts (fail fast, before mutating the tree):
 //   * `assertion_text` must be blank-free (else std::invalid_argument).
 //   * `embedder.dim() > 0` and `embedder.embed(assertion_text).size() == dim()`
 //     (else std::logic_error).
-//   * `options.arity_cap >= 2` (else std::invalid_argument): a cap of 1 makes
-//     the split undefined — a full frame would hold a single child, and the
-//     split folds min(2, arity_cap − 1) children under the new internal node.
 //   * A non-empty tree must be DP/maintenance-consistent: every node the descent
 //     touches needs a set, ambient-dimension `own_embedding` (else std::logic_error),
 //     and the root must be an internal frame (a leaf root is a malformed maintenance

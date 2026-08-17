@@ -73,6 +73,12 @@ void print_usage(std::ostream &out) {
         << "                       build-tree LLM in-flight calls per level "
            "(default: 0 =\n"
         << "                       auto = up to 256; 1 = serial; >= 2 = explicit cap)\n"
+        << "  --context-window <n> Target LLM input context-window size in tokens "
+           "(default:\n"
+        << "                       unbounded = no input truncation; when set, the "
+           "summarizer\n"
+        << "                       hard-truncates the children texts to fit, ADR-0017 "
+           "§8)\n"
         << "  --config <path>      startup config JSON (default: env "
            "SETR_CONFIG; built-in defaults when neither is given)\n"
         << "  --help               show this usage text\n";
@@ -243,6 +249,14 @@ CliParse parse_cli(int argc, char *argv[]) {
                 return parsed;
             }
             parsed.options.max_concurrency = parsed_concurrency;
+        } else if (arg == "--context-window") {
+            const std::optional<std::string_view> value = value_of();
+            std::size_t parsed_window = 0;
+            if (!value.has_value() || !parse_size(*value, /*min_value=*/1, parsed_window)) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.context_window = parsed_window;
         } else if (arg == "--config") {
             // --config <path> requires a NON-EMPTY value: `--config ""` is a parse
             // error (mirrors --db "" strictness).
@@ -345,6 +359,7 @@ int main(int argc, char *argv[]) {
             config.model = opts.llm_model;
             config.api_key =
                 opts.llm_api_key.empty() ? env_or_empty("SETR_LLM_API_KEY") : opts.llm_api_key;
+            config.context_window = cfg.context_window;
             llm.emplace(std::move(config),
                         opts.llm_timeout_s.value_or(maintain::kDefaultLlmTimeoutS));
         }

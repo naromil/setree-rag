@@ -129,9 +129,6 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     if (opts.k_neighbors == 0) {
         throw std::invalid_argument("build_tree: opts.k_neighbors must be >= 1");
     }
-    if (opts.arity_cap == 0) {
-        throw std::invalid_argument("build_tree: opts.arity_cap must be >= 1");
-    }
 
     Tree tree;
     const std::size_t leaf_count = leaves.size();
@@ -205,20 +202,19 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     for (std::size_t level = 0; level < kMaxLevels; ++level) {
         const std::size_t node_count = current.size();
 
-        // a. Exact-kNN + Leiden + small-community merge + arity-cap enforcement.
+        // a. Exact-kNN + Leiden + small-community merge + natural sub-clustering.
         const Graph graph = knn_graph(embs, opts.k_neighbors);
         std::vector<std::size_t> part = leiden_communities(graph, opts.resolution);
         part = merge_small_communities(part, embs, opts.min_comm_size);
-        part = enforce_arity_cap(part, embs, opts.arity_cap, opts.resolution);
+        part = natural_subcluster(part, embs, opts.resolution);
         const std::size_t community_count =
             part.empty() ? 0 : *std::max_element(part.begin(), part.end()) + 1;
 
         // e. Degenerate guard: no progress (the community count did not decrease
-        // vs the previous level's node count) OR the level cap is reached while
-        // the count is still > 7 — final root over ALL current nodes, arity
-        // violation accepted as the documented last resort.
+        // vs the previous level's node count) OR the level cap is reached —
+        // final root over ALL current nodes (single summarize), then stop.
         const bool no_progress = community_count >= node_count;
-        const bool cap_reached = community_count > 7 && level + 1 == kMaxLevels;
+        const bool cap_reached = level + 1 == kMaxLevels;
         if (no_progress || cap_reached) {
             root =
                 create_summarized_parent(tree, std::move(current), embedder, llm, opts.summarize);
@@ -307,14 +303,7 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
             built = true;
             break;
         }
-        // d. <= 7 communities -> a new root over all of them.
-        if (community_count <= 7) {
-            root =
-                create_summarized_parent(tree, std::move(new_nodes), embedder, llm, opts.summarize);
-            built = true;
-            break;
-        }
-        // d. > 7 communities -> descend one level with the post-summarize
+        // d. > 1 communities -> descend one level with the post-summarize
         // own_embeddings of the new internal nodes.
         current = std::move(new_nodes);
         embs.clear();

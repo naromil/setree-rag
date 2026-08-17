@@ -6,15 +6,15 @@
 #include <string_view>
 
 #include "setr/core/embedding.hpp"
-#include "setr/core/tree_cut.hpp"
+#include "setr/core/tree_cover.hpp"
 
 namespace setr::core {
 
 // The query path's only embedder call: embed `prompt` once and L2-normalize
 // (ADR-0005 §5 step 1-2). Boundary validation happens here — the result is a trusted,
 // typed `Embedding` before any traversal logic touches it (Parse-Don't-Validate, Law 2).
-TreeCut retrieve(const Tree &tree, const Embedder &embedder, const Calibration &cal,
-                 std::string_view prompt, std::size_t max_tokens) {
+TreeCover retrieve(const Tree &tree, const Embedder &embedder, const Calibration &cal,
+                   std::string_view prompt, std::size_t max_tokens) {
     // Early exit: an empty prompt has nothing to retrieve for (and most embedders treat
     // it as a degenerate input). Fail fast with a descriptive error rather than letting a
     // meaningless embedding flow into the traversal.
@@ -38,9 +38,10 @@ TreeCut retrieve(const Tree &tree, const Embedder &embedder, const Calibration &
                                std::to_string(d_emb));
     }
 
-    // The traversal and capability logic all live in select_tree_cut (tree_cut.cpp); this
-    // seam just hands it the trusted normalized prompt embedding and the per-call budget.
-    return select_tree_cut(tree, embedder, q_unit, cal, max_tokens);
+    // The traversal and capability logic all live in select_tree_cover (tree_cover.cpp);
+    // this seam just hands it the trusted normalized prompt embedding and the per-call
+    // budget.
+    return select_tree_cover(tree, embedder, q_unit, cal, max_tokens);
 }
 
 }  // namespace setr::core

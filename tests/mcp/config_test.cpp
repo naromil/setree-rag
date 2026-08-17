@@ -116,39 +116,41 @@ void run_top_level_not_object() {
 void run_defaults_from_empty_object() {
     TempConfigFile file("{}");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.tau, 0.5F) &&
-              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096 &&
-              cfg.max_concurrency == 0,
+    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F) &&
+              cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
+              cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "{} must yield the built-in defaults", "empty object");
 }
 
 void run_partial_calibration() {
     TempConfigFile file(R"({"calibration": {"tau": 0.7}})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.tau, 0.7F), "the present tau must be applied", "partial calibration");
+    CHECK(cfg.tau.has_value() && floats_close(*cfg.tau, 0.7F), "the present tau must be applied",
+          "partial calibration");
     CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.alpha_1, 1.0F) &&
-              cfg.default_budget == 4096 && cfg.max_concurrency == 0,
+              cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
+              cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "absent siblings must keep the built-in defaults", "partial calibration");
 }
 
 void run_empty_calibration_object() {
     TempConfigFile file(R"({"calibration": {}})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.tau, 0.5F) &&
-              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096 &&
-              cfg.max_concurrency == 0,
+    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F) &&
+              cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
+              cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "an empty calibration object must behave exactly like an absent one",
           "empty calibration");
 }
 
 void run_full_file() {
     TempConfigFile file(
-        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 8})");
+        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 8, "context_window": 8192})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.beta, 2.5F) && floats_close(cfg.tau, 0.25F) &&
+    CHECK(floats_close(cfg.beta, 2.5F) && cfg.tau.has_value() && floats_close(*cfg.tau, 0.25F) &&
               floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048 &&
-              cfg.max_concurrency == 8,
-          "a full file must set all five fields", "full file");
+              cfg.max_concurrency == 8 && cfg.context_window == 8192,
+          "a full file must set all six fields", "full file");
 }
 
 // (b) max_concurrency: every valid value — 0 (auto), 1 (serial), >= 2 (cap) —
@@ -161,6 +163,19 @@ void run_max_concurrency_values() {
               "mc values");
         CHECK(cfg.default_budget == 4096, "absent siblings must keep the built-in defaults",
               "mc values");
+    }
+}
+
+// (b) context_window: every valid value must parse and land in the config; the
+// default is SIZE_MAX (no truncation).
+void run_context_window_values() {
+    for (const std::size_t value : {std::size_t{1}, std::size_t{4096}, std::size_t{8192}}) {
+        TempConfigFile file("{\"context_window\": " + std::to_string(value) + "}");
+        const app::ServerConfig cfg = app::load_config_file(file.path);
+        CHECK(cfg.context_window == value, "a valid context_window must land in the config",
+              "cw values");
+        CHECK(cfg.default_budget == 4096, "absent siblings must keep the built-in defaults",
+              "cw values");
     }
 }
 
@@ -259,6 +274,27 @@ void run_max_concurrency_violations() {
           "the unknown-key error must name the offending key", "mc typo key");
 }
 
+void run_context_window_violations() {
+    // Negative is rejected (0 is technically accepted; a window too small to fit
+    // any child fails fast at summarize time).
+    TempConfigFile negative(R"({"context_window": -5})");
+    CHECK(throws_with([&] { (void)app::load_config_file(negative.path); }, ">= 0"),
+          "a negative context_window must be rejected", "cw negative");
+    // Non-integers are rejected with the integer error, like the other sizes.
+    TempConfigFile fractional(R"({"context_window": 4096.5})");
+    CHECK(throws_with([&] { (void)app::load_config_file(fractional.path); }, "integer"),
+          "a fractional context_window is not an integer", "cw fractional");
+    TempConfigFile stringy(R"({"context_window": "lots"})");
+    CHECK(throws_with([&] { (void)app::load_config_file(stringy.path); }, "integer"),
+          "a string context_window must be rejected as the wrong type", "cw string");
+    // The strict top-level check must still catch a typo of the NEW key.
+    TempConfigFile typo(R"({"context_windw": 2})");
+    CHECK(throws_with([&] { (void)app::load_config_file(typo.path); }, "unknown key"),
+          "a typo'd context_window key must still be rejected", "cw typo key");
+    CHECK(throws_with([&] { (void)app::load_config_file(typo.path); }, "context_windw"),
+          "the unknown-key error must name the offending key", "cw typo key");
+}
+
 void run_budget_unsigned_range() {
     // Values above INT64_MAX parse as nlohmann number_unsigned — and on 3.12.0
     // is_number_integer() matches them TOO, so the loader must dispatch on
@@ -325,11 +361,12 @@ void run_cli_wins_over_file() {
     app::apply_cli_overrides(cfg, cli);
     CHECK(floats_close(cfg.beta, 2.0F), "a CLI-present beta must win over the file",
           "merge cli wins");
-    CHECK(floats_close(cfg.tau, 0.7F), "an absent CLI tau must leave the file value",
-          "merge cli wins");
+    CHECK(cfg.tau.has_value() && floats_close(*cfg.tau, 0.7F),
+          "an absent CLI tau must leave the file value", "merge cli wins");
     CHECK(cfg.default_budget == 512, "an absent CLI budget must leave the file value",
           "merge cli wins");
-    CHECK(floats_close(cfg.alpha_1, 1.0F) && cfg.max_concurrency == 0,
+    CHECK(floats_close(cfg.alpha_1, 1.0F) && cfg.max_concurrency == 0 &&
+              cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "untouched defaults must survive the merge", "merge cli wins");
 }
 
@@ -343,19 +380,19 @@ void run_cli_budget_wins_over_file() {
           "merge cli budget");
     CHECK(floats_close(cfg.beta, 2.5F), "an absent CLI beta must leave the file value",
           "merge cli budget");
-    CHECK(floats_close(cfg.tau, 0.5F) && floats_close(cfg.alpha_1, 1.0F),
+    CHECK(!cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F),
           "untouched defaults must survive the merge", "merge cli budget");
 }
 
 void run_file_only() {
     TempConfigFile file(
-        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 6})");
+        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 6, "context_window": 4096})");
     app::ServerConfig cfg = app::load_config_file(file.path);
     app::CliOptions cli;  // no config fields present
     app::apply_cli_overrides(cfg, cli);
-    CHECK(floats_close(cfg.beta, 2.5F) && floats_close(cfg.tau, 0.25F) &&
+    CHECK(floats_close(cfg.beta, 2.5F) && cfg.tau.has_value() && floats_close(*cfg.tau, 0.25F) &&
               floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048 &&
-              cfg.max_concurrency == 6,
+              cfg.max_concurrency == 6 && cfg.context_window == 4096,
           "with no CLI fields the file values must stand", "merge file only");
 }
 
@@ -363,9 +400,9 @@ void run_defaults_only() {
     app::ServerConfig cfg;  // built-in defaults
     app::CliOptions cli;    // no file, no CLI fields
     app::apply_cli_overrides(cfg, cli);
-    CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.tau, 0.5F) &&
-              floats_close(cfg.alpha_1, 1.0F) && cfg.default_budget == 4096 &&
-              cfg.max_concurrency == 0,
+    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F) &&
+              cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
+              cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "no file and no CLI must yield the built-in defaults", "merge defaults");
 }
 
@@ -394,6 +431,24 @@ void run_max_concurrency_merge() {
           "an absent CLI max_concurrency must leave the file value", "merge mc file");
 }
 
+// (e) context_window merge: CLI > file > defaults.
+void run_context_window_merge() {
+    TempConfigFile file(R"({"context_window": 4096})");
+    app::ServerConfig cfg = app::load_config_file(file.path);
+
+    app::CliOptions cli;
+    cli.context_window = 8192;
+    app::apply_cli_overrides(cfg, cli);
+    CHECK(cfg.context_window == 8192, "a CLI-present context_window must win over the file",
+          "merge cw cli");
+
+    app::ServerConfig cfg_file_only = app::load_config_file(file.path);
+    app::CliOptions no_cli;  // absent -> the file value stands
+    app::apply_cli_overrides(cfg_file_only, no_cli);
+    CHECK(cfg_file_only.context_window == 4096,
+          "an absent CLI context_window must leave the file value", "merge cw file");
+}
+
 }  // namespace
 
 int main() {
@@ -406,6 +461,7 @@ int main() {
     run_empty_calibration_object();
     run_full_file();
     run_max_concurrency_values();
+    run_context_window_values();
 
     run_unknown_top_level_key();
     run_unknown_calibration_key();
@@ -416,12 +472,14 @@ int main() {
     run_negative_alpha1();
     run_budget_violations();
     run_max_concurrency_violations();
+    run_context_window_violations();
     run_budget_unsigned_range();
     run_max_concurrency_unsigned_range();
 
     run_cli_wins_over_file();
     run_cli_budget_wins_over_file();
     run_max_concurrency_merge();
+    run_context_window_merge();
     run_file_only();
     run_defaults_only();
 

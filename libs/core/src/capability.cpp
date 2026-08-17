@@ -1,17 +1,38 @@
 #include "setr/core/capability.hpp"
 
+#include <cstddef>
+#include <vector>
+
 #include "setr/core/embedding.hpp"
 #include "setr/core/tree_node.hpp"
 
 namespace setr::core {
 
-float capability_score(const Node &node, const Embedding &q_unit, const Calibration &cal) {
-    // capability(P, q) = dot(q_unit, fidelity(P)) + β · loss(P) / loss_baseline
-    // An empty fidelity vector (DP not yet run) contributes no directional signal.
-    float directional = 0.0F;
-    if (!node.fidelity.empty()) {
-        directional = q_unit.dot(Embedding{node.fidelity});
+float capability_score(const Node &parent, const Node &child, const Embedding &q_unit,
+                       const Calibration &cal) {
+    // capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) /
+    // loss_baseline (ADR-0017 §3). The directional term is per-child: the specific child whose
+    // direction the prompt cares about. All quantities are stored (ADR-0009). An empty
+    // component contributes nothing (empty vector = zero contribution).
+    const std::size_t d_emb = q_unit.dim();
+    std::vector<float> direction(d_emb, 0.0F);
+    if (!child.own_embedding.values.empty()) {
+        for (std::size_t i = 0; i < d_emb; ++i) {
+            direction[i] += child.own_embedding.values[i];
+        }
     }
+    if (!child.fidelity.empty()) {
+        for (std::size_t i = 0; i < d_emb; ++i) {
+            direction[i] += child.fidelity[i];
+        }
+    }
+    if (!parent.own_embedding.values.empty()) {
+        for (std::size_t i = 0; i < d_emb; ++i) {
+            direction[i] -= parent.own_embedding.values[i];
+        }
+    }
+    const float directional = q_unit.dot(Embedding{std::move(direction)});
+
     // loss(P) / loss_baseline is a scale-adaptive safeguard (ADR-0006 §1): the ratio
     // keeps β unit-free across embedders. loss_baseline is the median loss over
     // internal nodes, auto-computed by the periodic walk. In the capable regime the
@@ -21,14 +42,10 @@ float capability_score(const Node &node, const Embedding &q_unit, const Calibrat
     // a zero loss term and keep the formula exact in the normal (loss_baseline > 0) case.
     float loss_ratio = 0.0F;
     if (cal.loss_baseline > 0.0F) {
-        loss_ratio = node.loss / cal.loss_baseline;
+        loss_ratio = parent.loss / cal.loss_baseline;
     }
     const float loss_term = cal.beta * loss_ratio;
     return directional + loss_term;
-}
-
-bool is_capable(const Node &node, const Embedding &q_unit, const Calibration &cal) {
-    return capability_score(node, q_unit, cal) < cal.tau;
 }
 
 }  // namespace setr::core

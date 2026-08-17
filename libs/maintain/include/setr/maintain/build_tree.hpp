@@ -8,7 +8,6 @@
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
 #include "setr/core/tree_store.hpp"
-#include "setr/maintain/arity.hpp"
 #include "setr/maintain/summarize_subtree.hpp"
 #include "setr/maintain/target_llm.hpp"
 
@@ -23,13 +22,13 @@ struct LeafInput {
 // Build knobs of the deterministic initial-build pipeline (ADR-0004 §2a-§2b;
 // ADR-0006 §4 HC2 + §7 exact-kNN amendment). `resolution` is the Leiden
 // modularity gamma; `min_comm_size` the post-Leiden merge floor; `k_neighbors`
-// the exact-kNN neighborhood size; `arity_cap` the hard branching-factor cap;
-// `summarize` the offset-aware summarizer knobs (ADR-0005 §3).
+// the exact-kNN neighborhood size; `summarize` the offset-aware summarizer knobs
+// (ADR-0005 §3). The hard arity cap was removed (ADR-0017 §7): hierarchy emerges
+// from Leiden community detection, not a forced branching-factor bound.
 struct BuildOptions {
     float resolution{1.0F};
     std::size_t min_comm_size{4};
     std::size_t k_neighbors{32};
-    std::size_t arity_cap{kDefaultArityCap};
     // Maximum number of in-flight LLM summarization calls per level
     // (ADR-0015 §1). 0 = auto = up to 256 in-flight calls; 1 = serial (the
     // determinism oracle — byte-identical to the pre-concurrency path);
@@ -47,7 +46,7 @@ struct BuildResult {
 };
 
 // Full deterministic initial build (ADR-0004 §2a / TC4, ADR-0006 §7): exact-kNN
-// + Leiden + small-community merge + arity-cap enforcement per level, recursive
+// + Leiden + small-community merge + natural sub-clustering per level, recursive
 // clustering of parent summaries until one root remains, offset-aware
 // summarization of every internal node. The build persists INSIDE at the end via
 // `store.save_tree(tree)` (even when empty); the caller owns the store.
@@ -55,7 +54,7 @@ struct BuildResult {
 // Shape of the pipeline (per level, hard-capped at 16 clustering levels):
 //   a. g = knn_graph(embs, k_neighbors); part = leiden_communities(g, resolution);
 //      part = merge_small_communities(part, embs, min_comm_size);
-//      part = enforce_arity_cap(part, embs, arity_cap, resolution).
+//      part = natural_subcluster(part, embs, resolution).
 //   b. One internal node per community (ascending community id) whose children
 //      are the community's member nodes (ascending) and whose birth
 //      own_embedding is the mean of the members' own_embeddings (dimension
@@ -74,15 +73,12 @@ struct BuildResult {
 //      each new node is made the root of the partial arena just before its
 //      own summarize, so the DP reaches it (it has no parent yet); the final
 //      set_root happens at convergence.
-//   d. 1 community -> that node is the root. <= 7 communities -> a NEW root over
-//      all the new nodes (single summarize). > 7 -> the new nodes become the
+//   d. 1 community -> that node is the root. > 1 -> the new nodes become the
 //      next level's current set (with their POST-SUMMARIZE own_embeddings) and
 //      the loop continues.
 //   e. Degenerate guard: no progress (community count did not decrease vs the
-//      previous level's node count) OR the level cap is reached while the
-//      community count is still > 7 -> a final root over ALL current nodes
-//      (single summarize; an arity violation is accepted and documented as the
-//      last resort), then stop.
+//      previous level's node count) OR the level cap is reached -> a final root
+//      over ALL current nodes (single summarize), then stop.
 //
 // After the loop: compute_subtree_depths(tree) (the final summarize already ran
 // the canonical fidelity DP from the root), then store.save_tree(tree).
@@ -94,8 +90,8 @@ struct BuildResult {
 // Contracts (fail fast, BEFORE any tree mutation or LLM call):
 //   * embedder.dim() > 0 (else std::logic_error).
 //   * every leaf text must be non-blank (else std::invalid_argument).
-//   * opts.resolution > 0, opts.min_comm_size >= 1, opts.k_neighbors >= 1,
-//     opts.arity_cap >= 1 (else std::invalid_argument).
+//   * opts.resolution > 0, opts.min_comm_size >= 1, opts.k_neighbors >= 1
+//     (else std::invalid_argument).
 //   * embedder.embed(text).size() == embedder.dim() for every embedded text
 //     (else std::logic_error).
 //   * summarize_subtree's own contracts apply to each summarize call (fail-fast

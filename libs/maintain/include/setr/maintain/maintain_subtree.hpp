@@ -7,7 +7,6 @@
 #include "setr/core/embedder.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
-#include "setr/maintain/arity.hpp"
 #include "setr/maintain/target_llm.hpp"
 
 namespace setr::maintain {
@@ -36,12 +35,8 @@ struct MaintainOptions {
                               // breaches iff C_k.subtree_depth >
                               // median(subtree_depth of P's children) + delta.
     float resolution{1.0F};   // Leiden modularity resolution for the deterministic
-                              // regroup paths (step 2, step 3 |S| ≥ k_min; slice 4f):
+                              // regroup path (step 2 |S| ≥ k_min; slice 4f):
                               // higher → more, smaller groups.
-    std::size_t arity_cap{kDefaultArityCap};  // hard branching-factor cap (ADR-0004 §2b)
-                                              // enforced by EVERY mutation: steps 1-3 never
-                                              // materialize a parent with more children
-                                              // than this.
 };
 
 // The outcome of one maintain_subtree call. Exactly one structural action can fire
@@ -50,44 +45,35 @@ struct MaintainOptions {
 struct MaintainResult {
     bool flattened{false};           // depth-anomaly promotion performed (step 1): one
                                      // grandchild moved up to P, then re-summarized.
-    bool regrouped{false};           // clustering-based regroup performed (step 3): the
+    bool regrouped{false};           // clustering-based regroup performed (step 2): the
                                      // anomalous child's children were re-partitioned.
     bool truncated{false};           // the last summarize call hard-truncated (E4) —
-                                     // lossy by construction (step 4 escalation).
+                                     // lossy by construction (step 3 escalation).
     bool deferred{false};            // a regroup was needed but could not run and was
-                                     // NOT materialized — (a) the LLM clustering
-                                     // failed after its internal retry, (b) the
-                                     // LLM-path P-capacity gate fired (step 3 would
-                                     // push P past arity_cap), or (c) the child set
-                                     // is an infeasible packing (m > arity_cap² — the
-                                     // count cannot fit under the cap; degenerate-tree
-                                     // territory). No change was made.
+                                     // NOT materialized — the LLM clustering failed
+                                     // after its internal retry. No change was made.
     bool restructure_needed{false};  // RC2 floor failed after N = 2 re-summary attempts
-                                     // (step 4) — the parent of P must regroup P's
+                                     // (step 3) — the parent of P must regroup P's
                                      // children on its next pass (flagged in the sweep).
 };
 
 // The RC4 maintenance gate (ADR-0006 §3): a node needs maintenance iff either leg
-// breaches its calibrated baseline or the structural arity leg breaches the
-// branching-factor cap —
+// breaches its calibrated baseline —
 //   node.loss > opts.lambda_loss · cal.loss_baseline
 //   || node.fidelity || > opts.lambda_fid · cal.fidelity_baseline
-//   node.child_ids.size() > opts.arity_cap
 // A total, pure predicate over stored state: it never throws and never mutates.
 // `||node.fidelity||` is the L2 norm of the stored vector; an EMPTY fidelity
 // contributes norm 0 (leaves, and nodes whose DP has not run, are never gated by
-// the fidelity leg — the sweep skips leaves anyway). The arity leg is the
-// structural one: an over-arity parent is ALWAYS due — the sweep must visit it so
-// maintain_subtree step 2 can repair it. Leaves have empty child_ids (0 >
-// arity_cap is false for any arity_cap ≥ 1), so the leg is inert for them.
+// the fidelity leg — the sweep skips leaves anyway). The arity leg was removed
+// (ADR-0017 §7): a wide node is not a budget hazard under the heap retrieval
+// model, so an over-arity parent is NOT automatically due.
 bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibration &cal,
                        const MaintainOptions &opts);
 
 // The RC4 maintainer state machine for ONE subtree rooted at P (ADR-0005 §4,
 // ADR-0006 §3): the metric-gated walk that decides, in order, whether to flatten a
-// depth-anomalous child, repair an arity-breach (deterministic Leiden regroup),
-// regroup an anomalous or flagged child's children, or re-summarize P against the
-// RC2 floor.
+// depth-anomalous child, regroup an anomalous or flagged child's children, or
+// re-summarize P against the RC2 floor.
 //
 // Exactly ONE step can fire per call — the first trigger that fires executes and
 // returns; there is NO recursion inside maintain_subtree (the caller drives the
@@ -98,48 +84,29 @@ bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibrati
 //     the breaching child with the MAXIMUM subtree_depth (tie → lowest NodeId). If
 //     C_k has fewer than 2 children the flatten is impossible (promoting its only
 //     child would strand C_k as a childless internal — the arena has no node
-//     deletion) OR P is at the branching-factor cap (promoting G* would push P past
-//     opts.arity_cap — the machine falls through so step 2 can repair P if it is
-//     actually over). Otherwise G* = C_k's child with the maximum subtree_depth
+//     deletion). Otherwise G* = C_k's child with the maximum subtree_depth
 //     (tie → lowest NodeId) is removed from C_k.child_ids and appended to
 //     P.child_ids (remaining children keep their order), then
 //     summarize_subtree(C_k) and summarize_subtree(P) run bottom-up, then
-//     compute_subtree_depths. Returns {flattened = true}.
+//     compute_subtree_depths. Returns {flattened = true}. P ALWAYS accepts the
+//     promoted grandchild — the arity cap was removed (ADR-0017 §7).
 //
-//   Step 2 — arity anomaly → deterministic Leiden-based regroup (slice 4f intent
-//     landed; ADR-0004 §2b). If P has more than opts.arity_cap children, its child
-//     set is re-partitioned by cluster_children_into_groups (bounded BOTH in group
-//     count and group size by arity_cap), then materialized UNIFORMLY under P:
-//     singleton members stay direct children of P, every ≥2-member group becomes a
-//     new group node (text "", birth embedding = members' mean) appended to P —
-//     P's arity becomes the group count ≤ arity_cap by construction. Summarize
-//     bottom-up (new group nodes in creation order, then P), refresh depths, return
-//     {regrouped = true}. No-change short-circuits (all singletons / one group
-//     holding all with size ≤ cap) return {} — parity with step 3. An infeasible
-//     packing (m > arity_cap² children — the count cannot fit under the cap;
-//     degenerate-tree territory, cf. ADR-0014 degenerate root) returns
-//     {deferred = true}, tree untouched.
-//
-//   Step 3 — RC3 loss anomaly / flagged child → regroup that child's children.
+//   Step 2 — RC3 loss anomaly / flagged child → regroup that child's children.
 //     Find the child C_k of P with the LOWEST NodeId such that
 //     flagged_children.contains(C_k) OR loss(C_k) > 3 · median(loss of P's
-//     children). If none, fall through to step 4. Otherwise regroup C_k's children
+//     children). If none, fall through to step 3. Otherwise regroup C_k's children
 //     S:
-//       * S.size() ≥ k_min (5) → the deterministic Leiden path: the same
-//         cluster_children_into_groups + uniform materialization, but under C_k
-//         (NOT the re-purpose shape): C_k.child_ids = [singleton member ids + new
-//         group node ids] in helper order; P is NOT touched — no P-insertion on
-//         this path. Summarize each new node then C_k, refresh depths, return
-//         {regrouped = true}. An infeasible packing (m > arity_cap²) returns
-//         {deferred = true}, tree untouched. (ADR-0006 §3d keeps the
-//         LLM-facilitated path for |S| < k_min.)
+//       * S.size() ≥ k_min (5) → the deterministic Leiden path: cluster S via
+//         cluster_children_into_groups (Leiden over the complete graph on
+//         positive-sim pairs — no arity bound; group nodes hold whatever Leiden
+//         assigns, ADR-0017 §7) and materialize UNIFORMLY under C_k (NOT the
+//         re-purpose shape): C_k.child_ids = [singleton member ids + new group
+//         node ids] in helper order; P is NOT touched — no P-insertion on this
+//         path. Summarize each new node then C_k, refresh depths, return
+//         {regrouped = true}. (ADR-0006 §3d keeps the LLM-facilitated path for
+//         |S| < k_min.)
 //       * Else LLM-cluster S (cluster_children_llm). On clustering failure after
 //         its internal retry → {deferred = true}, no change (tree untouched).
-//         Before materializing: the P-capacity gate — the regroup appends one new
-//         sibling of C_k per non-singleton group beyond the FIRST (which
-//         re-purposes C_k); if that would push P past opts.arity_cap →
-//         {deferred = true}, tree untouched (the next pass's step 2 repairs P's
-//         arity first).
 //       * If every group is a singleton OR exactly one group holds all of S →
 //         no-change short-circuit: {} (regrouped = false), no structural change.
 //       * Materialize (no node deletion anywhere): every non-singleton group gets
@@ -151,9 +118,10 @@ bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibrati
 //         group's new node is appended to P.child_ids (new siblings of C_k). Then
 //         summarize_subtree runs bottom-up over each new group node (creation
 //         order), then C_k, then P; then compute_subtree_depths. Returns
-//         {regrouped = true}.
+//         {regrouped = true}. The regroup ALWAYS materializes — the P-capacity
+//         gate was removed (ADR-0017 §7).
 //
-//   Step 4 — RC2 re-summarize attempts (only when no structural trigger fired).
+//   Step 3 — RC2 re-summarize attempts (only when no structural trigger fired).
 //     floor = 1.5 · median({ ||fidelity(C_i)|| : C_i children of P }). Attempt 1:
 //     summarize_subtree(P); if !truncated && ||fidelity(P)|| < floor → {}. Attempt
 //     2: same; on success → {} (truncated is false here by the guard). If both
@@ -169,11 +137,11 @@ bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibrati
 //   * P must be internal (else std::logic_error) and have ≥ 1 child (else
 //     std::logic_error).
 //   * embedder.dim() must be positive (else std::logic_error).
-//   * The step-3 regroup target C_k must be internal with ≥ 1 child — a flagged or
+//   * The step-2 regroup target C_k must be internal with ≥ 1 child — a flagged or
 //     loss-anomalous LEAF (or childless internal) is a malformed trigger (else
 //     std::logic_error). Leaves cannot breach the loss gate (their loss is 0), so
 //     this can only be reached by an ill-formed flagged set.
-//   * Step 3/4 read stored fidelity with the ambient dimension demanded: a node
+//   * Step 2/3 read stored fidelity with the ambient dimension demanded: a node
 //     whose fidelity is missing or wrong-sized throws std::logic_error (the
 //     stored-state design decision (B) shared with insert_leaf/summarize_subtree).
 //

@@ -58,8 +58,12 @@ merge_small_communities(const std::vector<std::size_t> &partition,
                         const std::vector<setr::core::Embedding> &embeddings,
                         std::size_t min_comm_size);
 
-// Recursive arity-cap enforcement (ADR-0004 §2b: branching factor <= arity_cap).
-// Every community larger than `arity_cap` is split until every piece fits:
+// Natural sub-clustering (ADR-0017 §7): recursively Leiden-sub-cluster every
+// community while Leiden makes progress, stop when it doesn't (regardless of
+// size). A community of 500 that Leiden splits into 3 -> 3 children; a community
+// of 500 that Leiden does not split -> 1 node with 500 children (flat, but
+// genuinely one category — a wide node is not a budget hazard under the heap
+// retrieval model).
 //
 //   1. Build the induced kNN graph over the community's member embeddings with
 //      k = member_count - 1 (the complete graph on positive-sim pairs, same
@@ -67,25 +71,20 @@ merge_small_communities(const std::vector<std::size_t> &partition,
 //   2. If Leiden found >= 2 sub-communities AND the largest one is strictly
 //      smaller than the current community (progress), recurse on each
 //      sub-community.
-//   3. Otherwise (Leiden cannot separate the cluster) fall back to a
-//      similarity-greedy bisection that ALWAYS makes progress: seed1 = the
-//      member least similar to the community centroid, seed2 = the member least
-//      similar to seed1, every other member joins the nearer seed (cosine; ties
-//      -> the seed with the lower vertex id), then recurse on both halves. Each
-//      half keeps at least its seed, so the recursion terminates.
+//   3. Otherwise (Leiden cannot separate the cluster) keep it flat — the
+//      community is genuinely one category.
 //
 // The refined partition is RENUMBERED dense (ids 0..K-1) ordered by each
 // piece's lowest member id; pieces never cross an input community boundary.
 //
 // @param partition    partition[v] = community id (every vertex assigned)
 // @param embeddings   one embedding per vertex (must equal partition.size())
-// @param arity_cap    hard branching-factor cap (>= 1, else std::invalid_argument)
 // @param resolution   Leiden modularity resolution (must be > 0, else
 //                     std::invalid_argument)
 //
 // @throws std::invalid_argument on the size/dimension contract violations above
-std::vector<std::size_t> enforce_arity_cap(const std::vector<std::size_t> &partition,
-                                           const std::vector<setr::core::Embedding> &embeddings,
-                                           std::size_t arity_cap, float resolution);
+std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &partition,
+                                            const std::vector<setr::core::Embedding> &embeddings,
+                                            float resolution);
 
 }  // namespace setr::maintain

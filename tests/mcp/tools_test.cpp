@@ -19,11 +19,12 @@
 //                      C2(4, {0.5,0.5}) -> D(5, {0.5,0.5}) -> L3(6, {1,0}), L4(7, {0,1})
 // Internal losses {C1: 5.0, C2: 0.0, D: 0.0, P: 2.5}, norms {5.0, 0, 0, 0}.
 //
-// With the zero-vector prompt embedding and calib {beta=1, tau=0.5, baselines 1.0}:
-// capability(P)=2.5 and capability(C1)=5.0 are >= tau (not capable -> descend),
-// capability(C2)=0 < tau (capable -> select, halt) — so the default-budget cut is
+// With the zero-vector prompt embedding and calib {beta=1, tau=0.5, baselines 1.0},
+// the per-child score is loss(parent) (directional term is 0): children of P score
+// 2.5, children of C1 score 5.0, children of C2/D score 0.0. The tau=0.5 quality
+// floor stops before D/L3/L4 (score 0.0 < 0.5), so the default-budget cover is
 // {L1, L2, C2}, and a budget-2 call (which cannot hold L1+L2+C2 at 3 tokens)
-// collapses the root frame to {P}.
+// selects {C1, C2} (root P carried) and discards every leaf.
 
 #include <atomic>
 #include <cmath>
@@ -678,9 +679,9 @@ void run_retrieve_happy_path() {
 
 void run_retrieve_explicit_budget() {
     ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
-    // A budget of 2 cannot hold L1+L2+C2 (3 tokens): C2's overflow surfaces to the
-    // ROOT frame (C2 is a child of P, not of C1), so the whole P frame collapses to
-    // the root {P} at 1 token — the explicit budget must be honored.
+    // A budget of 2 cannot hold L1+L2+C2 (3 tokens): the heap selects C1 and C2
+    // (each 1 token, carrying the root P) and discards every leaf (2+1>2). The
+    // explicit budget must be honored — the cover is {C1, C2} at 2 tokens.
     const nlohmann::json response = send(
         fx.server,
         R"({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"prompt","budget":2}}})",
@@ -688,11 +689,10 @@ void run_retrieve_explicit_budget() {
     CHECK(!is_tool_error(response), "a bounded retrieve must not be an error result",
           "retrieve budget 2");
     const std::string context = tool_text(response);
-    CHECK(context.find('P') != std::string::npos,
-          "budget 2 must collapse the root frame to the root representative", "retrieve budget 2");
-    CHECK(context.find("L1 fact") == std::string::npos &&
-              context.find("L2 fact") == std::string::npos &&
-              context.find("C1") == std::string::npos,
+    CHECK(context.find("C1") != std::string::npos && context.find("C2") != std::string::npos,
+          "budget 2 must select {C1, C2} (root carried)", "retrieve budget 2");
+    CHECK(context.find('P') == std::string::npos && context.find("L1 fact") == std::string::npos &&
+              context.find("L2 fact") == std::string::npos,
           "budget 2 must drop every node that no longer fits", "retrieve budget 2");
 }
 
@@ -1817,7 +1817,7 @@ void run_reset_reloads_baselines_keeps_beta_tau() {
     CHECK(floats_close(fx.calib.loss_baseline, 1.0F) &&
               floats_close(fx.calib.fidelity_baseline, 1.0F),
           "the fresh store's (1.0, 1.0) defaults must replace the saved baselines", "reset calib");
-    CHECK(floats_close(fx.calib.beta, 2.5F) && floats_close(fx.calib.tau, 0.75F),
+    CHECK(fx.calib.beta == 2.5F && fx.calib.tau.has_value() && floats_close(*fx.calib.tau, 0.75F),
           "beta/tau are in-memory placeholders and must survive the reset untouched",
           "reset calib");
 }

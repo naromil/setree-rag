@@ -12,8 +12,8 @@ namespace setr::maintain {
 // The ship-default soft output budget (future-work item 12): the summarizer is
 // ASKED to output at most this many tokens whenever a node's children exceed it.
 // ONE constant shared by SummarizeOptions and the benchmark's StubLlm, so the
-// maintenance path and the benchmark stub engage the same budget (mirrors the
-// kDefaultArityCap pattern in arity.hpp).
+// maintenance path and the benchmark stub engage the same budget (the single
+// shared-constant pattern the removed arity.hpp used).
 inline constexpr std::size_t kDefaultSummaryTokenCap = 100;
 
 // Calibration knobs of the offset-aware summarizer (ADR-0005 §3, ADR-0006 §2).
@@ -29,25 +29,27 @@ struct SummarizeOptions {
     std::size_t k_anchor{3};  // top-k anchors per qualifying child
     float alpha{0.5F};        // own-fidelity gate for internal anchor candidates
     // Soft OUTPUT budget (future-work item 12): when engaged (> 0) and smaller
-    // than the children's raw total M = Σ estimate_tokens(child.text), the
-    // summarizer is ASKED to output at most `summary_token_cap` tokens — the
-    // optimistic ask B = min(M, cap) filling system rule 5's "≤ X tokens"
-    // length limit and the budget line's requirement clause. SOFT ask only:
-    // the (E4) draft-vs-budget comparison, the correction line, and the
-    // hard-truncate floor (char limit 4·M + 3) key to the raw M, never the
-    // cap — never a hard limit: inputs are NEVER truncated, and the budget
-    // line's "children total ≈ M" context clause keeps the raw M (only the
-    // requirement clause states the ask). 0 = off — the output budget is M
+    // than the children's SENT total M_sent (Σ estimate_tokens of the texts
+    // actually sent — the raw M when no input truncation, the truncated total
+    // under ADR-0017 §8), the summarizer is ASKED to output at most
+    // `summary_token_cap` tokens — the optimistic ask B = min(M_sent, cap)
+    // filling system rule 5's "≤ X tokens" length limit and the budget line's
+    // requirement clause. SOFT ask only: the (E4) draft-vs-budget comparison,
+    // the correction line, and the hard-truncate floor (char limit 4·M_sent + 3)
+    // key to M_sent, never the cap — the cap itself never truncates inputs
+    // (only the LLM context window does, ADR-0017 §8), and the budget line's
+    // "children total ≈ M_sent" context clause keeps the sent total (only the
+    // requirement clause states the ask). 0 = off — the output budget is M_sent
     // and behavior is byte-identical to the uncapped path.
     // Ship default: kDefaultSummaryTokenCap (100).
     std::size_t summary_token_cap{kDefaultSummaryTokenCap};
 };
 
 // The outcome of one subtree summarization. `truncated` is true iff the final
-// summary was hard-truncated (the second draft still exceeded the raw children total M) — the
+// summary was hard-truncated (the second draft still exceeded the sent children total M_sent) — the
 // (E4) fallback, never a first choice.
 struct SummarizeResult {
-    // true iff the final summary was hard-truncated to fit the raw children total M
+    // true iff the final summary was hard-truncated to fit the sent children total M_sent
     bool truncated{false};
 };
 
@@ -61,18 +63,26 @@ struct SummarizeResult {
 //      cos(emb(X) + fidelity(X), fidelity(C)) (internal X gated strictly by
 //      ||fidelity(X)|| < alpha·||fidelity(C)||; leaves always eligible);
 //   2. calls the Target LLM (temperature 0.0, deterministic rewrite) at most TWICE:
-//      accept the draft iff estimate_tokens(draft) ≤ M, the raw children total
-//      Σ estimate_tokens(child.text): the (E4) draft-vs-budget comparison, the
-//      correction line, and the hard-truncate floor (char limit 4·M + 3) all
-//      key to M, so the Parent-Summary Size Constraint (summary ≤ M) is
+//      accept the draft iff estimate_tokens(draft) ≤ M_sent, the SENT children
+//      total Σ estimate_tokens of the texts actually sent (the raw M when no
+//      input truncation, the truncated total under ADR-0017 §8): the (E4)
+//      draft-vs-budget comparison, the correction line, and the hard-truncate
+//      floor (char limit 4·M_sent + 3) all key to M_sent, so the
+//      Parent-Summary Size Constraint (summary ≤ what was sent) is
 //      mechanically guaranteed. opts.summary_token_cap, when engaged (> 0) and
-//      smaller than M, replaces M only in the SOFT ask: system rule 5's length
-//      limit and the budget line's requirement clause (B = min(M, cap));
-//      children's texts are ALWAYS sent full (never truncated) and the budget
-//      line's context clause keeps the raw M. Otherwise re-prompt once with a
-//      correction line; if the second draft still exceeds M, hard-truncate it
-//      to the longest prefix within M at the last whitespace/sentence boundary
-//      (char limit 4·M + 3, truncated = true);
+//      smaller than M_sent, replaces M_sent only in the SOFT ask: system rule
+//      5's length limit and the budget line's requirement clause
+//      (B = min(M_sent, cap)). Children's texts are sent full UNLESS their
+//      total exceeds the LLM context window (llm.context_window(), ADR-0017
+//      §8), in which case they are hard-truncated in child creation order to
+//      fit (greedy: full text until the budget is exhausted, the boundary
+//      child truncated to the remaining budget, later children omitted) — the
+//      arena is unchanged, only the texts SENT to the LLM are truncated, and
+//      M becomes M_sent at every site that keys to it. Otherwise re-prompt
+//      once with a correction line; if the second draft still exceeds M_sent,
+//      hard-truncate it to the longest prefix within M_sent at the last
+//      whitespace/sentence boundary (char limit 4·M_sent + 3, truncated =
+//      true);
 //   3. on success mutates P in place: P.text = final summary,
 //      P.own_embedding = Embedding{embedder.embed(final)} (validated against
 //      embedder.dim()), then recomputes fidelity/loss on the WHOLE tree via the
@@ -101,10 +111,12 @@ struct SummarizeResult {
 //     ambient-dimension `own_embedding` and a computed fidelity of exactly
 //     embedder.dim() components (else std::logic_error) — the stored-state design
 //     decision (B) shared with insert_leaf.
-//   * The raw children total M = Σ estimate_tokens(child.text) must be positive
-//     (with ≥ 1 child the 1-token estimate floor already guarantees this); any
-//     positive opts.summary_token_cap is a legal output budget — the cap can
-//     never invalidate the input side (children are sent full regardless).
+//   * The SENT children total M_sent = Σ estimate_tokens of the texts actually
+//     sent must be positive (with ≥ 1 child the 1-token estimate floor already
+//     guarantees this for the raw M; a context window too small to fit any
+//     child text throws std::logic_error); any positive opts.summary_token_cap
+//     is a legal output budget — the cap can never invalidate the input side
+//     (only the LLM context window truncates inputs, ADR-0017 §8).
 //   * Cyclic child pointers that would re-enter a walked subtree throw
 //     std::logic_error (insert_leaf's cycle-guard style).
 //   * embedder.embed(final).size() must equal embedder.dim() (else std::logic_error).

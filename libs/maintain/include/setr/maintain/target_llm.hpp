@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,13 @@ class TargetLLM {
     // failure throws (never returns a partially-satisfied result) — retry policy
     // lives entirely inside the impl.
     virtual ChatResult complete(const ChatParams &) const = 0;
+
+    // The LLM's input context-window size in tokens; SIZE_MAX = unknown/unbounded
+    // (no truncation). Implementations that know their model's window override
+    // this. The summarizer uses it to hard-truncate the children TEXTS (the
+    // inputs) to fit when their total exceeds the window (ADR-0017 §8); a
+    // SIZE_MAX (or absent) window means the inputs are never truncated.
+    virtual std::size_t context_window() const { return std::numeric_limits<std::size_t>::max(); }
 };
 
 }  // namespace setr::maintain

@@ -1,7 +1,7 @@
 // build_tree tests (slice 4f) — the deterministic initial-build pipeline
-// (ADR-0004 §2a-§2b, ADR-0006 §4/§7): exact-kNN + Leiden + small-community
-// merge + arity-cap enforcement, bottom-up offset-aware summarization, and the
-// INSIDE persistence of the full arena.
+// (ADR-0004 §2a-§2b, ADR-0006 §4/§7, ADR-0017 §7): exact-kNN + Leiden +
+// small-community merge + natural sub-clustering, bottom-up offset-aware
+// summarization, and the INSIDE persistence of the full arena.
 //
 // Zero-dependency assert harness (mirrors the other maintain tests): CHECK macro
 // + main returning failure. A FakeEmbedder (map overrides + deterministic
@@ -372,8 +372,8 @@ std::pair<float, float> circle_point(std::size_t j) {
 
 // The Phase 3 parity corpus: 8 clusters x 5 leaves; every leaf of a cluster
 // shares ONE circle point, so Leiden deterministically recovers 8 communities
-// at level 0 (> 7 -> the parallel batch runs there), 4 at level 1, then a
-// single root over them — a >= 2-level build with a > 7-community level.
+// at level 0 (> 1 -> the parallel batch runs there), 4 at level 1, then a
+// single root over them — a >= 2-level build with a > 1-community level.
 std::vector<maintain::LeafInput> make_circle_corpus() {
     std::vector<maintain::LeafInput> leaves;
     leaves.reserve(40);
@@ -407,7 +407,6 @@ ParallelBuild build_circle_tree(const std::vector<maintain::LeafInput> &leaves,
     opts.resolution = 1.0F;
     opts.min_comm_size = 4;
     opts.k_neighbors = 8;  // 4 intra-cluster + 2 per adjacent cluster
-    opts.arity_cap = 7;
     opts.max_concurrency = max_concurrency;
     NoopTreeStore store;
 
@@ -608,7 +607,6 @@ void run_two_clusters_multi_level() {
         opts.resolution = 1.0F;
         opts.min_comm_size = 4;
         opts.k_neighbors = 32;  // >= 11 -> complete graph on positive-sim pairs
-        opts.arity_cap = 7;
         // The FakeLLM script is ORDER-scripted (dA before dB): pin the serial
         // path so the drafts land on the pinned nodes (Phase 3).
         opts.max_concurrency = 1;
@@ -630,14 +628,6 @@ void run_two_clusters_multi_level() {
                   res.tree.node(root).text == "dRoot",
               "each internal node must carry its own draft text", "clusters");
 
-        std::size_t max_children = 0;
-        for (std::size_t i = 0; i < node_count(res.tree); ++i) {
-            const core::Node &node = res.tree.node(static_cast<core::NodeId>(i));
-            if (!node.is_leaf) {
-                max_children = std::max(max_children, node.child_ids.size());
-            }
-        }
-        CHECK(max_children <= 7, "every internal node must respect the arity cap", "clusters");
         CHECK(all_leaves_reachable(res.tree, 12), "all 12 leaves must be reachable from the root",
               "clusters");
         core::Tree mutable_tree = res.tree;
@@ -653,10 +643,11 @@ void run_two_clusters_multi_level() {
 }
 
 // -----------------------------------------------------------------------------------
-// (5) arity_cap_twenty: 20 identical leaves — the arity-cap bisection keeps every
-// internal node <= 7 children across the levels.
+// (5) flat_category: 20 identical leaves — Leiden cannot separate them, so the
+// build stays FLAT: one root holding all 20 leaves (no forced bisection). A wide
+// node is not a budget hazard under the heap retrieval model (ADR-0017 §7).
 // -----------------------------------------------------------------------------------
-void run_arity_cap_twenty() {
+void run_flat_category() {
     const TempDb db;
     {
         store::SqliteTreeStore store(db.path);
@@ -667,53 +658,40 @@ void run_arity_cap_twenty() {
             emb.overrides[t] = {1.0F, 0.0F};
             leaves.push_back(maintain::LeafInput{t});
         }
-        emb.overrides["ok"] = {1.0F, 0.0F};  // every draft: the in-budget default
+        emb.overrides["ok"] = {1.0F, 0.0F};  // the root's in-budget draft
         FakeLLM llm({"ok"});
 
         maintain::BuildOptions opts;
         opts.resolution = 1.0F;
         opts.min_comm_size = 4;
         opts.k_neighbors = 32;
-        opts.arity_cap = 7;
 
         const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
 
-        const std::size_t total = node_count(res.tree);
-        std::size_t internal = 0;
-        std::size_t max_children = 0;
-        for (std::size_t i = 0; i < total; ++i) {
-            const core::Node &node = res.tree.node(static_cast<core::NodeId>(i));
-            if (!node.is_leaf) {
-                ++internal;
-                max_children = std::max(max_children, node.child_ids.size());
-            }
+        CHECK(node_count(res.tree) == 21, "20 leaves + 1 flat root = 21 nodes", "flat");
+        CHECK(!res.tree.node(res.root).is_leaf, "the root must be internal", "flat");
+        std::vector<core::NodeId> expected;
+        for (std::size_t i = 0; i < 20; ++i) {
+            expected.push_back(static_cast<core::NodeId>(i));
         }
-        CHECK(internal >= 1, "20 leaves must produce at least one internal node", "arity");
-        CHECK(max_children <= 7, "every internal node must respect the arity cap", "arity");
+        CHECK(res.tree.node(res.root).child_ids == expected,
+              "the flat root must hold all 20 leaves in arena order", "flat");
+        CHECK(res.tree.node(res.root).child_ids.size() == 20,
+              "the flat root must hold 20 children (no arity cap)", "flat");
+        CHECK(llm.call_count() == 1, "one flat root needs exactly one draft", "flat");
         CHECK(all_leaves_reachable(res.tree, 20), "all 20 leaves must be reachable from the root",
-              "arity");
+              "flat");
         CHECK(leaves_covered_exactly_once(res.tree, 20),
-              "each input leaf must be covered exactly once", "arity");
-        CHECK(no_orphan(res.tree), "no node may be orphaned", "arity");
-        CHECK(total == 20 + internal,
-              "the arena must hold exactly the 20 leaves plus the internal nodes", "arity");
+              "each input leaf must be covered exactly once", "flat");
+        CHECK(no_orphan(res.tree), "no node may be orphaned", "flat");
         core::Tree mutable_tree = res.tree;
         CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(mutable_tree, 2); }),
-              "the canonical DP must not throw over the built arena", "arity");
-        CHECK(llm.call_count() == internal && llm.remaining() == 0,
-              "every internal node costs exactly one in-budget draft (no re-prompts)", "arity");
+              "the canonical DP must not throw over the built arena", "flat");
     }
 
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
-    std::size_t loaded_internal = 0;
-    for (std::size_t i = 0; i < node_count(loaded); ++i) {
-        if (!loaded.node(static_cast<core::NodeId>(i)).is_leaf) {
-            ++loaded_internal;
-        }
-    }
-    CHECK(node_count(loaded) == 20 + loaded_internal,
-          "the persisted tree must hold exactly 20 leaves plus the internal nodes", "arity");
+    CHECK(node_count(loaded) == 21, "the flat build must round-trip as 21 nodes", "flat");
 }
 
 // -----------------------------------------------------------------------------------
@@ -788,26 +766,12 @@ void run_guards() {
         CHECK(threw, "opts.min_comm_size == 0 must throw std::invalid_argument", "guard");
         CHECK(llm.call_count() == 0, "the min_comm_size guard must fire before any call", "guard");
     }
-
-    // arity_cap 0 -> std::invalid_argument.
-    {
-        FakeEmbedder emb(2);
-        FakeLLM llm({});
-        NoopTreeStore store;
-        maintain::BuildOptions opts;
-        opts.arity_cap = 0;
-        const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store, opts);
-        });
-        CHECK(threw, "opts.arity_cap == 0 must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the arity_cap guard must fire before any call", "guard");
-    }
 }
 
 // -----------------------------------------------------------------------------------
 // Phase 3 (1): serial-vs-parallel parity — the parallel batch must leave a
 // BYTE-IDENTICAL arena to the serial path (ADR-0015 §3). The circle corpus
-// takes the batch path at BOTH level 0 (8 communities > 7) and level 1
+// takes the batch path at BOTH level 0 (8 communities > 1) and level 1
 // (4 communities > 1). Repeated iterations shake out scheduling nondeterminism.
 // -----------------------------------------------------------------------------------
 void run_parallel_parity() {
@@ -832,12 +796,14 @@ void run_parallel_parity() {
         }
     }
     CHECK(parents_over_leaves == 8,
-          "level 0 must recover the 8 clusters (> 7 communities -> batch path)", "parity");
+          "level 0 must recover the 8 clusters (> 1 communities -> batch path)", "parity");
     CHECK(serial.result.tree.node(serial.result.root).subtree_depth >= 2,
           "the build must span at least 2 levels", "parity");
-    // 8 level-0 drafts + 4 level-1 drafts + 1 root draft (each parent in the
-    // circle corpus is a 2-token in-budget reply -> exactly one call).
-    CHECK(serial.llm_calls == 13, "the serial oracle must make exactly 13 calls", "parity");
+    // 8 level-0 drafts + 4 level-1 drafts + 2 level-2 drafts + 1 root draft
+    // (each parent in the circle corpus is an in-budget reply -> exactly one
+    // call). Under ADR-0017 §7.3 the convergence rule is "1 community -> root;
+    // > 1 -> recurse", so the 4 level-1 communities descend to 2, then 1 root.
+    CHECK(serial.llm_calls == 15, "the serial oracle must make exactly 15 calls", "parity");
 
     // Every parallel config must reproduce the serial arena BIT-EXACTLY and
     // make the same number of LLM calls; 5 iterations each shake out races.
@@ -874,7 +840,6 @@ std::string expect_marker_failure(std::size_t max_concurrency) {
     opts.resolution = 1.0F;
     opts.min_comm_size = 4;
     opts.k_neighbors = 8;
-    opts.arity_cap = 7;
     opts.max_concurrency = max_concurrency;
     SaveFailTreeStore store;
 
@@ -920,7 +885,7 @@ int main() {
     run_one_leaf();
     run_three_leaves_single_root();
     run_two_clusters_multi_level();
-    run_arity_cap_twenty();
+    run_flat_category();
     run_guards();
     run_parallel_parity();
     run_parallel_failure_parity();
