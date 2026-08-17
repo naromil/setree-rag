@@ -1,6 +1,6 @@
 # SETree
 
-SETree (short for Selective Expansion Tree) is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether a summary is capable enough to use directly or whether the system must descend into the subtree for more detail.
+SETree (short for Selective Expansion Tree) is a retrieval algorithm for LLMs that organizes a user knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cover** through that tree — greedily expanding, from a global best-first heap, the child whose parent is least capable in the direction the prompt cares about, until the context budget is reached.
 
 ## Code mapping
 
@@ -19,27 +19,34 @@ A tree vertex that holds a summary. Internal nodes have children; the root has n
 _Avoid_: vertex.
 
 **Leaf**:
-The most concrete node in a subtree. Holds an atomic fact directly from the knowledge base. Always selected in any tree cut (no children to delegate to).
+The most concrete node in a subtree. Holds an atomic fact directly from the knowledge base. Never carried (no children to take over coverage); every leaf is covered at least once by any tree cover.
 _Avoid_: atomic node, base unit.
 
 **Summary**:
 The textual content of an internal node, generated from its children's content at maintenance time. RAPTOR-style: a representative rewrite, not just a concatenation.
 
 **Root**:
-The single topmost node of the tree. Holds the holistic portrait of the user. Not guaranteed to be selected in a tree cut — selected only when its own summary is judged capable for the given prompt.
+The single topmost node of the tree. Holds the holistic portrait of the user. Always selected — it seeds the heap traversal — and serves as the degenerate last resort: when its own summary exceeds the budget, the cover is `{root}`.
 
 ### Retrieval
 
-**Tree Cut**:
-The retrieval result — an antichain where every root-to-leaf path has exactly one selected node. Every leaf is represented by exactly one of its ancestors. Supersedes "connected component from root" (the original spec wording was a misstatement).
-_Avoid_: connected component, retrieved set, hit list.
+**Tree Cover**:
+A set of selected nodes whose subtrees cover every leaf at least once. NOT an antichain — an ancestor and its descendant can coexist (layered detail). Carried nodes (all children selected) are hidden from output. Supersedes Tree Cut.
+_Avoid_: connected component, retrieved set, hit list, tree cut (superseded).
 
-**Capable**:
-The property that, for a given prompt, using a node's summary as context produces responses that do not materially differ from using the full subtree leaves. Formally bounded by RUMS-style conditional mutual information I(response; leaves | summary, prompt) below threshold τ.
-_Avoid_: sufficient, good-enough, complete.
+**Carried**:
+An internal node P is carried iff all its children are selected. Carried nodes stay selected (keeping the connected component from root) but are hidden from output. Leaves are never carried. Carry is derived, not a mutation.
+_Avoid_: deselected, collapsed (superseded terms from the old rollback model).
+
+**Tree Cut** (superseded):
+The historical retrieval result — an antichain where every root-to-leaf path has exactly one selected node and every leaf is represented by exactly one of its ancestors. Superseded by Tree Cover (ADR-0017).
+
+**Quality Floor**:
+An optional per-child capability threshold τ. When the best remaining heap child scores below τ, popping stops (the heap is sorted descending — if the top is below, all are). Default: no floor — budget-only stopping.
+_Avoid_: capable (superseded as standalone term), sufficient, good-enough.
 
 **Capability Score**:
-A scalar computed at query time from a node's stored fidelity and loss plus the prompt embedding. `capability(P, q) = dot(q_unit, fidelity(P)) + β · loss(P)`. Capable iff `capability(P, q) < τ`. Not capable ⇒ recurse into all children.
+A scalar computed at query time for a (parent, child) pair: `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) / loss_baseline`. The per-parent directional signal `dot(q_unit, fidelity(P))` is the mean of the per-child directional terms; the per-child formula picks the specific child whose direction the prompt cares about.
 _Avoid_: utility, relevance score.
 
 ### Fidelity (build-time per-node signal)
@@ -65,11 +72,11 @@ _Avoid_: text encoder, embedding API.
 ### Budget
 
 **Context Budget**:
-The maximum token count allowed in the final tree cut's combined context. The greedy descent is bounded by this budget. (Originally specified in the user's first message.)
+The maximum token count allowed in the final tree cover's combined context. The greedy heap expansion is bounded by this budget. (Originally specified in the user's first message.)
 _Avoid_: context length limit, token cap.
 
 **Parent-Summary Size Constraint** *(maintenance-time invariant, PART 1)*:
-A parent summary's token size must never exceed the sum of its children's token sizes: `estimate_tokens(summary(P)) ≤ Σ_i estimate_tokens(child_i.text)`. Enforced at summarization time (initial build AND re-summarization) by the offset-aware summarizer. It makes the hierarchy budget-monotone — ascending to an ancestor never increases context cost — which is what guarantees that a budget collapse to a node's immediate parent is always a strict-or-equal saving. Enforced in `libs/maintain` (future); recorded and relied upon in `tree_cut.hpp` and ADR-0002 §2. A SOFT per-node output budget also exists as an opt-in/ship knob (`summary_token_cap`, ship default 100 via `kDefaultSummaryTokenCap`; ADR-0012 amendment): it ASKS the summarizer for ≤ cap tokens but never hard-truncates inputs (children's texts are always sent full), so the _Avoid_ term below — "don't rely on a hard cap" — keeps its meaning.
+A parent summary's token size must never exceed the sum of its children's token sizes: `estimate_tokens(summary(P)) ≤ Σ_i estimate_tokens(child_i.text)`. Enforced at summarization time (initial build AND re-summarization) by the offset-aware summarizer. It makes the hierarchy budget-monotone — ascending to an ancestor never increases context cost — which is what guarantees that carrying a node (removing it from output when all its children are selected) is always a strict-or-equal saving. Enforced in `libs/maintain` (future); recorded and relied upon in `tree_cover.hpp` and ADR-0002 §2 (amended by ADR-0017). A SOFT per-node output budget also exists as an opt-in/ship knob (`summary_token_cap`, ship default 100 via `kDefaultSummaryTokenCap`; ADR-0012 amendment): it ASKS the summarizer for ≤ cap tokens but never hard-truncates inputs — children's texts are always sent full, except when their total tokens exceed the LLM context window, in which case the inputs are hard-truncated to fit (ADR-0017) — so the _Avoid_ term below — "don't rely on a hard cap" — keeps its meaning.
 _Avoid_: token cap on summaries.
 
 **Query-Time Budget**:
@@ -79,7 +86,7 @@ _Avoid_: latency budget, response time.
 ### Target
 
 **Target LLM**:
-The cloud-API LLM that consumes the tree cut as context. Not invoked at query time (online invariant — see ADR-0002 §6); only used at maintenance time for summary generation and would-be-distillation probes (the latter abandoned for v0).
+The cloud-API LLM that consumes the tree cover as context. Not invoked at query time (online invariant — see ADR-0002 §6); only used at maintenance time for summary generation and would-be-distillation probes (the latter abandoned for v0).
 _Avoid_: generation model, downstream model, the model.
 
 **Prompt**:

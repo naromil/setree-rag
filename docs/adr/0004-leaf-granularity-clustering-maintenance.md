@@ -57,13 +57,15 @@ Rejected alternatives:
 - **(TC5) Hierarchical k-means**: same uniform-cluster-shape critique as TC2; fails on skewed corpora where a single topic dominates.
 - **(TC6) AI-maintainer clusters everything**: viable but expensive at scale (LLM tokens = O(n log n) for full clustering); non-deterministic, harder to audit; leaves initial build un-calibrated. Relegated to maintenance-only.
 
-#### 2b. Branching factor cap — arity ≤ 7 (hard cap, no minimum)
+#### 2b. Branching factor cap — REMOVED by ADR-0017 (was: arity ≤ 7, hard cap, no minimum)
+
+**Amendment (ADR-0017):** the hard cap is removed. No build-time or maintenance-time re-partition is forced by arity — hierarchy is encouraged only by Leiden resolution and the loss-driven regroup (ADR-0017 §7-§8). The rationale below was tied to all-children-descent retrieval, which the global heap model replaces with selective per-child popping (ADR-0017 §2): a parent whose summary is judged insufficient no longer forces descent into ALL of its children, so wide arity no longer compounds context-budget cost. A community of 500 that Leiden genuinely does not split is one node with 500 children — flat, but genuinely one category. Original text retained as the historical record:
 
 When Leiden produces a community with more than 7 leaves or children, the build phase must re-partition that community (by increasing the Leiden resolution parameter or falling back to HAC average-linkage on that subgraph) until arity ≤ 7. There is no minimum arity (a parent with 1 child is permitted, though it indicates over-decomposition and is a maintenance signal).
 
-**Rationale — branching factor is load-bearing in this design.** A capability failure multiplies context by arity: when a node's summary is judged not-capable, the tree-cut descent enters ALL of that node's children (every-leaf-represented invariant, ADR-0002 §2). Unlike RAPTOR's beam-k descent into top-k children, the tree cut's completeness invariant forces descent into ALL children — the context-budget impact of a non-capable node is `arity × budget_at_children`. Tight arity (≤7) bounds the depth-vs-budget slope more tightly than RAPTOR's effective arity (~6.7). This design explicitly favours depth over breadth.
+**Rationale (historical) — branching factor is load-bearing in this design.** A capability failure multiplies context by arity: when a node's summary is judged not-capable, the tree-cut descent enters ALL of that node's children (every-leaf-represented invariant, ADR-0002 §2). Unlike RAPTOR's beam-k descent into top-k children, the tree cut's completeness invariant forces descent into ALL children — the context-budget impact of a non-capable node is `arity × budget_at_children`. Tight arity (≤7) bounds the depth-vs-budget slope more tightly than RAPTOR's effective arity (~6.7). This design explicitly favours depth over breadth.
 
-Note: this is an *upper bound* on arity, not a target. The target is "as many communities as Leiden finds naturally, capped at 7." Lower arity than RAPTOR's ~6.7 is preferred, not avoided.
+Note (historical): this was an *upper bound* on arity, not a target. The target was "as many communities as Leiden finds naturally, capped at 7."
 
 ### 3. Maintenance Trigger Model — Hybrid: Synchronous Cheap Insert + Dual-Trigger Async Re-Summarization (M4)
 
@@ -110,7 +112,7 @@ The re-cluster authority is scoped to the re-summarized subtree only; large-scal
 ## What stays locked from earlier ADRs
 
 - **ADR-0002 §1** — node content is hierarchical summaries (RAPTOR-style). This ADR specifies what a *leaf* contains, not the mechanism by which internal node summaries are generated — the latter continues to follow the offset-aware summarization requirement.
-- **ADR-0002 §2** — tree cut retrieval with every-leaf-represented invariant. The branching-factor cap in §2b is a direct structural consequence of this invariant — the cap exists because capability failure multiplies context by arity under this retrieval shape.
+- **ADR-0002 §2** — tree cover retrieval with every-leaf-covered-at-least-once invariant (amended by ADR-0017). The branching-factor cap that was §2b is REMOVED by ADR-0017 — it existed because capability failure multiplied context by arity under the old all-children-descent retrieval shape, which the per-child heap model replaces.
 - **ADR-0002 §6** — online invariant: target LLM never invoked at query time. Maintenance-time LLM calls are in-bounds and required for re-summarization (§3b).
 - **ADR-0003 §3-§4** — additive DP for fidelity and loss. §3a step 3 depends on these formulas; the threshold trigger in §3b depends on their monotonicity.
 - **ADR-0001 §3 consequence** — offset-aware summarization. Invoked in §2a step 4 and §3c (re-summary must counter known child biases).
@@ -140,18 +142,18 @@ The re-cluster authority is scoped to the re-summarized subtree only; large-scal
 
 2. **Tree construction is deterministic and audit-friendly.** HNSW-Leiden build phase produces the same tree from the same leaves regardless of LLM nondeterminism; open-source reference implementations exist (hnswlib, leidenalg). Offset-aware summarization is the only LLM-bound step at build time.
 
-3. **Tight arity is load-bearing for context budget.** The branching-factor cap of ≤7 is not a stylistic preference; it is a direct quantitative consequence of the tree-cut invariant. Each non-capable node multiplies downstream context cost by its arity; arities >7 blow the context budget rapidly with depth.
+3. **Tight arity was load-bearing for the context budget (superseded by ADR-0017).** The branching-factor cap of ≤7 was a direct quantitative consequence of the old tree-cut invariant — each non-capable node multiplied downstream context cost by its arity. Under the heap model's selective per-child popping the cap is removed; budget handling is now the carry model's pre-commit carry-aware check (ADR-0017 §4).
 
 4. **Maintenance is demand-driven.** The threshold trigger makes the tree self-diagnose: subtrees that need rewriting are rewritten; calm subtrees stay cold. This bounds maintenance cost to the actual churn rate of each subtree rather than to global cadence.
 
-5. **Stale parent summaries are acceptable but bounded.** §3a's deferral of re-summarization means a parent's summary may lag its true children's centroid. This does not break correctness — the tree cut still descends when capability fails, never drops information — but it does mean the capability predictor is evaluating a slightly stale signal. The dual trigger bounds staleness in wall-clock time.
+5. **Stale parent summaries are acceptable but bounded.** §3a's deferral of re-summarization means a parent's summary may lag its true children's centroid. This does not break correctness — the tree cover still covers every leaf at least once, never dropping information — but it does mean the capability predictor is evaluating a slightly stale signal. The dual trigger bounds staleness in wall-clock time.
 
 6. **AI maintainer re-cluster is metric-gated, not heuristic.** The RC4 state-machine in §3c triggers re-cluster on concrete metrics (sibling anomaly `loss(C_k) > 3 × median(sibling loss)`, persistent fidelity elevation after N=2 re-summary attempts). The maintainer prompt is a tool-call template (`re_summarize_subtree(P)`, `re_cluster_subtree(child_set)`), not an oracle. (Tightened by ADR-0005 §4.)
 
 ## References
 
 - ADR-0001: original fidelity formulation (superseded sections not depended on here; §3 consequence on offset-aware summarization is still accepted).
-- ADR-0002 §1, §2, §6: hierarchical summaries; tree cut invariant; online invariant.
+- ADR-0002 §1, §2, §6: hierarchical summaries; tree cover invariant (amended by ADR-0017); online invariant.
 - ADR-0003 §3-§4: additive DP for fidelity and loss; monotonicity relied on in §3b.
 - RAPTOR: Sarthi et al., ICLR 2024 (GMM-soft clustering approach).
 - Leiden: Traag, Waltman, van Eck, *Scientific Reports* 2019.
@@ -198,3 +200,15 @@ The arity cap (ADR-0004 §2b) is now enforced by EVERY tree mutation — the bui
 3. **insert enforces the cap.** `insert_leaf` is capacity-aware: a frame already holding `arity_cap` children never accepts — the descent is forced into its best internal child, and an all-leaf-children full frame is SPLIT by the insertion itself: the new leaf is folded with the frame's `min(2, arity_cap − 1)` nearest children under a new internal node (m + 1 ≤ arity_cap for every legal cap ≥ 2). Inserts never breach the cap.
 
 4. **Knobs.** `MaintainOptions` gained `resolution` (Leiden modularity for the deterministic regroup) and `arity_cap`; `InsertOptions` gained `arity_cap`. All ship-locked at the defaults (1.0 / `kDefaultArityCap` = 7 — the single shared constant with `BuildOptions`); `resolution` remains the future B5 config key.
+
+## Amendment (ADR-0017): arity-cap machinery removed — four sites
+
+Date: 2026-08-17
+
+ADR-0017 removes the hard arity cap and with it the enforcement machinery recorded in this ADR's later notes:
+
+1. **Build (`enforce_arity_cap`).** The similarity-greedy bisection fallback and the cap check are removed; oversized communities are "naturally sub-clustered" — recursive Leiden while it makes progress, regardless of size. The slice-4f note's "communities larger than `arity_cap` are recursively re-partitioned" is superseded.
+2. **Insert (`insert_leaf`).** The `is_full` check and the split mechanism are removed — a frame always accepts if no better internal child; insert never creates internal nodes (only build does). `InsertOptions.arity_cap` is gone; `DescentResult.split_needed` and `SplitCandidate` become dead.
+3. **Build convergence (`build_tree`).** The `<= 7` early-exit and the literal `7` in the degenerate guard are removed: `1 community → root; > 1 → recurse`, with the existing 16-level cap (`kMaxLevels`) as the degenerate guard. `BuildOptions.arity_cap` and its zero-guard are gone.
+4. **Maintenance (`maintain_subtree`).** The arity leg of the `needs_maintenance` gate, step 2 (arity anomaly regroup), and the cap guards in steps 1 and 3 are removed. `MaintainOptions.arity_cap` is gone.
+5. **Shared constant.** `kDefaultArityCap = 7` in `libs/maintain/include/setr/maintain/arity.hpp` is deleted.

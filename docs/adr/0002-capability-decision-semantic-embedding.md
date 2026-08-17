@@ -1,12 +1,12 @@
 # ADR-L: SETree Capability Decision — Semantic Embedding Approach
 
-**Status:** Sections 1, 2, 3, 6 Accepted. Sections 4, 5 Superseded by ADR-0003.  
+**Status:** Sections 1, 2, 3, 6 Accepted (Section 2 amended by ADR-0017 — tree cut → tree cover, per-child heap retrieval, carry model). Sections 4, 5 Superseded by ADR-0003.  
 **Date:** 2026-07-29  
 **Source:** Session `ses_05a7` — grilling-with-docs interview  
 
 ## Context
 
-SETree is a retrieval algorithm that organizes a user knowledge base into a hierarchical summary tree (RAPTOR-style). At query time, the retrieval produces a **tree cut** — an antichain where every root-to-leaf path has exactly one selected node. The central algorithmic question is: **given a prompt, should a node's summary be used as context, or must the system descend into its subtree for more detail?**
+SETree is a retrieval algorithm that organizes a user knowledge base into a hierarchical summary tree (RAPTOR-style). At query time, the retrieval produces a **tree cover** — a set of selected nodes whose subtrees cover every leaf at least once (at-least-once, with intentional overlap; supersedes the antichain tree cut — see the amendment to §2 and ADR-0017). The central algorithmic question is: **given a prompt, which child of a selected node should be expanded next — where is the parent least capable in the direction the prompt cares about?**
 
 This ADR records the decisions made during a grilling session that explored the design space. Several paths were proposed, evaluated against the 1000ms query-time budget and the cloud-API deployment target, and ultimately abandoned.
 
@@ -20,16 +20,23 @@ Leaves hold atomic facts from the knowledge base. Internal nodes hold LLM-genera
 
 *Alternatives rejected:* independent-but-general facts per node (the parent is authored independently of its children, making the "information loss" question ill-defined).
 
-### 2. Retrieval: tree cut with every-leaf-represented invariant
+### 2. Retrieval: tree cover with every-leaf-covered-at-least-once invariant
 
-The retrieval traverses from root downward. For each visited node, a capability decision is made:
-- **Capable** → select this node, halt this branch.
-- **Not capable** → recurse into all children.
-- Leaf nodes are always selected (no children to delegate to).
+**Amendment (ADR-0017):** this section's original formulation — the antichain tree cut, the per-node binary "capable" decision, and the budget-collapse machinery — is superseded. Retrieval is now per-child greedy selection from a single global best-first heap, with a carry model for budget handling. The text below reflects the amended design; ADR-0017 is the consolidated record.
 
-Invariant: every leaf corresponds to exactly one selected node on its path from root. No subtree is ever dropped entirely.
+The retrieval is a single global best-first heap over the tree, seeded by the root:
 
-**Budget-collapse note (PART 1 / PART 2):** The traversal is bounded by the Context Budget (`max_tokens`). When a not-capable node's children-recursion would overflow that budget, the overflowing subtree collapses to its **own immediate parent** (the node whose child-recursion is overflowing) — selecting the parent as that subtree's single representative and halting descent below it, while preserving sibling-branch selections already committed outside the subtree. This is always a strict-or-equal saving given the maintenance-time size constraint that a parent summary's token size never exceeds the sum of its children's (`estimate_tokens(summary(P)) ≤ Σ estimate_tokens(child_i.text)`, enforced at summarization time in `libs/maintain`), which makes the hierarchy budget-monotone. Details and the degenerate last-resort (root as sole representative) are documented in `libs/core/include/setr/core/tree_cut.hpp`.
+- Select the root first; push its children.
+- Each step: pop the child with the highest `capability(P, C_i, q)` — the direction in which its parent is *least* capable — select it, push its children (if internal), and run carry-compaction.
+- Stop when the Context Budget is exhausted, or when the best remaining heap child scores below the optional quality floor τ (the heap is sorted descending — if the top is below, all are, so popping stops entirely).
+
+Invariant: every leaf is covered at least once. The deepest selected ancestor of any leaf is either the leaf itself (in the result) or an internal node with at least one unselected child (not carried, hence in the result). The old "exactly one selected node per root-to-leaf path" (antichain) is superseded: an ancestor and its descendant can coexist during partial expansion, and that overlap is intentional layered detail, not duplication.
+
+**Carry model (replaces the budget collapse):** the selected set is always a connected component from root. A node is **carried** iff all its children are selected — derived, not a mutation. Carried nodes stay selected (keeping the connected component) but are hidden from output: the final tree cover is `selected \ carried` — leaves plus internal nodes with at least one unselected child. Leaves are never carried (no children to take over coverage).
+
+**Pre-commit budget check (carry-aware):** popping a child C_i computes `delta = tokens(C_i) − (P newly carried ? tokens(P) : 0)` and commits (select C_i, carry P if applicable, push C_i's children if internal) iff `result_tokens + delta ≤ max_tokens`; otherwise C_i is discarded — no mutation to undo. Selecting C_i can newly carry at most ONE node — its immediate parent P, because C_i is a child of exactly one node — so the token delta is always at most two nodes and there is no cascade.
+
+The check is a strict-or-equal saving given the maintenance-time size constraint that a parent summary's token size never exceeds the sum of its children's (`estimate_tokens(summary(P)) ≤ Σ estimate_tokens(child_i.text)`, enforced at summarization time in `libs/maintain`), which makes the hierarchy budget-monotone. Degenerate last resort: the root is always selected first; if `tokens(root) > max_tokens`, return `{root}`. Details are documented in `libs/core/include/setr/core/tree_cover.hpp`.
 
 *This differs from RAPTOR (collapsed tree retrieval from all levels in parallel), GraphRAG (prunes irrelevant branches), and standard beam-k traversal.*
 
@@ -119,7 +126,7 @@ The capability decision uses only cheap features: prompt embedding, node embeddi
 
 1. **The PCA-based semantic approach is the simplest path to a working system.** No training pipeline, no labeling infrastructure, no target-LLM calls at maintenance or query time (beyond summary generation, which RAPTOR already does).
 
-2. **Accuracy ceiling is unknown but likely below distillation.** The approach assumes embedding-space alignment is a sufficient proxy for response-difference. RUMS's 0.39 Pearson for embedding-only signals is a warning that this proxy is noisy. The tree-cut invariant mitigates this — wrong stops are less catastrophic because every leaf's topic still has a representative — but false positives (not expanding when the summary is genuinely lossy for this prompt) will occur.
+2. **Accuracy ceiling is unknown but likely below distillation.** The approach assumes embedding-space alignment is a sufficient proxy for response-difference. RUMS's 0.39 Pearson for embedding-only signals is a warning that this proxy is noisy. The tree-cover invariant mitigates this — wrong stops are less catastrophic because every leaf's topic still has at least one representative (coverage is at-least-once) — but false positives (not expanding when the summary is genuinely lossy for this prompt) will occur.
 
 3. **The PCA basis is per-node, not global.** This means cross-node threshold comparison is not directly meaningful. Either a global PCA basis must be used, or per-node thresholds must be calibrated. Global PCA is recommended for v0.
 
@@ -135,4 +142,5 @@ The capability decision uses only cheap features: prompt embedding, node embeddi
 - RUMS: Fisher et al., arXiv 2604.14473, 2026 — response-aware memory selection via conditional MI, distillation
 - GraphRAG Dynamic Community Selection: Potts, Microsoft, Nov 2024 — greedy top-down relevance rating
 - adRAP / EraRAG — incremental tree maintenance with bounded propagation
+- ADR-0017 — hard arity cap removal (amends §2: tree cut → tree cover, heap retrieval, carry model)
 - Session transcript: `session-ses_05a7.md`

@@ -26,6 +26,19 @@ Two cross-cutting disciplines govern the calibration:
 
 ### 1. Capability Score — (G2) global τ + (B-β) unit-free β via loss normalisation
 
+**Amendment (ADR-0017): superseded by the per-child capability score.** The per-parent formula below is replaced. Retrieval no longer makes a per-node binary "capable" decision; it is a global best-first heap (ADR-0017 §2) that pops, for each selected parent, the child with the highest per-child score:
+
+```
+capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) / loss_baseline
+```
+
+- Reuses stored quantities only (ADR-0009): `emb(P)` (parent's own embedding), `emb(C_i)` and `fid(C_i)` (child's own embedding and ambient fidelity), `loss(P)` (parent's scalar subtree-deviation). No new DP, no new storage.
+- Two-role semantics: the loss term is per-parent "expand here" pressure (constant across the children of P); the directional term is the per-child "expand this one first" signal.
+- **Key mathematical finding:** `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean), so the old per-parent directional signal `dot(q_unit, fidelity(P))` equals the MEAN of the per-child directional terms. The per-child formula picks the specific child whose direction the prompt cares about instead of averaging.
+- **Calibration changes:** `τ` becomes `std::optional<float>`, default `nullopt` — no quality floor, budget-only stopping; when present it is a per-child capability threshold (popping stops when the best remaining heap child scores below it). `is_capable` is removed — the floor check is a one-liner in the heap loop. `β` will likely need re-tuning: the per-child directional term is on a different scale (a single child vector, not the mean — no cancellation, generally larger magnitude); the default `beta{1.0f}` stays as a placeholder and re-tuning is a separate empirical task (ADR-0017 §9).
+
+*(Historical per-parent formulation, superseded by the amendment above — retained for the record:)*
+
 At query time, for prompt `q` and node `P`:
 
 ```
@@ -116,7 +129,7 @@ Alternatives rejected:
 - `ef_search = 50` (query-time search depth).
 - `k = 32` (kNN graph degree).
 
-**Arity constraint interaction (ADR-0004 §2b):** `min_comm_size ≤ 7`. Resolution tuned so Leiden produces natural communities of ~3-6 children; post-hoc re-partition catches the tail above 7. Deployments hitting the arity ≤ 7 cap aggressively can lower `resolution` from config.
+**Arity constraint interaction (superseded by ADR-0017):** the arity ≤ 7 cap is removed, so `min_comm_size` is no longer upper-bounded by it and no post-hoc re-partition exists. `min_comm_size` is a standalone knob; a flat community of any size is legal when Leiden does not split it (ADR-0017 §7).
 
 ### 5. T_period — (TP4) Two-Tier Cadence
 
@@ -133,8 +146,8 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 |---|---|---|---|
 | `loss_baseline` | (none — auto-computed) | median `loss(P)` over internal nodes; denominator in capability score | refreshed every 30s periodic walk |
 | `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | refreshed every 30s periodic walk |
-| `τ` | placeholder — defer to empirical | capability threshold | global per-deployment config |
-| `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score | global, static (unit-free via loss normalisation) |
+| `τ` | none (optional) | per-child capability quality floor; default no floor — budget-only stopping (ADR-0017) | global per-deployment config, `std::optional<float>` |
+| `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score (per-child form — re-tuning pending, ADR-0017) | global, static (unit-free via loss normalisation) |
 | `α₁` | placeholder — defer to empirical | per-child fidelity floor ratio: ε = α₁ · fidelity_baseline | global, static (unit-free via fidelity normalisation) |
 | `α` | 0.5 | anchor own-fidelity gate threshold | global, static |
 | `k_anchor` | 3 | anchor count per child in offset-aware prompt | global, static |
@@ -143,7 +156,7 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 | `re_summary_floor` | `1.5 × median({||fidelity(C_i)|| : children of P})` | RC2 post-summary floor | local per parent, computed in maintenance pass |
 | `k_min` | 5 | Leiden→LLM fallback threshold | global, static |
 | `resolution` | 1.0 | Leiden cluster resolution | per-deployment config |
-| `min_comm_size` | 4 | Leiden minimum community size | per-deployment config (bounded by arity ≤ 7) |
+| `min_comm_size` | 4 | Leiden minimum community size | per-deployment config (no arity bound — ADR-0017) |
 | HNSW knobs | M=16, ef_construction=200, ef_search=50, k=32 | HNSW graph construction / search depth | lib-internal, not exposed |
 | `T_period_baseline` | 30s | baseline refresh walk cadence | per-deployment config |
 | `T_period_maintenance` | 5min | maintenance LLM pass cadence | per-deployment config |
@@ -152,10 +165,10 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 
 ## What stays locked from earlier ADRs
 
-- **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · loss(P) < τ`). This ADR specifies the calibration of β and τ; the formula itself is unchanged except for the loss-normalisation denominator added to `β · loss(P)` per (B-β).
+- **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · loss(P) < τ`). Superseded by the per-child formula (ADR-0017 §3); retained here as the historical structure. This ADR's calibration of β and τ carries over to the per-child form, with β flagged for re-tuning.
 - **ADR-0005 §3** — offset-aware summarizer template structure (Fb″ subtree anchor search + α-gate + T2 soft dedupe + uniform invocation). This ADR specifies the calibration of ε, α, k_anchor; the template itself is unchanged.
 - **ADR-0005 §4** — RC4 state-machine structure (RC3 sibling anomaly + RC2 post-summary floor). This ADR specifies the calibration of anomaly-multiplier, N, k_min, and locks the RC2 post-summary floor formula (R-α) that ADR-0005 §4.2 left as placeholder.
-- **ADR-0004 §2b** — arity ≤ 7 hard cap. Provides the upper bound on `min_comm_size`.
+- **ADR-0004 §2b** — arity ≤ 7 hard cap. REMOVED by ADR-0017; no longer provides an upper bound on `min_comm_size`.
 - **ADR-0002 §6, ADR-0005 §5** — query-time budget and embedder topology. The only tense calibration interaction (τ/β scale with embedder's vector-magnitude distribution) is defused by the (B-β) loss normalisation.
 
 ## What is explicitly abandoned

@@ -42,3 +42,15 @@ After a level: exactly 1 community → that node IS the root; 2–7 communities 
 3. Build cost is dominated by the exact kNN (O(n²) per level) and by one LLM summarize per internal node; HNSW is the drop-in scale-up and the maintainer's re-clustering covers build mistakes incrementally (ADR-0005 §4 amendment).
 4. The built tree feeds `retrieve` unchanged — same arena, same store contract, same NodeId stability.
 5. Reproducibility: identical leaf sets + identical embedder + deterministic LLM drafts (temperature 0) → identical trees.
+
+## Amendment (ADR-0017): arity cap removed — natural sub-clustering, new convergence rule
+
+Date: 2026-08-17
+
+The hard arity cap is removed (ADR-0017 §7). The build pipeline above is amended:
+
+1. **§1 — `BuildOptions.arity_cap` is removed**, along with its `arity_cap == 0` validation guard: `BuildOptions{resolution=1.0, min_comm_size=4, k_neighbors=32, summarize}`.
+2. **§3 — `enforce_arity_cap` becomes natural sub-clustering:** recursively Leiden-sub-cluster each oversized community while Leiden makes progress (≥ 2 sub-communities with max sub-size < current size); the similarity-greedy bisection fallback and the `≤ arity_cap` result contract are gone — a community Leiden does not split stays one node regardless of size.
+3. **§5 — convergence:** exactly 1 community → that node IS the root; more than 1 → ascend one level. The 2–7 vs > 7 split is gone; the 16-level cap (`kMaxLevels`) remains the degenerate guard.
+4. **§6 — small inputs:** 2–7 leaves no longer imply a summarizing root by rule; Leiden decides — a flat root over all leaves is correct when they are genuinely one category.
+5. **Consequence 2** ("every internal node has ≤ 7 children") is superseded: arity is unbounded by design; the heap model's selective per-child popping (ADR-0017 §2) removes the budget hazard that motivated the cap.

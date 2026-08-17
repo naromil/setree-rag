@@ -162,3 +162,9 @@ The RC4 state machine was refined during implementation review (slice 4d). Only 
 Date: 2026-08-09
 
 The step-3 regroup's |S| ≥ k_min = 5 branch (item 4 of the slice-4d amendment above) no longer defers to the slice-4f Leiden machinery for a later pass — it is now served directly by the deterministic regroup landed in `maintain_subtree`: the same `cluster_children_into_groups` pipeline as the step-2 arity repair (Leiden over the complete kNN graph at `resolution` → count-capping merge → oversized-group split → terminal sequential repack) re-partitions S, materialized uniformly under C_k — singletons stay direct children, every ≥2-member group becomes a new group node with a mean birth embedding; no re-purpose shape and no P-insertion on this path, so P's capacity is never at risk. The LLM-facilitated clustering path (ADR-0006 §3d) remains for |S| < k_min, unchanged, with its deferral cases (LLM-cluster failure after retry, the LLM-path P-capacity gate, and the infeasible m > arity_cap² packing).
+
+## Amendment (ADR-0017): RC4 arity-anomaly trigger (T4) removed
+
+Date: 2026-08-17
+
+ADR-0017 removes the hard arity cap. In the slice-4d amendment above, the **Arity anomaly (T4)** trigger (`|children(P)| > 7` → defer to `re_cluster_subtree`) is deleted from the trigger list — `maintain_subtree` no longer regroups on arity (ADR-0017 §7). The remaining three triggers (depth anomaly, RC3 sibling anomaly, RC2 re-summary floor) are unchanged. In the slice-4f amendment, the step-2 arity-repair machinery (count-capping merge, `arity_cap²` packing deferral) is superseded: the deterministic Leiden regroup remains for the RC3/RC2 paths without arity capping.
