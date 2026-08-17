@@ -36,7 +36,11 @@ const nlohmann::json kRetrieveInputSchema = {
       {"budget",
        {{"type", "integer"},
         {"minimum", 1},
-        {"description", "Maximum context tokens (default: server default)."}}}}},
+        {"description", "Context Budget in tokens — the maximum context to return. The most "
+                        "relevant nodes are selected within this budget; each node is roughly "
+                        "100 tokens, so budget/100 approximates the number of nodes returned. "
+                        "Smaller budgets retrieve more selectively. Default: the server default "
+                        "(--default-budget, built-in 4096)."}}}}},
     {"required", {"prompt"}},
     {"additionalProperties", false},
 };
@@ -178,7 +182,12 @@ void register_default_tools(
     core::Calibration &calib, std::size_t default_budget, float alpha_1,
     std::size_t max_concurrency) {
     server.register_tool(
-        "retrieve", "Retrieves context for a prompt from the knowledge tree.", kRetrieveInputSchema,
+        "retrieve",
+        "Retrieves context for a prompt from the knowledge tree. The `budget` (in "
+        "tokens) bounds how much context is returned: the most relevant nodes are "
+        "selected within the budget, so a smaller budget yields a more selective "
+        "(smaller) context.",
+        kRetrieveInputSchema,
         [&tree, &embedder, &calib,
          default_budget](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Semantic checks ONLY (the dispatch layer already validated shape,

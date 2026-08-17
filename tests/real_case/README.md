@@ -52,6 +52,7 @@ The shared resources should not contain any information regarding these user-spe
    - **Retrieve**: ask a question, e.g. "Using `setr_retrieve`, answer: [question] — quote the retrieved assertions".
    - **Maintain**: ask the subagent to call `setr_trigger_maintain`, then `setr_stats` again.
 6. Ask the subagent to generate a read-only snapshot after any major step: `build/apps/inspect/setr-inspect --db tests/real_case/setr.db --json`. Note the flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. The subagent should report honestly and without inference because it might not understand the task purpose.
+7. Store the snapshots in tests/real_case/ temporarily. After used, move the snapshots to the latest archive/db_*/ with meaningful naming that reflects the recent infrastructure progress and tested areas (e.g. "feat_tree-cover_retrieval_2.db"). check the git history or existing archive names to know the progress.
 
 ## Pitfalls
 

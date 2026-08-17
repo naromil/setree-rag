@@ -21,16 +21,19 @@ namespace setr::app {
 //
 //   * retrieve(prompt, budget?) -> context
 //     Embeds the prompt once, walks the tree to a budget-bounded cut, and returns
-//     the assembled context text. `budget` is optional; an absent budget uses
-//     `default_budget` (the server's --default-budget). Dispatch-layer validation
-//     (schema type/required checks) is owned by McpServer; this handler performs
-//     the semantic checks ONLY: an empty prompt is an isError tool result, and an
-//     explicit budget < 1 is rejected at the boundary (converted to std::size_t
-//     only after the >= 1 guard — explicit casts satisfy -Wconversion
-//     -Wsign-conversion). core::retrieve / core::assemble_context exceptions
-//     propagate to the dispatch layer's documented allowlist (invalid_argument,
-//     runtime_error, logic_error -> isError; assemble_context's corrupt-cut
-//     std::logic_error included).
+//     the assembled context text. `budget` is the Context Budget in TOKENS: it
+//     bounds how much context is returned — the most relevant nodes are selected
+//     within the budget, so a smaller budget yields a more selective (smaller)
+//     context. `budget` is optional; an absent budget uses `default_budget` (the
+//     server's --default-budget). Dispatch-layer validation (schema type/required
+//     checks) is owned by McpServer; this handler performs the semantic checks
+//     ONLY: an empty prompt is an isError tool result, and an explicit budget < 1
+//     is rejected at the boundary (converted to std::size_t only after the >= 1
+//     guard — explicit casts satisfy -Wconversion -Wsign-conversion).
+//     core::retrieve / core::assemble_context exceptions propagate to the
+//     dispatch layer's documented allowlist (invalid_argument, runtime_error,
+//     logic_error -> isError; assemble_context's corrupt-cut std::logic_error
+//     included).
 //
 //   * trigger_maintain() -> summary
 //     Runs maintain::trigger_maintain (baseline refresh, then one maintenance
