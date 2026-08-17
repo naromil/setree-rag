@@ -59,7 +59,7 @@ Remaining findings are deliberate — leave them alone:
 
 ## Structure
 
-- `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cut.hpp).
+- `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
 - `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
 - `generated/setr/embed/` is BUILD-TIME ONLY (embed_config.h configured into the build tree via SETR_EMBED_CONFIG_DIR) — never create it in the source tree.
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0016 (living docs — update the relevant ADR when a decision changes).

@@ -1,16 +1,16 @@
 # SETree — Architecture
 
 **Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
-**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0016 (decision records).
+**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0017 (decision records).
 
 ## 1. Overview
 
-SETree is a retrieval algorithm for LLMs that organizes a user knowledge base into a **hierarchical summary tree** and, at query time, produces a coherent context by selecting a **cut** through that tree — deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail. Extraction is fast (query path P50 ≤ 100ms, hard cap 1000ms) and the target LLM is **never invoked at query time** (online invariant, ADR-0002 §6). Maintenance (summarization, re-clustering, calibration) runs offline, driven by an AI maintainer.
+SETree is a retrieval algorithm for LLMs that organizes a user knowledge base into a **hierarchical summary tree** and, at query time, produces a coherent context by selecting a **tree cover** through that tree — greedily expanding, from a single global best-first heap, the child whose parent is least capable in the direction the prompt cares about — until the context budget is reached. Extraction is fast (query path P50 ≤ 100ms, hard cap 1000ms) and the target LLM is **never invoked at query time** (online invariant, ADR-0002 §6). Maintenance (summarization, re-clustering, calibration) runs offline, driven by an AI maintainer.
 
 ```
                       ┌─────────────────────────────────────────────┐
    host app / MCP     │  query path (online, ≤1000ms hard cap)      │
-   ─────────────────► │  retrieve() → tree cut → assemble_context()  │
+   ─────────────────► │  retrieve() → tree cover → assemble_context()  │
                       └─────────────────────────────────────────────┘
                                         │ reads (never writes)
                                         ▼
@@ -30,10 +30,10 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 | Directory | Target | Responsibility | Depends on |
 |---|---|---|---|
-| `libs/core` | `setr_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cut traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
+| `libs/core` | `setr_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cover traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
 | `libs/embed` | `setr_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
 | `libs/store` | `setr_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
-| `libs/maintain` | `setr_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`/`enforce_arity_cap`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
+| `libs/maintain` | `setr_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
 | `libs/mcp` | `setr_mcp` | Protocol-pure MCP layer (slice B4): JSON-RPC 2.0 over stdio, newline-delimited messages; tools injected as `std::function` handlers; version negotiation (supported set exactly `{"2025-06-18"}`) | nlohmann-json ONLY (NOT core/maintain/store) |
 | `apps/mcp-server` | `setr-mcp-server` | The MCP wiring app: binds embedder/store/LLM to the protocol layer via `register_default_tools` (the v0 tool surface: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`); a sixth, dev-facing tool — `reset(archive_path?)`, an in-session store reset with an optional archive — registers right after via the separate `register_reset_tool` seam, outside the locked v0 surface. Startup config seam (slice B6): `config.{hpp,cpp}` loads the strict JSON calibration file (`load_config_file` + `apply_cli_overrides`, CLI > file > built-in defaults — ADR-0007 Decision 6) and wires α₁ into the trigger_maintain ε gate (ε = α₁ · fidelity_baseline, ADR-0006 §2a) | all libs |
 | `apps/playground` | `setr-playground` | Smoke/demo executable | all libs |
@@ -50,12 +50,12 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 - `Tree` — flat index-based arena; `NodeId` is the arena index (stable across load/save cycles, ADR-0010).
 - `Embedding` — float vector + normalize/dot/cosine.
 - Fidelity DP: `fidelity(P) = mean_i emb(child_i) − emb(P) + mean_i fidelity(child_i)`; `loss(P) = ‖fidelity(P)‖ + mean_i loss(child_i)`; leaves 0/0 (ADR-0003, ADR-0009). Whole-tree recompute `compute_fidelity_loss(tree, d_emb)` + `compute_subtree_depths(tree)` after every change.
-- Capability: `capability(P, q) = dot(q_unit, fidelity(P)) + β·loss(P)/loss_baseline`; capable iff `< τ`; zero-baseline guard (loss term → 0, no NaN) (ADR-0003 §5, ADR-0006 §1).
+- Capability (per child): `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β·loss(P)/loss_baseline` — the per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P)`, so `dot(q_unit, fidelity(P))` is the mean of those terms; the per-child form picks the specific child the prompt's direction cares about. Stopping also honors the optional per-child quality floor τ (default off); zero-baseline guard (loss term → 0, no NaN) (ADR-0003 §5, ADR-0006 §1, ADR-0017 §3).
 
 ### 3.2 Query surface (online)
 
-- `retrieve(tree, embedder, cal, prompt, max_tokens) → TreeCut` — embeds the prompt exactly once, walks the tree greedily, selects the cut (every leaf represented by exactly one ancestor), collapses frames under budget pressure (go-back-to-parent; root-as-sole-representative last resort) (ADR-0002 §2 note).
-- `assemble_context(cut, max_tokens) → string` — depth-indented lines; fail-fast guard on corrupt over-budget multi-node cuts.
+- `retrieve(tree, embedder, cal, prompt, max_tokens, tau) → TreeCover` — embeds the prompt exactly once, walks a single global best-first heap greedily, selects the cover (every leaf covered at least once), carrying nodes whose children are all selected (hidden from output); stops on budget exhaustion or when the best remaining heap child scores below the optional τ; root-as-sole-representative last resort (ADR-0002 §2 note, ADR-0017 §2/§4).
+- `assemble_context(cover, max_tokens) → string` — depth-indented tree-order lines, skipping carried nodes; fail-fast guard on corrupt over-budget multi-node covers.
 - `estimate_tokens(text) = size()/4 min 1` — the shared token measure for budget and size constraint.
 
 ### 3.3 Intake (online-ish, deterministic, no LLM)
@@ -64,9 +64,9 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ### 3.4 Maintenance (offline, AI maintainer)
 
-- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — exact kNN → Leiden → min_comm_size merge → arity cap → per-community internal nodes summarized bottom-up; convergence to a root (ADR-0014).
+- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — exact kNN → Leiden → min_comm_size merge → naturally sub-cluster (recursive Leiden while it makes progress) → per-community internal nodes summarized bottom-up; convergence to a root (ADR-0014, ADR-0017 §7).
 - `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
-- `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — four triggers (depth→flatten, arity→defer, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
+- `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
 - `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
 - `refresh_baselines(tree, store, cal) → Calibration` — 30s internal-node medians → loss_baseline/fidelity_baseline persisted.
 - `run_maintenance_pass(...) → MaintainPassResult` — per-node error isolation (only std::runtime_error caught), one save per pass.
@@ -75,17 +75,17 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ## 4. Data flow
 
-**Build path:** leaf assertions → embed once each → level loop (kNN → Leiden → merge → arity cap → internal nodes → summarize bottom-up) → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
+**Build path:** leaf assertions → embed once each → level loop (kNN → Leiden → merge → internal nodes → summarize bottom-up) → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
 
-**Query path (per prompt):** embed prompt once (~10ms) → walk from root: capable → select; not capable → recurse into ALL children → budget collapse on overflow → TreeCut → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
+**Query path (per prompt):** embed prompt once (~10ms) → pop children from a global best-first heap by per-child capability (least-capable-parent-first), selecting each and pushing its children → carry-compact → stop on budget or the optional quality floor → TreeCover → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
 
 **Maintenance path (host-owned timer):** every 30s `refresh_baselines` (pure arithmetic); every 5min `run_maintenance_pass` (gate → re-summarize → flatten/regroup/defer; errors isolated; one save); `insert_leaf` runs synchronously on each new atomic fact (pure arithmetic + save).
 
 ## 5. Calibration
 
 - **Auto (30s walk):** `loss_baseline`, `fidelity_baseline` — medians over internal nodes, persisted to the calibration table.
-- **Empirical placeholders (tuning pass on a real KB):** τ, β, α₁.
-- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; min_comm_size 4; k = 32; arity_cap 7; 30s/5min cadence (ADR-0006).
+- **Empirical placeholders (tuning pass on a real KB):** τ (optional quality floor, default off), β (needs re-tuning for the per-child scale), α₁.
+- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; min_comm_size 4; k = 32; 30s/5min cadence (ADR-0006).
 
 ## 6. Latency budget and invariants
 
@@ -95,7 +95,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 | Query path P99 | ≤ 1000ms |
 | Hard cap | 1000ms (the design breaks above it — fall back to RAPTOR-style retrieval) |
 
-Invariants: every-leaf-represented antichain in every cut; Parent-Summary Size Constraint (budget-monotone hierarchy, mechanically enforced); no target-LLM calls at query time; arity ≤ 7; determinism (identical inputs → identical trees and cuts); no partial mutation on throw.
+Invariants: every-leaf-covered-at-least-once tree cover (not an antichain — layered overlap is intentional); Parent-Summary Size Constraint (budget-monotone hierarchy, mechanically enforced); no target-LLM calls at query time; no arity cap (fanout naturally bounded by Leiden resolution + loss-driven regroup); determinism (identical inputs → identical trees and covers); no partial mutation on throw.
 
 ## 7. Persistence (ADR-0010)
 

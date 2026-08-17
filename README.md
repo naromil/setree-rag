@@ -1,14 +1,14 @@
 # Selective Expansion Tree (SETree)
 
-A retrieval algorithm for LLMs that organizes a user's knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **cut** through that tree: deciding at each visited node whether its summary is capable enough to use directly, or whether the system must descend into the subtree for more detail.
+A retrieval algorithm for LLMs that organizes a user's knowledge base into a hierarchical summary tree and, at query time, produces a coherent context by selecting a **tree cover** through that tree: greedily expanding, from a global best-first heap, the child whose parent is least capable in the direction the prompt cares about, until the context budget is reached.
 
 The goal is an **overall view of the user while not disregarding details**: a prompt about a niche corner of the knowledge base resolves to the specific facts it needs — nothing is silently dropped, and nothing generic is padded in.
 
 ## How it works
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up (exact kNN + Leiden) into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
-- **Query time:** the prompt is embedded once and the tree is walked greedily. A node's **capability score** (`dot(prompt, fidelity) + β·loss/baseline`) decides whether its summary suffices or whether all children must be expanded. The result is a **tree cut** — an antichain where every root-to-leaf path has exactly one selected node — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
-- **Maintenance time:** an AI maintainer re-summarizes and re-clusters driven by metric gates (depth anomalies, arity breaches, sibling-loss anomalies, re-summary floors), while a periodic walk keeps the calibration baselines fresh. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
+- **Query time:** the prompt is embedded once and the tree is walked greedily from a single global best-first heap. Each step pops the child with the highest per-child **capability score** (the direction in which its parent is least capable) and selects it. The result is a **tree cover** — every leaf covered at least once, with carried nodes (all their children selected) hidden from output — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
+- **Maintenance time:** an AI maintainer re-summarizes and re-clusters driven by metric gates (depth anomalies, sibling-loss anomalies, re-summary floors), while a periodic walk keeps the calibration baselines fresh. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
 
 ## Quickstart
 
@@ -88,12 +88,12 @@ apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
 apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, calibration baselines, health diagnostics; `host` mode serves the same data as a web UI (never writes)
-libs/core/           dependency-free core: domain types, interfaces, capability, tree cut, query surface
+libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
 libs/maintain/       offline: insert_leaf, summarizer, RC4 state machine, maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
-docs/adr/            decision records 0001–0016
+docs/adr/            decision records 0001–0017
 docs/algorithm.md    the algorithm top to bottom, with every debated decision
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
@@ -105,11 +105,11 @@ tests/               zero-dependency test harnesses per target
 
 ## Documentation
 
-- **CONTEXT.md** — canonical glossary (Tree Cut, Capable, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
+- **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/benchmarks.md** — the E15/E14 benchmark harness: corpus, CLI reference, ladder semantics, outputs, memory.
-- **docs/adr/0001–0016** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration).
+- **docs/adr/0001–0017** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, hard arity cap removal).
 - [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
 
 ## Status
