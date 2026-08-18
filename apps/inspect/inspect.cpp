@@ -453,9 +453,6 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fi
             inspection.warnings.push_back("node " + std::to_string(node_id) +
                                           " fidelity exceeds 2.0x fidelity baseline");
         }
-        if (info.arity > 7) {
-            inspection.warnings.push_back("node " + std::to_string(node_id) + " arity exceeds 7");
-        }
     }
 
     if (wanted.has_value()) {

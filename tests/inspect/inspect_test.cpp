@@ -642,7 +642,7 @@ bool has_warning(const inspect::Inspection &ins, const std::string &needle) {
 
 // The health-flag tree under test:
 //   root(0) internal loss 2.5 -> {1, 2}; node 1 internal fidelity {2.1, 0.1};
-//   node 2 internal with 9 leaf children {3..11}.
+//   node 2 plain leaf.
 core::Tree make_health_tree() {
     core::Tree t;
 
@@ -660,29 +660,16 @@ core::Tree make_health_tree() {
 
     core::Node n2;
     n2.text = "two";
-    n2.is_leaf = false;
+    n2.is_leaf = true;
     t.add_node(std::move(n2));  // id 2
 
-    for (int i = 3; i <= 11; ++i) {
-        core::Node leaf;
-        leaf.text = "leaf " + std::to_string(i);
-        leaf.is_leaf = true;
-        t.add_node(std::move(leaf));  // ids 3..11
-    }
-
     t.node(0).child_ids = {1, 2};
-    std::vector<core::NodeId> nine;
-    for (int i = 3; i <= 11; ++i) {
-        nine.push_back(static_cast<core::NodeId>(i));
-    }
-    t.node(2).child_ids = nine;
-
     t.set_root(0);
     return t;
 }
 
-// Group A — health flags: loss/fidelity/arity warnings and the zero-baseline
-// no-NaN guard.
+// Group A — health flags: loss/fidelity warnings and the zero-baseline no-NaN
+// guard.
 void run_health_warnings() {
     const TempDb db;
     {
@@ -697,14 +684,12 @@ void run_health_warnings() {
 
     const inspect::Inspection ins =
         inspect::load_inspection(loaded, loss_base, fid_base, std::nullopt, true);
-    CHECK(ins.warnings.size() == 3, "health tree must warn exactly 3 times (loss, fidelity, arity)",
+    CHECK(ins.warnings.size() == 2, "health tree must warn exactly 2 times (loss, fidelity)",
           "health warnings");
     CHECK(ins.warnings[0] == "node 0 loss exceeds 2.0x loss baseline",
           "node 0 loss 2.5 vs baseline 1.0 must warn", "health warnings");
     CHECK(ins.warnings[1] == "node 1 fidelity exceeds 2.0x fidelity baseline",
           "node 1 fidelity norm ~2.10 vs baseline 1.0 must warn", "health warnings");
-    CHECK(ins.warnings[2] == "node 2 arity exceeds 7", "node 2 arity 9 must warn",
-          "health warnings");
     CHECK(ins.defaults_in_effect, "1.0/1.0 baselines must mark defaults in effect",
           "health warnings");
 
@@ -1021,16 +1006,14 @@ void run_format_warnings() {
           "format warnings");
 
     inspect::Inspection ins;
-    ins.warnings = {"node 0 loss exceeds 2.0x loss baseline", "node 2 arity exceeds 7"};
+    ins.warnings = {"node 0 loss exceeds 2.0x loss baseline"};
     const std::string text = inspect::format_warnings(ins);
     const std::vector<std::string> lines = non_empty_lines(text);
-    CHECK(lines.size() == 3, "warnings block must be header + one line per warning",
+    CHECK(lines.size() == 2, "warnings block must be header + one line per warning",
           "format warnings");
     CHECK(lines[0] == "warnings:", "warnings block must open with 'warnings:'", "format warnings");
     CHECK(lines[1] == "  node 0 loss exceeds 2.0x loss baseline",
           "each warning must be indented by two spaces", "format warnings");
-    CHECK(lines[2] == "  node 2 arity exceeds 7", "each warning must be indented by two spaces",
-          "format warnings");
 }
 
 }  // namespace
