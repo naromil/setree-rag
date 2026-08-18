@@ -391,8 +391,7 @@ Tree SqliteTreeStore::load_tree() const {
     step_to_row(st_count.get(), "count nodes", db_);
     const std::int64_t total = sqlite3_column_int64(st_count.get(), 0);
     if (total == 0) {
-        throw std::runtime_error(
-            "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)");
+        throw std::runtime_error(kEmptyStoreMessage);
     }
 
     Tree tree;

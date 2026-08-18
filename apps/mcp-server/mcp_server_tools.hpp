@@ -95,11 +95,12 @@ void register_default_tools(
     setr::core::Calibration &calib, std::size_t default_budget, float alpha_1 = 1.0F,
     std::size_t max_concurrency = 0);
 
-// Registers the reset tool — the SIXTH tool, complementing the locked v0 five.
-// Registration order is retrieve, trigger_maintain, insert, build, stats, reset
-// (main.cpp calls register_reset_tool right after register_default_tools).
-// Takes the CONCRETE store::SqliteTreeStore (not the core::TreeStore interface)
-// because reset drives the store's lifecycle: close(), file deletion, reopen().
+// Registers the two dev-facing ADMIN tools — the SIXTH and SEVENTH tools,
+// complementing the locked v0 five. Registration order is retrieve,
+// trigger_maintain, insert, build, stats, reset, setr_switch (main.cpp calls
+// register_dev_tools right after register_default_tools). Takes the CONCRETE
+// store::SqliteTreeStore (not the core::TreeStore interface) because both tools
+// drive the store's lifecycle: close(), file deletion/replacement, reopen().
 //
 //   * reset(archive_path?) -> reset summary
 //     ADMIN surface — the client controls a filesystem write (the archive copy)
@@ -131,7 +132,46 @@ void register_default_tools(
 //     "reset complete: tree was already empty" text when the store held no
 //     nodes. Handler exceptions match the other five tools (runtime_error and
 //     friends -> isError via the dispatch allowlist).
-void register_reset_tool(setr::mcp::McpServer &server, setr::core::Tree &tree,
-                         setr::store::SqliteTreeStore &store, setr::core::Calibration &calib);
+//
+//   * setr_switch(source_path, archive_path?) -> switch summary
+//     ADMIN surface — hot-switches the TRACKED database: it copies another setr
+//     db file's state into the file the server currently tracks (existing tracked
+//     data is lost; the server keeps tracking the same file path — it does NOT
+//     start tracking a different file). The handler owns ALL boundary rejects as
+//     isError results:
+//       - read-only store      -> "setr_switch requires a read-write store" (a
+//                                 read-only store stays read-only across reopen,
+//                                 so it can never be switched)
+//       - blank source_path    -> usage error, mirroring the `--config ""`
+//                                 strictness in main.cpp
+//       - source that is not a regular file -> "setr_switch: source_path is not
+//                                 a regular file"
+//       - source that is (canonically) the tracked db or any of its
+//         `-wal`/`-shm`/`-journal` siblings -> refused (no self-clobber)
+//       - archive_path that is (canonically) the source db -> refused (the
+//         switch would clobber the very file it copies from)
+//       - archive_path that fails the shared archive guards (blank, tracked-db
+//         self-clobber, exists, WAL) -> the same pinned texts as reset, prefixed
+//         with "setr_switch"
+//       - a WAL-mode SOURCE -> "setr_switch supports rollback-journal source dbs"
+//         (the source's `-wal` file would carry uncheckpointed pages)
+//       - a source whose load_tree throws anything but the pinned empty-store
+//         message -> "setr_switch: source is not a valid setr db: <what>"
+//     Pre-flight: the source is opened read-only and its tree loaded BEFORE any
+//     destructive step; an empty source is legal (the switch lands on an empty
+//     tree). Failure atomicity: the archive copy and the source->temp copy both
+//     happen before any destructive step; a copy failure returns an isError with
+//     NOTHING destroyed and the store still open (a leftover `.switch-tmp` is
+//     intentionally tolerated — overwrite_existing makes the next attempt
+//     succeed). Post-failure recovery: after close(), the sidecars are removed
+//     FIRST and the temp is renamed over the db LAST, so a mid-sequence failure
+//     leaves the old db intact and reopens it (the tree is NOT replaced); if the
+//     reopen itself fails, the store stays closed and the server MUST be
+//     restarted. On success the in-memory `tree` is replaced by the pre-flight-
+//     loaded source tree and the calibration baselines are reloaded from the
+//     switched db (beta/tau untouched). Handler exceptions match the other tools
+//     (runtime_error and friends -> isError via the dispatch allowlist).
+void register_dev_tools(setr::mcp::McpServer &server, setr::core::Tree &tree,
+                        setr::store::SqliteTreeStore &store, setr::core::Calibration &calib);
 
 }  // namespace setr::app

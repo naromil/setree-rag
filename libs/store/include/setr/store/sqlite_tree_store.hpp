@@ -8,6 +8,14 @@
 
 namespace setr::store {
 
+// The pinned "no nodes" message SqliteTreeStore::load_tree throws for an empty
+// store (sqlite_tree_store.cpp) — the ONE discriminated catch the mcp-server app
+// makes (a fresh database is a legal empty start, anything else fails fast).
+// Shared so the throw site, the app's boot catch, and the setr_switch pre-flight
+// all reference ONE constant (the string is pinned byte-identical).
+inline constexpr const char *kEmptyStoreMessage =
+    "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
+
 // Concrete SQLite-backed TreeStore (the OFFLINE / maintenance persistence side,
 // ADR-0007 §4). Owns an open sqlite3 connection and its schema, and implements
 // the abstract core::TreeStore interface.

@@ -29,12 +29,6 @@ namespace store = setr::store;
 
 namespace {
 
-// The store's pinned "no nodes" message (SqliteTreeStore::load_tree,
-// sqlite_tree_store.cpp) — the ONE discriminated catch this app makes: a fresh
-// database is a legal empty start, anything else fails fast.
-constexpr const char *kEmptyStoreMessage =
-    "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
-
 struct CliParse {
     app::CliOptions options;
     bool valid{true};
@@ -335,7 +329,7 @@ int main(int argc, char *argv[]) {
         try {
             tree = tree_store.load_tree();
         } catch (const std::runtime_error &ex) {
-            if (std::string_view(ex.what()) != kEmptyStoreMessage) {
+            if (std::string_view(ex.what()) != store::kEmptyStoreMessage) {
                 throw;
             }
             std::fprintf(stderr,
@@ -371,7 +365,7 @@ int main(int argc, char *argv[]) {
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
                                           cfg.default_budget, cfg.alpha_1, cfg.max_concurrency);
-        setr::app::register_reset_tool(server, tree, tree_store, calib);
+        setr::app::register_dev_tools(server, tree, tree_store, calib);
         mcp::serve_stdio(server, std::cin, std::cout);
         return EXIT_SUCCESS;
     } catch (const std::exception &ex) {

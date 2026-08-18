@@ -97,6 +97,17 @@ const nlohmann::json kResetInputSchema = {
     {"additionalProperties", false},
 };
 
+// The setr_switch tool's input schema — `source_path` is required; `archive_path`
+// is optional (a blank value is rejected by the handler, mirroring the `--config ""`
+// strictness).
+// NOLINTNEXTLINE(bugprone-throwing-static-initialization) -- pinned schema; bad_alloc-only throw
+const nlohmann::json kSwitchInputSchema = {
+    {"type", "object"},
+    {"properties", {{"source_path", {{"type", "string"}}}, {"archive_path", {{"type", "string"}}}}},
+    {"required", {"source_path"}},
+    {"additionalProperties", false},
+};
+
 // The pinned message for any tool call that needs the Target LLM when none is
 // engaged. The server deliberately boots without LLM config (retrieve works);
 // trigger_maintain and build are the surfaces that need it.
@@ -171,6 +182,110 @@ std::vector<std::filesystem::path> db_sidecars(const std::filesystem::path &db_p
         sidecars.emplace_back(db_path.string() + std::string(suffix));
     }
     return sidecars;
+}
+
+// The shared reset/switch archive mechanism: validates `archive_path` against
+// every boundary guard and copies the current db to it. Returns nullopt on
+// success, or the full prefixed isError text on any refusal/failure. `tool`
+// names the calling tool ("reset" / "setr_switch") so reset's pinned texts stay
+// byte-identical while switch reuses the same guards. The copy happens BEFORE
+// any destructive step (failure atomicity): a refusal or copy failure leaves
+// the store open and untouched.
+std::optional<std::string> archive_current_db(const store::SqliteTreeStore &store,
+                                              const std::string &archive_path,
+                                              std::string_view tool) {
+    // Guard 1 — blank is a usage error (mirrors the `--config ""` strictness).
+    if (is_blank(archive_path)) {
+        return std::string(tool) + ": archive_path must not be blank";
+    }
+    // Guard 2 — the archive destination must not be (canonically) the db or any
+    // of its sidecars (the copy would clobber the live store). The db path is
+    // canonicalized once; the sidecars derive from that canonical form so every
+    // comparison shares a single resolution.
+    const std::filesystem::path canonical_db = std::filesystem::weakly_canonical(store.db_path());
+    const std::filesystem::path dest = std::filesystem::weakly_canonical(archive_path);
+    if (dest == canonical_db) {
+        return std::string(tool) + ": archive_path must not be the store db file";
+    }
+    for (const std::filesystem::path &sidecar : db_sidecars(canonical_db)) {
+        if (dest == std::filesystem::weakly_canonical(sidecar)) {
+            return std::string(tool) + ": archive_path must not be a store sidecar (" +
+                   sidecar.string() + ")";
+        }
+    }
+    // Guard 3 — no clobber: the archive destination must not exist.
+    if (std::filesystem::exists(dest)) {
+        return std::string(tool) + ": archive_path already exists — refusing to clobber";
+    }
+    // Guard 4 — archiving is only supported for rollback-journal dbs; a WAL-mode
+    // store's `-wal` file would carry uncheckpointed pages.
+    if (store.journal_mode() == "wal") {
+        return std::string(tool) + " supports rollback-journal dbs";
+    }
+    try {
+        std::filesystem::copy_file(store.db_path(), archive_path,
+                                   std::filesystem::copy_options::none);
+    } catch (const std::filesystem::filesystem_error &ex) {
+        return std::string(tool) + ": archive copy failed: " + std::string(ex.what());
+    }
+    return std::nullopt;
+}
+
+// The shared reset/switch read-only guard: a read-only store can never be reset
+// or switched (its connection stays read-only across reopen and its file must be
+// deleted/replaced). Returns nullopt for a writable store, or the full prefixed
+// isError text ("reset requires a read-write store" / "setr_switch requires a
+// read-write store").
+std::optional<std::string> require_read_write_store(const store::SqliteTreeStore &store,
+                                                    std::string_view tool) {
+    if (store.read_only()) {
+        return std::string(tool) + " requires a read-write store";
+    }
+    return std::nullopt;
+}
+
+// The shared reset/switch sidecar-removal loop: removes the `-wal`/`-shm`/
+// `-journal` siblings of the tracked db FIRST (the db itself is removed/renamed
+// LAST by the caller, so any real failure leaves the old db intact). An absent
+// sidecar (clear error_code, remove returns false) counts as success. On a
+// removal error the store is reopened and the full prefixed isError text is
+// returned ("reset: failed to remove sidecar ..." / "setr_switch: failed to
+// remove sidecar ..."); otherwise nullopt.
+std::optional<std::string> remove_sidecars(store::SqliteTreeStore &store, std::string_view tool) {
+    for (const std::filesystem::path &sidecar : db_sidecars(store.db_path())) {
+        std::error_code remove_ec;
+        std::filesystem::remove(sidecar, remove_ec);
+        if (remove_ec) {
+            store.reopen();
+            return std::string(tool) + ": failed to remove sidecar " + sidecar.string() + ": " +
+                   remove_ec.message();
+        }
+    }
+    return std::nullopt;
+}
+
+// The shared reset/switch reopen + baseline reload: reopens the (fresh or
+// switched) store and reloads the calibration baselines it carries into `calib`
+// (beta/tau untouched). If the reopen throws (std::runtime_error) it propagates
+// to the dispatch layer (-> isError); the store stays closed and the server must
+// be restarted.
+void reopen_and_reload_baselines(store::SqliteTreeStore &store, core::Calibration &calib) {
+    store.reopen();
+    const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
+    calib.loss_baseline = loss_baseline;
+    calib.fidelity_baseline = fidelity_baseline;
+}
+
+// The pre-mutation arena snapshot both reset and switch report in their result
+// texts: the tallies (nodes/leaves) and the root id as text ("" for an empty
+// arena).
+struct ArenaSnapshot {
+    ArenaTallies tallies;
+    std::string root_text;
+};
+
+ArenaSnapshot snapshot_arena(const core::Tree &tree) {
+    return {tally_arena(tree), tree.empty() ? std::string() : std::to_string(tree.root())};
 }
 
 }  // namespace
@@ -391,8 +506,8 @@ void register_default_tools(
         });
 }
 
-void register_reset_tool(mcp::McpServer &server, core::Tree &tree, store::SqliteTreeStore &store,
-                         core::Calibration &calib) {
+void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteTreeStore &store,
+                        core::Calibration &calib) {
     server.register_tool(
         "reset",
         "Resets the knowledge tree: optionally archives the db, then deletes it and "
@@ -401,77 +516,29 @@ void register_reset_tool(mcp::McpServer &server, core::Tree &tree, store::Sqlite
         [&tree, &store, &calib](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — a read-only store can never be reset: its connection
             // stays read-only across reopen and its file must be deleted.
-            if (store.read_only()) {
-                return mcp::McpToolResult{"reset requires a read-write store",
-                                          /*is_error=*/true};
+            if (const std::optional<std::string> error = require_read_write_store(store, "reset")) {
+                return mcp::McpToolResult{*error, /*is_error=*/true};
             }
 
             // archive_path is optional; when present it must pass every boundary
-            // guard below. The destination is client-controlled and the copy is
-            // a filesystem write — this is a trusted/admin surface.
+            // guard of the shared archive helper (which also performs the copy).
+            // The destination is client-controlled and the copy is a filesystem
+            // write — this is a trusted/admin surface.
             std::optional<std::string> archive;
             const auto archive_it = arguments.find("archive_path");
             if (archive_it != arguments.end()) {
                 const std::string archive_path = archive_it->get<std::string>();
-                // Guard 2 — blank is a usage error (mirrors the `--config ""`
-                // strictness in main.cpp).
-                if (is_blank(archive_path)) {
-                    return mcp::McpToolResult{"reset: archive_path must not be blank",
-                                              /*is_error=*/true};
-                }
-                // Guard 3 — the archive destination must not be (canonically) the
-                // db or any of its sidecars (the copy would clobber the live store).
-                // The db path is canonicalized once; the sidecars derive from that
-                // canonical form so every comparison shares a single resolution.
-                const auto canonical_db = std::filesystem::weakly_canonical(store.db_path());
-                const std::filesystem::path dest = std::filesystem::weakly_canonical(archive_path);
-                if (dest == canonical_db) {
-                    return mcp::McpToolResult{"reset: archive_path must not be the store db file",
-                                              /*is_error=*/true};
-                }
-                for (const std::filesystem::path &sidecar : db_sidecars(canonical_db)) {
-                    if (dest == std::filesystem::weakly_canonical(sidecar)) {
-                        return mcp::McpToolResult{
-                            "reset: archive_path must not be a store sidecar (" + sidecar.string() +
-                                ")",
-                            /*is_error=*/true};
-                    }
-                }
-                // Guard 4 — no clobber: the archive destination must not exist.
-                if (std::filesystem::exists(dest)) {
-                    return mcp::McpToolResult{
-                        "reset: archive_path already exists — refusing to clobber",
-                        /*is_error=*/true};
+                if (const std::optional<std::string> error =
+                        archive_current_db(store, archive_path, "reset")) {
+                    return mcp::McpToolResult{*error, /*is_error=*/true};
                 }
                 archive = archive_path;
             }
 
             // Snapshot the pre-reset arena BEFORE any mutation so the result text
             // reports what was cleared (nodes/leaves/root).
-            const ArenaTallies tallies = tally_arena(tree);
+            const ArenaSnapshot snapshot = snapshot_arena(tree);
             const bool was_empty = tree.empty();
-            const std::string root_text = was_empty ? std::string() : std::to_string(tree.root());
-
-            // The archive copy happens BEFORE any destructive step (failure
-            // atomicity): a copy failure returns an isError with NOTHING destroyed
-            // and the store still open.
-            if (archive.has_value()) {
-                // Archiving is only supported for rollback-journal dbs; a WAL-mode
-                // store's `-wal` file would carry uncheckpointed pages.
-                const std::string mode = store.journal_mode();
-                if (mode == "wal") {
-                    return mcp::McpToolResult{"reset supports rollback-journal dbs",
-                                              /*is_error=*/true};
-                }
-                try {
-                    std::filesystem::copy_file(store.db_path(), *archive,
-                                               std::filesystem::copy_options::none);
-                } catch (const std::filesystem::filesystem_error &ex) {
-                    return mcp::McpToolResult{"reset: archive copy failed: " +
-                                                  std::string(ex.what()),
-                                              /*is_error=*/true};
-                }
-            }
 
             // Destructive sequence: close, then remove the sidecars FIRST and the
             // db LAST, so any real failure leaves the old db intact for reopen.
@@ -479,17 +546,8 @@ void register_reset_tool(mcp::McpServer &server, core::Tree &tree, store::Sqlite
             // as success.
             store.close();
 
-            for (const std::filesystem::path &sidecar : db_sidecars(store.db_path())) {
-                std::error_code remove_ec;
-                std::filesystem::remove(sidecar, remove_ec);
-                if (remove_ec) {
-                    // The old db is still intact (removed last): reopen it and
-                    // fail loudly; the tree is NOT cleared.
-                    store.reopen();
-                    return mcp::McpToolResult{"reset: failed to remove sidecar " +
-                                                  sidecar.string() + ": " + remove_ec.message(),
-                                              /*is_error=*/true};
-                }
+            if (const std::optional<std::string> error = remove_sidecars(store, "reset")) {
+                return mcp::McpToolResult{*error, /*is_error=*/true};
             }
             std::error_code db_remove_ec;
             std::filesystem::remove(store.db_path(), db_remove_ec);
@@ -503,29 +561,209 @@ void register_reset_tool(mcp::McpServer &server, core::Tree &tree, store::Sqlite
             // Reopen a fresh empty store. If this throws (std::runtime_error) it
             // propagates to the dispatch layer (-> isError); the store stays
             // closed and the server must be restarted (the old db is gone).
-            store.reopen();
+            reopen_and_reload_baselines(store, calib);
 
             tree = core::Tree{};
-
-            // Reload the (1.0, 1.0) defaults the fresh store reports; beta/tau
-            // are untouched.
-            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
-            calib.loss_baseline = loss_baseline;
-            calib.fidelity_baseline = fidelity_baseline;
 
             if (was_empty) {
                 return mcp::McpToolResult{"reset complete: tree was already empty",
                                           /*is_error=*/false};
             }
 
-            std::string result =
-                "reset complete: tree cleared (was nodes=" + std::to_string(tallies.nodes) +
-                " leaves=" + std::to_string(tallies.leaves) + " root=" + root_text + ")";
+            std::string result = "reset complete: tree cleared (was nodes=" +
+                                 std::to_string(snapshot.tallies.nodes) +
+                                 " leaves=" + std::to_string(snapshot.tallies.leaves) +
+                                 " root=" + snapshot.root_text + ")";
             if (archive.has_value()) {
                 result += " archived=" + *archive;
             }
-            result += " store is empty (0 nodes, loss_baseline=" + std::to_string(loss_baseline) +
-                      ", fidelity_baseline=" + std::to_string(fidelity_baseline) + ")";
+            result +=
+                " store is empty (0 nodes, loss_baseline=" + std::to_string(calib.loss_baseline) +
+                ", fidelity_baseline=" + std::to_string(calib.fidelity_baseline) + ")";
+            return mcp::McpToolResult{result, /*is_error=*/false};
+        });
+
+    server.register_tool(
+        "setr_switch",
+        "Hot-switches the tracked database: copies another setr db file's state into "
+        "the file this server tracks (existing tracked data is lost; the server keeps "
+        "tracking the same file path).",
+        kSwitchInputSchema,
+        [&tree, &store, &calib](const nlohmann::json &arguments) -> mcp::McpToolResult {
+            // Guard 1 — a read-only store can never be switched: its connection
+            // stays read-only across reopen and its file must be replaced.
+            if (const std::optional<std::string> error =
+                    require_read_write_store(store, "setr_switch")) {
+                return mcp::McpToolResult{*error, /*is_error=*/true};
+            }
+
+            const std::string source_path = arguments.at("source_path").get<std::string>();
+            // Guard 2 — blank is a usage error (mirrors the `--config ""` strictness).
+            if (is_blank(source_path)) {
+                return mcp::McpToolResult{"setr_switch: source_path must not be blank",
+                                          /*is_error=*/true};
+            }
+            // Guard 3 — the source must be a regular file (a missing path, directory,
+            // or special file cannot be a setr db).
+            std::error_code source_ec;
+            if (!std::filesystem::is_regular_file(source_path, source_ec) || source_ec) {
+                return mcp::McpToolResult{"setr_switch: source_path is not a regular file",
+                                          /*is_error=*/true};
+            }
+            // Guard 4 — no self-clobber: the source must not be (canonically) the
+            // tracked db or any of its sidecars (the switch would copy the live
+            // store onto itself). The db path is canonicalized once; the sidecars
+            // derive from that canonical form so every comparison shares a single
+            // resolution.
+            const std::filesystem::path canonical_db =
+                std::filesystem::weakly_canonical(store.db_path());
+            const std::filesystem::path canonical_source =
+                std::filesystem::weakly_canonical(source_path);
+            if (canonical_source == canonical_db) {
+                return mcp::McpToolResult{
+                    "setr_switch: source_path must not be the tracked db file",
+                    /*is_error=*/true};
+            }
+            for (const std::filesystem::path &sidecar : db_sidecars(canonical_db)) {
+                if (canonical_source == std::filesystem::weakly_canonical(sidecar)) {
+                    return mcp::McpToolResult{
+                        "setr_switch: source_path must not be a tracked db sidecar (" +
+                            sidecar.string() + ")",
+                        /*is_error=*/true};
+                }
+            }
+
+            // archive_path is optional; when present it must pass the no-self-clobber
+            // guard against the SOURCE (a cheap guard, checked up front), then the
+            // source pre-flight, then every boundary guard of the shared archive
+            // helper (which also performs the copy).
+            std::optional<std::string> archive;
+            const auto archive_it = arguments.find("archive_path");
+            if (archive_it != arguments.end()) {
+                const std::string archive_path = archive_it->get<std::string>();
+                // Guard 5 — the archive must not be the source db (the switch would
+                // clobber the very file it is copying from).
+                if (std::filesystem::weakly_canonical(archive_path) == canonical_source) {
+                    return mcp::McpToolResult{
+                        "setr_switch: archive_path must not be the source db file",
+                        /*is_error=*/true};
+                }
+                archive = archive_path;
+            }
+
+            // Pre-flight: open the source read-only and load its tree BEFORE any
+            // destructive step (and before the archive copy, so a refused switch
+            // produces no side-effect archive file). A WAL-mode source cannot be
+            // switched (its `-wal` file would carry uncheckpointed pages). An
+            // empty source is legal — the switch lands on an empty tree.
+            store::SqliteTreeStore source_store(source_path, /*read_only=*/true);
+            std::string source_journal_mode;
+            try {
+                source_journal_mode = source_store.journal_mode();
+            } catch (const std::runtime_error &ex) {
+                return mcp::McpToolResult{"setr_switch: source is not a valid setr db: " +
+                                              std::string(ex.what()),
+                                          /*is_error=*/true};
+            }
+            if (source_journal_mode == "wal") {
+                return mcp::McpToolResult{"setr_switch supports rollback-journal source dbs",
+                                          /*is_error=*/true};
+            }
+            core::Tree source_tree;
+            try {
+                source_tree = source_store.load_tree();
+            } catch (const std::runtime_error &ex) {
+                if (std::string_view(ex.what()) != store::kEmptyStoreMessage) {
+                    return mcp::McpToolResult{"setr_switch: source is not a valid setr db: " +
+                                                  std::string(ex.what()),
+                                              /*is_error=*/true};
+                }
+                // An empty source: source_tree stays the empty arena.
+            }
+
+            // Snapshot the pre-switch tallies BEFORE any mutation so the result
+            // text reports what was replaced.
+            const ArenaSnapshot snapshot = snapshot_arena(tree);
+
+            // Copy the source to a temp sibling of the tracked db, then rename it
+            // over the tracked db (atomic on POSIX). overwrite_existing makes a
+            // leftover temp from a prior failed attempt harmless. This copy runs
+            // BEFORE the archive copy so a temp-copy failure leaves no side-effect
+            // archive file behind.
+            const std::filesystem::path temp_path = store.db_path().string() + ".switch-tmp";
+            try {
+                std::filesystem::copy_file(source_path, temp_path,
+                                           std::filesystem::copy_options::overwrite_existing);
+            } catch (const std::filesystem::filesystem_error &ex) {
+                return mcp::McpToolResult{"setr_switch: copy to temp failed: " +
+                                              std::string(ex.what()),
+                                          /*is_error=*/true};
+            }
+
+            // The source is validated and the temp copy succeeded; only now perform
+            // the archive copy so a refused switch OR a failed temp copy leaves no
+            // side-effect archive file behind. A leftover `.switch-tmp` from an
+            // archive failure is tolerated (overwrite_existing makes the next
+            // attempt succeed).
+            if (archive.has_value()) {
+                if (const std::optional<std::string> error =
+                        archive_current_db(store, *archive, "setr_switch")) {
+                    return mcp::McpToolResult{*error, /*is_error=*/true};
+                }
+            }
+
+            // Destructive sequence: close the store, remove the sidecars FIRST and
+            // rename the temp over the db LAST, so any real failure leaves the old
+            // db intact for reopen. SQLite deletes the `-wal`/`-shm` files on the
+            // last-connection close, so the rename is safe even for a WAL-mode
+            // tracked db. An absent sidecar (clear error_code, remove returns
+            // false) counts as success.
+            store.close();
+
+            if (const std::optional<std::string> error = remove_sidecars(store, "setr_switch")) {
+                return mcp::McpToolResult{*error, /*is_error=*/true};
+            }
+            std::error_code rename_ec;
+            std::filesystem::rename(temp_path, store.db_path(), rename_ec);
+            if (rename_ec) {
+                // The old db is still intact: reopen it, drop the temp, and fail
+                // loudly; the tree is NOT replaced.
+                store.reopen();
+                std::error_code temp_remove_ec;
+                std::filesystem::remove(temp_path, temp_remove_ec);
+                return mcp::McpToolResult{"setr_switch: failed to replace db " +
+                                              store.db_path().string() + ": " + rename_ec.message(),
+                                          /*is_error=*/true};
+            }
+
+            // Reopen the switched store. If this throws (std::runtime_error) it
+            // propagates to the dispatch layer (-> isError); the store stays
+            // closed and the server must be restarted (the old db is gone).
+            reopen_and_reload_baselines(store, calib);
+
+            // Adopt the pre-flight-loaded source tree and reload the baselines the
+            // switched db carries; beta/tau are untouched.
+            tree = std::move(source_tree);
+
+            if (tree.empty()) {
+                return mcp::McpToolResult{
+                    "setr_switch complete: tree is now empty (source=" + source_path + ")",
+                    /*is_error=*/false};
+            }
+
+            const ArenaTallies source_tallies = tally_arena(tree);
+            std::string result = "setr_switch complete: tree switched (was nodes=" +
+                                 std::to_string(snapshot.tallies.nodes) +
+                                 " leaves=" + std::to_string(snapshot.tallies.leaves) +
+                                 " root=" + snapshot.root_text + ") source=" + source_path +
+                                 " now nodes=" + std::to_string(source_tallies.nodes) +
+                                 " leaves=" + std::to_string(source_tallies.leaves) +
+                                 " root=" + std::to_string(tree.root()) +
+                                 " loss_baseline=" + std::to_string(calib.loss_baseline) +
+                                 " fidelity_baseline=" + std::to_string(calib.fidelity_baseline);
+            if (archive.has_value()) {
+                result += " archived=" + *archive;
+            }
             return mcp::McpToolResult{result, /*is_error=*/false};
         });
 }

@@ -48,7 +48,7 @@ The run prints a per-rung table plus the HNSW-mandatory decision line and writes
 ### MCP server quickstart
 
 ```sh
-# Serve the five MCP tools over JSON-RPC 2.0 / stdio.
+# Serve the five v0 MCP tools over JSON-RPC 2.0 / stdio (plus the dev-facing admin tools `reset` and `setr_switch`).
 # build (like trigger_maintain) requires the Target LLM — pass --llm-base-url:
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
@@ -85,7 +85,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ```
 apps/playground/     demo executable
-apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack
+apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack; dev-facing admin tools `reset` and `setr_switch` register together via the combined `register_dev_tools` seam outside the locked v0 surface
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
 apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, calibration baselines, health diagnostics; `host` mode serves the same data as a web UI (never writes)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
@@ -114,4 +114,4 @@ tests/               zero-dependency test harnesses per target
 
 ## Status
 
-v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.
+v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`; dev-facing admin tools `reset` and `setr_switch` outside the locked v0 surface). Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.

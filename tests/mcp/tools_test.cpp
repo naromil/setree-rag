@@ -331,7 +331,7 @@ struct ServerFixture {
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           default_budget, alpha_1);
-        setr::app::register_reset_tool(server, tree, store, calib);
+        setr::app::register_dev_tools(server, tree, store, calib);
     }
 };
 
@@ -439,7 +439,7 @@ struct EpsilonFixture {
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           /*default_budget=*/4096, alpha_1);
-        setr::app::register_reset_tool(server, tree, store, calib);
+        setr::app::register_dev_tools(server, tree, store, calib);
     }
 };
 
@@ -651,7 +651,7 @@ template <typename EmbedderT> struct EmptyStoreFixture {
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           /*default_budget=*/4096,
                                           /*alpha_1=*/1.0F, max_concurrency);
-        setr::app::register_reset_tool(server, tree, store, calib);
+        setr::app::register_dev_tools(server, tree, store, calib);
     }
 };
 
@@ -911,11 +911,12 @@ void run_tools_list_surface() {
     CHECK(!response.contains("error") && response["result"]["tools"].is_array(),
           "tools/list must return the tools array", "tools/list surface");
     const nlohmann::json &tools = response["result"]["tools"];
-    CHECK(tools.size() == 6, "exactly the six v0 tools must be registered", "tools/list surface");
+    CHECK(tools.size() == 7, "exactly the seven v0 tools must be registered", "tools/list surface");
     CHECK(tools[0]["name"] == "retrieve" && tools[1]["name"] == "trigger_maintain" &&
               tools[2]["name"] == "insert" && tools[3]["name"] == "build" &&
-              tools[4]["name"] == "stats" && tools[5]["name"] == "reset",
-          "the six tools must be listed in the locked registration order", "tools/list surface");
+              tools[4]["name"] == "stats" && tools[5]["name"] == "reset" &&
+              tools[6]["name"] == "setr_switch",
+          "the seven tools must be listed in the locked registration order", "tools/list surface");
 
     const nlohmann::json &insert_schema = tools[2]["inputSchema"];
     CHECK(insert_schema["type"] == "object" &&
@@ -937,6 +938,15 @@ void run_tools_list_surface() {
               reset_schema["properties"]["archive_path"]["type"] == "string" &&
               !reset_schema.contains("required") && reset_schema["additionalProperties"] == false,
           "reset schema: optional string archive_path, no additional properties",
+          "tools/list surface");
+    const nlohmann::json &switch_schema = tools[6]["inputSchema"];
+    CHECK(switch_schema["type"] == "object" &&
+              switch_schema["properties"]["source_path"]["type"] == "string" &&
+              switch_schema["properties"]["archive_path"]["type"] == "string" &&
+              switch_schema["required"] == nlohmann::json::array({"source_path"}) &&
+              switch_schema["additionalProperties"] == false,
+          "setr_switch schema: required string source_path, optional string archive_path, no "
+          "additional properties",
           "tools/list surface");
 }
 
@@ -1446,6 +1456,7 @@ struct ConcurrencyBuildFixture {
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           /*default_budget=*/4096,
                                           /*alpha_1=*/1.0F, max_concurrency);
+        setr::app::register_dev_tools(server, tree, store, calib);
     }
 };
 
@@ -2068,7 +2079,7 @@ void run_reset_read_only_guard() {
     core::Tree tree;  // empty in-memory arena; the guard fires before it is used
     core::Calibration calib = kRetrieveCal;
     mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
-    setr::app::register_reset_tool(server, tree, read_only_store, calib);
+    setr::app::register_dev_tools(server, tree, read_only_store, calib);
 
     const nlohmann::json response = send(
         server,
@@ -2085,6 +2096,600 @@ void run_reset_read_only_guard() {
     const core::Tree loaded = reader.load_tree();
     CHECK(node_count(loaded) == 3 && loaded.node(0).text == "R",
           "the db file must still hold its data after the refused reset", "reset read-only");
+}
+
+// -----------------------------------------------------------------------------------
+// (Phase 4) setr_switch: hot-switch onto another setr db file
+// -----------------------------------------------------------------------------------
+
+// The exact bytes of a file ("" on read failure) — for byte-identical
+// untouched-source / untouched-tracked-db assertions.
+std::string file_bytes(const std::filesystem::path &path) {
+    std::string bytes;
+    if (std::FILE *in = std::fopen(path.c_str(), "rb")) {
+        char buf[4096];
+        std::size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0) {
+            bytes.append(buf, n);
+        }
+        std::fclose(in);
+    }
+    return bytes;
+}
+
+// A populated source db at `path`: a root plus two leaves (the "R/L1/L2" shape
+// used by the build-failure atomicity test), saved and closed.
+void make_populated_source_db(const std::filesystem::path &path) {
+    store::SqliteTreeStore store(path);
+    core::Tree t;
+    core::Node r;
+    r.text = "R";
+    r.is_leaf = false;
+    r.own_embedding = make_emb({0.5F, 0.5F});
+    t.add_node(std::move(r));  // id 0
+    core::Node l1;
+    l1.text = "L1 fact";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(l1));  // id 1
+    core::Node l2;
+    l2.text = "L2 fact";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({0.0F, 1.0F});
+    t.add_node(std::move(l2));  // id 2
+    t.node(0).child_ids = {1, 2};
+    t.set_root(0);
+    core::compute_fidelity_loss(t, kDim);
+    core::compute_subtree_depths(t);
+    store.save_tree(t);
+}
+
+void run_switch_basic() {
+    // A populated source db (root + two leaves) saved to a temp path.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source_bytes = file_bytes(source_db.path);
+    const std::string source = source_db.path.string();
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"("}}})",
+        "switch basic");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "a switch onto a populated source must succeed", "switch basic");
+    const std::string text = tool_text(response);
+    CHECK(text.find("setr_switch complete: tree switched") != std::string::npos,
+          "the result must carry the pinned switch prefix", "switch basic");
+    CHECK(text.find("was nodes=8 leaves=4 root=0") != std::string::npos,
+          "the result must report the pre-switch G6 tallies", "switch basic");
+    CHECK(text.find("source=" + source) != std::string::npos,
+          "the result must name the source path", "switch basic");
+    CHECK(text.find("now nodes=3 leaves=2 root=0") != std::string::npos,
+          "the result must report the source arena tallies", "switch basic");
+    CHECK(text.find("loss_baseline=") != std::string::npos &&
+              text.find("fidelity_baseline=") != std::string::npos,
+          "the result must carry the reloaded calibration baselines", "switch basic");
+
+    // The in-memory tree now holds the source's nodes.
+    CHECK(node_count(fx.tree) == 3 && fx.tree.root() == 0 && !fx.tree.node(0).is_leaf,
+          "the in-memory tree must hold the source's root-plus-two-leaves arena", "switch basic");
+    CHECK(fx.tree.node(1).text == "L1 fact" && fx.tree.node(2).text == "L2 fact",
+          "the in-memory tree must hold the source's leaf texts", "switch basic");
+
+    // A FRESH connection to the tracked db path sees the source's content.
+    store::SqliteTreeStore reader(fx.db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 3 && loaded.root() == 0 && loaded.node(1).text == "L1 fact" &&
+              loaded.node(2).text == "L2 fact",
+          "a fresh connection to the tracked db must see the source's content", "switch basic");
+
+    // The source file is untouched (byte-identical).
+    CHECK(file_bytes(source_db.path) == source_bytes,
+          "the source db file must be byte-identical after the switch", "switch basic");
+}
+
+void run_switch_to_empty_source() {
+    // An empty-but-valid setr db: open (creates the file + schema) and close.
+    const TempDb source_db;
+    {
+        store::SqliteTreeStore s(source_db.path);
+    }
+    const std::string source = source_db.path.string();
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"("}}})",
+        "switch empty source");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "a switch onto an empty source must succeed", "switch empty source");
+    CHECK(tool_text(response) == "setr_switch complete: tree is now empty (source=" + source + ")",
+          "the empty-source result must be the pinned text", "switch empty source");
+    CHECK(fx.tree.empty(), "the in-memory tree must be empty after the switch",
+          "switch empty source");
+}
+
+void run_switch_archive_round_trip() {
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    // Snapshot the pre-switch tracked content (the G6 arena).
+    store::SqliteTreeStore pre_reader(fx.db.path);
+    const core::Tree pre = pre_reader.load_tree();
+    const std::size_t pre_nodes = node_count(pre);
+    const std::string archive = fx.db.path.string() + ".switch-archive";
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"(","archive_path":")" + archive + R"("}}})",
+        "switch archive");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "an archived switch must succeed", "switch archive");
+    CHECK(tool_text(response).find("archived=" + archive) != std::string::npos,
+          "the switch result must report the archive path", "switch archive");
+    CHECK(std::filesystem::exists(archive), "the archive file must exist after the switch",
+          "switch archive");
+
+    // The archive holds the PRE-switch tracked content (the G6 arena).
+    store::SqliteTreeStore archive_reader(archive);
+    const core::Tree archived = archive_reader.load_tree();
+    CHECK(node_count(archived) == pre_nodes && archived.root() == pre.root(),
+          "the archive must hold the pre-switch tracked arena", "switch archive");
+    CHECK(archived.node(1).text == "C1" && archived.node(2).text == "L1 fact",
+          "the archive must hold the pre-switch G6 content", "switch archive");
+
+    // The tracked db now holds the source's content.
+    store::SqliteTreeStore live_reader(fx.db.path);
+    const core::Tree loaded = live_reader.load_tree();
+    CHECK(node_count(loaded) == 3 && loaded.node(1).text == "L1 fact" &&
+              loaded.node(2).text == "L2 fact",
+          "the tracked db must hold the source's content after the switch", "switch archive");
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove(archive, cleanup_ec);
+}
+
+void run_switch_guards() {
+    // Read-only store: the guard fires before any mutation and the db file stays
+    // byte-identical.
+    {
+        const TempDb db;
+        make_populated_source_db(db.path);
+        const std::string before = file_bytes(db.path);
+        store::SqliteTreeStore read_only_store(db.path, /*read_only=*/true);
+        core::Tree tree;
+        core::Calibration calib = kRetrieveCal;
+        mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+        setr::app::register_dev_tools(server, tree, read_only_store, calib);
+
+        const nlohmann::json response = send(
+            server,
+            R"({"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+                db.path.string() + R"("}}})",
+            "switch read-only");
+        CHECK(!response.contains("error") && is_tool_error(response),
+              "setr_switch on a read-only store must be an isError refusal", "switch read-only");
+        CHECK(tool_text(response) == "setr_switch requires a read-write store",
+              "the refusal must carry the pinned read-only message", "switch read-only");
+        CHECK(file_bytes(db.path) == before, "the read-only guard must leave the db byte-identical",
+              "switch read-only");
+    }
+
+    // The remaining source guards on a populated tracked store.
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const std::string db = fx.db.path.string();
+    const std::string before = file_bytes(db);
+    // A dummy sidecar so the sidecar guard's is_regular_file check passes.
+    const std::string sidecar = db + "-wal";
+    if (std::FILE *dummy = std::fopen(sidecar.c_str(), "w")) {
+        std::fprintf(dummy, "dummy");
+        std::fclose(dummy);
+    }
+    CHECK(std::filesystem::exists(sidecar), "precondition: the dummy sidecar must exist",
+          "switch guards");
+
+    struct GuardCase {
+        const char *tag;
+        std::string source_path;
+        const char *expected;
+    };
+    const std::vector<GuardCase> cases = {
+        {"switch guard blank", "", "setr_switch: source_path must not be blank"},
+        {"switch guard missing", db + ".no-such-source",
+         "setr_switch: source_path is not a regular file"},
+        {"switch guard db", db, "setr_switch: source_path must not be the tracked db file"},
+        {"switch guard sidecar", sidecar,
+         "setr_switch: source_path must not be a tracked db sidecar"},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const GuardCase &c = cases[i];
+        const nlohmann::json response = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+                c.source_path + R"("}}})",
+            c.tag);
+        CHECK(!response.contains("error") && is_tool_error(response),
+              "every guarded source must be an isError refusal", c.tag);
+        CHECK(tool_text(response).find(c.expected) != std::string::npos,
+              "the refusal text must carry the pinned guard message", c.tag);
+        CHECK(file_bytes(db) == before, "the tracked db must stay byte-identical after the refusal",
+              c.tag);
+    }
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove(sidecar, cleanup_ec);
+}
+
+void run_switch_invalid_source() {
+    // A plain text file is not a setr db: the read-only open succeeds but the
+    // first query (journal_mode) fails. The handler wraps BOTH invalid-source
+    // cases (a non-db file and a setr-schema-less db) in the unified
+    // "setr_switch: source is not a valid setr db" message.
+    const TempDb text_db;
+    {
+        std::FILE *out = std::fopen(text_db.path.c_str(), "w");
+        std::fprintf(out, "this is not a setr db\n");
+        std::fclose(out);
+    }
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const std::string before = file_bytes(fx.db.path);
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            text_db.path.string() + R"("}}})",
+        "switch invalid text");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a non-db source must be an isError result", "switch invalid text");
+    CHECK(tool_text(response).find("setr_switch: source is not a valid setr db") !=
+              std::string::npos,
+          "the isError text must carry the unified invalid-db message", "switch invalid text");
+    CHECK(file_bytes(fx.db.path) == before,
+          "the tracked db must stay byte-identical after the refusal", "switch invalid text");
+
+    // A valid SQLite db WITHOUT the setr schema reaches load_tree, which throws
+    // "no such table: nodes" — the handler wraps it in the pinned
+    // "setr_switch: source is not a valid setr db" message.
+    const TempDb schema_db;
+    {
+        sqlite3 *raw = nullptr;
+        const int open_rc = sqlite3_open(schema_db.path.c_str(), &raw);
+        CHECK(open_rc == SQLITE_OK, "precondition: a raw connection must open the db",
+              "switch invalid schema");
+        if (raw != nullptr) {
+            char *errmsg = nullptr;
+            const int exec_rc =
+                sqlite3_exec(raw, "CREATE TABLE foo(x);", nullptr, nullptr, &errmsg);
+            if (errmsg != nullptr) {
+                sqlite3_free(errmsg);
+            }
+            CHECK(exec_rc == SQLITE_OK, "precondition: the schema table must be created",
+                  "switch invalid schema");
+            sqlite3_close(raw);
+        }
+    }
+    const nlohmann::json schema_response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            schema_db.path.string() + R"("}}})",
+        "switch invalid schema");
+    CHECK(!schema_response.contains("error") && is_tool_error(schema_response),
+          "a setr-schema-less db must be an isError result", "switch invalid schema");
+    CHECK(tool_text(schema_response).find("setr_switch: source is not a valid setr db") !=
+              std::string::npos,
+          "the isError text must carry the pinned invalid-db message", "switch invalid schema");
+    CHECK(file_bytes(fx.db.path) == before,
+          "the tracked db must stay byte-identical after the refusal", "switch invalid schema");
+}
+
+void run_switch_wal_source_refused() {
+    // A WAL-mode source cannot be switched: the refusal fires before any
+    // mutation — isError, tracked db byte-identical.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    // Flip the source to WAL through a raw SQLite connection (the reset-WAL
+    // pattern); the journal mode is persistent in the db header, so the
+    // handler's fresh read-only connection reports "wal".
+    sqlite3 *raw = nullptr;
+    const int open_rc = sqlite3_open(source_db.path.c_str(), &raw);
+    CHECK(open_rc == SQLITE_OK, "precondition: a raw connection must open the source",
+          "switch wal source");
+    if (raw != nullptr) {
+        char *errmsg = nullptr;
+        const int pragma_rc =
+            sqlite3_exec(raw, "PRAGMA journal_mode=wal;", nullptr, nullptr, &errmsg);
+        if (errmsg != nullptr) {
+            sqlite3_free(errmsg);
+        }
+        CHECK(pragma_rc == SQLITE_OK, "precondition: WAL mode must be set", "switch wal source");
+        sqlite3_close(raw);
+    }
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const std::string before = file_bytes(fx.db.path);
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source_db.path.string() + R"("}}})",
+        "switch wal source");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a WAL-mode source must be an isError refusal", "switch wal source");
+    CHECK(tool_text(response) == "setr_switch supports rollback-journal source dbs",
+          "the refusal must carry the exact pinned WAL-source message", "switch wal source");
+    CHECK(file_bytes(fx.db.path) == before,
+          "the tracked db must stay byte-identical after the refusal", "switch wal source");
+}
+
+void run_switch_copy_failure() {
+    // A pre-existing DIRECTORY at the temp path (<tracked>.switch-tmp) makes the
+    // source->temp copy fail before any destructive step: isError, tracked db
+    // byte-identical, store still open.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const std::string temp_dir = fx.db.path.string() + ".switch-tmp";
+    std::filesystem::create_directory(temp_dir);
+    CHECK(std::filesystem::is_directory(temp_dir),
+          "precondition: the temp path must be a directory", "switch copy fail");
+    const std::string before = file_bytes(fx.db.path);
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":98,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source_db.path.string() + R"("}}})",
+        "switch copy fail");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a copy-to-temp failure must be an isError result", "switch copy fail");
+    CHECK(tool_text(response).find("setr_switch: copy to temp failed: ") != std::string::npos,
+          "the isError text must carry the copy-failure guard message", "switch copy fail");
+    CHECK(file_bytes(fx.db.path) == before,
+          "the tracked db must stay byte-identical after the failed copy", "switch copy fail");
+
+    // The in-session store stayed open across the failure.
+    const nlohmann::json stats = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"stats","arguments":{}}})",
+        "switch copy fail");
+    CHECK(!is_tool_error(stats) &&
+              parse_number_field(tool_text(stats), "nodes", "switch copy fail") == 8,
+          "the store must stay open and serve the untouched arena", "switch copy fail");
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(temp_dir, cleanup_ec);
+}
+
+void run_switch_archive_then_copy_failure() {
+    // A pre-existing DIRECTORY at the temp path (<tracked>.switch-tmp) makes the
+    // source->temp copy fail. Because the temp copy now runs BEFORE the archive
+    // copy, the failure must leave NO side-effect archive file behind — the
+    // Finding-A guarantee — while the tracked db stays byte-identical and the
+    // tree is not replaced.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const std::string temp_dir = fx.db.path.string() + ".switch-tmp";
+    std::filesystem::create_directory(temp_dir);
+    CHECK(std::filesystem::is_directory(temp_dir),
+          "precondition: the temp path must be a directory", "switch archive copy fail");
+    const std::string before = file_bytes(fx.db.path);
+    const std::string archive = fx.db.path.string() + ".switch-archive";
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"(","archive_path":")" + archive + R"("}}})",
+        "switch archive copy fail");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a copy-to-temp failure must be an isError result", "switch archive copy fail");
+    CHECK(tool_text(response).find("setr_switch: copy to temp failed: ") != std::string::npos,
+          "the isError text must carry the copy-failure guard message", "switch archive copy fail");
+    CHECK(file_bytes(fx.db.path) == before,
+          "the tracked db must stay byte-identical after the failed copy",
+          "switch archive copy fail");
+    CHECK(node_count(fx.tree) == 8, "the in-memory tree must NOT be replaced after the failed copy",
+          "switch archive copy fail");
+    CHECK(!std::filesystem::exists(archive),
+          "the failed temp copy must not create the archive file (temp copy runs first)",
+          "switch archive copy fail");
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(temp_dir, cleanup_ec);
+}
+
+void run_switch_sidecar_removal_failure() {
+    // Force the post-close sidecar-removal step to fail while the store can still
+    // be reopened. The tracked db is rollback-journal, so SQLite never touches its
+    // `-shm` sidecar on reopen (shm is only used in WAL mode). Making the db's
+    // PARENT directory read-only (owner read+execute, no write) makes removing a
+    // present `-shm` sidecar fail with EACCES; the copy still succeeds because the
+    // temp file is pre-created as a writable regular file. The handler must reopen
+    // the old db and return isError WITHOUT replacing the tree.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    // A controlled directory we own, so it can be made read-only (the default
+    // /tmp parent cannot be chmod'd).
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("setr_switch_sidecar_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+    std::filesystem::create_directory(dir);
+    const std::filesystem::path db_path = dir / "tracked.db";
+
+    core::Tree tree;
+    build_skewed_tree(tree);
+    core::compute_fidelity_loss(tree, kDim);
+    core::compute_subtree_depths(tree);
+    store::SqliteTreeStore store(db_path);
+    store.save_tree(tree);
+    core::Calibration calib = kRetrieveCal;
+    mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+    setr::app::register_dev_tools(server, tree, store, calib);
+
+    const std::string db = db_path.string();
+    const std::string temp = db + ".switch-tmp";
+    if (std::FILE *out = std::fopen(temp.c_str(), "w")) {
+        std::fprintf(out, "pre-created temp");
+        std::fclose(out);
+    }
+    CHECK(std::filesystem::exists(temp), "precondition: the temp file must exist",
+          "switch sidecar fail");
+    // A present `-shm` sidecar that the read-only parent makes un-removable.
+    const std::string shm = db + "-shm";
+    if (std::FILE *out = std::fopen(shm.c_str(), "w")) {
+        std::fprintf(out, "shm");
+        std::fclose(out);
+    }
+    CHECK(std::filesystem::exists(shm), "precondition: the shm sidecar must exist",
+          "switch sidecar fail");
+    const std::filesystem::perms saved_perms = std::filesystem::status(dir).permissions();
+    std::filesystem::permissions(
+        dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+        std::filesystem::perm_options::replace);
+    const std::string before = file_bytes(db);
+
+    const nlohmann::json response = send(
+        server,
+        R"({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"("}}})",
+        "switch sidecar fail");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a sidecar-removal failure must be an isError result", "switch sidecar fail");
+    CHECK(tool_text(response).find("setr_switch: failed to remove sidecar ") != std::string::npos,
+          "the isError text must carry the sidecar-removal guard message", "switch sidecar fail");
+    CHECK(file_bytes(db) == before,
+          "the tracked db must stay byte-identical after the failed sidecar removal",
+          "switch sidecar fail");
+
+    // The in-memory tree is NOT replaced: it still holds the original G6 arena.
+    CHECK(node_count(tree) == 8,
+          "the in-memory tree must NOT be replaced after the failed sidecar removal",
+          "switch sidecar fail");
+
+    std::filesystem::permissions(dir, saved_perms, std::filesystem::perm_options::replace);
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(dir, cleanup_ec);
+}
+void run_switch_rename_failure() {
+    // Force the final rename(temp, db_path) to fail while the copy and sidecar
+    // sweep succeed. The tracked db is rollback-journal (no sidecars present), so
+    // the sweep is a no-op. Making the db's PARENT directory read-only (owner
+    // read+execute, no write) makes the rename fail with EACCES; the copy still
+    // succeeds because the temp file is pre-created as a writable regular file
+    // (overwrite_existing truncates it in place, needing no directory write).
+    // The handler must reopen the old db, drop the temp, and return isError
+    // WITHOUT replacing the tree.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    // A controlled directory we own, so it can be made read-only (the default
+    // /tmp parent cannot be chmod'd).
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("setr_switch_rename_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+    std::filesystem::create_directory(dir);
+    const std::filesystem::path db_path = dir / "tracked.db";
+
+    core::Tree tree;
+    build_skewed_tree(tree);
+    core::compute_fidelity_loss(tree, kDim);
+    core::compute_subtree_depths(tree);
+    store::SqliteTreeStore store(db_path);
+    store.save_tree(tree);
+    core::Calibration calib = kRetrieveCal;
+    mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+    setr::app::register_dev_tools(server, tree, store, calib);
+
+    const std::string db = db_path.string();
+    const std::string temp = db + ".switch-tmp";
+    if (std::FILE *out = std::fopen(temp.c_str(), "w")) {
+        std::fprintf(out, "pre-created temp");
+        std::fclose(out);
+    }
+    CHECK(std::filesystem::exists(temp), "precondition: the temp file must exist",
+          "switch rename fail");
+    const std::filesystem::perms saved_perms = std::filesystem::status(dir).permissions();
+    std::filesystem::permissions(
+        dir, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+        std::filesystem::perm_options::replace);
+    const std::string before = file_bytes(db);
+
+    const nlohmann::json response = send(
+        server,
+        R"({"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"("}}})",
+        "switch rename fail");
+    CHECK(!response.contains("error") && is_tool_error(response),
+          "a rename failure must be an isError result", "switch rename fail");
+    CHECK(tool_text(response).find("setr_switch: failed to replace db ") != std::string::npos,
+          "the isError text must carry the rename-failure guard message", "switch rename fail");
+    CHECK(file_bytes(db) == before,
+          "the tracked db must stay byte-identical after the failed rename", "switch rename fail");
+
+    // The in-memory tree is NOT replaced: it still holds the original G6 arena.
+    CHECK(node_count(tree) == 8, "the in-memory tree must NOT be replaced after the failed rename",
+          "switch rename fail");
+
+    std::filesystem::permissions(dir, saved_perms, std::filesystem::perm_options::replace);
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(dir, cleanup_ec);
+}
+void run_switch_archive_guards() {
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    const std::string db = fx.db.path.string();
+    const std::string before = file_bytes(db);
+    // A sentinel archive target the no-clobber guard must refuse to touch.
+    const std::string sentinel = db + ".switch-sentinel";
+    if (std::FILE *out = std::fopen(sentinel.c_str(), "w")) {
+        std::fprintf(out, "sentinel");
+        std::fclose(out);
+    }
+    CHECK(std::filesystem::exists(sentinel), "precondition: the sentinel file must exist",
+          "switch archive guards");
+
+    struct GuardCase {
+        const char *tag;
+        std::string archive_path;
+        const char *expected;
+    };
+    const std::vector<GuardCase> cases = {
+        {"switch archive source", source,
+         "setr_switch: archive_path must not be the source db file"},
+        {"switch archive blank", "", "setr_switch: archive_path must not be blank"},
+        {"switch archive exists", sentinel,
+         "setr_switch: archive_path already exists — refusing to clobber"},
+        {"switch archive db", db, "setr_switch: archive_path must not be the store db file"},
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const GuardCase &c = cases[i];
+        const nlohmann::json response = send(
+            fx.server,
+            R"({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+                source + R"(","archive_path":")" + c.archive_path + R"("}}})",
+            c.tag);
+        CHECK(!response.contains("error") && is_tool_error(response),
+              "every guarded archive destination must be an isError refusal", c.tag);
+        CHECK(tool_text(response).find(c.expected) != std::string::npos,
+              "the refusal text must carry the pinned guard message", c.tag);
+        CHECK(file_bytes(db) == before, "the tracked db must stay byte-identical after the refusal",
+              c.tag);
+    }
+
+    std::error_code cleanup_ec;
+    std::filesystem::remove(sentinel, cleanup_ec);
 }
 
 }  // namespace
@@ -2124,6 +2729,17 @@ int main() {
     run_reset_wal_archive_refused();
     run_reset_removes_stale_journal();
     run_reset_read_only_guard();
+    run_switch_basic();
+    run_switch_to_empty_source();
+    run_switch_archive_round_trip();
+    run_switch_guards();
+    run_switch_invalid_source();
+    run_switch_wal_source_refused();
+    run_switch_copy_failure();
+    run_switch_archive_then_copy_failure();
+    run_switch_sidecar_removal_failure();
+    run_switch_rename_failure();
+    run_switch_archive_guards();
 
     if (g_failures == 0) {
         std::printf("setr-mcp-tools-test: ALL CHECKS PASSED\n");
