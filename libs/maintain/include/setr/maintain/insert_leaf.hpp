@@ -19,20 +19,23 @@ struct InsertResult {
 };
 
 // Insertion knobs of the deterministic leaf-insertion path (intake-α, ADR-0007 §9).
-// Currently empty: the hard arity cap was removed (ADR-0017 §7) — insert never
-// creates internal nodes, so there is nothing to tune.
+// Currently empty: the hard arity cap was removed (ADR-0017 §7) and the Descent
+// Rule (ADR-0018 §2) needs no threshold — the γ comparison is internal to the
+// descent, so there is nothing to tune.
 struct InsertOptions {};
 
 // Deterministic leaf insertion — the synchronous, no-LLM part of maintenance. It
-// embeds the assertion once, places the leaf by a top-down greedy descent (P2/D1/S1:
-// descend into the internal child that strictly least increases the attachment
-// fidelity; if no internal child exists, attaches to the current frame — insert
-// never creates internal nodes, only build does), attaches it to the accepting
-// frame, DP-propagates fidelity/loss to the root (PD1, via the canonical whole-tree
-// `core::compute_fidelity_loss`), and persists the mutated tree through `store`
-// (R2-a). Purely arithmetic + one embedder call + one save: NO TargetLLM and NO
-// conflict resolution — refuting-fact reconciliation happens at maintenance time in
-// the RC4 state-machine, never here (ADR-0004 §1b amendment, ADR-0007 §9). See
+// embeds the assertion once, places the leaf by the cosine Descent Rule (ADR-0018
+// §2: at a branch-parent, descend into the internal child whose leaf-centroid
+// emb(C_i)+fid(C_i) is most cosine-similar to the new fact; if no child is
+// strictly closer than the parent's own leaf-centroid emb(P)+fid(P), create a new
+// internal node under the parent — γ-fail; at a leaf-parent, always attach
+// directly), attaches it to the accepting frame, DP-propagates fidelity/loss to
+// the root (PD1, via the canonical Subtree-scope `core::compute_subtree_fidelity_loss`
+// along the affected path), and persists the mutated tree through `store` (R2-a).
+// Purely arithmetic + one embedder call + one save: NO TargetLLM and NO conflict
+// resolution — refuting-fact reconciliation happens at maintenance time in the
+// RC4 state-machine, never here (ADR-0004 §1b amendment, ADR-0007 §9). See
 // insert_leaf.cpp for the propagation rationale.
 //
 // Contracts (fail fast, before mutating the tree):
@@ -40,10 +43,10 @@ struct InsertOptions {};
 //   * `embedder.dim() > 0` and `embedder.embed(assertion_text).size() == dim()`
 //     (else std::logic_error).
 //   * A non-empty tree must be DP/maintenance-consistent: every node the descent
-//     touches needs a set, ambient-dimension `own_embedding` (else std::logic_error),
-//     and the root must be an internal frame (a leaf root is a malformed maintenance
-//     tree). Cyclic child pointers that would re-enter the descent path throw
-//     std::logic_error.
+//     touches needs a set, ambient-dimension `own_embedding` and a computed
+//     ambient-dimension `fidelity` (else std::logic_error), and the root must be
+//     an internal frame (a leaf root is a malformed maintenance tree). Cyclic
+//     child pointers that would re-enter the descent path throw std::logic_error.
 //
 // For an empty tree (E2/Bbb) this creates the internal root whose birth embedding
 // equals the first leaf's embedding (an honest zero fidelity at birth), then attaches

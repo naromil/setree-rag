@@ -1131,6 +1131,58 @@ void run_g7_guards() {
 }
 
 // -----------------------------------------------------------------------------------
+// G8 — Layer Invariant transitional guard (ADR-0018 §5, S1b): a pure leaf-parent
+// has no internal children to flatten or regroup, so maintenance skips steps 1-2
+// and jumps straight to the RC2 floor (step 3). A flagged or loss-anomalous LEAF
+// child no longer throws the regroup fail-fast — the regroup is silently skipped —
+// while RC2 still runs.
+// -----------------------------------------------------------------------------------
+void run_g8_leaf_parent_guard() {
+    // (i) A flagged leaf child: without the guard the regroup would throw
+    // ("regroup target C_k is a leaf"); with the guard it is skipped and RC2 runs.
+    {
+        core::Tree tree = make_rc2_tree();
+        core::compute_fidelity_loss(tree, 2);
+        tree.node(1).fidelity = {0.0F, 0.0F};
+        tree.node(2).fidelity = {0.0F, 0.0F};
+        FakeEmbedder emb(2);
+        emb.overrides["draft1"] = {-1.0F, -1.0F};
+        emb.overrides["draft2"] = {-1.0F, -1.0F};
+        FakeLLM llm({"draft1", "draft2"});
+
+        const maintain::MaintainResult res = maintain::maintain_subtree(
+            tree, emb, llm, maintain::MaintainOptions{}, 0, std::unordered_set<core::NodeId>{1});
+
+        CHECK(!res.regrouped && !res.flattened && !res.deferred,
+              "the leaf-parent guard must skip the regroup silently", "g8-flag");
+        CHECK(res.restructure_needed, "RC2 must still run at the leaf-parent", "g8-flag");
+        CHECK(llm.call_count() == 2, "exactly two RC2 attempts, no clustering call", "g8-flag");
+    }
+
+    // (ii) A loss-anomalous leaf child (hand-set loss): same silent skip.
+    {
+        core::Tree tree = make_rc2_tree();
+        core::compute_fidelity_loss(tree, 2);
+        tree.node(1).loss = 5.0F;  // 5 > 3 × median(5.0, 0.5) = 1.5
+        tree.node(2).loss = 0.5F;
+        tree.node(1).fidelity = {0.0F, 0.0F};
+        tree.node(2).fidelity = {0.0F, 0.0F};
+        FakeEmbedder emb(2);
+        emb.overrides["draft1"] = {-1.0F, -1.0F};
+        emb.overrides["draft2"] = {-1.0F, -1.0F};
+        FakeLLM llm({"draft1", "draft2"});
+
+        const maintain::MaintainResult res =
+            maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
+
+        CHECK(!res.regrouped && !res.flattened && !res.deferred,
+              "the leaf-parent guard must skip the anomalous-leaf regroup silently", "g8-anomaly");
+        CHECK(res.restructure_needed, "RC2 must still run at the leaf-parent", "g8-anomaly");
+        CHECK(llm.call_count() == 2, "exactly two RC2 attempts, no clustering call", "g8-anomaly");
+    }
+}
+
+// -----------------------------------------------------------------------------------
 // G4 — step 2 RC3 loss-anomaly regroup (ADR-0005 §4.1, ADR-0006 §3a): a child whose
 // stored loss exceeds 3 × the sibling median is regrouped — its children are
 // LLM-clustered and the FIRST non-singleton group re-purposes the anomalous child
@@ -1569,6 +1621,7 @@ int main() {
     run_g5b_truncation_counts_as_failure();
     run_g5c_success_in_one_call();
     run_g7_guards();
+    run_g8_leaf_parent_guard();
     run_g4_rc3_regroup_mechanics();
     run_g4b_flag_triggers_regroup();
     run_g4c_kmin_regrouped();

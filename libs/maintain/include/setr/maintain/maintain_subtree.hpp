@@ -121,6 +121,14 @@ bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibrati
 //         {regrouped = true}. The regroup ALWAYS materializes — the P-capacity
 //         gate was removed (ADR-0017 §7).
 //
+//   Leaf-parent skip (Layer Invariant transitional guard, ADR-0018 §5, S1b): when
+//     P is a PURE leaf-parent (every child is a leaf), steps 1 and 2 are skipped
+//     entirely — a leaf-parent has no internal children to flatten or regroup, and
+//     Regroup's fail-fast throw (a flagged/anomalous child must be internal) would
+//     otherwise fire on a flagged/anomalous LEAF child. The machine jumps straight
+//     to step 3 (RC2). Mixed parents are NOT skipped — the guard protects only
+//     pure leaf-parents.
+//
 //   Step 3 — RC2 re-summarize attempts (only when no structural trigger fired).
 //     floor = 1.5 · median({ ||fidelity(C_i)|| : C_i children of P }). Attempt 1:
 //     summarize_subtree(P); if !truncated && ||fidelity(P)|| < floor → {}. Attempt
@@ -140,7 +148,9 @@ bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibrati
 //   * The step-2 regroup target C_k must be internal with ≥ 1 child — a flagged or
 //     loss-anomalous LEAF (or childless internal) is a malformed trigger (else
 //     std::logic_error). Leaves cannot breach the loss gate (their loss is 0), so
-//     this can only be reached by an ill-formed flagged set.
+//     this can only be reached by an ill-formed flagged set. EXCEPTION (ADR-0018
+//     §5, S1b): at a PURE leaf-parent the regroup is skipped entirely, so a
+//     flagged/anomalous leaf child there is silently ignored, not thrown.
 //   * Step 2/3 read stored fidelity with the ambient dimension demanded: a node
 //     whose fidelity is missing or wrong-sized throws std::logic_error (the
 //     stored-state design decision (B) shared with insert_leaf/summarize_subtree).

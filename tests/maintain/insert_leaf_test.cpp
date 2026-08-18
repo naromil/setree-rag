@@ -4,11 +4,12 @@
 // tests/store/sqlite_tree_store_test.cpp): CHECK macro + main returning failure.
 // A FakeEmbedder (map overrides + deterministic hash-seeded fallback, mirroring the
 // tests/core embedder test-double pattern) supplies controlled embedding coordinates
-// so the P2/D1/S1 greedy descent is deterministic; a NoopTreeStore stands in wherever
-// persistence is not under test, and the persistence case drives the REAL
-// SqliteTreeStore on a temp file (save happens inside insert_leaf, R2-a). Insert
-// never creates internal nodes (ADR-0017 §7): the descent always ends at a frame
-// that accepts the new leaf.
+// so the cosine Descent Rule (ADR-0018 §2) is deterministic; a NoopTreeStore stands
+// in wherever persistence is not under test, and the persistence case drives the
+// REAL SqliteTreeStore on a temp file (save happens inside insert_leaf, R2-a).
+// Insert places by absolute-space cosine over leaf-centroids (emb + fid): at a
+// branch-parent it descends into the best-aligned internal child or γ-fails into a
+// new internal node; at a leaf-parent it always attaches directly.
 
 #include <unistd.h>
 
@@ -341,10 +342,12 @@ void run_second_insert_under_root() {
 }
 
 // -----------------------------------------------------------------------------------
-// (3) Deterministic descent (D1/S1). A fact near the b-cluster descends root -> B and
-// reports affected_path {B, root}; a broad fact (near the root's own embedding, far
-// from both clusters) must NOT strictly lower any child cost, so it accepts at root
-// and reports affected_path {root}. Expectations hand-computed from the recurrence.
+// (3) Deterministic descent (D1, ADR-0018 §2). A fact near the b-cluster descends
+// root -> B and reports affected_path {B, root}; a broad fact (near the root's own
+// embedding, far from both clusters) ALSO descends into B — the cosine rule is
+// absolute-space, so B's leaf-centroid {10, 2/3} beats the root's orthogonal
+// centroid {0, 1/3} (s_best ≈ 0.9978 > s_parent = 0). Expectations hand-computed
+// from the recurrence.
 // -----------------------------------------------------------------------------------
 void run_descent_into_b_subtree() {
     core::Tree tree = make_three_branch_tree();
@@ -389,13 +392,21 @@ void run_descent_into_b_subtree() {
     }
 }
 
-void run_broad_fact_attaches_at_root() {
+// -----------------------------------------------------------------------------------
+// (3b) The Descent Rule is absolute-space cosine (ADR-0018 §2): a broad fact near
+// the root's own embedding {0,0} but far from both clusters still descends into B —
+// s_best ≈ 0.9978 (B's leaf-centroid {10, 2/3}) > s_parent = 0 (the root's
+// leaf-centroid {0, 1/3} is orthogonal to the fact). The old marginal-drift rule
+// stopped such facts at the root (the O(1/n) dilution pathology); the cosine rule
+// does not.
+// -----------------------------------------------------------------------------------
+void run_broad_fact_descends_into_b_subtree() {
     core::Tree tree = make_three_branch_tree();
     core::compute_fidelity_loss(tree, 2);
     FakeEmbedder emb(2);
-    // Near the root's own {0,0} embedding and far from the A/B clusters: descending
-    // would raise that child's fidelity more than attaching at the root would, so the
-    // strict S1 comparison makes the root the accepting frame.
+    // Near the root's own {0,0} embedding and far from the A/B clusters: the old
+    // marginal-drift rule accepted at the root, but the cosine rule descends into B
+    // (absolute-space alignment beats the root's orthogonal centroid).
     emb.overrides["broad recurring fact"] = {2.0F, 0.0F};
     NoopTreeStore store;
 
@@ -403,12 +414,188 @@ void run_broad_fact_attaches_at_root() {
         maintain::insert_leaf(tree, emb, store, "broad recurring fact");
 
     const core::NodeId root = tree.root();
+    const core::NodeId B = 4;
     CHECK(res.new_node != root, "new leaf must be distinct from the root", "broad");
-    CHECK(contains_id(tree.node(root).child_ids, res.new_node),
-          "a broad fact must attach directly under the root", "broad");
-    CHECK(res.affected_path == std::vector<core::NodeId>{root},
-          "broad-fact affected_path must be {root}", "broad");
-    CHECK(res.affected_path.size() == 1, "only the root's fidelity changed", "broad");
+    CHECK(contains_id(tree.node(B).child_ids, res.new_node),
+          "a broad fact must descend into B and attach under it", "broad");
+    CHECK(res.affected_path.size() == 2 && res.affected_path[0] == B &&
+              res.affected_path[1] == root,
+          "broad-fact affected_path must be {B, root}", "broad");
+    CHECK(node_count(tree) == 9, "insert must add exactly one node", "broad");
+}
+
+// -----------------------------------------------------------------------------------
+// (3c) γ-fail (ADR-0018 §2-§3): a fact whose best child alignment is WORSE than the
+// parent's own leaf-centroid alignment creates a new internal node N under the
+// branch-parent P — N carries the assertion's embedding with honest zero
+// fidelity/loss, and the leaf attaches under N. affected_path = {N, P, ..., root}.
+// The {0,1} fact is orthogonal to both A and B's centroids (s_best ≈ 0.0665) but
+// perfectly aligned with the root's centroid {0,1/3} (s_parent = 1) → γ-fail at
+// the root.
+// -----------------------------------------------------------------------------------
+void run_gamma_fail_creates_internal_node() {
+    core::Tree tree = make_three_branch_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    emb.overrides["orthogonal fact"] = {0.0F, 1.0F};
+    NoopTreeStore store;
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "orthogonal fact");
+
+    const core::NodeId root = tree.root();
+    const core::NodeId N = 8;  // the new internal node (added after the 8 fixture nodes)
+    const core::NodeId leaf = res.new_node;
+    CHECK(node_count(tree) == 10, "γ-fail must add N + the leaf = 2 nodes", "gamma");
+    CHECK(!tree.node(N).is_leaf, "N must be an internal node", "gamma");
+    CHECK(tree.node(N).text.empty(), "N's text must be empty (deferred to maintenance)", "gamma");
+    CHECK(emb_approx(tree.node(N).own_embedding, make_emb({0.0F, 1.0F})),
+          "N's own_embedding must be the assertion's embedding", "gamma");
+    CHECK(floats_approx(tree.node(N).fidelity, {0.0F, 0.0F}) && tree.node(N).loss == 0.0F,
+          "N must carry honest zero fidelity/loss at birth", "gamma");
+    CHECK(contains_id(tree.node(root).child_ids, N),
+          "N must be appended as a child of the branch-parent root", "gamma");
+    CHECK(tree.node(N).child_ids == std::vector<core::NodeId>({leaf}),
+          "the new leaf must be N's only child", "gamma");
+    CHECK(res.affected_path.size() == 2 && res.affected_path[0] == N &&
+              res.affected_path[1] == root,
+          "γ-fail affected_path must be {N, root}", "gamma");
+
+    // Full DP consistency: rebuild the tree independently and run the whole-tree
+    // DP; every stored fidelity/loss must match node-for-node.
+    core::Tree recomputed = make_three_branch_tree();
+    core::Node internal;
+    internal.text = "";
+    internal.is_leaf = false;
+    internal.own_embedding = make_emb({0.0F, 1.0F});
+    internal.fidelity = std::vector<float>(2, 0.0F);
+    internal.loss = 0.0F;
+    recomputed.add_node(std::move(internal));  // id 8
+    core::Node extra;
+    extra.text = "orthogonal fact";
+    extra.is_leaf = true;
+    extra.own_embedding = make_emb({0.0F, 1.0F});
+    extra.fidelity = std::vector<float>(2, 0.0F);
+    extra.loss = 0.0F;
+    recomputed.add_node(std::move(extra));  // id 9
+    recomputed.node(0).child_ids = {1, 4, 8};
+    recomputed.node(1).child_ids = {2, 3};
+    recomputed.node(4).child_ids = {5, 6, 7};
+    recomputed.node(8).child_ids = {9};
+    recomputed.set_root(0);
+    core::compute_fidelity_loss(recomputed, 2);
+
+    CHECK(node_count(recomputed) == node_count(tree),
+          "independent recompute must match the arena size", "gamma-dp");
+    const std::size_t n = node_count(tree);
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node &a = tree.node(static_cast<core::NodeId>(i));
+        const core::Node &b = recomputed.node(static_cast<core::NodeId>(i));
+        CHECK(floats_approx(a.fidelity, b.fidelity),
+              "insert_leaf's stored fidelity must equal the canonical DP", "gamma-dp");
+        CHECK(std::fabs(a.loss - b.loss) <= kTol,
+              "insert_leaf's stored loss must equal the canonical DP", "gamma-dp");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (3d) Leaf-parent attach (ADR-0018 §2): a leaf-parent always accepts the new leaf
+// directly — no internal node is created, no γ comparison happens. A fact near the
+// a-cluster descends root -> A (a leaf-parent) and attaches under A with
+// affected_path {A, root}.
+// -----------------------------------------------------------------------------------
+void run_leaf_parent_attaches_directly() {
+    core::Tree tree = make_three_branch_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    emb.overrides["a-cluster fact"] = {-9.0F, 0.0F};
+    NoopTreeStore store;
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "a-cluster fact");
+
+    const core::NodeId root = tree.root();
+    const core::NodeId A = 1;
+    CHECK(node_count(tree) == 9, "a leaf-parent attach must add exactly one node", "leaf-parent");
+    CHECK(contains_id(tree.node(A).child_ids, res.new_node),
+          "the fact must attach directly under the leaf-parent A", "leaf-parent");
+    CHECK(res.affected_path.size() == 2 && res.affected_path[0] == A &&
+              res.affected_path[1] == root,
+          "leaf-parent attach affected_path must be {A, root}", "leaf-parent");
+    CHECK(tree.node(res.new_node).is_leaf, "the new node must be a leaf", "leaf-parent");
+}
+
+// -----------------------------------------------------------------------------------
+// (3e) Zero-centroid branch-parent (ADR-0018 §2): a balanced branch-parent whose
+// leaf-centroid is exactly zero yields s_parent = 0 (cosine_similarity's
+// zero-denominator guard), so ANY directional child wins — the descent always
+// descends. The tie case (s_best == 0 == s_parent) also descends into the
+// lowest-id child (tie → descend, never create).
+// -----------------------------------------------------------------------------------
+void run_zero_centroid_branch_parent() {
+    // P(0, emb {0,0}) -> C1(1, {-1,0}) -> leaf(3, {-1,0}); C2(2, {1,0}) -> leaf(4, {1,0}).
+    // fid(C1) = fid(C2) = 0, so fid(P) = mean({-1,0},{1,0}) − {0,0} = {0,0} and
+    // leaf_centroid(P) = {0,0} + {0,0} = {0,0}.
+    core::Tree tree;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    tree.add_node(std::move(p));  // 0
+    core::Node c1;
+    c1.text = "C1";
+    c1.is_leaf = false;
+    c1.own_embedding = make_emb({-1.0F, 0.0F});
+    tree.add_node(std::move(c1));  // 1
+    core::Node c2;
+    c2.text = "C2";
+    c2.is_leaf = false;
+    c2.own_embedding = make_emb({1.0F, 0.0F});
+    tree.add_node(std::move(c2));  // 2
+    core::Node l1;
+    l1.text = "l1";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({-1.0F, 0.0F});
+    tree.add_node(std::move(l1));  // 3
+    core::Node l2;
+    l2.text = "l2";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({1.0F, 0.0F});
+    tree.add_node(std::move(l2));  // 4
+    tree.node(0).child_ids = {1, 2};
+    tree.node(1).child_ids = {3};
+    tree.node(2).child_ids = {4};
+    tree.set_root(0);
+    core::compute_fidelity_loss(tree, 2);
+
+    // (i) A directional fact {1,0} aligned with C2: s_best = 1 > s_parent = 0 →
+    // descend into C2 (a leaf-parent) and attach under it.
+    {
+        FakeEmbedder emb(2);
+        emb.overrides["right fact"] = {1.0F, 0.0F};
+        NoopTreeStore store;
+        const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "right fact");
+        CHECK(contains_id(tree.node(2).child_ids, res.new_node),
+              "a fact aligned with C2 must descend into C2", "zero-centroid");
+        CHECK(res.affected_path.size() == 2 && res.affected_path[0] == 2 &&
+                  res.affected_path[1] == 0,
+              "affected_path must be {C2, P}", "zero-centroid");
+    }
+
+    // (ii) The tie case: a fact {0,1} orthogonal to both children gives s_best == 0
+    // == s_parent — the tie descends (never creates) into the lowest-id child C1.
+    {
+        FakeEmbedder emb(2);
+        emb.overrides["orthogonal fact"] = {0.0F, 1.0F};
+        NoopTreeStore store;
+        const maintain::InsertResult res =
+            maintain::insert_leaf(tree, emb, store, "orthogonal fact");
+        CHECK(contains_id(tree.node(1).child_ids, res.new_node),
+              "s_best == s_parent must descend into the lowest-id child C1", "zero-centroid-tie");
+        CHECK(res.affected_path.size() == 2 && res.affected_path[0] == 1 &&
+                  res.affected_path[1] == 0,
+              "tie affected_path must be {C1, P}", "zero-centroid-tie");
+        CHECK(node_count(tree) == 7, "both inserts must add exactly one node each",
+              "zero-centroid-tie");
+    }
 }
 
 // -----------------------------------------------------------------------------------
@@ -619,9 +806,55 @@ void run_fail_fast() {
 }
 
 // -----------------------------------------------------------------------------------
+// (6b) Corrupted leaf-child fail-fast (N1): a leaf child of the accepting
+// leaf-parent with an unset own_embedding or a wrong-dim fidelity is caught by the
+// accept branch's stored-state validation BEFORE any mutation.
+// -----------------------------------------------------------------------------------
+void run_corrupted_leaf_child_fail_fast() {
+    // (i) A leaf child of A with an unset own_embedding.
+    {
+        core::Tree tree = make_three_branch_tree();
+        core::compute_fidelity_loss(tree, 2);
+        tree.node(2).own_embedding = core::Embedding{};  // corrupt leaf a1's embedding
+        FakeEmbedder emb(2);
+        emb.overrides["a-cluster fact"] = {-9.0F, 0.0F};
+        NoopTreeStore store;
+        bool threw = false;
+        try {
+            (void)maintain::insert_leaf(tree, emb, store, "a-cluster fact");
+        } catch (const std::logic_error &) {
+            threw = true;
+        }
+        CHECK(threw, "a leaf child with an unset own_embedding must throw std::logic_error",
+              "corrupt-leaf");
+        CHECK(node_count(tree) == 8, "rejected insert must not add a node", "corrupt-leaf");
+    }
+
+    // (ii) A leaf child of A with a wrong-dim fidelity.
+    {
+        core::Tree tree = make_three_branch_tree();
+        core::compute_fidelity_loss(tree, 2);
+        tree.node(2).fidelity = {0.0F, 0.0F, 9.0F};  // size 3 != d_emb 2
+        FakeEmbedder emb(2);
+        emb.overrides["a-cluster fact"] = {-9.0F, 0.0F};
+        NoopTreeStore store;
+        bool threw = false;
+        try {
+            (void)maintain::insert_leaf(tree, emb, store, "a-cluster fact");
+        } catch (const std::logic_error &) {
+            threw = true;
+        }
+        CHECK(threw, "a leaf child with a wrong-dim fidelity must throw std::logic_error",
+              "corrupt-leaf-fid");
+        CHECK(node_count(tree) == 8, "rejected insert must not add a node", "corrupt-leaf-fid");
+    }
+}
+
+// -----------------------------------------------------------------------------------
 // (7) no_split: three inserts into a 2-child root — the 3rd leaf attaches DIRECTLY
-// to the root (no split, no new internal node). Insert never creates internal nodes
-// (ADR-0017 §7): a frame always accepts if no better internal child exists.
+// to the root (no split, no new internal node). The root is a leaf-parent, so the
+// Descent Rule (ADR-0018 §2) always attaches directly — no γ comparison happens at
+// a leaf-parent.
 // -----------------------------------------------------------------------------------
 void run_insert_no_split() {
     core::Tree tree;
@@ -655,10 +888,14 @@ int main() {
     run_empty_tree_first_insert();
     run_second_insert_under_root();
     run_descent_into_b_subtree();
-    run_broad_fact_attaches_at_root();
+    run_broad_fact_descends_into_b_subtree();
+    run_gamma_fail_creates_internal_node();
+    run_leaf_parent_attaches_directly();
+    run_zero_centroid_branch_parent();
     run_dp_propagation_matches_canonical();
     run_persistence_round_trip();
     run_fail_fast();
+    run_corrupted_leaf_child_fail_fast();
     run_insert_no_split();
 
     if (g_failures == 0) {

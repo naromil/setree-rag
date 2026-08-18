@@ -48,7 +48,7 @@ An internal node's text is an LLM-generated summary of its children's content �
 
 **Debated:** whether fidelity alone suffices. Chosen: fidelity vector + loss scalar (the (E) option) — the scalar is the safety net for cancellation; the vector carries direction.
 
-**Update strategy (ADR-0009):** after every shape/content change the WHOLE tree is recomputed by `core::compute_fidelity_loss(tree, d_emb)` — one canonical copy of the recurrence. **Debated:** whole-tree vs path-local recompute. Chosen: whole-tree — a path-local recompute would be a second implementation of the same math (divergence risk); O(|tree|·d_emb) is negligible offline (never on the query path).
+**Update strategy (ADR-0009, amended by ADR-0018 §7):** after every shape/content change, fidelity/loss are recomputed with the canonical recurrence — build and maintenance recompute the WHOLE tree via `core::compute_fidelity_loss(tree, d_emb)`, while insert recomputes only the affected path via the canonical Subtree-scope DP `core::compute_subtree_fidelity_loss(tree, id, d_emb)` (ADR-0015) — still ONE copy of the recurrence, no maintain-side duplicate. **Debated:** whole-tree vs path-local recompute. Chosen: whole-tree for build/maintain — a path-local recompute would be a second implementation of the same math (divergence risk); O(|tree|·d_emb) is negligible offline (never on the query path). Insert switched to path-local (ADR-0018 §7) because the Subtree-scope DP already shares the canonical recurrence — semantically incremental (only the affected chain is guaranteed fresh), not a node-count saving.
 
 ### 2.5 subtree_depth (ADR-0009, 4d)
 
@@ -84,21 +84,27 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
 
 ---
 
-## 4. Adding knowledge — `insert_leaf` (slice 4b, ADR-0004 §3a)
+## 4. Adding knowledge — `insert_leaf` (slice 4b, ADR-0004 §3a, ADR-0018)
 
 `insert_leaf(tree, embedder, store, assertion_text, InsertOptions{}) → InsertResult{new_node, affected_path}`:
 
 1. Embed the assertion once.
 2. **Empty tree** → auto-create an internal root whose birth embedding is the first leaf's embedding (honest zero fidelity at birth); the leaf attaches to it. Root-internal / leaves-leaf invariant holds from the first insert onward.
-3. **Placement — least-drift greedy descent**: from the root, at each frame P compute the marginal predicted drift of attaching at P vs descending into each internal child; if no internal child has strictly smaller marginal drift than P itself, P accepts; otherwise descend into the child with the smallest marginal drift. A frame always accepts if no internal child is better — there is no fullness check and no split, because insert never creates internal nodes (only build does) (ADR-0017 §7).
-4. Attach the leaf (0/0 fidelity/loss), then whole-tree `compute_fidelity_loss` + `compute_subtree_depths`, then `store.save_tree`.
+3. **Placement — cosine Descent Rule (ADR-0018 §2)**: from the root, at each branch-parent P compare the new fact's alignment with the internal children's leaf-centroids against its alignment with P's own leaf-centroid:
+   - `s_best = max_i cos(new_emb, emb(C_i) + fid(C_i))` (tie → lowest child_id);
+   - `s_parent = cos(new_emb, emb(P) + fid(P))` (a zero centroid yields 0 automatically);
+   - if `s_best < s_parent` → **γ-fail**: create a new internal node N under P (text "", own_embedding = the assertion's embedding, zero fidelity/loss) and attach the leaf under N;
+   - otherwise descend into the best child. At a leaf-parent, always attach directly — no threshold, no descent decision. A single-child branch-parent always descends (`emb(P)+fid(P) == emb(C₁)+fid(C₁)`).
+4. Attach the leaf (0/0 fidelity/loss), then recompute fidelity/loss along the affected path `[accepting_parent, ..., root]` bottom-up via the canonical Subtree-scope DP `core::compute_subtree_fidelity_loss` (ADR-0015; shares the ONE ADR-0003 recurrence — semantically incremental, not a node-count saving), then whole-tree `compute_subtree_depths`, then `store.save_tree`.
 
 `insert_leaf` is **deterministic and conflict-blind**: it takes the host-prepared atomic fact and never resolves semantic conflicts. Conflicts are reconciled during maintenance (re-clustering/re-summarization in the RC4 machine) — the ADR-0004 §1b amendment moved that responsibility from insertion time to maintenance time.
 
 **Debated decisions:**
 - **Placement strategy** (4b Q1): global best attachment (embedding search over all leaves — expensive), shallow (root-only — poor fidelity), or top-down greedy descent. Chosen: **top-down greedy** (D1) — deterministic, cheap, and its mistakes are exactly what maintenance re-clustering corrects (misfiles are caught by the loss/fidelity signals).
-- **Stop rule** (S1): descend only while the marginal predicted drift is *strictly* improving; tie/equal → stop. Chosen for determinism and stability.
+- **Descent formula** (ADR-0018 §2): the old marginal-drift comparison (`delta_attach`/`delta_descend` via `marginal_attach_norm`) was directionless and suffered an O(1/n) dilution pathology — a leaf perfectly fitting a small niche cluster under a large root stopped at the root. Replaced by the absolute-space cosine rule over `emb + fid` (the same quantity the retrieval capability score's directional term uses), with the γ two-way comparison (best child vs parent) as the stop rule — no external threshold, scale-adaptive.
+- **Stop rule** (S1 → γ, ADR-0018 §2): descend only while some child is strictly closer than the parent's own centroid; tie/equal → descend (never create). γ-fail creates a new internal node — insert may now create internal nodes (ADR-0017 §7 reversed by ADR-0018 §3).
 - **Propagation depth** (Q15): uncapped to the root (PD1). The adRAP-style cap of ~5 levels was for LLM-bound re-summarization; the fidelity arithmetic is ~4K float ops per insert at d_emb=384 — capping it to save arithmetic is a bad trade, and the root is the most signal-bearing node in the cover.
+- **Propagation scope** (ADR-0018 §7): whole-tree recompute → path-local recompute along the affected chain, reusing the canonical Subtree-scope DP (ADR-0015) — still ONE copy of the ADR-0003 recurrence, no maintain-side duplicate.
 - **Node model** (ADR-0009, above): own_embedding-only makes propagation pure arithmetic.
 
 ---
@@ -252,5 +258,6 @@ Only τ, β, α₁ need empirical tuning once the system runs on a real knowledg
 | Leiden community detection contract | 0013 |
 | Initial build orchestration (build_tree) | 0014 |
 | Hard arity cap removal — tree cover, heap retrieval, carry model | 0017 |
+| Layer invariant and absolute-space descent for insert | 0018 |
 
 Glossary: CONTEXT.md.

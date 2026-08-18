@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -56,6 +57,22 @@ float fidelity_norm(const Node &node, std::size_t d_emb, const char *context) {
         norm_sq += v * v;
     }
     return std::sqrt(norm_sq);
+}
+
+// True when P is an internal node whose children are all leaves — the Layer
+// Invariant's leaf-parent role (ADR-0018 §1). A leaf-parent has no internal
+// children to flatten or regroup, so maintenance skips its structural steps.
+bool is_leaf_parent(const Tree &tree, NodeId id) {
+    const Node &node = tree.node(id);
+    if (node.is_leaf || node.child_ids.empty()) {
+        return false;
+    }
+    for (const NodeId child : node.child_ids) {
+        if (!tree.node(child).is_leaf) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Component-wise mean of the members' own_embeddings — the birth embedding of a
@@ -400,83 +417,18 @@ std::vector<std::vector<NodeId>> cluster_children_into_groups(const Tree &tree,
     return groups;
 }
 
-// ---------------------------------------------------------------------------
-// maintenance_sweep recursion
-// ---------------------------------------------------------------------------
-
-void sweep_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
-                const MaintainOptions &opts, const Calibration &cal, NodeId P,
-                std::unordered_set<NodeId> &flagged) {
-    const Node &p = tree.node(P);
-    if (p.is_leaf) {
-        return;  // leaves are never maintained
-    }
-
-    // Post-order: snapshot children BEFORE recursing — a child's regroup appends
-    // new children to P; they are freshly summarized and skipped this pass.
-    const std::vector<NodeId> children = tree.children(P);
-    for (const NodeId child : children) {
-        sweep_from(tree, embedder, llm, opts, cal, child, flagged);
-    }
-
-    // Process P iff the gate fires OR a flagged child must not be skipped because
-    // its parent fails the gate.
-    const Node &p_now = tree.node(P);
-    bool has_flagged_child = false;
-    for (const NodeId child : children) {
-        if (flagged.contains(child)) {
-            has_flagged_child = true;
-            break;
-        }
-    }
-    if (!needs_maintenance(p_now, cal, opts) && !has_flagged_child) {
-        return;
-    }
-
-    const MaintainResult result = maintain_subtree(tree, embedder, llm, opts, P, flagged);
-    if (result.restructure_needed) {
-        flagged.insert(P);
-    }
-}
-
-}  // namespace
-
-bool needs_maintenance(const Node &node, const Calibration &cal, const MaintainOptions &opts) {
-    // The RC4 gate (ADR-0006 §3): either metric leg breaching its calibrated
-    // baseline. A node with an empty fidelity (a leaf, or a node the DP has not
-    // touched) contributes norm 0 — never gated by the fidelity leg. The arity
-    // leg was removed (ADR-0017 §7): a wide node is not a budget hazard under
-    // the heap retrieval model, so an over-arity parent is NOT automatically due.
-    float fidelity_norm_sq = 0.0F;
-    for (const float v : node.fidelity) {
-        fidelity_norm_sq += v * v;
-    }
-    return node.loss > opts.lambda_loss * cal.loss_baseline ||
-           std::sqrt(fidelity_norm_sq) > opts.lambda_fid * cal.fidelity_baseline;
-}
-
-MaintainResult maintain_subtree(Tree &tree, const setr::core::Embedder &embedder,
-                                const TargetLLM &llm, const MaintainOptions &opts, NodeId P,
-                                const std::unordered_set<NodeId> &flagged_children) {
-    // Guard clauses, before any LLM call or tree mutation. P must exist:
-    // Tree::node(P) throws std::out_of_range (a std::logic_error subclass) for a
-    // nonexistent id — propagated as-is (documented in the header).
-    const Node &p = tree.node(P);
-    if (p.is_leaf) {
-        malformed("maintain_subtree: P id=" + std::to_string(P) +
-                  " is a leaf; only internal nodes carry maintenance");
-    }
-    if (p.child_ids.empty()) {
-        malformed("maintain_subtree: P id=" + std::to_string(P) +
-                  " has no children; nothing to maintain");
-    }
-    const std::size_t d_emb = embedder.dim();
-    if (d_emb == 0) {
-        throw std::logic_error("maintain_subtree: embedder.dim() must be positive");
-    }
-    const SummarizeOptions summarize_opts{
-        .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
-
+// Steps 1-2 of maintain_subtree (Flatten + Regroup) for a NON-leaf-parent P.
+// Returns a MaintainResult when a structural step fired (the caller returns it
+// immediately) or std::nullopt when neither fired — the caller then falls
+// through to Step 3 (RC2). Extracted so the leaf-parent guard in
+// maintain_subtree is an early exit instead of wrapping both steps in nesting
+// (Law 1). A pure leaf-parent never calls this (it has no internal children to
+// flatten or regroup); a mixed parent does.
+std::optional<MaintainResult>
+flatten_and_regroup(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+                    const SummarizeOptions &summarize_opts, const MaintainOptions &opts, NodeId P,
+                    const std::vector<NodeId> &children,
+                    const std::unordered_set<NodeId> &flagged_children, std::size_t d_emb) {
     // -----------------------------------------------------------------------
     // Step 1 — depth anomaly → flatten (ADR-0005 §4.1, ADR-0006 §3). A child
     // whose subtree is anomalously deep for its siblings is promoted one level:
@@ -484,7 +436,6 @@ MaintainResult maintain_subtree(Tree &tree, const setr::core::Embedder &embedder
     // rewritten bottom-up. When no flattenable breacher exists the machine falls
     // through to step 2.
     // -----------------------------------------------------------------------
-    const std::vector<NodeId> children = tree.children(P);
     {
         std::vector<float> depths;
         depths.reserve(children.size());
@@ -727,6 +678,103 @@ MaintainResult maintain_subtree(Tree &tree, const setr::core::Embedder &embedder
             (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
             setr::core::compute_subtree_depths(tree);
             return MaintainResult{.regrouped = true};
+        }
+    }
+    return std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// maintenance_sweep recursion
+// ---------------------------------------------------------------------------
+
+void sweep_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+                const MaintainOptions &opts, const Calibration &cal, NodeId P,
+                std::unordered_set<NodeId> &flagged) {
+    const Node &p = tree.node(P);
+    if (p.is_leaf) {
+        return;  // leaves are never maintained
+    }
+
+    // Post-order: snapshot children BEFORE recursing — a child's regroup appends
+    // new children to P; they are freshly summarized and skipped this pass.
+    const std::vector<NodeId> children = tree.children(P);
+    for (const NodeId child : children) {
+        sweep_from(tree, embedder, llm, opts, cal, child, flagged);
+    }
+
+    // Process P iff the gate fires OR a flagged child must not be skipped because
+    // its parent fails the gate.
+    const Node &p_now = tree.node(P);
+    bool has_flagged_child = false;
+    for (const NodeId child : children) {
+        if (flagged.contains(child)) {
+            has_flagged_child = true;
+            break;
+        }
+    }
+    if (!needs_maintenance(p_now, cal, opts) && !has_flagged_child) {
+        return;
+    }
+
+    const MaintainResult result = maintain_subtree(tree, embedder, llm, opts, P, flagged);
+    if (result.restructure_needed) {
+        flagged.insert(P);
+    }
+}
+
+}  // namespace
+
+bool needs_maintenance(const Node &node, const Calibration &cal, const MaintainOptions &opts) {
+    // The RC4 gate (ADR-0006 §3): either metric leg breaching its calibrated
+    // baseline. A node with an empty fidelity (a leaf, or a node the DP has not
+    // touched) contributes norm 0 — never gated by the fidelity leg. The arity
+    // leg was removed (ADR-0017 §7): a wide node is not a budget hazard under
+    // the heap retrieval model, so an over-arity parent is NOT automatically due.
+    float fidelity_norm_sq = 0.0F;
+    for (const float v : node.fidelity) {
+        fidelity_norm_sq += v * v;
+    }
+    return node.loss > opts.lambda_loss * cal.loss_baseline ||
+           std::sqrt(fidelity_norm_sq) > opts.lambda_fid * cal.fidelity_baseline;
+}
+
+MaintainResult maintain_subtree(Tree &tree, const setr::core::Embedder &embedder,
+                                const TargetLLM &llm, const MaintainOptions &opts, NodeId P,
+                                const std::unordered_set<NodeId> &flagged_children) {
+    // Guard clauses, before any LLM call or tree mutation. P must exist:
+    // Tree::node(P) throws std::out_of_range (a std::logic_error subclass) for a
+    // nonexistent id — propagated as-is (documented in the header).
+    const Node &p = tree.node(P);
+    if (p.is_leaf) {
+        malformed("maintain_subtree: P id=" + std::to_string(P) +
+                  " is a leaf; only internal nodes carry maintenance");
+    }
+    if (p.child_ids.empty()) {
+        malformed("maintain_subtree: P id=" + std::to_string(P) +
+                  " has no children; nothing to maintain");
+    }
+    const std::size_t d_emb = embedder.dim();
+    if (d_emb == 0) {
+        throw std::logic_error("maintain_subtree: embedder.dim() must be positive");
+    }
+    const SummarizeOptions summarize_opts{
+        .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
+
+    // Layer Invariant transitional guard (ADR-0018 §5, S1b): a pure leaf-parent
+    // has no internal children to flatten or regroup — Flatten cannot fire (no
+    // grandchildren to promote) and Regroup's fail-fast throw (a flagged/anomalous
+    // child must be internal) becomes a silent skip. RC2 (step 3) still runs.
+    // Mixed parents are NOT skipped — the guard protects only pure leaf-parents.
+    const std::vector<NodeId> children = tree.children(P);
+    if (is_leaf_parent(tree, P)) {
+        // Pure leaf-parent: skip steps 1-2 and fall through to Step 3 (RC2).
+    } else {
+        // Mixed parent: run steps 1-2 (Flatten + Regroup); a structural step that
+        // fires returns immediately, otherwise fall through to Step 3 (RC2).
+        if (const std::optional<MaintainResult> r = flatten_and_regroup(
+                tree, embedder, llm, summarize_opts, opts, P, children, flagged_children, d_emb);
+            r) {
+            return *r;
         }
     }
 

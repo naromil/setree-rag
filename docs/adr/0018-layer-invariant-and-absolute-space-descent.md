@@ -1,6 +1,6 @@
 # ADR-0018: Layer Invariant and Absolute-Space Descent for Insert
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-08-18
 **Source:** Grilling session — Insertion Improvement (Q1–Q15)
 **Amends:** ADR-0017 §7 (insert may now create internal nodes; descent formula replaced)
@@ -30,6 +30,8 @@ At a branch-parent P with internal children {C_i}:
 - If `s_best < s_parent`: no existing branch is closer than the parent's own centroid → create a new internal node N under P (§3).
 
 At a leaf-parent: always attach the new leaf directly. No threshold, no descent decision.
+
+*Clarification (implementation):* a branch-parent whose leaf-centroid is exactly zero (a balanced parent whose children's centroids cancel) yields `s_parent = 0` automatically — `cosine_similarity`'s zero-denominator guard returns 0.0F, so any directional child wins and the descent always descends; the tie case (`s_best == 0 == s_parent`) also descends into the lowest-id child (tie → descend, never create). No special-casing is needed.
 
 The formula uses `emb(C_i) + fid(C_i) ≈ centroid(leaves(C_i))` — the same quantity as the retrieval capability score's directional term, but without the `−emb(P)` framing. This is intentional: descent is a "where does this new point belong" decision (absolute space), retrieval is a "which child is most informative given where I am" decision (relative to parent). The old `delta_norm` metric discarded direction and had the O(1/n) dilution pathology; the new formula is direction-aware and dilution-free.
 
