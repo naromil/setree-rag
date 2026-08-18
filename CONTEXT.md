@@ -28,6 +28,24 @@ The textual content of an internal node, generated from its children's content a
 **Root**:
 The single topmost node of the tree. Holds the holistic portrait of the user. Always selected — it seeds the heap traversal — and serves as the degenerate last resort: when its own summary exceeds the budget, the cover is `{root}`.
 
+**Leaf-Parent**:
+An internal node whose children are all leaves. Insert always attaches a new leaf directly to a leaf-parent — no descent decision, no threshold.
+_Avoid_: leaf-node, terminal parent.
+
+**Branch-Parent**:
+An internal node whose children are all internal nodes. Insert descends into a branch-parent's children by the Descent Rule, or creates a new internal node under it if no existing branch is suitable.
+_Avoid_: branch node, internal parent.
+
+**Layer Invariant**:
+Every internal node is either a leaf-parent or a branch-parent — its children are homogeneous in type (all leaves or all internal). Build satisfies this naturally; insert and maintenance must preserve it. See ADR-0018.
+_Avoid_: homogeneous children rule, type constraint.
+
+### Insertion
+
+**Descent Rule**:
+The top-down placement rule for a new leaf in a non-empty tree. At a branch-parent, descend into the internal child whose leaf-centroid (`emb(C_i) + fid(C_i)`) is most cosine-similar to the new fact's embedding; if no child is strictly closer than the parent's own leaf-centroid (`emb(P) + fid(P)`), create a new internal node under the parent (a tie descends, never creates). At a leaf-parent, always attach directly. LLM-free and deterministic. See ADR-0018.
+_Avoid_: insertion walk, anchor walk (the maintenance-time summarizer anchor search — a different mechanism).
+
 ### Retrieval
 
 **Tree Cover**:
