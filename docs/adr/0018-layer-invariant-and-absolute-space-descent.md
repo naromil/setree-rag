@@ -21,19 +21,25 @@ Every internal node is either a **leaf-parent** (all children are leaves) or a *
 
 New glossary terms: Leaf-Parent, Branch-Parent, Layer Invariant (CONTEXT.md).
 
-### 2. Descent Rule — absolute-space cosine, γ threshold
+### 2. Descent Rule — absolute-space cosine, cohesion-based γ threshold
 
 At a branch-parent P with internal children {C_i}:
-- Compute `s_best = max_i cos(new_emb, emb(C_i) + fid(C_i))` — the child whose leaf-centroid is most aligned with the new fact.
-- Compute `s_parent = cos(new_emb, emb(P) + fid(P))` — the parent's own leaf-centroid alignment.
-- If `s_best > s_parent`: descend into the best child. If `s_best == s_parent`: descend (tie → descend).
-- If `s_best < s_parent`: no existing branch is closer than the parent's own centroid → create a new internal node N under P (§3).
+- Compute `s_best = max_i cos(new_emb, emb(C_i) + fid(C_i))` — the child whose leaf-centroid is most aligned with the new fact (tie → lowest child_id).
+- Compute `cohesion(P) = median_i cos(emb(C_i) + fid(C_i), emb(P) + fid(P))` — the lower-middle median over the internal children of how aligned each child's leaf-centroid is with the parent's own leaf-centroid (the cluster's intrinsic cohesion).
+- If `s_best > cohesion(P)`: descend into the best child. If `s_best == cohesion(P)`: descend (tie → descend).
+- If `s_best < cohesion(P)`: no existing branch is closer to the new fact than the children are to each other (as measured through P's centroid) → create a new internal node N under P (§3).
 
 At a leaf-parent: always attach the new leaf directly. No threshold, no descent decision.
 
-*Clarification (implementation):* a branch-parent whose leaf-centroid is exactly zero (a balanced parent whose children's centroids cancel) yields `s_parent = 0` automatically — `cosine_similarity`'s zero-denominator guard returns 0.0F, so any directional child wins and the descent always descends; the tie case (`s_best == 0 == s_parent`) also descends into the lowest-id child (tie → descend, never create). No special-casing is needed.
+*Clarification (implementation):* a branch-parent whose leaf-centroid is exactly zero (a balanced parent whose children's centroids cancel) yields `cohesion(P) = 0` automatically — `cosine_similarity`'s zero-denominator guard returns 0.0F for every child, so any directional child wins and the descent always descends; the tie case (`s_best == 0 == cohesion(P)`) also descends into the lowest-id child (tie → descend, never create). No special-casing is needed.
+
+*Degenerate cohesion = 0 (accepted):* when the children's centroids are mutually orthogonal to the parent's centroid, `cohesion(P) = 0` and γ-fail fires only for facts anti-aligned with every child (`s_best < 0`); all other facts are absorbed into the cluster. Wide-top-level absorption (a broad root whose children's centroids cancel) is a known limitation — genuinely new topics are absorbed rather than given a new branch. Multi-level lookahead (comparing against grandchildren) is future work.
+
+*Single-child branch-parent behavior change:* with exactly one internal child C₁, the DP identity `emb(P) + fid(P) == emb(C₁) + fid(C₁)` makes `cohesion(P) = cos(C₁, P) = 1.0`, so γ-fail fires for any fact with `s_best < 1.0` (i.e. almost always) — a single-child branch-parent now creates a new internal sibling instead of always descending (the old `s_parent` rule always descended). Accepted: siblings at single-child branch-parents are now an insert concern, not only a maintenance concern.
 
 The formula uses `emb(C_i) + fid(C_i) ≈ centroid(leaves(C_i))` — the same quantity as the retrieval capability score's directional term, but without the `−emb(P)` framing. This is intentional: descent is a "where does this new point belong" decision (absolute space), retrieval is a "which child is most informative given where I am" decision (relative to parent). The old `delta_norm` metric discarded direction and had the O(1/n) dilution pathology; the new formula is direction-aware and dilution-free.
+
+*Nearest-neighbor hybrid (out of scope / future work):* an alternative cohesion definition `cohesion(P) = median_i max(cos(c_i, centroid(P)), max_{j≠i} cos(c_i, c_j))` — measuring each child against both the parent centroid and its nearest sibling — was considered and explicitly deferred. The current definition (child vs parent centroid only) is the minimal change that fixes the γ-fail blind spot.
 
 Tie-break: lowest `child_id` wins (deterministic, matches ADR-0017 §10 and ADR-0013).
 
@@ -87,7 +93,7 @@ After attach, recompute fidelity and loss incrementally along the affected path 
 1. **ADR-0017 §7 reversed.** Insert now creates internal nodes (γ-fail case). `DescentResult.split_needed` and `SplitCandidate` (already dead per ADR-0017) are confirmed removed. The descent function is rewritten: `marginal_attach_norm` and the `delta_attach` / `delta_descend` comparison are replaced by the absolute-space cosine rule.
 2. **New whole-tree invariant.** The Layer Invariant must be preserved by all mutating code (insert, build, maintenance). A transitional maintenance guard (S1b) is required until the full maintenance update lands.
 3. **Insert-only workflow stays flat until maintenance.** Without build, the root is a leaf-parent and stays one — insert always attaches leaves directly. The descent formula and γ-fail action are dead code for insert-only workflows until maintenance promotes the root to a branch-parent.
-4. **Single-child branch-parent blind spot.** When P has exactly one internal child C₁, `emb(P)+fid(P) == emb(C₁)+fid(C₁)` (fid definition), so `s_best == s_parent` always → always descend. Siblings at single-child branch-parents are a maintenance (future "split") concern, never an insert concern. Accepted.
+4. **Single-child branch-parent behavior change.** When P has exactly one internal child C₁, `emb(P)+fid(P) == emb(C₁)+fid(C₁)` (fid definition), so `cohesion(P) = cos(C₁, P) = 1.0` — γ-fail fires for any fact with `s_best < 1.0` (i.e. almost always). A single-child branch-parent now creates a new internal sibling instead of always descending (the old `s_parent` rule always descended). Accepted: siblings at single-child branch-parents are now an insert concern, not only a maintenance concern.
 5. **Transient misplacement.** Insert is conflict-blind (ADR-0004 §3a). A genuinely new topic may be placed under an existing branch with incidental similarity. Maintenance is the safety net. Accepted as the cost of LLM-free deterministic insert.
 6. **Incremental recompute.** `compute_fidelity_loss` changes from whole-tree to path-local. Implementation must ensure the path-local recompute is equivalent to the whole-tree result for the affected nodes.
 

@@ -43,7 +43,7 @@ _Avoid_: homogeneous children rule, type constraint.
 ### Insertion
 
 **Descent Rule**:
-The top-down placement rule for a new leaf in a non-empty tree. At a branch-parent, descend into the internal child whose leaf-centroid (`emb(C_i) + fid(C_i)`) is most cosine-similar to the new fact's embedding; if no child is strictly closer than the parent's own leaf-centroid (`emb(P) + fid(P)`), create a new internal node under the parent (a tie descends, never creates). At a leaf-parent, always attach directly. LLM-free and deterministic. See ADR-0018.
+The top-down placement rule for a new leaf in a non-empty tree. At a branch-parent, descend into the internal child whose leaf-centroid (`emb(C_i) + fid(C_i)`) is most cosine-similar to the new fact's embedding; if no child is strictly closer than the children's cohesion (the lower-middle median of child-vs-parent-centroid alignment, `median_i cos(emb(C_i)+fid(C_i), emb(P)+fid(P))`), create a new internal node under the parent (a tie descends, never creates). At a leaf-parent, always attach directly. LLM-free and deterministic. See ADR-0018.
 _Avoid_: insertion walk, anchor walk (the maintenance-time summarizer anchor search — a different mechanism).
 
 ### Retrieval
