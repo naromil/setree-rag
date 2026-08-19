@@ -1,5 +1,6 @@
 #include "setr/maintain/insert_leaf.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <stdexcept>
@@ -78,20 +79,35 @@ core::Embedding leaf_centroid(const core::Tree &tree, core::NodeId id, std::size
     return core::Embedding{std::move(sum)};
 }
 
+// The deterministic lower-middle median — sort ascending, take index (n-1)/2 (the
+// LOWER of the two middles for an even count), the same convention as the flatten
+// median in the maintainer state machine (maintenance_pass.cpp) and the RC4 gate
+// (maintain_subtree.cpp). A branch-parent always has ≥ 1 internal child at this
+// point in the descent (the leaf-parent/childless case returns earlier), but fail
+// fast if the list is somehow empty.
+float median(std::vector<float> values) {
+    if (values.empty()) {
+        malformed("insert_leaf: cohesion median of an empty child set");
+    }
+    std::sort(values.begin(), values.end());
+    return values[(values.size() - 1) / 2];
+}
+
 // The outcome of one descent: the accepting frame.
 struct DescentResult {
     core::NodeId frame = 0;
     bool gamma_failed{false};  // true when no existing branch is closer than the
-                               // parent's own leaf-centroid (ADR-0018 §2)
+                               // children's cohesion (ADR-0018 §2)
 };
 
 // Top-down greedy descent (P2/D1, ADR-0018 §2) from the root. At each internal
 // frame P the new fact's alignment with the internal children's leaf-centroids is
-// compared against its alignment with P's own leaf-centroid:
-//   s_best   = max_i cos(new_emb, emb(C_i) + fid(C_i))   (C_i internal children)
-//   s_parent = cos(new_emb, emb(P) + fid(P))
-// If s_best < s_parent no existing branch is closer than the parent's own centroid
-// → γ-fail (gamma_failed = true): the caller creates a new internal node under P.
+// compared against the children's cluster-intrinsic cohesion:
+//   s_best    = max_i cos(new_emb, emb(C_i) + fid(C_i))   (C_i internal children)
+//   cohesion  = median_i cos(emb(C_i) + fid(C_i), emb(P) + fid(P))
+// If s_best < cohesion no existing branch is closer to the new fact than the
+// children are to each other (as measured through P's centroid) → γ-fail
+// (gamma_failed = true): the caller creates a new internal node under P.
 // Otherwise descend into the best child (tie → lowest child_id). A leaf-parent (or
 // a childless internal) has no internal child to descend into and always accepts.
 // `descent_path` is filled with the visited frames, root first — its reverse is
@@ -155,23 +171,38 @@ DescentResult descend_to_accepting_frame(const setr::core::Tree &tree, std::size
             }
         }
 
-        // γ (ADR-0018 §2): the parent's own leaf-centroid alignment. A zero
-        // centroid yields s_parent = 0 automatically (cosine_similarity's
-        // zero-denominator guard) — no special-casing.
-        const float s_parent =
-            core::cosine_similarity(new_embedding, leaf_centroid(tree, frame, d_emb));
+        // cohesion(P) (ADR-0018 §2): the cluster-intrinsic cohesion statistic — the
+        // lower-middle median over the internal children of how aligned each child's
+        // leaf-centroid is with the parent's own leaf-centroid. Replaces the old
+        // s_parent comparison: γ-fail now fires only when the new fact is less
+        // aligned with every child than the children are with each other (through
+        // P's centroid). A zero parent centroid yields cohesion 0 automatically
+        // (cosine_similarity's zero-denominator guard) — no special-casing.
+        const core::Embedding parent_centroid = leaf_centroid(tree, frame, d_emb);
+        std::vector<float> child_cohesions;
+        child_cohesions.reserve(frame_node.child_ids.size());
+        for (const setr::core::NodeId child_id : frame_node.child_ids) {
+            if (tree.node(child_id).is_leaf) {
+                continue;
+            }
+            child_cohesions.push_back(
+                core::cosine_similarity(leaf_centroid(tree, child_id, d_emb), parent_centroid));
+        }
+        const float cohesion = median(std::move(child_cohesions));
 
-        // γ-fail: no existing branch is closer than the parent's own centroid.
-        if (best_similarity < s_parent) {
+        // γ-fail: no existing branch is closer to the new fact than the children are
+        // to each other (as measured through P's centroid).
+        if (best_similarity < cohesion) {
             return DescentResult{frame, true};
         }
 
-        // Single-child branch-parent blind spot (N4, ADR-0018 §4): when P has
+        // Single-child branch-parent (ADR-0018 §2, behavior change): when P has
         // exactly one internal child C₁, the DP identity
         //   emb(P) + fid(P) == emb(C₁) + fid(C₁)
-        // (fid(P) = emb(C₁) − emb(P) + fid(C₁) with one child) makes s_best ==
-        // s_parent, so the descent ALWAYS descends — siblings at single-child
-        // branch-parents are a maintenance concern, never an insert concern.
+        // (fid(P) = emb(C₁) − emb(P) + fid(C₁) with one child) makes
+        // cohesion(P) = cos(C₁, P) = 1.0, so γ-fail fires for any fact with
+        // s_best < 1.0 (i.e. almost always) — a single-child branch-parent now
+        // creates a new internal sibling instead of always descending.
 
         // Cycle guard: in a malformed cyclic tree a child pointer could point back
         // onto the descent path; never re-visit a frame already being descended.

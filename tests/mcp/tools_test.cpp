@@ -1119,11 +1119,11 @@ void run_insert_birth_root_retrieval_visible() {
 }
 
 void run_insert_gamma_fail_retrieval_visible() {
-    // The maintain-test three-branch arena (root -> A, B; A -> a1, a2;
-    // B -> b1, b2, b3) with 2-dim embeddings, saved to a temp store. The FNV
-    // embedder pins the triggering assertion AND the retrieval prompt to {0,1} —
-    // orthogonal to both A and B's leaf-centroids but aligned with the root's
-    // leaf-centroid {0, 1/3} → γ-fail at the root (ADR-0018 §3). The γ-fail node
+    // A cohesive branch-parent arena (root -> C1, C2; C1 -> l1; C2 -> l2) with 2-dim
+    // embeddings, saved to a temp store. The FNV embedder pins the triggering assertion
+    // AND the retrieval prompt to {-1,0} — anti-aligned with both children's
+    // leaf-centroids ({1,0} and {1,0.1}) and with the root's cohesion ≈ 0.9988
+    // (s_best ≈ -0.995 < cohesion) → γ-fail at the root (ADR-0018 §3). The γ-fail node
     // N (text = the assertion) is the best-scoring child, so a budget-4 retrieve
     // selects {root, N} and must render N's text.
     const TempDb db;
@@ -1133,54 +1133,39 @@ void run_insert_gamma_fail_retrieval_visible() {
         core::Node root;
         root.text = "root";
         root.is_leaf = false;
-        root.own_embedding = make_emb({0.0F, 0.0F});
+        root.own_embedding = make_emb({1.0F, 0.05F});
         tree.add_node(std::move(root));  // id 0
-        core::Node a;
-        a.text = "A";
-        a.is_leaf = false;
-        a.own_embedding = make_emb({-10.0F, 0.0F});
-        tree.add_node(std::move(a));  // id 1
-        core::Node a1;
-        a1.text = "a1";
-        a1.is_leaf = true;
-        a1.own_embedding = make_emb({-9.0F, 0.0F});
-        tree.add_node(std::move(a1));  // id 2
-        core::Node a2;
-        a2.text = "a2";
-        a2.is_leaf = true;
-        a2.own_embedding = make_emb({-11.0F, 0.0F});
-        tree.add_node(std::move(a2));  // id 3
-        core::Node b;
-        b.text = "B";
-        b.is_leaf = false;
-        b.own_embedding = make_emb({10.0F, 0.0F});
-        tree.add_node(std::move(b));  // id 4
-        core::Node b1;
-        b1.text = "b1";
-        b1.is_leaf = true;
-        b1.own_embedding = make_emb({9.0F, 0.0F});
-        tree.add_node(std::move(b1));  // id 5
-        core::Node b2;
-        b2.text = "b2";
-        b2.is_leaf = true;
-        b2.own_embedding = make_emb({11.0F, 0.0F});
-        tree.add_node(std::move(b2));  // id 6
-        core::Node b3;
-        b3.text = "b3";
-        b3.is_leaf = true;
-        b3.own_embedding = make_emb({10.0F, 2.0F});
-        tree.add_node(std::move(b3));  // id 7
-        tree.node(0).child_ids = {1, 4};
-        tree.node(1).child_ids = {2, 3};
-        tree.node(4).child_ids = {5, 6, 7};
+        core::Node c1;
+        c1.text = "C1";
+        c1.is_leaf = false;
+        c1.own_embedding = make_emb({1.0F, 0.0F});
+        tree.add_node(std::move(c1));  // id 1
+        core::Node l1;
+        l1.text = "l1";
+        l1.is_leaf = true;
+        l1.own_embedding = make_emb({1.0F, 0.0F});
+        tree.add_node(std::move(l1));  // id 2
+        core::Node c2;
+        c2.text = "C2";
+        c2.is_leaf = false;
+        c2.own_embedding = make_emb({1.0F, 0.1F});
+        tree.add_node(std::move(c2));  // id 3
+        core::Node l2;
+        l2.text = "l2";
+        l2.is_leaf = true;
+        l2.own_embedding = make_emb({1.0F, 0.1F});
+        tree.add_node(std::move(l2));  // id 4
+        tree.node(0).child_ids = {1, 3};
+        tree.node(1).child_ids = {2};
+        tree.node(3).child_ids = {4};
         tree.set_root(0);
         core::compute_fidelity_loss(tree, kDim);
         core::compute_subtree_depths(tree);
         store.save_tree(tree);
 
         FnvFakeEmbedder embedder;
-        embedder.overrides["orthogonal fact"] = {0.0F, 1.0F};
-        embedder.overrides["prompt"] = {0.0F, 1.0F};
+        embedder.overrides["orthogonal fact"] = {-1.0F, 0.0F};
+        embedder.overrides["prompt"] = {-1.0F, 0.0F};
         core::Calibration calib = kRetrieveCal;
         // Disengaged optional that OUTLIVES the server (see run_insert_persistence_round_trip).
         const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
