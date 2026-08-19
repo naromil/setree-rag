@@ -44,7 +44,7 @@ The shared resources should not contain any information regarding these user-spe
    5. `setr-inspect` snapshot
    6. `setr_retrieve`
    7. `setr_trigger_maintain`
-   8. compare results across rounds
+   8. compare results across rounds (pass other database to `setr-inspect`, no need to `setr-switch`)
 5. Task prompts (composed by the build agent):
    - **Extract**: give instructions from `prompts/extract.md` with specified documents and subjects → the subagent returns atomic assertions extracted from the document (`prompts/extract.md`: never merge multiple facts into one sentence / never add inference; ADR-0004: one single-sentence atomic assertion, optimistically ≤30 words (no hard maximum), self-contained).
    - **Store**: give incremental insertions in simulated real conversations → the subagent inserts each assertion via `setr_insert` and confirms with `setr_stats`.
