@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -100,6 +101,14 @@ struct DescentResult {
                                // children's cohesion (ADR-0018 §2)
 };
 
+// One internal child of a descent frame with its leaf-centroid precomputed once —
+// the same centroid feeds both the s_best selection and the cohesion median, so it
+// is never computed twice per frame.
+struct InternalChild {
+    core::NodeId id;
+    core::Embedding centroid;
+};
+
 // Top-down greedy descent (P2/D1, ADR-0018 §2) from the root. At each internal
 // frame P the new fact's alignment with the internal children's leaf-centroids is
 // compared against the children's cluster-intrinsic cohesion:
@@ -131,29 +140,26 @@ DescentResult descend_to_accepting_frame(const setr::core::Tree &tree, std::size
         }
         require_own_embedding(frame_node, d_emb, "descent frame");
 
-        // Only INTERNAL children are valid descend targets.
-        setr::core::NodeId best_child = frame;
-        float best_similarity = 0.0F;
-        bool have_internal_child = false;
+        // Only INTERNAL children are valid descend targets. Compute each internal
+        // child's leaf-centroid ONCE — the same centroid feeds both the s_best
+        // selection and the cohesion median below — and validate the stored state
+        // it reads (the same checks leaf_centroid performs) so a corrupt internal
+        // child is caught pre-mutation.
+        std::vector<InternalChild> internal_children;
+        internal_children.reserve(frame_node.child_ids.size());
         for (const setr::core::NodeId child_id : frame_node.child_ids) {
             if (tree.node(child_id).is_leaf) {
                 continue;
             }
-            const float s =
-                core::cosine_similarity(new_embedding, leaf_centroid(tree, child_id, d_emb));
-            if (!have_internal_child || s > best_similarity ||
-                (s == best_similarity && child_id < best_child)) {
-                best_similarity = s;
-                best_child = child_id;
-                have_internal_child = true;
-            }
+            internal_children.push_back(
+                InternalChild{child_id, leaf_centroid(tree, child_id, d_emb)});
         }
 
         // No internal child (leaf-parent or childless): accept here. Validate the
         // leaf children and the frame's fidelity — the same stored-state checks
         // leaf_centroid performs — so a corrupt leaf child is caught BEFORE any
         // mutation (N1).
-        if (!have_internal_child) {
+        if (internal_children.empty()) {
             for (const setr::core::NodeId child_id : frame_node.child_ids) {
                 (void)leaf_centroid(tree, child_id, d_emb);
             }
@@ -171,6 +177,20 @@ DescentResult descend_to_accepting_frame(const setr::core::Tree &tree, std::size
             }
         }
 
+        // s_best (ADR-0018 §2): the internal child whose leaf-centroid is most
+        // aligned with the new fact (tie → lowest child_id). Seeding the max with
+        // `lowest()` makes the first child always win, matching the old first-wins
+        // rule now that the empty case returns earlier.
+        setr::core::NodeId best_child = frame;
+        float best_similarity = std::numeric_limits<float>::lowest();
+        for (const InternalChild &child : internal_children) {
+            const float s = core::cosine_similarity(new_embedding, child.centroid);
+            if (s > best_similarity || (s == best_similarity && child.id < best_child)) {
+                best_similarity = s;
+                best_child = child.id;
+            }
+        }
+
         // cohesion(P) (ADR-0018 §2): the cluster-intrinsic cohesion statistic — the
         // lower-middle median over the internal children of how aligned each child's
         // leaf-centroid is with the parent's own leaf-centroid. Replaces the old
@@ -180,13 +200,9 @@ DescentResult descend_to_accepting_frame(const setr::core::Tree &tree, std::size
         // (cosine_similarity's zero-denominator guard) — no special-casing.
         const core::Embedding parent_centroid = leaf_centroid(tree, frame, d_emb);
         std::vector<float> child_cohesions;
-        child_cohesions.reserve(frame_node.child_ids.size());
-        for (const setr::core::NodeId child_id : frame_node.child_ids) {
-            if (tree.node(child_id).is_leaf) {
-                continue;
-            }
-            child_cohesions.push_back(
-                core::cosine_similarity(leaf_centroid(tree, child_id, d_emb), parent_centroid));
+        child_cohesions.reserve(internal_children.size());
+        for (const InternalChild &child : internal_children) {
+            child_cohesions.push_back(core::cosine_similarity(child.centroid, parent_centroid));
         }
         const float cohesion = median(std::move(child_cohesions));
 
