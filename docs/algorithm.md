@@ -89,11 +89,11 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
 `insert_leaf(tree, embedder, store, assertion_text, InsertOptions{}) → InsertResult{new_node, affected_path}`:
 
 1. Embed the assertion once.
-2. **Empty tree** → auto-create an internal root whose birth embedding is the first leaf's embedding (honest zero fidelity at birth); the leaf attaches to it. Root-internal / leaves-leaf invariant holds from the first insert onward.
+2. **Empty tree** → auto-create an internal root whose birth embedding is the first leaf's embedding and whose text is the first assertion's text (honest zero fidelity at birth); the leaf attaches to it. Root-internal / leaves-leaf invariant holds from the first insert onward.
 3. **Placement — cosine Descent Rule (ADR-0018 §2)**: from the root, at each branch-parent P compare the new fact's alignment with the internal children's leaf-centroids against its alignment with P's own leaf-centroid:
    - `s_best = max_i cos(new_emb, emb(C_i) + fid(C_i))` (tie → lowest child_id);
    - `s_parent = cos(new_emb, emb(P) + fid(P))` (a zero centroid yields 0 automatically);
-   - if `s_best < s_parent` → **γ-fail**: create a new internal node N under P (text "", own_embedding = the assertion's embedding, zero fidelity/loss) and attach the leaf under N;
+   - if `s_best < s_parent` → **γ-fail**: create a new internal node N under P (text = the triggering assertion's text, own_embedding = the assertion's embedding, zero fidelity/loss) and attach the leaf under N;
    - otherwise descend into the best child. At a leaf-parent, always attach directly — no threshold, no descent decision. A single-child branch-parent always descends (`emb(P)+fid(P) == emb(C₁)+fid(C₁)`).
 4. Attach the leaf (0/0 fidelity/loss), then recompute fidelity/loss along the affected path `[accepting_parent, ..., root]` bottom-up via the canonical Subtree-scope DP `core::compute_subtree_fidelity_loss` (ADR-0015; shares the ONE ADR-0003 recurrence — semantically incremental, not a node-count saving), then whole-tree `compute_subtree_depths`, then `store.save_tree`.
 

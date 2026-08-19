@@ -37,14 +37,14 @@ The formula uses `emb(C_i) + fid(C_i) ≈ centroid(leaves(C_i))` — the same qu
 
 Tie-break: lowest `child_id` wins (deterministic, matches ADR-0017 §10 and ADR-0013).
 
-### 3. New internal node birth — empty text, assertion embedding
+### 3. New internal node birth — triggering assertion's text, assertion embedding
 
 When γ fails at branch-parent P, create internal node N:
-- `text = ""`, `is_leaf = false`, `own_embedding = new_emb` (the triggering assertion's embedding, NOT a re-embedding of empty text).
+- `text = <triggering assertion's text>`, `is_leaf = false`, `own_embedding = new_emb` (the triggering assertion's embedding, NOT a re-embedding of the text).
 - `fidelity = zero_vec`, `loss = 0` — honest zero-fidelity birth (single leaf child whose embedding equals N's own_embedding → `fid(N) = mean(emb(leaf)) − emb(N) = 0`).
 - Attach the new leaf as N's only child.
 
-This mirrors the empty-root birth behavior (first insert creates root with `text=""`, `own_embedding=leaf_embedding`). No LLM call — the real summary is deferred to maintenance. N is carried (all children selected) until it grows a second leaf, so it is invisible in retrieval output until then.
+This mirrors the empty-root birth behavior (first insert creates root with the first assertion's text, `own_embedding=leaf_embedding`). No LLM call — the real summary is deferred to maintenance. N carries the triggering assertion's text so retrieval renders it visibly when selected; it is carried (hidden) only while ALL its children are selected.
 
 ### 4. Three actors create internal nodes
 
@@ -62,9 +62,9 @@ The Layer Invariant constrains maintenance's structural actions:
 
 **Transitional guard:** maintenance skips Flatten and Regroup at leaf-parents until the full maintenance update (leaf-parent → branch-parent promotion) lands. The insert change and this guard ship in the same commit. The full maintenance enhancement is a separate future task.
 
-### 6. Empty-text window — accepted (W3)
+### 6. Pre-maintenance duplicate-text window — accepted (W3)
 
-A newly created internal node N has `text=""` until maintenance summarizes it. If N gains a second leaf child and retrieval partially expands N (not all children selected), N appears in the cover output with an empty summary. This is a transient degradation (the leaf children still appear; only the parent summary is blank), not corruption. Future updates will make empty-text nodes less algorithmically favored. The same window exists for the root (insert-only root has `text=""`).
+A newly created internal node N carries the triggering assertion's text until maintenance summarizes it. If N gains a second leaf child and retrieval partially expands N (not all children selected), N appears in the cover output with its text — which is identical to its first leaf's text, so a partial expansion can emit the same assertion twice (once as N's text, once as the first leaf's text). This is a transient duplication (the leaf children still appear; the parent's text is a copy of the first leaf's), not corruption — the duplication closes when maintenance summarizes N. The same window exists for the root (insert-only root carries the first assertion's text).
 
 ### 7. Incremental fidelity/loss recompute
 
