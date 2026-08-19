@@ -290,6 +290,8 @@ void run_empty_tree_first_insert() {
     CHECK(tree.node(res.new_node).is_leaf, "new_node must be a leaf", "empty-first");
     CHECK(tree.node(root).child_ids.size() == 1 && tree.node(root).child_ids[0] == res.new_node,
           "the root must have exactly one leaf child", "empty-first");
+    CHECK(tree.node(root).text == "alice fact",
+          "the birth root's text must be the first assertion's text (not empty)", "empty-first");
     CHECK(emb_approx(tree.node(root).own_embedding, tree.node(res.new_node).own_embedding),
           "root birth embedding must equal the first leaf's embedding", "empty-first");
     CHECK(floats_approx(tree.node(root).fidelity, {0.0F, 0.0F, 0.0F}),
@@ -447,7 +449,8 @@ void run_gamma_fail_creates_internal_node() {
     const core::NodeId leaf = res.new_node;
     CHECK(node_count(tree) == 10, "γ-fail must add N + the leaf = 2 nodes", "gamma");
     CHECK(!tree.node(N).is_leaf, "N must be an internal node", "gamma");
-    CHECK(tree.node(N).text.empty(), "N's text must be empty (deferred to maintenance)", "gamma");
+    CHECK(tree.node(N).text == "orthogonal fact",
+          "N's text must be the triggering assertion's text (not empty)", "gamma");
     CHECK(emb_approx(tree.node(N).own_embedding, make_emb({0.0F, 1.0F})),
           "N's own_embedding must be the assertion's embedding", "gamma");
     CHECK(floats_approx(tree.node(N).fidelity, {0.0F, 0.0F}) && tree.node(N).loss == 0.0F,
@@ -464,7 +467,7 @@ void run_gamma_fail_creates_internal_node() {
     // DP; every stored fidelity/loss must match node-for-node.
     core::Tree recomputed = make_three_branch_tree();
     core::Node internal;
-    internal.text = "";
+    internal.text = "orthogonal fact";
     internal.is_leaf = false;
     internal.own_embedding = make_emb({0.0F, 1.0F});
     internal.fidelity = std::vector<float>(2, 0.0F);

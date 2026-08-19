@@ -49,8 +49,10 @@ struct InsertOptions {};
 //     child pointers that would re-enter the descent path throw std::logic_error.
 //
 // For an empty tree (E2/Bbb) this creates the internal root whose birth embedding
-// equals the first leaf's embedding (an honest zero fidelity at birth), then attaches
-// the leaf below it; `affected_path` is {root}.
+// equals the first leaf's embedding (an honest zero fidelity at birth) and whose
+// text equals the first assertion's text, then attaches the leaf below it;
+// `affected_path` is {root}. The γ-fail internal node (ADR-0018 §3) likewise
+// carries the triggering assertion's text and embedding — never an empty text.
 InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &embedder,
                          setr::core::TreeStore &store, std::string_view assertion_text,
                          InsertOptions options = InsertOptions{});

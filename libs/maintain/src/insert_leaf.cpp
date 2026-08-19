@@ -211,11 +211,13 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     const setr::core::Embedding leaf_embedding{emb};
 
     // Empty tree (E2/Bbb): create the internal root whose birth embedding equals this
-    // first leaf's embedding — the honest zero-fidelity starting point.
+    // first leaf's embedding — the honest zero-fidelity starting point. The root's
+    // text is the first assertion's text (NOT empty): an empty text with a non-empty
+    // embedding would make retrieval select the root yet render it invisible.
     const bool was_empty = tree.empty();
     if (was_empty) {
         setr::core::Node root;
-        root.text = "";
+        root.text = std::string(assertion_text);
         root.is_leaf = false;
         root.own_embedding = leaf_embedding;
         const setr::core::NodeId root_id = static_cast<setr::core::NodeId>(next_free_id(tree));
@@ -239,12 +241,15 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
 
     // γ-fail (ADR-0018 §3): no existing branch under `accepting_parent` is closer
     // to the new fact than the parent's own leaf-centroid — create a new internal
-    // node N (empty text, the assertion's embedding, honest zero fidelity/loss)
-    // and make it the accepting parent. N is carried (all children selected) until
-    // it grows a second leaf, so it is invisible in retrieval output until then.
+    // node N (the triggering assertion's text, the assertion's embedding, honest
+    // zero fidelity/loss) and make it the accepting parent. N carries the
+    // triggering assertion's text (NOT empty: an empty text with a non-empty
+    // embedding would make retrieval select N yet render it invisible). N is
+    // carried (hidden from retrieval output) only while ALL its children are
+    // selected; otherwise it is visible with its real text.
     if (gamma_failed) {
         setr::core::Node internal;
-        internal.text = "";
+        internal.text = std::string(assertion_text);
         internal.is_leaf = false;
         internal.own_embedding = leaf_embedding;
         internal.fidelity = std::vector<float>(d_emb, 0.0F);

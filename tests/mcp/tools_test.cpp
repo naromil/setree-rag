@@ -504,8 +504,8 @@ BuildSummary parse_build_summary(const std::string &text, const char *tag) {
     return s;
 }
 
-// The root_text segment of a stats text ("" for the insert birth root — the
-// segment between "root_text=" and " max_arity=").
+// The root_text segment of a stats text (the first assertion's text for the
+// insert birth root — the segment between "root_text=" and " max_arity=").
 std::string stats_root_text(const std::string &text, const char *tag) {
     const std::string key = "root_text=";
     const std::string end_key = " max_arity=";
@@ -1032,8 +1032,9 @@ void run_insert_persistence_round_trip() {
     const core::Tree loaded = reader.load_tree();
     CHECK(node_count(loaded) == 3 && loaded.root() == 0,
           "root plus two leaves must round-trip after the server is gone", "insert persist reopen");
-    CHECK(loaded.node(0).text.empty() && !loaded.node(0).is_leaf,
-          "the birth root must round-trip with its empty text", "insert persist reopen");
+    CHECK(loaded.node(0).text == "persisted alpha" && !loaded.node(0).is_leaf,
+          "the birth root must round-trip with the first assertion's text",
+          "insert persist reopen");
     bool saw_alpha = false;
     bool saw_beta = false;
     for (std::size_t i = 1; i < 3; ++i) {
@@ -1083,6 +1084,128 @@ void run_insert_leaf_root_refusal() {
     store::SqliteTreeStore reader(db.path);
     CHECK(node_count(reader.load_tree()) == 1, "the refusal must not touch the persisted tree",
           "insert leaf root");
+}
+
+// -----------------------------------------------------------------------------------
+// (Phase 2) insert: birth-node retrieval visibility — the regression for the
+// empty-text fix. A birth internal node (the empty-store root, or the γ-fail node)
+// carries the triggering assertion's text, so retrieval at a small budget must
+// render it in the assembled context (an empty text with a non-empty embedding
+// would be selected yet invisible).
+// -----------------------------------------------------------------------------------
+
+void run_insert_birth_root_retrieval_visible() {
+    // One insert into an empty store creates the birth root with the assertion's
+    // text. With the zero-vector FakeEmbedder the leaf scores 0 < tau=0.5 (quality
+    // floor), so the cover degrades to {root} — whose text must be the assertion.
+    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    const nlohmann::json inserted = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":115,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"first fact"}}})",
+        "insert birth visible");
+    CHECK(!inserted.contains("error") && !is_tool_error(inserted), "the first insert must succeed",
+          "insert birth visible");
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":116,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"prompt","budget":2}}})",
+        "insert birth visible");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "retrieve on the birth tree must succeed", "insert birth visible");
+    const std::string context = tool_text(response);
+    CHECK(context.find("first fact") != std::string::npos,
+          "the birth root's text (the first assertion) must appear in the context",
+          "insert birth visible");
+}
+
+void run_insert_gamma_fail_retrieval_visible() {
+    // The maintain-test three-branch arena (root -> A, B; A -> a1, a2;
+    // B -> b1, b2, b3) with 2-dim embeddings, saved to a temp store. The FNV
+    // embedder pins the triggering assertion AND the retrieval prompt to {0,1} —
+    // orthogonal to both A and B's leaf-centroids but aligned with the root's
+    // leaf-centroid {0, 1/3} → γ-fail at the root (ADR-0018 §3). The γ-fail node
+    // N (text = the assertion) is the best-scoring child, so a budget-4 retrieve
+    // selects {root, N} and must render N's text.
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree;
+        core::Node root;
+        root.text = "root";
+        root.is_leaf = false;
+        root.own_embedding = make_emb({0.0F, 0.0F});
+        tree.add_node(std::move(root));  // id 0
+        core::Node a;
+        a.text = "A";
+        a.is_leaf = false;
+        a.own_embedding = make_emb({-10.0F, 0.0F});
+        tree.add_node(std::move(a));  // id 1
+        core::Node a1;
+        a1.text = "a1";
+        a1.is_leaf = true;
+        a1.own_embedding = make_emb({-9.0F, 0.0F});
+        tree.add_node(std::move(a1));  // id 2
+        core::Node a2;
+        a2.text = "a2";
+        a2.is_leaf = true;
+        a2.own_embedding = make_emb({-11.0F, 0.0F});
+        tree.add_node(std::move(a2));  // id 3
+        core::Node b;
+        b.text = "B";
+        b.is_leaf = false;
+        b.own_embedding = make_emb({10.0F, 0.0F});
+        tree.add_node(std::move(b));  // id 4
+        core::Node b1;
+        b1.text = "b1";
+        b1.is_leaf = true;
+        b1.own_embedding = make_emb({9.0F, 0.0F});
+        tree.add_node(std::move(b1));  // id 5
+        core::Node b2;
+        b2.text = "b2";
+        b2.is_leaf = true;
+        b2.own_embedding = make_emb({11.0F, 0.0F});
+        tree.add_node(std::move(b2));  // id 6
+        core::Node b3;
+        b3.text = "b3";
+        b3.is_leaf = true;
+        b3.own_embedding = make_emb({10.0F, 2.0F});
+        tree.add_node(std::move(b3));  // id 7
+        tree.node(0).child_ids = {1, 4};
+        tree.node(1).child_ids = {2, 3};
+        tree.node(4).child_ids = {5, 6, 7};
+        tree.set_root(0);
+        core::compute_fidelity_loss(tree, kDim);
+        core::compute_subtree_depths(tree);
+        store.save_tree(tree);
+
+        FnvFakeEmbedder embedder;
+        embedder.overrides["orthogonal fact"] = {0.0F, 1.0F};
+        embedder.overrides["prompt"] = {0.0F, 1.0F};
+        core::Calibration calib = kRetrieveCal;
+        // Disengaged optional that OUTLIVES the server (see run_insert_persistence_round_trip).
+        const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
+        mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+        setr::app::register_default_tools(server, tree, embedder, store, no_llm, calib,
+                                          /*default_budget=*/4096);
+
+        const nlohmann::json inserted = send(
+            server,
+            R"({"jsonrpc":"2.0","id":117,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"orthogonal fact"}}})",
+            "insert gamma visible");
+        CHECK(!inserted.contains("error") && !is_tool_error(inserted),
+              "the γ-fail insert must succeed", "insert gamma visible");
+
+        const nlohmann::json response = send(
+            server,
+            R"({"jsonrpc":"2.0","id":118,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"prompt","budget":4}}})",
+            "insert gamma visible");
+        CHECK(!response.contains("error") && !is_tool_error(response),
+              "retrieve after the γ-fail insert must succeed", "insert gamma visible");
+        const std::string context = tool_text(response);
+        CHECK(context.find("orthogonal fact") != std::string::npos,
+              "the γ-fail node's text (the triggering assertion) must appear in the context",
+              "insert gamma visible");
+    }
 }
 
 // -----------------------------------------------------------------------------------
@@ -1643,8 +1766,8 @@ void run_stats_insert_only() {
               parse_number_field(text, "root", "stats insert only") == 0 &&
               parse_number_field(text, "depth", "stats insert only") == 1,
           "the birth tree must be one internal root plus one leaf", "stats insert only");
-    CHECK(stats_root_text(text, "stats insert only").empty(),
-          "the birth root's empty text must be tolerated and reported", "stats insert only");
+    CHECK(stats_root_text(text, "stats insert only") == "first fact",
+          "the birth root's text must be the first assertion's text", "stats insert only");
 }
 
 // -----------------------------------------------------------------------------------
@@ -2707,6 +2830,8 @@ int main() {
     run_insert_into_empty_tree();
     run_insert_persistence_round_trip();
     run_insert_leaf_root_refusal();
+    run_insert_birth_root_retrieval_visible();
+    run_insert_gamma_fail_retrieval_visible();
     run_build_success();
     run_build_refuses_nonempty();
     run_build_no_llm();
