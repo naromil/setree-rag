@@ -212,9 +212,10 @@ class BlobReader {
 
 // ---------------------------------------------------------------------------
 // Tree enumeration. The flat Tree arena assigns every node a contiguous index
-// 0..N-1 (add_node assigns the next arena index), but Tree exposes no size()/node
-// iteration API, so a well-formed tree is enumerated by a DFS that starts at
-// root() and follows children(), visiting each node exactly once.
+// 0..N-1 (add_node assigns the next arena index); Tree::size() counts them, but
+// a DFS from root() is kept deliberately: it enumerates only nodes reachable
+// from root(), so a corrupt tree with orphaned nodes never persists
+// unreachable nodes.
 // ---------------------------------------------------------------------------
 std::vector<NodeId> collect_all_ids(const Tree &tree) {
     std::vector<NodeId> ids;
@@ -237,8 +238,8 @@ std::vector<NodeId> collect_all_ids(const Tree &tree) {
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
-SqliteTreeStore::SqliteTreeStore(const std::filesystem::path &db_path, bool read_only)
-    : db_path_(db_path), read_only_(read_only) {
+SqliteTreeStore::SqliteTreeStore(std::filesystem::path db_path, bool read_only)
+    : db_path_(std::move(db_path)), read_only_(read_only) {
     open_db();
 }
 
@@ -417,8 +418,9 @@ Tree SqliteTreeStore::load_tree() const {
         const int col_own = 6;
 
         Node n;
-        // add_node() reassigns id to the arena index, so the stored id is not written
-        // here; nodes are read in ascending id order to keep id == arena index.
+        // add_node() hands out ids from its monotonic counter; nodes are read in
+        // ascending id order so the handed-out ids match the stored ids (id == arena
+        // index for a dense arena).
         const auto *text_ptr = sqlite3_column_text(st_nodes.get(), col_text);
         if (text_ptr == nullptr) {
             n.text.clear();

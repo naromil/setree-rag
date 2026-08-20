@@ -544,19 +544,10 @@ bool affected_path_ends_with(const std::string &text, const std::string &expecte
     return last == expected_last;
 }
 
-// The arena-size probe (tests/maintain pattern): Tree exposes no size(), so probe
-// ids until node() throws out_of_range (its documented contract).
+// The arena count (tests/maintain pattern): Tree::size() is the dense 0..N-1
+// node count.
 std::size_t node_count(const core::Tree &t) {
-    std::size_t n = 0;
-    while (true) {
-        try {
-            (void)t.node(static_cast<core::NodeId>(n));
-            ++n;
-        } catch (const std::out_of_range &) {
-            break;
-        }
-    }
-    return n;
+    return t.size();
 }
 
 // The set of nodes reachable from the root by child_id traversal.

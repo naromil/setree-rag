@@ -22,9 +22,16 @@ std::vector<NodeId> Tree::children(NodeId id) const {
     return node(id).child_ids;
 }
 
-void Tree::add_node(Node &&n) {
-    n.id = nodes_.size();
+NodeId Tree::add_node(Node &&n) {
+    const NodeId id = next_id_++;
+    n.id = id;
+    if (n.is_leaf) {
+        ++leaf_count_;
+    } else {
+        ++internal_count_;
+    }
     nodes_.push_back(std::move(n));
+    return id;
 }
 
 }  // namespace setr::core

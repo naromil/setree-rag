@@ -47,7 +47,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 ### 3.1 Core domain
 
 - `Node{id, text, is_leaf, own_embedding, fidelity, loss, subtree_depth, child_ids}` — each node stores ONLY its own embedding; parents derive children's via the arena (ADR-0009).
-- `Tree` — flat index-based arena; `NodeId` is the arena index (stable across load/save cycles, ADR-0010).
+- `Tree` — flat index-based arena; `NodeId` is the arena index (stable across load/save cycles, ADR-0010); `add_node` hands out ids from a monotonic counter and returns them, and the tree maintains/exposes `size()`, `max_id()`, `leaf_count()`, `internal_count()`.
 - `Embedding` — float vector + normalize/dot/cosine.
 - Fidelity DP: `fidelity(P) = mean_i emb(child_i) − emb(P) + mean_i fidelity(child_i)`; `loss(P) = ‖fidelity(P)‖ + mean_i loss(child_i)`; leaves 0/0 (ADR-0003, ADR-0009). Whole-tree recompute `compute_fidelity_loss(tree, d_emb)` + `compute_subtree_depths(tree)` after every change.
 - Capability (per child): `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β·loss(P)/loss_baseline` — the per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P)`, so `dot(q_unit, fidelity(P))` is the mean of those terms; the per-child form picks the specific child the prompt's direction cares about. Stopping also honors the optional per-child quality floor τ (default off); zero-baseline guard (loss term → 0, no NaN) (ADR-0003 §5, ADR-0006 §1, ADR-0017 §3).

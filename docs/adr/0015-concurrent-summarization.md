@@ -23,7 +23,7 @@ A new build knob with three regimes: `0` = auto = at most 256 LLM calls in fligh
 
 When `community_count > 1 && max_concurrency > 1`, the level's summarization runs as ONE batch instead of a serial loop:
 
-1. **Pre-create all parent nodes in community order** — placeholder text, mean birth own_embedding (members' mean, ADR-0014 §4), arena ids assigned in exactly the order the serial path would assign them. This also eliminates the serial path's per-parent O(N) `next_free_id` linear probe — ids are known up front because the community list is fixed for the level.
+1. **Pre-create all parent nodes in community order** — placeholder text, mean birth own_embedding (members' mean, ADR-0014 §4), arena ids assigned in exactly the order the serial path would assign them. The per-parent O(N) `next_free_id` linear probe is gone entirely — the batch pre-creates parents with ids known up front (the community list is fixed for the level), and `Tree::add_node` now hands out the next id from a monotonic counter and returns it.
 2. **One job per parent**: each job runs `summarize_draft` (read-only) + `commit_summarize` with `SummarizeDpScope::Subtree` — the DP recompute covers only the parent's own subtree, not the whole tree.
 3. **`tree.set_root(last parent)` after the batch joins** — the same root state the serial path leaves behind (its last summarize ends with the last parent as root).
 

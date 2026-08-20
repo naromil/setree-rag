@@ -126,10 +126,8 @@ bool is_blank(std::string_view text) {
     return true;
 }
 
-// The arena hands out contiguous ids 0..N-1 (Tree::add_node) but Tree exposes no
-// size(); probe ids until node() throws out_of_range (its documented contract for
-// an out-of-bounds id). One pass yields the tallies stats reports and the build
-// guard's refusal count.
+// Node and leaf counts come from Tree's maintained counters (size(),
+// leaf_count()); the single pass over the arena only computes max_arity.
 struct ArenaTallies {
     std::size_t nodes{0};
     std::size_t leaves{0};
@@ -138,16 +136,12 @@ struct ArenaTallies {
 
 ArenaTallies tally_arena(const core::Tree &tree) {
     ArenaTallies tallies;
-    for (core::NodeId id = 0U;; ++id) {
-        try {
-            const core::Node &node = tree.node(id);
-            ++tallies.nodes;
-            tallies.leaves += node.is_leaf ? 1U : 0U;
-            tallies.max_arity = std::max(tallies.max_arity, node.child_ids.size());
-        } catch (const std::out_of_range &) {
-            return tallies;
-        }
+    tallies.nodes = tree.size();
+    tallies.leaves = tree.leaf_count();
+    for (core::NodeId id = 0U; id < tree.size(); ++id) {
+        tallies.max_arity = std::max(tallies.max_arity, tree.node(id).child_ids.size());
     }
+    return tallies;
 }
 
 // An ancestor chain ([accepting_parent, ..., root]) as "id1, id2, ..." ("" for an

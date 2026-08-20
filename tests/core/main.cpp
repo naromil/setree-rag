@@ -1133,6 +1133,53 @@ void run_compute_subtree_fidelity_loss() {
     }
 }
 
+// -----------------------------------------------------------------------------------
+// (w) Arena metrics: Tree hands out ids from a monotonic counter (add_node returns
+//     the id it handed out) and maintains leaf/internal counts incrementally, so
+//     size(), max_id(), leaf_count() and internal_count() are all O(1) — the
+//     replacements for the old exception-probing node_count helpers.
+// -----------------------------------------------------------------------------------
+void run_tree_arena_metrics() {
+    {
+        const core::Tree empty;
+        CHECK(empty.size() == 0, "an empty arena must have size 0", "tree arena metrics");
+        CHECK(empty.max_id() == 0, "an empty arena must have max_id 0", "tree arena metrics");
+        CHECK(empty.leaf_count() == 0, "an empty arena must have leaf_count 0",
+              "tree arena metrics");
+        CHECK(empty.internal_count() == 0, "an empty arena must have internal_count 0",
+              "tree arena metrics");
+    }
+    {
+        core::Tree t;
+        std::size_t leaves = 0;
+        std::size_t internals = 0;
+        for (core::NodeId i = 0; i < 5; ++i) {
+            CHECK(t.size() == i, "size() must equal the number of nodes added so far",
+                  "tree arena metrics");
+            core::Node n;
+            n.text = "node";
+            n.is_leaf = (i % 2 == 0);
+            CHECK(t.add_node(std::move(n)) == static_cast<core::NodeId>(i),
+                  "add_node must hand out the next monotonic id", "tree arena metrics");
+            if (i % 2 == 0) {
+                ++leaves;
+            } else {
+                ++internals;
+            }
+            CHECK(t.max_id() == i, "max_id() must equal the just-handed-out id",
+                  "tree arena metrics");
+            CHECK(t.leaf_count() == leaves, "leaf_count() must track leaves added so far",
+                  "tree arena metrics");
+            CHECK(t.internal_count() == internals,
+                  "internal_count() must track internals added so far", "tree arena metrics");
+        }
+        CHECK(t.size() == 5, "size() must count the 5 added nodes", "tree arena metrics");
+        CHECK(t.max_id() == 4, "max_id() must be the last handed-out id (4)", "tree arena metrics");
+        CHECK(t.leaf_count() + t.internal_count() == t.size(),
+              "leaf_count() + internal_count() must equal size()", "tree arena metrics");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1158,6 +1205,7 @@ int main() {
     run_quality_floor();
     run_compute_subtree_depths();
     run_compute_subtree_fidelity_loss();
+    run_tree_arena_metrics();
 
     if (g_failures == 0) {
         std::printf("setr-core-test: ALL CHECKS PASSED\n");

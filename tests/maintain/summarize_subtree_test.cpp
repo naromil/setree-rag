@@ -184,16 +184,7 @@ bool emb_approx(const core::Embedding &a, const core::Embedding &b) {
 }
 
 std::size_t node_count(const core::Tree &t) {
-    std::size_t n = 0;
-    while (true) {
-        try {
-            (void)t.node(static_cast<core::NodeId>(n));
-            ++n;
-        } catch (const std::out_of_range &) {
-            break;
-        }
-    }
-    return n;
+    return t.size();
 }
 
 bool contains(const std::string &haystack, std::string_view needle) {

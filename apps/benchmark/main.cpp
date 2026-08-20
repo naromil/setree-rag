@@ -361,10 +361,9 @@ struct TempDir {
 };
 int TempDir::g_serial = 0;
 
-// The arena hands out contiguous ids 0..N-1 (Tree::add_node) but Tree exposes no
-// size(); probe ids until node() throws out_of_range (its documented contract for
-// an out-of-bounds id) — the same probe build_tree and the mcp stats tool use.
-// One pass yields the per-rung tallies.
+// Node, leaf, and internal counts come from Tree's maintained counters (size(),
+// leaf_count(), internal_count()); the single pass over the arena only computes
+// max_arity.
 struct ArenaTallies {
     std::size_t nodes{0};
     std::size_t leaves{0};
@@ -374,17 +373,13 @@ struct ArenaTallies {
 
 ArenaTallies tally_arena(const core::Tree &tree) {
     ArenaTallies tallies;
-    for (core::NodeId id = 0U;; ++id) {
-        try {
-            const core::Node &node = tree.node(id);
-            ++tallies.nodes;
-            tallies.leaves += node.is_leaf ? 1U : 0U;
-            tallies.max_arity = std::max(tallies.max_arity, node.child_ids.size());
-        } catch (const std::out_of_range &) {
-            tallies.internal = tallies.nodes - tallies.leaves;
-            return tallies;
-        }
+    tallies.nodes = tree.size();
+    tallies.leaves = tree.leaf_count();
+    tallies.internal = tree.internal_count();
+    for (core::NodeId id = 0U; id < tree.size(); ++id) {
+        tallies.max_arity = std::max(tallies.max_arity, tree.node(id).child_ids.size());
     }
+    return tallies;
 }
 
 // One rung's measurements, 1:1 with a results.csv row.
@@ -527,7 +522,7 @@ RungResult run_rung(std::size_t n, const std::vector<std::string> &corpus,
     // cppcheck-suppress duplicateExpression -- call_count() is not pure; the delta is real
     r.llm_calls = llm.call_count() - calls_before;
 
-    // (d) tallies via the arena probe: nodes/leaves/internal, root id, subtree
+    // (d) tallies via the arena counters: nodes/leaves/internal, root id, subtree
     // depth, max arity.
     const ArenaTallies tallies = tally_arena(build.tree);
     r.nodes = tallies.nodes;

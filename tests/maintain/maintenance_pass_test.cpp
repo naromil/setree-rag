@@ -225,16 +225,7 @@ bool cal_approx(const core::Calibration &a, const core::Calibration &b) {
 }
 
 std::size_t node_count(const core::Tree &t) {
-    std::size_t n = 0;
-    while (true) {
-        try {
-            (void)t.node(static_cast<core::NodeId>(n));
-            ++n;
-        } catch (const std::out_of_range &) {
-            break;
-        }
-    }
-    return n;
+    return t.size();
 }
 
 // A full-shape snapshot of a flat arena — every node's child set, text, fidelity and

@@ -34,23 +34,6 @@ bool is_blank(std::string_view text) {
     return true;
 }
 
-// The Tree arena assigns every node a contiguous index 0..N-1 (add_node assigns
-// the next arena index) but exposes no size(), so find the first out-of-range id
-// — the id the next appended node will receive. Mirrors the node_count probe used
-// by insert_leaf and the store tests. build_tree owns the arena (it starts
-// empty), so this stays exact across every add_node.
-std::size_t next_free_id(const Tree &tree) {
-    std::size_t id = 0;
-    try {
-        while (true) {
-            (void)tree.node(static_cast<NodeId>(id));
-            ++id;
-        }
-    } catch (const std::out_of_range &) {
-        return id;
-    }
-}
-
 // Mean of the given embeddings, UNNORMALIZED (the birth embedding of a parent is
 // the mean of its children's own_embeddings). Fail fast on inconsistent or empty
 // inputs: a parent whose children disagree in dimension is a corrupt tree.
@@ -98,8 +81,7 @@ NodeId create_summarized_parent(Tree &tree, std::vector<NodeId> child_ids,
     parent.is_leaf = false;
     parent.own_embedding = mean_of_embeddings(child_embs);
     parent.child_ids = std::move(child_ids);
-    const NodeId parent_id = static_cast<NodeId>(next_free_id(tree));
-    tree.add_node(std::move(parent));
+    const NodeId parent_id = tree.add_node(std::move(parent));
     tree.set_root(parent_id);
     (void)summarize_subtree(tree, embedder, llm, summarize_opts, parent_id);
     return parent_id;
@@ -235,11 +217,10 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
             // community order: the child lists and birth mean embeddings are
             // computed exactly as the serial path computes them
             // (mean_of_embeddings over the members' own_embeddings), the text
-            // is "", and add_node assigns the arena ids in the same order the
-            // serial path would (next_free_id probes the same contiguous
-            // arena, so the tracked next id stays exact). No set_root yet —
-            // the level root is fixed only after the batch joins.
-            std::size_t next_id = next_free_id(tree);
+            // is "", and add_node hands out the arena ids in the same order the
+            // serial path would (its monotonic counter tracks the same
+            // contiguous arena, so the handed-out ids stay exact). No set_root
+            // yet — the level root is fixed only after the batch joins.
             for (std::size_t c = 0; c < community_count; ++c) {
                 std::vector<NodeId> child_ids;
                 for (std::size_t i = 0; i < node_count; ++i) {
@@ -257,9 +238,7 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
                 parent.is_leaf = false;
                 parent.own_embedding = mean_of_embeddings(child_embs);
                 parent.child_ids = std::move(child_ids);
-                new_nodes.push_back(static_cast<NodeId>(next_id));
-                tree.add_node(std::move(parent));
-                ++next_id;
+                new_nodes.push_back(tree.add_node(std::move(parent)));
             }
 
             // c. One job per parent: the read-only draft + a Subtree-scope

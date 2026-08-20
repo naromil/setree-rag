@@ -135,18 +135,9 @@ core::Tree make_tree() {
     return t;
 }
 
-// Number of nodes in the flat arena (probed by index until out of range).
+// Number of nodes in the flat arena (Tree::size(), the dense count 0..N-1).
 std::size_t node_count(const core::Tree &t) {
-    std::size_t n = 0;
-    while (true) {
-        try {
-            (void)t.node(static_cast<core::NodeId>(n));
-            ++n;
-        } catch (const std::out_of_range &) {
-            break;
-        }
-    }
-    return n;
+    return t.size();
 }
 
 bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {

@@ -343,20 +343,6 @@ std::vector<std::vector<NodeId>> cluster_children_llm(const Tree &tree, const Ta
                              excerpt(last_content) + "\"");
 }
 
-// The next arena id (the id add_node will assign): the arena ids are the dense
-// indices 0..N-1, so probe for the first out-of-range id. Mirrors insert_leaf.
-std::size_t next_free_id(const Tree &tree) {
-    std::size_t id = 0;
-    try {
-        while (true) {
-            (void)tree.node(static_cast<NodeId>(id));
-            ++id;
-        }
-    } catch (const std::out_of_range &) {
-        return id;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Deterministic (Leiden-based) child-set clustering — the step-2 regroup workhorse
 // ---------------------------------------------------------------------------
@@ -581,8 +567,7 @@ flatten_and_regroup(Tree &tree, const setr::core::Embedder &embedder, const Targ
                     group_node.is_leaf = false;
                     group_node.own_embedding = mean_embedding(tree, group, d_emb);
                     group_node.child_ids = group;
-                    const NodeId new_id = static_cast<NodeId>(next_free_id(tree));
-                    tree.add_node(std::move(group_node));
+                    const NodeId new_id = tree.add_node(std::move(group_node));
                     new_group_nodes.push_back(new_id);
                     regrouped_ck.push_back(new_id);
                 }
@@ -643,8 +628,7 @@ flatten_and_regroup(Tree &tree, const setr::core::Embedder &embedder, const Targ
                 group_node.is_leaf = false;
                 group_node.own_embedding = mean_embedding(tree, *it, d_emb);
                 group_node.child_ids = *it;
-                const NodeId new_id = static_cast<NodeId>(next_free_id(tree));
-                tree.add_node(std::move(group_node));
+                const NodeId new_id = tree.add_node(std::move(group_node));
                 new_group_nodes.push_back(new_id);
             }
 

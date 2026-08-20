@@ -15,22 +15,6 @@ namespace setr::maintain {
 
 namespace {
 
-// The Tree arena assigns every node a contiguous index 0..N-1 (add_node assigns the
-// next arena index) but exposes no size(), so find the first out-of-range id — the
-// id the next appended node will receive. Mirrors the node_count probe used by the
-// store tests.
-std::size_t next_free_id(const setr::core::Tree &tree) {
-    std::size_t id = 0;
-    try {
-        while (true) {
-            (void)tree.node(static_cast<setr::core::NodeId>(id));
-            ++id;
-        }
-    } catch (const std::out_of_range &) {
-        return id;
-    }
-}
-
 // True when `text` is empty or made up solely of whitespace chars.
 bool is_blank(std::string_view text) {
     for (const char c : text) {
@@ -238,7 +222,7 @@ DescentResult descend_to_accepting_frame(const setr::core::Tree &tree, std::size
 
 InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &embedder,
                          setr::core::TreeStore &store, std::string_view assertion_text,
-                         InsertOptions options) {
+                         InsertOptions /*options*/) {
     // Guard clauses, before any embedding or tree mutation.
     if (is_blank(assertion_text)) {
         throw std::invalid_argument("insert_leaf: assertion_text must be non-blank");
@@ -267,8 +251,7 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
         root.text = std::string(assertion_text);
         root.is_leaf = false;
         root.own_embedding = leaf_embedding;
-        const setr::core::NodeId root_id = static_cast<setr::core::NodeId>(next_free_id(tree));
-        tree.add_node(std::move(root));
+        const setr::core::NodeId root_id = tree.add_node(std::move(root));
         tree.set_root(root_id);
     }
 
@@ -301,8 +284,7 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
         internal.own_embedding = leaf_embedding;
         internal.fidelity = std::vector<float>(d_emb, 0.0F);
         internal.loss = 0.0F;
-        const setr::core::NodeId internal_id = static_cast<setr::core::NodeId>(next_free_id(tree));
-        tree.add_node(std::move(internal));
+        const setr::core::NodeId internal_id = tree.add_node(std::move(internal));
         tree.node(accepting_parent).child_ids.push_back(internal_id);
         accepting_parent = internal_id;
         descent_path.push_back(internal_id);
@@ -316,8 +298,7 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     leaf.own_embedding = leaf_embedding;
     leaf.fidelity = std::vector<float>(d_emb, 0.0F);
     leaf.loss = 0.0F;
-    const setr::core::NodeId leaf_id = static_cast<setr::core::NodeId>(next_free_id(tree));
-    tree.add_node(std::move(leaf));
+    const setr::core::NodeId leaf_id = tree.add_node(std::move(leaf));
 
     // Attach the new leaf as a direct child of the accepting internal frame.
     tree.node(accepting_parent).child_ids.push_back(leaf_id);
