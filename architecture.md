@@ -60,7 +60,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ### 3.3 Intake (online-ish, deterministic, no LLM)
 
-- `insert_leaf(tree, embedder, store, assertion_text) → InsertResult` — conflict-blind; least-drift greedy placement; auto-root on empty tree; DP + depths + save (ADR-0004 §3a).
+- `insert_leaf(tree, embedder, store, assertion_text) → InsertResult` — conflict-blind; greedy max-cos descent to a leaf-parent (no branch creation at insert — maintenance is the sole structure authority); auto-root on empty tree; DP + depths + save (ADR-0004 §3a, ADR-0018 §2 amended).
 
 ### 3.4 Maintenance (offline, AI maintainer)
 
