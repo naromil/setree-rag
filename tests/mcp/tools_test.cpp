@@ -1109,14 +1109,15 @@ void run_insert_birth_root_retrieval_visible() {
           "insert birth visible");
 }
 
-void run_insert_gamma_fail_retrieval_visible() {
+void run_insert_descends_retrieval_visible() {
     // A cohesive branch-parent arena (root -> C1, C2; C1 -> l1; C2 -> l2) with 2-dim
     // embeddings, saved to a temp store. The FNV embedder pins the triggering assertion
     // AND the retrieval prompt to {-1,0} — anti-aligned with both children's
-    // leaf-centroids ({1,0} and {1,0.1}) and with the root's cohesion ≈ 0.9988
-    // (s_best ≈ -0.995 < cohesion) → γ-fail at the root (ADR-0018 §3). The γ-fail node
-    // N (text = the assertion) is the best-scoring child, so a budget-4 retrieve
-    // selects {root, N} and must render N's text.
+    // leaf-centroids ({1,0} and {1,0.1}), so s_best ≈ -0.995 picks C2 (the
+    // best-aligned child, a leaf-parent). Insert descends into C2 and attaches the
+    // leaf directly — NO new internal node is created (ADR-0018 §2, amended: no
+    // γ-fail). A budget-5 retrieve on the same prompt must select the new leaf
+    // (root 1 + C2 1 + leaf 3 tokens) and render its text.
     const TempDb db;
     {
         store::SqliteTreeStore store(db.path);
@@ -1167,20 +1168,22 @@ void run_insert_gamma_fail_retrieval_visible() {
         const nlohmann::json inserted = send(
             server,
             R"({"jsonrpc":"2.0","id":117,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"orthogonal fact"}}})",
-            "insert gamma visible");
-        CHECK(!inserted.contains("error") && !is_tool_error(inserted),
-              "the γ-fail insert must succeed", "insert gamma visible");
+            "insert descends visible");
+        CHECK(!inserted.contains("error") && !is_tool_error(inserted), "the insert must succeed",
+              "insert descends visible");
+        CHECK(tool_text(inserted).find("affected_path=[3, 0]") != std::string::npos,
+              "the fact must descend into C2 (id 3): affected_path=[3, 0], no new branch",
+              "insert descends visible");
 
         const nlohmann::json response = send(
             server,
-            R"({"jsonrpc":"2.0","id":118,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"prompt","budget":4}}})",
-            "insert gamma visible");
+            R"({"jsonrpc":"2.0","id":118,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"prompt","budget":5}}})",
+            "insert descends visible");
         CHECK(!response.contains("error") && !is_tool_error(response),
-              "retrieve after the γ-fail insert must succeed", "insert gamma visible");
+              "retrieve after the insert must succeed", "insert descends visible");
         const std::string context = tool_text(response);
         CHECK(context.find("orthogonal fact") != std::string::npos,
-              "the γ-fail node's text (the triggering assertion) must appear in the context",
-              "insert gamma visible");
+              "the inserted leaf's text must appear in the context", "insert descends visible");
     }
 }
 
@@ -2807,7 +2810,7 @@ int main() {
     run_insert_persistence_round_trip();
     run_insert_leaf_root_refusal();
     run_insert_birth_root_retrieval_visible();
-    run_insert_gamma_fail_retrieval_visible();
+    run_insert_descends_retrieval_visible();
     run_build_success();
     run_build_refuses_nonempty();
     run_build_no_llm();

@@ -20,23 +20,23 @@ struct InsertResult {
 
 // Insertion knobs of the deterministic leaf-insertion path (intake-α, ADR-0007 §9).
 // Currently empty: the hard arity cap was removed (ADR-0017 §7) and the Descent
-// Rule (ADR-0018 §2) needs no threshold — the γ comparison is internal to the
-// descent, so there is nothing to tune.
+// Rule (ADR-0018 §2, amended) needs no threshold — the descent is a pure greedy
+// argmax with no stop rule, so there is nothing to tune.
 struct InsertOptions {};
 
 // Deterministic leaf insertion — the synchronous, no-LLM part of maintenance. It
 // embeds the assertion once, places the leaf by the cosine Descent Rule (ADR-0018
-// §2: at a branch-parent, descend into the internal child whose leaf-centroid
-// emb(C_i)+fid(C_i) is most cosine-similar to the new fact; if no child is
-// strictly closer than the parent's own leaf-centroid emb(P)+fid(P), create a new
-// internal node under the parent — γ-fail; at a leaf-parent, always attach
-// directly), attaches it to the accepting frame, DP-propagates fidelity/loss to
-// the root (PD1, via the canonical Subtree-scope `core::compute_subtree_fidelity_loss`
-// along the affected path), and persists the mutated tree through `store` (R2-a).
-// Purely arithmetic + one embedder call + one save: NO TargetLLM and NO conflict
-// resolution — refuting-fact reconciliation happens at maintenance time in the
-// RC4 state-machine, never here (ADR-0004 §1b amendment, ADR-0007 §9). See
-// insert_leaf.cpp for the propagation rationale.
+// §2, amended: from the root, at each branch-parent descend into the internal
+// child whose leaf-centroid emb(C_i)+fid(C_i) is most cosine-similar to the new
+// fact, tie → lowest child_id, repeating until a leaf-parent is reached; insert
+// NEVER creates internal nodes — branch creation is maintenance's sole authority,
+// Leiden re-clustering), attaches it to the accepting leaf-parent, DP-propagates
+// fidelity/loss to the root (PD1, via the canonical Subtree-scope
+// `core::compute_subtree_fidelity_loss` along the affected path), and persists the
+// mutated tree through `store` (R2-a). Purely arithmetic + one embedder call + one
+// save: NO TargetLLM and NO conflict resolution — refuting-fact reconciliation
+// happens at maintenance time in the RC4 state-machine, never here (ADR-0004 §1b
+// amendment, ADR-0007 §9). See insert_leaf.cpp for the propagation rationale.
 //
 // Contracts (fail fast, before mutating the tree):
 //   * `assertion_text` must be blank-free (else std::invalid_argument).
@@ -51,8 +51,7 @@ struct InsertOptions {};
 // For an empty tree (E2/Bbb) this creates the internal root whose birth embedding
 // equals the first leaf's embedding (an honest zero fidelity at birth) and whose
 // text equals the first assertion's text, then attaches the leaf below it;
-// `affected_path` is {root}. The γ-fail internal node (ADR-0018 §3) likewise
-// carries the triggering assertion's text and embedding — never an empty text.
+// `affected_path` is {root}.
 InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &embedder,
                          setr::core::TreeStore &store, std::string_view assertion_text,
                          InsertOptions options = InsertOptions{});

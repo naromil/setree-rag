@@ -33,7 +33,7 @@ An internal node whose children are all leaves. Insert always attaches a new lea
 _Avoid_: leaf-node, terminal parent.
 
 **Branch-Parent**:
-An internal node whose children are all internal nodes. Insert descends into a branch-parent's children by the Descent Rule, or creates a new internal node under it if no existing branch is suitable.
+An internal node whose children are all internal nodes. Insert descends into a branch-parent's children by the Descent Rule until it reaches a leaf-parent; branch creation is maintenance's sole authority.
 _Avoid_: branch node, internal parent.
 
 **Layer Invariant**:
@@ -43,7 +43,7 @@ _Avoid_: homogeneous children rule, type constraint.
 ### Insertion
 
 **Descent Rule**:
-The top-down placement rule for a new leaf in a non-empty tree. At a branch-parent, descend into the internal child whose leaf-centroid (`emb(C_i) + fid(C_i)`) is most cosine-similar to the new fact's embedding; if no child is strictly closer than the children's cohesion (the lower-middle median of child-vs-parent-centroid alignment, `median_i cos(emb(C_i)+fid(C_i), emb(P)+fid(P))`), create a new internal node under the parent (a tie descends, never creates). At a leaf-parent, always attach directly. LLM-free and deterministic. See ADR-0018.
+The top-down placement rule for a new leaf in a non-empty tree. From the root, at each branch-parent descend into the internal child whose leaf-centroid (`emb(C_i) + fid(C_i)`) is most cosine-similar to the new fact's embedding (tie → lowest child_id), repeating until a leaf-parent is reached; a leaf-parent always attaches directly. Insert never creates internal nodes — branch creation is maintenance's sole authority (Leiden re-clustering). LLM-free and deterministic. See ADR-0018.
 _Avoid_: insertion walk, anchor walk (the maintenance-time summarizer anchor search — a different mechanism).
 
 ### Retrieval
