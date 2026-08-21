@@ -7,7 +7,7 @@
 
 ## Context
 
-ADR-0006 §4 (HC2) locked Leiden as the clustering engine for the initial build and for maintenance re-clustering, with ship defaults resolution = 1.0 and min_comm_size = 4 — but the implementation was open. igraph and NetworKit are not installed on the target platform, and the user chose (L1): a hand-rolled Leiden (Traag, Waltman & van Eck 2019) — local moving + refinement + aggregation, deterministic, with connected communities and guaranteed termination. This ADR records the algorithm contract that the implementation must satisfy (and that tests pin down).
+ADR-0006 §4 (HC2) locked Leiden as the clustering engine for the initial build and for maintenance re-clustering, with ship default resolution = 1.0 — but the implementation was open. igraph and NetworKit are not installed on the target platform, and the user chose (L1): a hand-rolled Leiden (Traag, Waltman & van Eck 2019) — local moving + refinement + aggregation, deterministic, with connected communities and guaranteed termination. This ADR records the algorithm contract that the implementation must satisfy (and that tests pin down).
 
 ## Decisions
 
@@ -34,6 +34,6 @@ Ascending vertex order with lowest-community-id tie-breaks; isolated vertices ne
 ## Consequences
 
 1. Deterministic builds: the same leaf set produces the same tree on any machine/run — required for reproducible retrieval behavior and auditable maintenance.
-2. Connected communities preserve internal coherence, which matters for the min_comm_size merge (mean-embedding cosine to neighbors) and for summary quality.
+2. Connected communities preserve internal coherence, which matters for summary quality.
 3. Zero external graph dependencies (no igraph/NetworKit); the algorithm is self-contained in libs/maintain.
 4. The contract is pinned by tests (leiden_test.cpp: 7 groups, 26 checks — two-clique separation across γ ∈ {0.5, 1, 10}, disconnected K4s, complete K6 no-over-split, ring resolution sweep, edge cases, path-200, random-50 determinism and resolution nesting).

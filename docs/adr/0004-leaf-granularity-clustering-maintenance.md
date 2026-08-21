@@ -165,7 +165,7 @@ The re-cluster authority is scoped to the re-summarized subtree only; large-scal
 
 ## Note (slice 4d): arity breach is a maintenance-time trigger
 
-The hard branching-factor cap of 7 (ADR-0004 §2b) is enforced at build time (Leiden resolution/min_comm_size) and, at incremental maintenance time, by the arity-anomaly trigger in the RC4 state machine (ADR-0005 §4 amendment): any parent observed with more than 7 children is a candidate for re-clustering. Rationale: a capability failure multiplies context by arity in the tree cut, so an unchecked fanout breach compounds query-time budget cost.
+The hard branching-factor cap of 7 (ADR-0004 §2b) is enforced at build time (Leiden resolution) and, at incremental maintenance time, by the arity-anomaly trigger in the RC4 state machine (ADR-0005 §4 amendment): any parent observed with more than 7 children is a candidate for re-clustering. Rationale: a capability failure multiplies context by arity in the tree cut, so an unchecked fanout breach compounds query-time budget cost.
 
 ## Amendment (slice 4e): periodic maintenance passes — host-owned scheduling
 
@@ -185,7 +185,7 @@ The maintenance cadence of ADR-0004 §3b is concretized in the library as pure, 
 
 The deterministic initial build (ADR-0004 §2) is implemented as `setr::maintain::build_tree(leaves, embedder, llm, store, opts)`:
 - Leaves are embedded once each; each level's kNN graph (exact brute-force cosine, similarity clamped at 0, top-k by similarity with lowest-id tie-break) feeds hand-rolled Leiden community detection at the configured resolution.
-- Communities smaller than `min_comm_size` merge into their most similar neighboring community; communities larger than `arity_cap` (7) are recursively re-partitioned (Leiden on the induced subgraph, with similarity-greedy bisection as the guaranteed-termination fallback).
+- Communities of size ≥ 2 (pairs and trios included) each become one internal node; singleton communities carry forward to the next level's Leiden, and a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (ADR-0020). Communities larger than `arity_cap` (7) were recursively re-partitioned (Leiden on the induced subgraph, with similarity-greedy bisection as the guaranteed-termination fallback) — the arity cap itself was removed (ADR-0017 §7).
 - Each community becomes one internal node with a mean-of-members birth embedding, then is summarized bottom-up with the offset-aware summarizer (`summarize_subtree`): level-1 children are leaves (fidelity 0 → no anchors, children-only rewrite); higher levels exercise the (Fb″) anchor walk on real-fidelity children. The Parent-Summary Size Constraint is enforced by the summarizer (ADR-0005 §3 / E4).
 - Small inputs: 0 leaves → empty tree persisted; 1 leaf → that leaf as root; the final level yields the root (1 node) or a summarizing root over 2–7 nodes.
 

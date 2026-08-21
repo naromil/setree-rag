@@ -21,13 +21,12 @@ struct LeafInput {
 
 // Build knobs of the deterministic initial-build pipeline (ADR-0004 §2a-§2b;
 // ADR-0006 §4 HC2 + §7 exact-kNN amendment). `resolution` is the Leiden
-// modularity gamma; `min_comm_size` the post-Leiden merge floor; `k_neighbors`
-// the exact-kNN neighborhood size; `summarize` the offset-aware summarizer knobs
-// (ADR-0005 §3). The hard arity cap was removed (ADR-0017 §7): hierarchy emerges
-// from Leiden community detection, not a forced branching-factor bound.
+// modularity gamma; `k_neighbors` the exact-kNN neighborhood size; `summarize`
+// the offset-aware summarizer knobs (ADR-0005 §3). The hard arity cap was
+// removed (ADR-0017 §7): hierarchy emerges from Leiden community detection, not
+// a forced branching-factor bound.
 struct BuildOptions {
     float resolution{1.0F};
-    std::size_t min_comm_size{4};
     std::size_t k_neighbors{32};
     // Maximum number of in-flight LLM summarization calls per level of the
     // deferred pass (ADR-0015 §1). 0 = auto = up to 256 in-flight calls;
@@ -47,11 +46,11 @@ struct BuildResult {
 };
 
 // Full deterministic initial build (ADR-0004 §2a / TC4, ADR-0006 §7): exact-kNN
-// + Leiden + small-community merge + natural sub-clustering per level over
-// LLM-free leaf centroids, recursive clustering until one root remains, then a
-// single deferred global level-by-level summarization pass over the finished
-// hierarchy. The build persists INSIDE at the end via `store.save_tree(tree)`
-// (even when empty); the caller owns the store.
+// + Leiden + natural sub-clustering per level over LLM-free leaf centroids,
+// recursive clustering until one root remains, then a single deferred global
+// level-by-level summarization pass over the finished hierarchy. The build
+// persists INSIDE at the end via `store.save_tree(tree)` (even when empty); the
+// caller owns the store.
 //
 // Clustering is LLM-free: each node's centroid is the (size-unweighted) mean of
 // its children's centroids, computed bottom-up (leaves: centroid = own_embedding,
@@ -62,18 +61,33 @@ struct BuildResult {
 //
 // Shape of the pipeline (per level, hard-capped at 16 clustering levels):
 //   a. g = knn_graph(centroids, k_neighbors); part = leiden_communities(g,
-//      resolution); part = merge_small_communities(part, centroids,
-//      min_comm_size); part = natural_subcluster(part, centroids, resolution).
-//   b. One internal node per community (ascending community id) whose children
-//      are the community's member nodes (ascending), whose birth own_embedding
-//      is the mean of the members' own_embeddings (dimension validated), and
-//      whose centroid is the mean of the members' centroids. Text is "" — NO
+//      resolution); part = natural_subcluster(part, centroids, resolution).
+//   b. Every community of size >= 2 (pairs and trios included) becomes ONE
+//      internal node (ascending community id) whose children are the
+//      community's member nodes (ascending), whose birth own_embedding is the
+//      mean of the members' own_embeddings (dimension validated), and whose
+//      centroid is the mean of the members' centroids. Text is "" — NO
 //      summarization happens here.
-//   d. 1 community -> that node is the root. > 1 -> the new nodes become the
-//      next level's current set (with their centroids) and the loop continues.
+//   c. Singleton communities (size 1) create NO parent: the member is CARRIED
+//      forward to the next level's Leiden (in practice a carried singleton leaf
+//      does not rejoin a community — Leiden merge gains for an isolated vertex
+//      tend to be <= 0 — but this is not a proven guarantee). A carried
+//      singleton LEAF is wrapped (a 1-child internal node carrying the leaf's
+//      text and embedding, zero fidelity, NO LLM call) only when it becomes a
+//      child of a branch-parent, so the parent's children stay homogeneous
+//      (Layer Invariant, ADR-0018 §1).
+//   d. 1 community -> that node is the root. > 1 -> the new parents (ascending
+//      community id) followed by the carried singletons (ascending vertex
+//      order) become the next level's current set (with their centroids) and
+//      the loop continues.
 //   e. Degenerate guard: no progress (community count did not decrease vs the
 //      previous level's node count) OR the level cap is reached -> a final root
-//      over ALL current nodes (no summarize), then stop.
+//      over ALL current nodes (no summarize), wrapping leaf children iff the
+//      current nodes mix leaves and internals, then stop.
+//
+// Leaves therefore end up at NATURAL (varying) depths: a leaf that clusters
+// early sits deeper than a carried singleton that only joins at the degenerate
+// root.
 //
 // Deferred summarization pass (after the loop, bottom-up depth 1 .. root): each
 // level's nodes are summarized via summarize_draft + commit_summarize(...,
@@ -82,19 +96,20 @@ struct BuildResult {
 // thread pool (0/auto batches too); otherwise a serial loop. The final root (a
 // single-element level) is always serial, and its Subtree-scope commit IS the
 // canonical whole-tree fidelity DP — so no separate compute_fidelity_loss is
-// needed after the pass.
+// needed after the pass. Wrappers are never in `levels`, so no summarization
+// ever runs on them.
 //
 // After the pass: compute_subtree_depths(tree), then store.save_tree(tree).
 //
 // Deterministic: all clustering primitives tie-break toward the lowest id, the
 // summarize step runs at temperature 0.0, and the arena order is fixed by input
 // order (leaves are embedded exactly once, in input order, as arena ids 0..L-1).
+// Carried singletons are appended after the new parents, both ascending.
 //
 // Contracts (fail fast, BEFORE any tree mutation or LLM call):
 //   * embedder.dim() > 0 (else std::logic_error).
 //   * every leaf text must be non-blank (else std::invalid_argument).
-//   * opts.resolution > 0, opts.min_comm_size >= 1, opts.k_neighbors >= 1
-//     (else std::invalid_argument).
+//   * opts.resolution > 0, opts.k_neighbors >= 1 (else std::invalid_argument).
 //   * embedder.embed(text).size() == embedder.dim() for every embedded text
 //     (else std::logic_error).
 //   * summarize_draft's own contracts apply to each summarize call (fail-fast

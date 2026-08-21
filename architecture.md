@@ -33,7 +33,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 | `libs/core` | `setr_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cover traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
 | `libs/embed` | `setr_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
 | `libs/store` | `setr_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
-| `libs/maintain` | `setr_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`merge_small_communities`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
+| `libs/maintain` | `setr_maintain` | TargetLLM interface + OpenAI-compatible client, `insert_leaf`, `summarize_subtree`, RC4 state machine (`maintain_subtree`/`maintenance_sweep`), maintenance passes (`refresh_baselines`/`run_maintenance_pass`/`trigger_maintain`), clustering (`knn_graph`/`natural_subcluster`), Leiden, `build_tree` | core, embed, store, libcurl, nlohmann-json |
 | `libs/mcp` | `setr_mcp` | Protocol-pure MCP layer (slice B4): JSON-RPC 2.0 over stdio, newline-delimited messages; tools injected as `std::function` handlers; version negotiation (supported set exactly `{"2025-06-18"}`) | nlohmann-json ONLY (NOT core/maintain/store) |
 | `apps/mcp-server` | `setr-mcp-server` | The MCP wiring app: binds embedder/store/LLM to the protocol layer via `register_default_tools` (the v0 tool surface: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`); the two dev-facing tools — `reset(archive_path?)`, an in-session store reset with an optional archive, and `setr_switch(source_path, archive_path?)`, a hot-switch of the tracked database from another setr db file — register together, in that order, via the combined `register_dev_tools` seam right after the five, outside the locked v0 surface. Startup config seam (slice B6): `config.{hpp,cpp}` loads the strict JSON calibration file (`load_config_file` + `apply_cli_overrides`, CLI > file > built-in defaults — ADR-0007 Decision 6) and wires α₁ into the trigger_maintain ε gate (ε = α₁ · fidelity_baseline, ADR-0006 §2a) | all libs |
 | `apps/playground` | `setr-playground` | Smoke/demo executable | all libs |
@@ -64,7 +64,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ### 3.4 Maintenance (offline, AI maintainer)
 
-- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — LLM-free cluster loop: per level, exact kNN → Leiden → min_comm_size merge → natural sub-cluster over the level's **leaf-centroids**, creating one parent per community via a no-summarize `create_parent` (birth = mean of children); then a single deferred global bottom-up summarization pass; convergence to a root (ADR-0014, ADR-0017 §7, ADR-0019).
+- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — LLM-free cluster loop: per level, exact kNN → Leiden → natural sub-cluster over the level's **leaf-centroids**, creating one parent per community of size ≥ 2 via a no-summarize `create_parent` (birth = mean of children); singleton communities carry forward to the next level's Leiden, and a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (Layer Invariant, ADR-0018 §1); then a single deferred global bottom-up summarization pass; convergence to a root (ADR-0014, ADR-0017 §7, ADR-0019, ADR-0020).
 - `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
 - `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
 - `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
@@ -75,7 +75,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ## 4. Data flow
 
-**Build path:** leaf assertions → embed once each → level loop (clustering LLM-free over leaf-centroids: kNN → Leiden → merge → parents by mean child centroid) → deferred global bottom-up summarization pass → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
+**Build path:** leaf assertions → embed once each → level loop (clustering LLM-free over leaf-centroids: kNN → Leiden → parents by mean child centroid, singletons carried forward) → deferred global bottom-up summarization pass → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
 
 **Query path (per prompt):** embed prompt once (~10ms) → pop children from a global best-first heap by per-child capability (least-capable-parent-first), selecting each and pushing its children → carry-compact → stop on budget or the optional quality floor → TreeCover → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
 
@@ -85,7 +85,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 - **Auto (30s walk):** `loss_baseline`, `fidelity_baseline` — medians over internal nodes, persisted to the calibration table.
 - **Empirical placeholders (tuning pass on a real KB):** τ (optional quality floor, default off), β (needs re-tuning for the per-child scale), α₁.
-- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; min_comm_size 4; k = 32; 30s/5min cadence (ADR-0006).
+- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; k = 32; 30s/5min cadence (ADR-0006).
 
 ## 6. Latency budget and invariants
 

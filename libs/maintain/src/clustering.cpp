@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <limits>
-#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -50,62 +48,6 @@ std::vector<std::vector<float>> pairwise_similarities(const std::vector<Embeddin
         }
     }
     return sim;
-}
-
-// Mean of the member embeddings, UNNORMALIZED (a single member's mean is the
-// member's own embedding). Callers have already validated that all embeddings
-// share one dimension.
-Embedding mean_of_members(const std::vector<Embedding> &embeddings,
-                          const std::vector<std::size_t> &members) {
-    const std::size_t dim = embeddings.empty() ? 0 : embeddings.front().values.size();
-    std::vector<float> acc(dim, 0.0F);
-    for (const std::size_t m : members) {
-        const std::vector<float> &v = embeddings[m].values;
-        for (std::size_t k = 0; k < dim; ++k) {
-            acc[k] += v[k];
-        }
-    }
-    const float count = static_cast<float>(members.size());
-    for (std::size_t k = 0; k < dim; ++k) {
-        acc[k] /= count;
-    }
-    return Embedding{std::move(acc)};
-}
-
-// Renumber a partition to dense ids 0..K-1, ordered by the lowest member id.
-// Deterministic: a community's rank is its smallest vertex. Community ids that no
-// vertex references (e.g. communities emptied by a merge) are dropped.
-std::vector<std::size_t> renumber_by_lowest_member(const std::vector<std::size_t> &comm) {
-    const std::size_t n = comm.size();
-    if (n == 0) {
-        return {};
-    }
-    std::size_t K = 0;
-    for (const std::size_t c : comm) {
-        K = std::max(K, c + 1);
-    }
-    std::vector<std::size_t> lowest(K, std::numeric_limits<std::size_t>::max());
-    for (std::size_t v = 0; v < n; ++v) {
-        lowest[comm[v]] = std::min(lowest[comm[v]], v);
-    }
-    std::vector<std::size_t> order;
-    order.reserve(K);
-    for (std::size_t c = 0; c < K; ++c) {
-        if (lowest[c] != std::numeric_limits<std::size_t>::max()) {
-            order.push_back(c);
-        }
-    }
-    std::sort(order.begin(), order.end(),
-              [&](std::size_t a, std::size_t b) { return lowest[a] < lowest[b]; });
-    std::vector<std::size_t> new_id(K, 0);
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        new_id[order[i]] = i;
-    }
-    std::vector<std::size_t> out(n);
-    for (std::size_t v = 0; v < n; ++v) {
-        out[v] = new_id[comm[v]];
-    }
-    return out;
 }
 
 // Recursively sub-cluster one community (member vertex ids, ascending) while
@@ -227,98 +169,6 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
                   [](const GraphEdge &a, const GraphEdge &b) { return a.to < b.to; });
     }
     return graph;
-}
-
-std::vector<std::size_t> merge_small_communities(const std::vector<std::size_t> &partition,
-                                                 const std::vector<Embedding> &embeddings,
-                                                 std::size_t min_comm_size) {
-    const std::size_t n = partition.size();
-    if (n == 0) {
-        return {};
-    }
-    if (partition.size() != embeddings.size()) {
-        throw std::invalid_argument("merge_small_communities: partition and embeddings must "
-                                    "have the same size");
-    }
-    if (min_comm_size == 0) {
-        throw std::invalid_argument("merge_small_communities: min_comm_size must be >= 1");
-    }
-    require_same_dimensions(embeddings, "merge_small_communities");
-
-    // Complete pairwise edge test (positive-sim edges), computed once.
-    const std::vector<std::vector<float>> sim = pairwise_similarities(embeddings);
-
-    std::vector<std::size_t> comm = partition;
-    for (std::size_t round = 0; round < n; ++round) {
-        // Snapshot the current membership, means, and presence for this round.
-        std::size_t K = 0;
-        for (const std::size_t c : comm) {
-            K = std::max(K, c + 1);
-        }
-        std::vector<std::vector<std::size_t>> members(K);
-        for (std::size_t v = 0; v < n; ++v) {
-            members[comm[v]].push_back(v);
-        }
-        std::vector<Embedding> mean(K);
-        std::vector<bool> present(K, false);
-        for (std::size_t c = 0; c < K; ++c) {
-            if (members[c].empty()) {
-                continue;
-            }
-            mean[c] = mean_of_members(embeddings, members[c]);
-            present[c] = true;
-        }
-
-        bool changed = false;
-        for (std::size_t c = 0; c < K; ++c) {
-            if (!present[c] || members[c].size() >= min_comm_size) {
-                continue;
-            }
-            // Best neighbor: any other present community sharing a positive-sim
-            // edge with c, maximizing the cosine between the community means.
-            // Iterating candidates in ascending id order with a strict > keeps
-            // ties on the lowest community id.
-            std::size_t best = K;
-            float best_cos = std::numeric_limits<float>::lowest();
-            for (std::size_t c2 = 0; c2 < K; ++c2) {
-                if (c2 == c || !present[c2]) {
-                    continue;
-                }
-                bool connected = false;
-                for (const std::size_t u : members[c]) {
-                    for (const std::size_t v : members[c2]) {
-                        if (sim[u][v] > 0.0F) {
-                            connected = true;
-                            break;
-                        }
-                    }
-                    if (connected) {
-                        break;
-                    }
-                }
-                if (!connected) {
-                    continue;
-                }
-                const float cos = setr::core::cosine_similarity(mean[c], mean[c2]);
-                if (cos > best_cos) {
-                    best_cos = cos;
-                    best = c2;
-                }
-            }
-            if (best == K) {
-                continue;  // no neighbor: leave the small community as-is
-            }
-            for (const std::size_t v : members[c]) {
-                comm[v] = best;
-            }
-            present[c] = false;
-            changed = true;
-        }
-        if (!changed) {
-            break;
-        }
-    }
-    return renumber_by_lowest_member(comm);
 }
 
 std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &partition,

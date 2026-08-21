@@ -94,6 +94,67 @@ ParentResult create_parent(Tree &tree, std::vector<NodeId> child_ids,
     return ParentResult{parent_id, mean_of_embeddings(child_centroids)};
 }
 
+// Create a 1-child internal wrapper over a carried-forward singleton LEAF so a
+// branch-parent's children stay homogeneous (Layer Invariant, ADR-0018 §1).
+// The wrapper carries the leaf's text and embedding (coverage preserved; the
+// duplicate-text window is permanent by design, ADR-0020) and a zero fidelity
+// (summarize_draft reads every child's fidelity before the parent's commit
+// computes it). NO summarization ever runs on a wrapper — it is never added to
+// `levels`. The wrapper's centroid equals the leaf's centroid, so clustering
+// is unaffected.
+NodeId create_wrapper(Tree &tree, NodeId leaf_id, std::size_t d_emb) {
+    const Node &leaf = tree.node(leaf_id);
+    Node wrapper;
+    wrapper.text = leaf.text;
+    wrapper.is_leaf = false;
+    wrapper.own_embedding = leaf.own_embedding;
+    wrapper.fidelity = std::vector<float>(d_emb, 0.0F);
+    wrapper.child_ids = {leaf_id};
+    return tree.add_node(std::move(wrapper));
+}
+
+// True when `ids` mixes leaf and internal nodes (a branch-parent's children
+// must be homogeneous — Layer Invariant, ADR-0018 §1).
+bool mixes_leaves_and_internals(const Tree &tree, const std::vector<NodeId> &ids) {
+    bool has_leaf = false;
+    bool has_internal = false;
+    for (const NodeId id : ids) {
+        if (tree.node(id).is_leaf) {
+            has_leaf = true;
+        } else {
+            has_internal = true;
+        }
+    }
+    return has_leaf && has_internal;
+}
+
+// Wrap every leaf member of `ids` via create_wrapper, then return the members
+// in `ids` order with each leaf replaced by its wrapper in place — the child
+// list of a parent over a mixed set, homogeneous by construction (all internal;
+// leaves never appear — Layer Invariant, ADR-0018 §1). Wrappers are created in
+// `ids` order, so their arena ids ascend. `ids` is `current` order (new parents
+// ascending, then carried singletons ascending), not globally ascending.
+std::pair<std::vector<NodeId>, std::vector<Embedding>>
+wrap_leaf_members(Tree &tree, const std::vector<NodeId> &ids,
+                  const std::vector<Embedding> &member_centroids, std::size_t d_emb) {
+    if (ids.size() != member_centroids.size()) {
+        throw std::logic_error("build_tree: wrap_leaf_members ids/centroids size mismatch");
+    }
+    std::vector<NodeId> wrapped;
+    std::vector<Embedding> wrapped_centroids;
+    wrapped.reserve(ids.size());
+    wrapped_centroids.reserve(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (tree.node(ids[i]).is_leaf) {
+            wrapped.push_back(create_wrapper(tree, ids[i], d_emb));
+        } else {
+            wrapped.push_back(ids[i]);
+        }
+        wrapped_centroids.push_back(member_centroids[i]);
+    }
+    return {std::move(wrapped), std::move(wrapped_centroids)};
+}
+
 }  // namespace
 
 BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::Embedder &embedder,
@@ -111,9 +172,6 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     }
     if (opts.resolution <= 0.0F) {
         throw std::invalid_argument("build_tree: opts.resolution must be > 0");
-    }
-    if (opts.min_comm_size == 0) {
-        throw std::invalid_argument("build_tree: opts.min_comm_size must be >= 1");
     }
     if (opts.k_neighbors == 0) {
         throw std::invalid_argument("build_tree: opts.k_neighbors must be >= 1");
@@ -201,11 +259,10 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     for (std::size_t level = 0; level < kMaxLevels; ++level) {
         const std::size_t node_count = current.size();
 
-        // a. Exact-kNN + Leiden + small-community merge + natural sub-clustering
-        // over the level's centroids.
+        // a. Exact-kNN + Leiden + natural sub-clustering over the level's
+        // centroids.
         const Graph graph = knn_graph(centroids, opts.k_neighbors);
         std::vector<std::size_t> part = leiden_communities(graph, opts.resolution);
-        part = merge_small_communities(part, centroids, opts.min_comm_size);
         part = natural_subcluster(part, centroids, opts.resolution);
         const std::size_t community_count =
             part.empty() ? 0 : *std::max_element(part.begin(), part.end()) + 1;
@@ -213,28 +270,39 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         // e. Degenerate guard: no progress (the community count did not decrease
         // vs the previous level's node count) OR the level cap is reached — a
         // final root over ALL current nodes (no summarize; the deferred pass
-        // handles it), then stop.
+        // handles it), then stop. If the current nodes mix leaves and internals
+        // (e.g. two clusters plus one isolated leaf), the leaf members are
+        // wrapped first so the root's children stay homogeneous (Layer
+        // Invariant, ADR-0018 §1).
         const bool no_progress = community_count >= node_count;
         const bool cap_reached = level + 1 == kMaxLevels;
         if (no_progress || cap_reached) {
-            std::vector<Embedding> child_centroids;
-            child_centroids.reserve(centroids.size());
-            for (const Embedding &c : centroids) {
-                child_centroids.push_back(c);
+            std::vector<NodeId> root_children = current;
+            std::vector<Embedding> root_child_centroids = centroids;
+            if (mixes_leaves_and_internals(tree, root_children)) {
+                auto [wrapped, wrapped_centroids] =
+                    wrap_leaf_members(tree, root_children, root_child_centroids, d_emb);
+                root_children = std::move(wrapped);
+                root_child_centroids = std::move(wrapped_centroids);
             }
-            ParentResult parent = create_parent(tree, std::move(current), child_centroids);
+            ParentResult parent =
+                create_parent(tree, std::move(root_children), root_child_centroids);
             root = parent.id;
             levels.push_back({parent.id});
             built = true;
             break;
         }
 
-        // b. One internal node per community (ascending id): the child lists and
-        // birth mean embeddings are computed exactly as before, but no
-        // summarization runs here — the node's centroid (mean of its children's
-        // centroids) is returned to seed the next level's clustering.
+        // b. One internal node per community of size >= 2 (ascending id): the
+        // child lists and birth mean embeddings are computed exactly as before,
+        // but no summarization runs here — the node's centroid (mean of its
+        // children's centroids) is returned to seed the next level's clustering.
+        // c. Singleton communities create NO parent: the member is carried
+        // forward to the next level's Leiden.
         std::vector<NodeId> new_nodes;
         std::vector<Embedding> new_centroids;
+        std::vector<NodeId> carried;
+        std::vector<Embedding> carried_centroids;
         new_nodes.reserve(community_count);
         new_centroids.reserve(community_count);
         for (std::size_t c = 0; c < community_count; ++c) {
@@ -246,21 +314,44 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
                     child_centroids.push_back(centroids[i]);
                 }
             }
+            if (child_ids.size() == 1) {
+                carried.push_back(child_ids.front());
+                carried_centroids.push_back(child_centroids.front());
+                continue;
+            }
+            // Defensive-only: a mixed community is not expected in practice (a
+            // carried singleton's Leiden merge gains tend to be <= 0) but is
+            // not provably impossible — the wrap preserves the Layer Invariant
+            // (ADR-0018 §1) if it ever occurs.
+            if (mixes_leaves_and_internals(tree, child_ids)) {
+                auto [wrapped, wrapped_centroids] =
+                    wrap_leaf_members(tree, child_ids, child_centroids, d_emb);
+                child_ids = std::move(wrapped);
+                child_centroids = std::move(wrapped_centroids);
+            }
             ParentResult parent = create_parent(tree, std::move(child_ids), child_centroids);
             new_nodes.push_back(parent.id);
             new_centroids.push_back(std::move(parent.centroid));
         }
+        // new_nodes is never empty here: the degenerate guard above fired on
+        // community_count >= node_count, so community_count < node_count implies
+        // at least one community has >= 2 members (a parent each).
         levels.push_back(new_nodes);
 
-        // d. 1 community -> that node is the root.
+        // d. 1 community -> that node is the root (community_count counts
+        // singletons, so == 1 means no singletons were carried).
         if (community_count == 1) {
             root = new_nodes.front();
             built = true;
             break;
         }
-        // d. > 1 communities -> descend one level with the new parents' centroids.
+        // d. > 1 communities -> descend one level: the new parents (ascending
+        // community id) followed by the carried singletons (ascending vertex
+        // order), with their centroids.
         current = std::move(new_nodes);
         centroids = std::move(new_centroids);
+        current.insert(current.end(), carried.begin(), carried.end());
+        centroids.insert(centroids.end(), carried_centroids.begin(), carried_centroids.end());
     }
     // The loop always breaks (convergence, the degenerate guard, or the cap
     // guard); failing to do so is a logic error, not a data condition.

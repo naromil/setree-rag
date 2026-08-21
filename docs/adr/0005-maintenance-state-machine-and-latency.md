@@ -114,7 +114,7 @@ The following bullets were pooled for calibration in earlier drafts. ADR-0006 re
 - **`α` (own-fidelity gate for internal-node anchors)** — RESOLVED by ADR-0006 §2b — locked at 0.5.
 - **Anomaly-threshold multiplier (RC3)** — RESOLVED by ADR-0006 §3a — locked at 3× (local sibling median).
 - **Re-summary floor (RC2)** — RESOLVED by ADR-0006 §3c — (R-α) `1.5 × median({ ||fidelity(C_i)|| : children of P })` (fixed multiplier, computed per parent).
-- **HNSW/Leiden hyperparameters** — RESOLVED by ADR-0006 §4 — (HC2) library defaults exposed via per-deployment `resolution=1.0`, `min_comm_size=4`; HNSW knobs lib-internal.
+- **HNSW/Leiden hyperparameters** — RESOLVED by ADR-0006 §4 — (HC2) library defaults exposed via per-deployment `resolution=1.0`; HNSW knobs lib-internal.
 
 ## Consequences
 

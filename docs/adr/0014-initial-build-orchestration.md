@@ -13,7 +13,7 @@ ADR-0004 §2 locked the hybrid build (TC7): a deterministic clusterer at initial
 
 ### 1. Public API
 
-`build_tree(leaves, embedder, llm, store, opts) → BuildResult{tree, root}` with `LeafInput{text}`, `BuildOptions{resolution=1.0, min_comm_size=4, k_neighbors=32, arity_cap=7, summarize}`. All option/input validation happens BEFORE any mutation or LLM call (blank leaf → invalid_argument; resolution ≤ 0, min_comm_size == 0, k_neighbors == 0, arity_cap == 0 → invalid_argument; embedder.dim() == 0 → logic_error). The function persists via `store.save_tree(tree)` itself and returns the moved Tree + root so the host can serve queries immediately.
+`build_tree(leaves, embedder, llm, store, opts) → BuildResult{tree, root}` with `LeafInput{text}`, `BuildOptions{resolution=1.0, k_neighbors=32, max_concurrency, summarize}`. All option/input validation happens BEFORE any mutation or LLM call (blank leaf → invalid_argument; resolution ≤ 0, k_neighbors == 0 → invalid_argument; embedder.dim() == 0 → logic_error). The function persists via `store.save_tree(tree)` itself and returns the moved Tree + root so the host can serve queries immediately.
 
 ### 2. Exact kNN for v0 (HNSW deferred)
 
@@ -21,7 +21,7 @@ The level graph is built by exact brute-force kNN: embeddings L2-normalized once
 
 ### 3. Per-level pipeline
 
-For each level's vertex set (embeddings in hand): knn_graph → leiden_communities → merge_small_communities (any community with < min_comm_size members merges into its most-similar NEIGHBORING community by mean-embedding cosine, ties → lowest community id; a community with no neighbor stays; iterate to fixpoint) → enforce_arity_cap (recursive Leiden on each oversized community's induced subgraph while it makes progress — ≥ 2 sub-communities with max sub-size < current size; otherwise similarity-greedy bisection: seed1 = member farthest from the piece centroid, seed2 = member farthest from seed1, remaining members assigned to the nearer seed, tie → lower id; bisection halves sizes so it terminates). Result: every community ≤ arity_cap = 7.
+For each level's vertex set (embeddings in hand): knn_graph → leiden_communities → natural_subcluster (recursive Leiden on each community's induced subgraph while it makes progress — ≥ 2 sub-communities with max sub-size < current size; otherwise the community stays flat; bisection was the old arity-cap fallback and is gone). Result: every community is Leiden's own partition — pairs and trios included.
 
 ### 4. Node construction and summarization
 
@@ -51,7 +51,7 @@ Date: 2026-08-17
 
 The hard arity cap is removed (ADR-0017 §7). The build pipeline above is amended:
 
-1. **§1 — `BuildOptions.arity_cap` is removed**, along with its `arity_cap == 0` validation guard: `BuildOptions{resolution=1.0, min_comm_size=4, k_neighbors=32, summarize}`.
+1. **§1 — `BuildOptions.arity_cap` is removed**, along with its `arity_cap == 0` validation guard: `BuildOptions{resolution=1.0, k_neighbors=32, max_concurrency, summarize}`.
 2. **§3 — `enforce_arity_cap` becomes natural sub-clustering:** recursively Leiden-sub-cluster each oversized community while Leiden makes progress (≥ 2 sub-communities with max sub-size < current size); the similarity-greedy bisection fallback and the `≤ arity_cap` result contract are gone — a community Leiden does not split stays one node regardless of size.
 3. **§5 — convergence:** exactly 1 community → that node IS the root; more than 1 → ascend one level. The 2–7 vs > 7 split is gone; the 16-level cap (`kMaxLevels`) remains the degenerate guard.
 4. **§6 — small inputs:** 2–7 leaves no longer imply a summarizing root by rule; Leiden decides — a flat root over all leaves is correct when they are genuinely one category.
@@ -63,9 +63,15 @@ Date: 2026-08-21
 
 `build_tree` now (1) clusters by **leaf-centroid** (the exact size-unweighted mean of each node's children's centroids, LLM-free) instead of post-summarize node embeddings, and (2) defers ALL summarization to a single global level-by-level pass AFTER the hierarchy is built, so each level's Leiden no longer depends on the previous level's summarization. The rest of this amendment supersedes the corresponding sections above; see ADR-0019 for the enabling identity and full rationale.
 
-1. **§2/§3 — the level graph clusters over centroids, not post-summarize embeddings.** Each level vertex carries a centroid = the size-unweighted mean of its children's centroids (leaves: centroid = own_embedding, since fidelity = 0); this equals the mean of the subtree's leaf own_embeddings only when the children have equal sizes. `knn_graph` → `leiden_communities` → `merge_small_communities` → `natural_subcluster` run over that level's centroids, which are computed LLM-free bottom-up and returned up the loop. No post-summarize re-embedding participates in clustering.
+1. **§2/§3 — the level graph clusters over centroids, not post-summarize embeddings.** Each level vertex carries a centroid = the size-unweighted mean of its children's centroids (leaves: centroid = own_embedding, since fidelity = 0); this equals the mean of the subtree's leaf own_embeddings only when the children have equal sizes. `knn_graph` → `leiden_communities` → `natural_subcluster` run over that level's centroids, which are computed LLM-free bottom-up and returned up the loop. No post-summarize re-embedding participates in clustering.
 2. **§4 — node construction does NOT summarize.** Each community becomes one parent via a no-summarize `create_parent`: birth own_embedding = mean of the children's own_embeddings, text empty, centroid = mean of the children's centroids (returned, not stored). Summarization is deferred to a single global pass after the hierarchy is built.
 3. **§5 — summarization is a single deferred global pass.** After convergence, a bottom-up pass over the recorded levels (depth 1 .. root) summarizes each level's nodes via `summarize_draft` + `commit_summarize(SummarizeDpScope::Subtree)`, batched on the ThreadPool when a level has > 1 node and `max_concurrency > 1`, else serial. The final root's Subtree-scope commit IS the canonical whole-tree fidelity DP, so no separate `compute_fidelity_loss` is needed. `compute_subtree_depths` + `store.save_tree` follow.
 4. The level loop is deterministic and dependency-free (LLM-free) from start to finish; the ONLY LLM calls in `build_tree` happen in the deferred summarization pass. Aggregate LLM call count is unchanged (one per internal node), but calls no longer interleave between levels.
 
 **Behavioral change:** the hierarchy now clusters by leaf-centroid instead of post-summarize summary embeddings, so the tree shape may differ in general — which specific nodes group at level ≥ 2 — even where LLM call counts coincide.
+
+## Amendment (ADR-0020): singleton carry-forward — merge removed, wrapper introduced
+
+Date: 2026-08-21
+
+`merge_small_communities` and `BuildOptions.min_comm_size` are removed (ADR-0020). The per-level recipe is now `knn_graph` → `leiden_communities` → `natural_subcluster`; communities of size ≥ 2 (pairs/trios included) become internal nodes; singleton communities create no parent and carry forward to the next level's Leiden; a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (Layer Invariant, ADR-0018 §1). Leaves end up at natural (varying) depths. See ADR-0020 for the full decision and consequences.

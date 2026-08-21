@@ -40,6 +40,10 @@ _Avoid_: branch node, internal parent.
 Every internal node is either a leaf-parent or a branch-parent — its children are homogeneous in type (all leaves or all internal). Build satisfies this naturally; insert and maintenance must preserve it. See ADR-0018.
 _Avoid_: homogeneous children rule, type constraint.
 
+**Carried-Singleton Wrapper**:
+A 1-child internal node created by build over a carried-forward singleton leaf, so a branch-parent's children stay homogeneous (Layer Invariant). Carries the leaf's text and embedding (coverage preserved; the duplicate-text window is permanent by design — ADR-0020), zero fidelity, and is never summarized (no LLM call). Created when the singleton leaf becomes a child of a branch-parent — in practice only at the degenerate/cap root, since a carried singleton does not rejoin a community (Leiden merge gains for an isolated vertex tend to be ≤ 0), though this is not a proven guarantee.
+_Avoid_: shim node, proxy node.
+
 ### Insertion
 
 **Descent Rule**:

@@ -1503,8 +1503,8 @@ void run_build_failure_atomicity() {
 
 // The Phase-4 concurrency corpus (the maintain-test two_clusters pattern): six
 // a-leaves at [1,0] and six b-leaves at [0,1]. With the tool's SHIP-DEFAULT
-// BuildOptions (k_neighbors 32 >= 11 = the complete graph on positive-sim pairs,
-// min_comm_size 4) Leiden recovers exactly TWO communities at level
+// BuildOptions (k_neighbors 32 >= 11 = the complete graph on positive-sim pairs)
+// Leiden recovers exactly TWO communities at level
 // 0 — the smallest corpus whose build engages the >1-community path. THE
 // ORDER-SCRIPTED DETERMINISM COUPLING: register_default_tools' DEFAULTED
 // max_concurrency = 0 means every existing call site that omits the knob takes

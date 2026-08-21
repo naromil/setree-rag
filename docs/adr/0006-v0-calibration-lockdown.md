@@ -117,11 +117,10 @@ Alternatives rejected:
 
 ### 4. HNSW/Leiden Hyperparameters — (HC2) library defaults + per-deployment config
 
-**HC2 locked.** Ship library defaults; expose `resolution` (Leiden) and `min_comm_size` (Leiden) as per-deployment config; keep HNSW knobs lib-internal because they affect retrieval latency (already bounded by the 1000ms budget per ADR-0002 §6 / ADR-0005 §5) not tree shape.
+**HC2 locked.** Ship library defaults; expose `resolution` (Leiden) as per-deployment config; keep HNSW knobs lib-internal because they affect retrieval latency (already bounded by the 1000ms budget per ADR-0002 §6 / ADR-0005 §5) not tree shape.
 
 **Default ship values:**
 - `resolution = 1.0` (Leiden default).
-- `min_comm_size = 4`.
 
 **HNSW knobs (lib-internal, not exposed to user config):**
 - `M = 16` (graph connectivity).
@@ -129,7 +128,7 @@ Alternatives rejected:
 - `ef_search = 50` (query-time search depth).
 - `k = 32` (kNN graph degree).
 
-**Arity constraint interaction (superseded by ADR-0017):** the arity ≤ 7 cap is removed, so `min_comm_size` is no longer upper-bounded by it and no post-hoc re-partition exists. `min_comm_size` is a standalone knob; a flat community of any size is legal when Leiden does not split it (ADR-0017 §7).
+**Arity constraint interaction (superseded by ADR-0017):** the arity ≤ 7 cap is removed, so no post-hoc re-partition exists. A flat community of any size is legal when Leiden does not split it (ADR-0017 §7); singleton communities carry forward to the next level's Leiden instead of being force-merged (ADR-0020).
 
 ### 5. T_period — (TP4) Two-Tier Cadence
 
@@ -156,7 +155,6 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 | `re_summary_floor` | `1.5 × median({||fidelity(C_i)|| : children of P})` | RC2 post-summary floor | local per parent, computed in maintenance pass |
 | `k_min` | 5 | Leiden→LLM fallback threshold | global, static |
 | `resolution` | 1.0 | Leiden cluster resolution | per-deployment config |
-| `min_comm_size` | 4 | Leiden minimum community size | per-deployment config (no arity bound — ADR-0017) |
 | HNSW knobs | M=16, ef_construction=200, ef_search=50, k=32 | HNSW graph construction / search depth | lib-internal, not exposed |
 | `T_period_baseline` | 30s | baseline refresh walk cadence | per-deployment config |
 | `T_period_maintenance` | 5min | maintenance LLM pass cadence | per-deployment config |
@@ -168,7 +166,7 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 - **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · loss(P) < τ`). Superseded by the per-child formula (ADR-0017 §3); retained here as the historical structure. This ADR's calibration of β and τ carries over to the per-child form, with β flagged for re-tuning.
 - **ADR-0005 §3** — offset-aware summarizer template structure (Fb″ subtree anchor search + α-gate + T2 soft dedupe + uniform invocation). This ADR specifies the calibration of ε, α, k_anchor; the template itself is unchanged.
 - **ADR-0005 §4** — RC4 state-machine structure (RC3 sibling anomaly + RC2 post-summary floor). This ADR specifies the calibration of anomaly-multiplier, N, k_min, and locks the RC2 post-summary floor formula (R-α) that ADR-0005 §4.2 left as placeholder.
-- **ADR-0004 §2b** — arity ≤ 7 hard cap. REMOVED by ADR-0017; no longer provides an upper bound on `min_comm_size`.
+- **ADR-0004 §2b** — arity ≤ 7 hard cap. REMOVED by ADR-0017; the small-community merge floor is REMOVED by ADR-0020 (singletons carry forward).
 - **ADR-0002 §6, ADR-0005 §5** — query-time budget and embedder topology. The only tense calibration interaction (τ/β scale with embedder's vector-magnitude distribution) is defused by the (B-β) loss normalisation.
 
 ## What is explicitly abandoned
@@ -207,7 +205,7 @@ None at the ADR level. The three empirical placeholders (`α₁, β, τ`) are de
 - ADR-0005 §3 — offset-aware summarizer template (this ADR calibrates its ε, α, k_anchor).
 - ADR-0005 §4 — RC4 state-machine (this ADR calibrates its anomaly-multiplier, N, k_min, re-summary floor).
 - ADR-0005 §5 — query-time latency budget (the 30s baseline cadence here is the cheaper tier; the 5min maintenance cadence is the expensive tier; both consistent with L4).
-- ADR-0004 §2b — arity ≤ 7 hard cap (upper-bounds min_comm_size).
+- ADR-0004 §2b — arity ≤ 7 hard cap (removed by ADR-0017; the merge floor it bounded is removed by ADR-0020).
 - RUMS (Fisher et al., arXiv 2604.14473, 2026) — Pearson ceiling warning; motivates the conservative threshold-model choice (G2 rather than (G4) scale-free).
 
 ## Amendment (slice 4f): exact kNN for v0; HNSW as the documented scale-up path

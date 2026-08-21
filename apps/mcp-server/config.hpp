@@ -22,7 +22,7 @@ namespace setr::app {
 // The dynamic baselines (loss_baseline, fidelity_baseline) are NOT config — they
 // live in the store's calibration table, refreshed by the maintenance walk
 // (ADR-0007 Decision 6). λ_loss/λ_fid stay locked in MaintainOptions defaults;
-// T_periods/resolution/min_comm_size arrive with slice B5 and are rejected by the
+// T_periods/resolution arrive with slice B5 and are rejected by the
 // strict schema until then.
 //
 // Precedence: CLI flag > config file > built-in default (apply_cli_overrides).

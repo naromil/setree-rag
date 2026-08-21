@@ -32,32 +32,6 @@ namespace setr::maintain {
 // @param k          the neighborhood size
 Graph knn_graph(const std::vector<setr::core::Embedding> &embeddings, std::size_t k);
 
-// Merge-to-fixpoint floor for community sizes: repeatedly (at most n rounds, one
-// per input vertex) absorb every community with fewer than `min_comm_size`
-// members into its best connected neighbor, where a NEIGHBOR of community c is
-// any other community sharing at least one positive-similarity edge with c, and
-// BEST means the neighbor maximizing the cosine between the two communities'
-// mean embeddings (ties -> lowest community id). A community with no neighbor is
-// left as-is. Merged communities are processed in ascending community-id order
-// with per-round snapshot means, so the outcome is deterministic.
-//
-// The final partition is RENUMBERED dense (ids 0..K-1) ordered by each
-// community's lowest member id.
-//
-// @param partition      partition[v] = community id (need not be dense on input;
-//                       every vertex must be assigned)
-// @param embeddings     one embedding per vertex (must equal partition.size())
-// @param min_comm_size  minimum viable community size (>= 1, else
-//                       std::invalid_argument)
-//
-// @throws std::invalid_argument if partition and embeddings disagree in size,
-//                               if min_comm_size == 0, or if any embedding is
-//                               empty / embeddings disagree in dimension
-std::vector<std::size_t>
-merge_small_communities(const std::vector<std::size_t> &partition,
-                        const std::vector<setr::core::Embedding> &embeddings,
-                        std::size_t min_comm_size);
-
 // Natural sub-clustering (ADR-0017 §7): recursively Leiden-sub-cluster every
 // community while Leiden makes progress, stop when it doesn't (regardless of
 // size). A community of 500 that Leiden splits into 3 -> 3 children; a community

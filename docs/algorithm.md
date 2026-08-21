@@ -68,7 +68,7 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
 2. **Level loop** (cap 16): 
    a. Build the level's similarity graph: **exact kNN** (brute-force cosine on normalized embeddings, similarities clamped at 0 — negative similarity is never an edge, per-vertex top-k by (sim desc, id asc), undirected symmetric edges weighted by similarity, k = 32).
    b. **Leiden** community detection on that graph (ADR-0013).
-   c. **min_comm_size merge**: any community with fewer than 4 members merges into its most-similar *neighboring* community (mean-embedding cosine, ties → lowest id); a community with no neighbor stays; iterate to fixpoint.
+   c. **Singleton carry-forward** (ADR-0020): a community of size 1 creates no parent — the member is carried to the next level's Leiden (in practice a carried singleton leaf does not rejoin a community — Leiden merge gains for an isolated vertex tend to be ≤ 0 — but this is not a proven guarantee). A carried singleton leaf is wrapped (1-child internal node carrying the leaf's text and embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent, keeping the parent's children homogeneous (Layer Invariant, ADR-0018 §1).
    d. **Natural sub-clustering** (ADR-0017 §7): any community larger than 7 — or any size — is recursively Leiden-sub-clustered while Leiden makes progress; when it stops, the community becomes one internal node. A community of 500 that Leiden splits into 3 → 3 children; a community of 500 that Leiden does not split → 1 node with 500 children (flat, but genuinely one category).
    e. Each community becomes **one internal node** (child_ids ascending; birth own_embedding = mean of members' own_embeddings; text empty) via a no-summarize `create_parent`. **No summarization happens in the loop** — each level's graph clusters over the level's *centroids* (ADR-0019), which the loop builds bottom-up as the mean of its children's centroids (leaves: centroid = own_embedding, since fidelity = 0).
 3. **Convergence** (ADR-0017 §7): 1 community → that node is the root. More than 1 → ascend one level over the new parents' centroids. Degenerate last resort (community count stops decreasing or the level cap `kMaxLevels = 16`): a final root over all current nodes, appended as a single-element level — wide (many children) but honest, accepted and documented.
@@ -219,7 +219,7 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 | re_summary_floor = 1.5×median | RC2 floor | locked |
 | Δ = 1 | depth-anomaly slack | locked |
 | T_period 30s / 5min | baseline refresh / LLM pass | locked (TP4 two-tier) |
-| resolution 1.0, min_comm_size 4 | Leiden ship defaults (per-deployment config) | locked (HC2) |
+| resolution 1.0 | Leiden ship default (per-deployment config) | locked (HC2) |
 | k = 32 | kNN neighbors | locked |
 
 Only τ, β, α₁ need empirical tuning once the system runs on a real knowledge base; everything else ships at a defensible default or auto-adapts via the periodic walk. **Scale-adaptivity discipline (automatic):** no absolute-scale constants tied to one embedder — gates reference the two auto baselines, and the fixed multipliers are unitless.

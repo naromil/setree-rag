@@ -30,7 +30,7 @@ Therefore `emb(P) + fid(P) = mean_i (emb(C_i) + fid(C_i))` **EXACTLY**. Leaves h
 ### 1. The level loop clusters by leaf-centroid and is fully LLM-free
 
 1. Embed each leaf once; leaves' centroids = their own_embeddings. `levels[0] = leaves`.
-2. Per-level loop (LLM-free): `knn_graph` over the level's centroids → `leiden_communities` → `merge_small_communities` → `natural_subcluster`; for each community call a no-summarize `create_parent` (birth own_embedding = mean of children's own_embeddings; centroid = mean of children's centroids, returned not stored); descend to the next level rebuilding centroids from the returned centroids. No summarization runs in the loop.
+2. Per-level loop (LLM-free): `knn_graph` over the level's centroids → `leiden_communities` → `natural_subcluster`; for each community of size ≥ 2 call a no-summarize `create_parent` (birth own_embedding = mean of children's own_embeddings; centroid = mean of children's centroids, returned not stored); singleton communities carry forward to the next level's Leiden, and a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (ADR-0020); descend to the next level rebuilding centroids from the returned centroids. No summarization runs in the loop.
 3. Degenerate guard (`no_progress` or the `kMaxLevels` cap): a single root parent appended as a one-element level.
 
 ### 2. All summarization is deferred to a single global level-by-level pass

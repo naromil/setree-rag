@@ -1,7 +1,8 @@
 // build_tree tests (slice 4f) — the deterministic initial-build pipeline
 // (ADR-0004 §2a-§2b, ADR-0006 §4/§7, ADR-0017 §7): exact-kNN + Leiden +
-// small-community merge + natural sub-clustering, bottom-up offset-aware
-// summarization, and the INSIDE persistence of the full arena.
+// natural sub-clustering, singleton carry-forward with leaf wrapping
+// (ADR-0020), bottom-up offset-aware summarization, and the INSIDE persistence
+// of the full arena.
 //
 // Zero-dependency assert harness (mirrors the other maintain tests): CHECK macro
 // + main returning failure. A FakeEmbedder (map overrides + deterministic
@@ -392,6 +393,28 @@ bool leaves_covered_exactly_once(const core::Tree &t, std::size_t leaf_count) {
     return references == leaf_count;
 }
 
+// True when every internal node's children are homogeneous in type (all leaves
+// or all internal) — the Layer Invariant (ADR-0018 §1).
+bool layer_invariant_holds(const core::Tree &t) {
+    const std::size_t n = node_count(t);
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node &node = t.node(static_cast<core::NodeId>(i));
+        if (node.is_leaf) {
+            continue;
+        }
+        if (node.child_ids.empty()) {
+            return false;
+        }
+        const bool first_is_leaf = t.node(node.child_ids.front()).is_leaf;
+        for (const core::NodeId child : node.child_ids) {
+            if (t.node(child).is_leaf != first_is_leaf) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // -----------------------------------------------------------------------------------
 // Phase 3 parity harness: circle-corpus builders + BIT-EXACT arena comparison
 // -----------------------------------------------------------------------------------
@@ -437,7 +460,6 @@ ParallelBuild build_circle_tree(const std::vector<maintain::LeafInput> &leaves,
     ContentFakeLLM llm;
     maintain::BuildOptions opts;
     opts.resolution = 1.0F;
-    opts.min_comm_size = 4;
     opts.k_neighbors = 8;  // 4 intra-cluster + 2 per adjacent cluster
     opts.max_concurrency = max_concurrency;
     NoopTreeStore store;
@@ -637,7 +659,6 @@ void run_two_clusters_multi_level() {
 
         maintain::BuildOptions opts;
         opts.resolution = 1.0F;
-        opts.min_comm_size = 4;
         opts.k_neighbors = 32;  // >= 11 -> complete graph on positive-sim pairs
         // The FakeLLM script is ORDER-scripted (dA before dB): pin the serial
         // path so the drafts land on the pinned nodes (Phase 3).
@@ -695,7 +716,6 @@ void run_flat_category() {
 
         maintain::BuildOptions opts;
         opts.resolution = 1.0F;
-        opts.min_comm_size = 4;
         opts.k_neighbors = 32;
 
         const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
@@ -784,20 +804,6 @@ void run_guards() {
         CHECK(threw, "opts.k_neighbors == 0 must throw std::invalid_argument", "guard");
         CHECK(llm.call_count() == 0, "the k_neighbors guard must fire before any call", "guard");
     }
-
-    // min_comm_size 0 -> std::invalid_argument.
-    {
-        FakeEmbedder emb(2);
-        FakeLLM llm({});
-        NoopTreeStore store;
-        maintain::BuildOptions opts;
-        opts.min_comm_size = 0;
-        const bool threw = throws_invalid_argument([&] {
-            (void)maintain::build_tree({maintain::LeafInput{"fact"}}, emb, llm, store, opts);
-        });
-        CHECK(threw, "opts.min_comm_size == 0 must throw std::invalid_argument", "guard");
-        CHECK(llm.call_count() == 0, "the min_comm_size guard must fire before any call", "guard");
-    }
 }
 
 // -----------------------------------------------------------------------------------
@@ -872,7 +878,6 @@ std::string expect_marker_failure(std::size_t max_concurrency) {
     MarkerThrowLLM llm("L20");
     maintain::BuildOptions opts;
     opts.resolution = 1.0F;
-    opts.min_comm_size = 4;
     opts.k_neighbors = 8;
     opts.max_concurrency = max_concurrency;
     SaveFailTreeStore store;
@@ -1026,7 +1031,6 @@ void run_bottom_up_order() {
     OrderTrackingLLM llm;
     maintain::BuildOptions opts;
     opts.resolution = 1.0F;
-    opts.min_comm_size = 4;
     opts.k_neighbors = 8;
     opts.max_concurrency = 1;  // serial oracle -> deterministic call order
     NoopTreeStore store;
@@ -1036,6 +1040,300 @@ void run_bottom_up_order() {
     CHECK(llm.child_counts() == expected,
           "the deferred pass must summarize bottom-up (8 five-child, 4 two-child, 1 four-child)",
           "order");
+}
+
+// -----------------------------------------------------------------------------------
+// (7) singleton_carry_forward: two clusters (a0..a4 at [1,0], b0..b4 at [0,1])
+// plus one isolated leaf s1 at [-1,0] (no positive-sim edge to either cluster). The
+// singleton is CARRIED forward instead of force-merged (ADR-0020); when the
+// degenerate guard builds the final root over the mixed set (two internals +
+// one leaf), the leaf is WRAPPED into a 1-child internal node so the root's
+// children stay homogeneous (Layer Invariant, ADR-0018 §1). The wrapper carries
+// the leaf's text and embedding, zero fidelity, and is NEVER summarized (no LLM
+// call).
+// -----------------------------------------------------------------------------------
+void run_singleton_carry_forward() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        FakeEmbedder emb(2);
+        std::vector<maintain::LeafInput> leaves;
+        for (int i = 0; i < 5; ++i) {
+            const std::string t = "a" + std::to_string(i);
+            emb.overrides[t] = {1.0F, 0.0F};
+            leaves.push_back(maintain::LeafInput{t});
+        }
+        for (int i = 0; i < 5; ++i) {
+            const std::string t = "b" + std::to_string(i);
+            emb.overrides[t] = {0.0F, 1.0F};
+            leaves.push_back(maintain::LeafInput{t});
+        }
+        emb.overrides["s1"] = {-1.0F, 0.0F};
+        leaves.push_back(maintain::LeafInput{"s1"});
+        emb.overrides["dA"] = {1.0F, 0.0F};
+        emb.overrides["dB"] = {0.0F, 1.0F};
+        emb.overrides["dRoot"] = {0.5F, 0.5F};
+        FakeLLM llm({"dA", "dB", "dRoot"});
+
+        maintain::BuildOptions opts;
+        opts.resolution = 1.0F;
+        opts.k_neighbors = 32;  // >= 10 -> complete graph on positive-sim pairs
+        // The FakeLLM script is ORDER-scripted (dA before dB): pin the serial
+        // path so the drafts land on the pinned nodes.
+        opts.max_concurrency = 1;
+
+        const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
+
+        const core::NodeId root = res.root;
+        CHECK(node_count(res.tree) == 15,
+              "11 leaves + 2 level-1 + 1 wrapper + 1 root must be 15 nodes", "carry");
+        CHECK(llm.call_count() == 3 && llm.remaining() == 0,
+              "the two cluster drafts + the root draft must be consumed exactly (no wrapper call)",
+              "carry");
+        CHECK(res.tree.node(root).child_ids == std::vector<core::NodeId>({11, 12, 13}),
+              "the root must hold the two level-1 nodes plus the wrapper", "carry");
+        CHECK(res.tree.node(11).child_ids == std::vector<core::NodeId>({0, 1, 2, 3, 4}),
+              "the first level-1 node must hold the [1,0] cluster", "carry");
+        CHECK(res.tree.node(12).child_ids == std::vector<core::NodeId>({5, 6, 7, 8, 9}),
+              "the second level-1 node must hold the [0,1] cluster", "carry");
+
+        const core::Node &wrapper = res.tree.node(13);
+        CHECK(!wrapper.is_leaf, "the wrapper must be an internal node", "carry");
+        CHECK(wrapper.child_ids == std::vector<core::NodeId>({10}),
+              "the wrapper must hold exactly the carried singleton leaf", "carry");
+        CHECK(wrapper.text == "s1", "the wrapper must carry the leaf's text (never summarized)",
+              "carry");
+        CHECK(floats_approx(wrapper.fidelity, {0.0F, 0.0F}),
+              "the wrapper must carry a zero fidelity", "carry");
+        CHECK(floats_approx(wrapper.own_embedding.values, {-1.0F, 0.0F}),
+              "the wrapper must carry the leaf's embedding", "carry");
+        CHECK(wrapper.subtree_depth == 1, "the wrapper's subtree depth must be 1", "carry");
+
+        CHECK(layer_invariant_holds(res.tree), "the Layer Invariant must hold", "carry");
+        CHECK(all_leaves_reachable(res.tree, 11), "all 11 leaves must be reachable from the root",
+              "carry");
+        core::Tree mutable_tree = res.tree;
+        CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(mutable_tree, 2); }),
+              "the canonical DP must not throw over the built arena", "carry");
+        CHECK(res.tree.node(root).subtree_depth == 2,
+              "the root's subtree depth must be 2 (root -> level-1/wrapper -> leaves)", "carry");
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 15, "the 15-node build must round-trip", "carry");
+}
+
+// -----------------------------------------------------------------------------------
+// (8) pair_community: two leaves at [1,0] and [0.707,0.707] (cos = 0.707 > 0).
+// Leiden merges the pair via the COMMUNITY LOOP: under this implementation's m
+// convention (each undirected edge contributes twice to m), the merge gain for a
+// 2-vertex single-edge graph is w/2 > 0, so the pair forms ONE internal node
+// like any bigger community (ADR-0020); the old min_comm_size floor would have
+// force-merged small communities into neighbors where any existed. The
+// community-loop pair path is also exercised by
+// run_singleton_carry_multilevel's level-2 pairs.
+// -----------------------------------------------------------------------------------
+void run_pair_community() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        FakeEmbedder emb(2);
+        emb.overrides["p1"] = {1.0F, 0.0F};
+        emb.overrides["p2"] = {0.707F, 0.707F};
+        emb.overrides["ok"] = {0.85F, 0.35F};
+        FakeLLM llm({"ok"});
+
+        const maintain::BuildResult res =
+            maintain::build_tree({maintain::LeafInput{"p1"}, maintain::LeafInput{"p2"}}, emb, llm,
+                                 store, maintain::BuildOptions{});
+
+        CHECK(node_count(res.tree) == 3, "2 leaves + 1 root must be 3 nodes", "pair");
+        CHECK(!res.tree.node(res.root).is_leaf, "the root must be internal", "pair");
+        CHECK(res.tree.node(res.root).child_ids == std::vector<core::NodeId>({0, 1}),
+              "the root must hold the pair in arena order", "pair");
+        CHECK(llm.call_count() == 1, "a pair community needs exactly one draft", "pair");
+        CHECK(res.tree.node(res.root).subtree_depth == 1,
+              "the root's subtree depth must be 1 (leaves below)", "pair");
+        CHECK(layer_invariant_holds(res.tree), "the Layer Invariant must hold", "pair");
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 3, "the 3-node build must round-trip", "pair");
+}
+
+// -----------------------------------------------------------------------------------
+// (9) all_singleton_root: two isolated leaves at [1,0] and [-1,0] (cos = -1,
+// clamped to 0 -> no edge) — every community is a singleton, so the degenerate
+// guard builds the final root over ALL current nodes. The current set is
+// all-leaves -> NO wrapper (the wrapper exists only to keep a MIXED parent
+// homogeneous).
+// -----------------------------------------------------------------------------------
+void run_all_singleton_root() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        FakeEmbedder emb(2);
+        emb.overrides["x1"] = {1.0F, 0.0F};
+        emb.overrides["x2"] = {-1.0F, 0.0F};
+        emb.overrides["ok"] = {0.5F, 0.5F};
+        FakeLLM llm({"ok"});
+
+        const maintain::BuildResult res =
+            maintain::build_tree({maintain::LeafInput{"x1"}, maintain::LeafInput{"x2"}}, emb, llm,
+                                 store, maintain::BuildOptions{});
+
+        CHECK(node_count(res.tree) == 3, "2 leaves + 1 degenerate root must be 3 nodes", "solo");
+        CHECK(!res.tree.node(res.root).is_leaf, "the root must be internal", "solo");
+        CHECK(res.tree.node(res.root).child_ids == std::vector<core::NodeId>({0, 1}),
+              "the degenerate root must hold both isolated leaves", "solo");
+        CHECK(llm.call_count() == 1, "the degenerate root needs exactly one draft", "solo");
+        CHECK(res.tree.node(res.root).subtree_depth == 1,
+              "the root's subtree depth must be 1 (leaves below)", "solo");
+        CHECK(layer_invariant_holds(res.tree), "the Layer Invariant must hold", "solo");
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 3, "the 3-node build must round-trip", "solo");
+}
+
+// -----------------------------------------------------------------------------------
+// (10) singleton_carry_multilevel: four clusters of 5 leaves at [1,0],
+// [0.707,0.707], [0,1], [-0.707,0.707] (a path P4 of adjacent clusters) plus an
+// isolated leaf s1 at [0,-1] (cos <= 0 with every cluster). The singleton is
+// carried across TWO levels before the degenerate guard wraps it: 4 level-1
+// parents + s1, then 2 level-2 pairs + s1, then the degenerate root over the
+// two pairs + the wrapped s1. Leaves end up at NATURAL (varying) depths: s1 at
+// depth 2, cluster leaves at depth 3.
+// -----------------------------------------------------------------------------------
+void run_singleton_carry_multilevel() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        FakeEmbedder emb(2);
+        std::vector<maintain::LeafInput> leaves;
+        const std::vector<std::pair<float, float>> cluster_points = {
+            {1.0F, 0.0F}, {0.707F, 0.707F}, {0.0F, 1.0F}, {-0.707F, 0.707F}};
+        for (std::size_t j = 0; j < cluster_points.size(); ++j) {
+            for (int l = 0; l < 5; ++l) {
+                const std::string t = "c" + std::to_string(j) + std::to_string(l);
+                emb.overrides[t] = {cluster_points[j].first, cluster_points[j].second};
+                leaves.push_back(maintain::LeafInput{t});
+            }
+        }
+        emb.overrides["s1"] = {0.0F, -1.0F};
+        leaves.push_back(maintain::LeafInput{"s1"});
+        ContentFakeLLM llm;
+
+        maintain::BuildOptions opts;
+        opts.resolution = 1.0F;
+        opts.k_neighbors = 32;     // >= 20 -> complete graph on positive-sim pairs
+        opts.max_concurrency = 1;  // serial, deterministic
+
+        const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
+
+        const core::NodeId root = res.root;
+        CHECK(node_count(res.tree) == 29,
+              "21 leaves + 4 level-1 + 2 level-2 + 1 wrapper + 1 root must be 29 nodes", "multi");
+        CHECK(llm.call_count() == 7,
+              "4 level-1 drafts + 2 level-2 drafts + 1 root draft = 7 calls (no wrapper call)",
+              "multi");
+        CHECK(res.tree.node(root).subtree_depth == 3,
+              "the root's subtree depth must be 3 (root -> pair -> parent -> leaves)", "multi");
+
+        // The carried singleton s1 (leaf 20) sits at depth 2 (root -> wrapper ->
+        // s1) while cluster leaves sit at depth 3: natural (varying) leaf depth.
+        const core::Node &wrapper = res.tree.node(27);
+        CHECK(!wrapper.is_leaf && wrapper.child_ids == std::vector<core::NodeId>({20}),
+              "the wrapper must hold exactly the carried singleton leaf", "multi");
+        CHECK(wrapper.subtree_depth == 1, "the wrapper's subtree depth must be 1", "multi");
+        CHECK(wrapper.text == "s1", "the wrapper must carry the leaf's text (never summarized)",
+              "multi");
+        CHECK(floats_approx(wrapper.own_embedding.values, {0.0F, -1.0F}),
+              "the wrapper must carry the leaf's embedding", "multi");
+
+        CHECK(layer_invariant_holds(res.tree), "the Layer Invariant must hold", "multi");
+        CHECK(all_leaves_reachable(res.tree, 21), "all 21 leaves must be reachable from the root",
+              "multi");
+        core::Tree mutable_tree = res.tree;
+        CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(mutable_tree, 2); }),
+              "the canonical DP must not throw over the built arena", "multi");
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 29, "the 29-node build must round-trip", "multi");
+}
+
+// -----------------------------------------------------------------------------------
+// (11) carried_internal_singleton: three clusters of 5 leaves — A at [1,0],
+// B at [0.707,0.707] (cos 0.707), C at [-1,0] (isolated from both). Level 0
+// yields 3 parents; at level 1 A and B merge (Leiden gain w/2 > 0 under this
+// implementation's m convention) while C is a singleton community whose member
+// is an INTERNAL node — the carried singleton is carried forward (ADR-0020).
+// Level 2 has 2 centroids (AB at ~22.5°, C at 180°, cos < 0 -> no edge) -> 2
+// singletons -> the degenerate guard builds the final root over the two
+// INTERNAL children -> NO wrapper (all-internal children must not wrap; the
+// wrapper exists only to keep a MIXED parent homogeneous).
+// -----------------------------------------------------------------------------------
+void run_carried_internal_singleton() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        FakeEmbedder emb(2);
+        std::vector<maintain::LeafInput> leaves;
+        const std::vector<std::pair<float, float>> cluster_points = {
+            {1.0F, 0.0F}, {0.707F, 0.707F}, {-1.0F, 0.0F}};
+        for (std::size_t j = 0; j < cluster_points.size(); ++j) {
+            for (int l = 0; l < 5; ++l) {
+                const std::string t = "c" + std::to_string(j) + std::to_string(l);
+                emb.overrides[t] = {cluster_points[j].first, cluster_points[j].second};
+                leaves.push_back(maintain::LeafInput{t});
+            }
+        }
+        ContentFakeLLM llm;
+
+        maintain::BuildOptions opts;
+        opts.resolution = 1.0F;
+        opts.k_neighbors = 32;     // >= 14 -> complete graph on positive-sim pairs
+        opts.max_concurrency = 1;  // serial, deterministic
+
+        const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
+
+        const core::NodeId root = res.root;
+        CHECK(node_count(res.tree) == 20,
+              "15 leaves + 3 level-1 + 1 level-2 (AB) + 1 root must be 20 nodes", "carried");
+        CHECK(llm.call_count() == 5,
+              "3 level-1 drafts + 1 level-2 draft + 1 root draft = 5 calls (no wrapper call)",
+              "carried");
+        CHECK(res.tree.node(root).subtree_depth == 3,
+              "the root's subtree depth must be 3 (root -> AB/C -> parents -> leaves)", "carried");
+
+        // The root's children are the two INTERNAL nodes (the AB parent and the
+        // carried C parent) — all-internal children must NOT wrap.
+        CHECK(res.tree.node(root).child_ids == std::vector<core::NodeId>({18, 17}),
+              "the root must hold the AB parent and the carried C parent (both internal)",
+              "carried");
+        CHECK(!res.tree.node(18).is_leaf && !res.tree.node(17).is_leaf,
+              "both root children must be internal (no wrapper created)", "carried");
+        CHECK(res.tree.node(18).child_ids == std::vector<core::NodeId>({15, 16}),
+              "the AB parent must hold the A and B parents", "carried");
+        CHECK(res.tree.node(17).child_ids == std::vector<core::NodeId>({10, 11, 12, 13, 14}),
+              "the carried C parent must hold the C cluster leaves", "carried");
+
+        CHECK(layer_invariant_holds(res.tree), "the Layer Invariant must hold", "carried");
+        CHECK(all_leaves_reachable(res.tree, 15), "all 15 leaves must be reachable from the root",
+              "carried");
+        core::Tree mutable_tree = res.tree;
+        CHECK(!throws_logic_error([&] { core::compute_fidelity_loss(mutable_tree, 2); }),
+              "the canonical DP must not throw over the built arena", "carried");
+    }
+
+    store::SqliteTreeStore reader(db.path);
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 20, "the 20-node build must round-trip", "carried");
 }
 
 }  // namespace
@@ -1053,6 +1351,11 @@ int main() {
     run_centroid_discriminator();
     run_centroid_identity();
     run_bottom_up_order();
+    run_singleton_carry_forward();
+    run_pair_community();
+    run_all_singleton_root();
+    run_singleton_carry_multilevel();
+    run_carried_internal_singleton();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-build-tree-test: ALL CHECKS PASSED\n");
