@@ -63,12 +63,12 @@ Notes:
 
 - The ladder must be **strictly ascending** — a non-ascending ladder is a parse error, not a sort (the pipeline processes rungs ascending and the superlinear rule depends on it). The run stops at the first rung that exceeds the corpus size, with a note.
 - `--llm-model` / `--llm-api-key` without `--llm-base-url` warn and are ignored (the deterministic stub stays engaged); the API key is never echoed in usage or errors.
-- `--max-concurrency` does not change the tree a rung builds: parallel summarize batches are tree-identical to serial (temperature-0 drafts, disjoint per-community subtrees) — only `build_s` moves.
+- `--max-concurrency` does not change the tree a rung builds: the deferred global summarization pass batches level-by-level on disjoint subtrees, parallel batches are tree-identical to serial (temperature-0 drafts) — only `build_s` moves.
 - Exit codes: `0` success; `1` usage error or fatal exception; `77` `--smoke` skip when the model asset is absent (ctest maps it to SKIP).
 
 ## Build-path concurrency (`--max-concurrency`)
 
-`--max-concurrency <n>` controls how many LLM summarize calls the build runs in flight (T2: at 50k leaves, `build_s` = 3211.99 s is ~15003 serial round-trips — build time is dominated by LLM latency, not clustering). `0` = auto = up to 256 in-flight (the default — each call is HTTP-bound, ~1 CPU core); `1` = serial, byte-identical to the pre-concurrency path (the determinism oracle for comparison runs); `>= 2` = explicit cap. The knob targets the BUILD path only — `build_s` — and the maintenance sweep stays serial regardless. Parallel builds produce the same tree as serial builds (same arena ids, texts, embeddings, tree-shape columns; only timings vary), because summarize runs at temperature 0 and each level's communities are disjoint subtrees — so existing tree-shape expectations and the HNSW-mandatory decision are unaffected.
+`--max-concurrency <n>` controls how many LLM summarize calls the build runs in flight (T2: at 50k leaves, `build_s` = 3211.99 s is ~15003 serial round-trips — build time is dominated by LLM latency, not clustering). `0` = auto = up to 256 in-flight (the default — each call is HTTP-bound, ~1 CPU core); `1` = serial, byte-identical to the pre-concurrency path (the determinism oracle for comparison runs); `>= 2` = explicit cap. The knob targets the BUILD path only — `build_s` — and the maintenance sweep stays serial regardless. Summarization runs as a single deferred global pass after the hierarchy is built (ADR-0019): each level is a batch of disjoint subtrees, so parallel builds produce the same tree as serial builds (same arena ids, texts, embeddings, tree-shape columns; only timings vary) — because the cluster loop is LLM-free (leaf-centroids) and summarize runs at temperature 0 — so existing tree-shape expectations and the HNSW-mandatory decision are unaffected.
 
 ## Ladder semantics
 

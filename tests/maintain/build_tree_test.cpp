@@ -252,6 +252,46 @@ class SaveFailTreeStore : public core::TreeStore {
     std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
 };
 
+// The number of "Child N: " summary lines in a summarizer user message — the
+// arity of the parent being summarized. The anchor lines use lowercase "child",
+// so counting the capital "Child " prefix counts exactly the child lines.
+std::size_t count_child_lines(const std::string &user) {
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = user.find("Child ", pos)) != std::string::npos) {
+        ++count;
+        pos += 6;
+    }
+    return count;
+}
+
+// An order-tracking TargetLLM (Phase 3 bottom-up test): records, per call, the
+// number of children in the prompt (the parent's arity), in CALL ORDER. Returns
+// the in-budget default draft "ok". Thread-safe like the other fakes.
+class OrderTrackingLLM : public maintain::TargetLLM {
+  public:
+    maintain::ChatResult complete(const maintain::ChatParams &params) const override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        child_counts_.push_back(count_child_lines(params.messages[1].content));
+        ++call_count_;
+        maintain::ChatResult result;
+        result.content = "ok";
+        return result;
+    }
+
+    std::size_t call_count() const { return call_count_.load(); }
+    // The arity of every summarized parent, in call order.
+    std::vector<std::size_t> child_counts() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return child_counts_;
+    }
+
+  private:
+    mutable std::atomic<std::size_t> call_count_{0};
+    mutable std::vector<std::size_t> child_counts_;
+    mutable std::mutex mutex_;
+};
+
 // A unique temp DB path under the system temp dir; removed on destruction
 // (mirrors tests/store/sqlite_tree_store_test.cpp).
 struct TempDb {
@@ -791,11 +831,13 @@ void run_parallel_parity() {
           "level 0 must recover the 8 clusters (> 1 communities -> batch path)", "parity");
     CHECK(serial.result.tree.node(serial.result.root).subtree_depth >= 2,
           "the build must span at least 2 levels", "parity");
-    // 8 level-0 drafts + 4 level-1 drafts + 2 level-2 drafts + 1 root draft
-    // (each parent in the circle corpus is an in-budget reply -> exactly one
-    // call). Under ADR-0017 §7.3 the convergence rule is "1 community -> root;
-    // > 1 -> recurse", so the 4 level-1 communities descend to 2, then 1 root.
-    CHECK(serial.llm_calls == 15, "the serial oracle must make exactly 15 calls", "parity");
+    // 8 level-0 drafts + 4 level-1 drafts + 1 root draft (each parent in the
+    // circle corpus is an in-budget reply -> exactly one call). Under ADR-0019
+    // the level loop clusters by leaf-centroid: at level 2 the centroids are
+    // means of multiple circle points, so the 4 level-1 communities merge
+    // directly into one root (8 -> 4 -> 1) instead of the old post-summarize
+    // shape (8 -> 4 -> 2 -> 1).
+    CHECK(serial.llm_calls == 13, "the serial oracle must make exactly 13 calls", "parity");
 
     // Every parallel config must reproduce the serial arena BIT-EXACTLY and
     // make the same number of LLM calls; 5 iterations each shake out races.
@@ -870,6 +912,132 @@ void run_parallel_cap_four() {
           "a capped parallel build must make the same number of LLM calls", "cap");
 }
 
+// -----------------------------------------------------------------------------------
+// Phase 3 (4): centroid-vs-draft discriminator — the circle corpus clusters by
+// leaf-centroid (ADR-0019) into 8 -> 4 -> 1 (13 internal nodes, 13 LLM calls):
+// at level 2 the centroids are means of adjacent circle points, which merge
+// directly into one root. The old draft-embedding clustering (post-summarize
+// echoes of single points) built 8 -> 4 -> 2 -> 1 (15 calls) instead — a
+// DIFFERENT hierarchy, pinning the centroid behavior. This asserts the built
+// hierarchy matches the centroid prediction.
+// -----------------------------------------------------------------------------------
+void run_centroid_discriminator() {
+    const std::vector<maintain::LeafInput> leaves = make_circle_corpus();
+    const ParallelBuild build = build_circle_tree(leaves, /*max_concurrency=*/1);
+    const core::Tree &t = build.result.tree;
+
+    CHECK(node_count(t) == 53, "8 clusters x 5 leaves + 13 internal = 53 nodes", "disc");
+    CHECK(build.llm_calls == 13, "centroid clustering must make 13 LLM calls (8+4+1)", "disc");
+
+    // 8 level-1 nodes, each holding exactly the 5 leaves of one cluster.
+    std::size_t level1 = 0;
+    for (std::size_t i = 0; i < node_count(t); ++i) {
+        const core::Node &n = t.node(static_cast<core::NodeId>(i));
+        if (!n.is_leaf && n.child_ids.size() == 5) {
+            ++level1;
+        }
+    }
+    CHECK(level1 == 8, "exactly 8 level-1 nodes with 5 leaf children each", "disc");
+
+    // 4 level-2 nodes, each holding 2 level-1 children.
+    std::size_t level2 = 0;
+    for (std::size_t i = 0; i < node_count(t); ++i) {
+        const core::Node &n = t.node(static_cast<core::NodeId>(i));
+        if (!n.is_leaf && n.child_ids.size() == 2) {
+            ++level2;
+        }
+    }
+    CHECK(level2 == 4, "exactly 4 level-2 nodes with 2 children each", "disc");
+
+    // The root holds the 4 level-2 nodes directly: 8 -> 4 -> 1, NOT the
+    // draft-based 8 -> 4 -> 2 -> 1.
+    CHECK(t.node(t.root()).child_ids.size() == 4,
+          "the root must hold the 4 level-2 nodes directly (8->4->1)", "disc");
+}
+
+// -----------------------------------------------------------------------------------
+// Phase 3 (5): centroid identity — the enabling identity of ADR-0019 end-to-end.
+// After the deferred pass, for every internal node, own_embedding + fidelity
+// equals the build-time centroid: the size-unweighted mean of the children's
+// (own_embedding + fidelity), which is exactly the DP recurrence (ADR-0019
+// "enabling identity"). Over a random corpus (FNV-fallback embeddings) with a
+// content-deterministic fake LLM.
+// -----------------------------------------------------------------------------------
+void run_centroid_identity() {
+    std::vector<maintain::LeafInput> leaves;
+    leaves.reserve(40);
+    for (int i = 0; i < 40; ++i) {
+        leaves.push_back(maintain::LeafInput{"r" + std::to_string(i)});
+    }
+    FakeEmbedder emb(2);
+    ContentFakeLLM llm;
+    maintain::BuildOptions opts;
+    opts.max_concurrency = 1;  // serial, deterministic
+    NoopTreeStore store;
+    const maintain::BuildResult res = maintain::build_tree(leaves, emb, llm, store, opts);
+
+    std::size_t internal_checked = 0;
+    const std::size_t n = node_count(res.tree);
+    for (std::size_t i = 0; i < n; ++i) {
+        const core::Node &node = res.tree.node(static_cast<core::NodeId>(i));
+        if (node.is_leaf) {
+            continue;
+        }
+        // The build-time centroid of P is the size-unweighted mean of its
+        // children's (own_embedding + fidelity) — the exact DP recurrence.
+        std::vector<float> centroid(2, 0.0F);
+        for (const core::NodeId child : node.child_ids) {
+            const core::Node &c = res.tree.node(child);
+            centroid[0] += c.own_embedding.values[0] + c.fidelity[0];
+            centroid[1] += c.own_embedding.values[1] + c.fidelity[1];
+        }
+        const float count = static_cast<float>(node.child_ids.size());
+        centroid[0] /= count;
+        centroid[1] /= count;
+        std::vector<float> emb_plus_fid(2);
+        emb_plus_fid[0] = node.own_embedding.values[0] + node.fidelity[0];
+        emb_plus_fid[1] = node.own_embedding.values[1] + node.fidelity[1];
+        CHECK(floats_approx(emb_plus_fid, centroid),
+              "post-pass emb+fid must equal the build-time centroid (mean of children's emb+fid)",
+              "centroid");
+        ++internal_checked;
+    }
+    CHECK(internal_checked > 0, "the random corpus must produce internal nodes to check",
+          "centroid");
+}
+
+// -----------------------------------------------------------------------------------
+// Phase 3 (6): bottom-up ordering — the deferred pass summarizes level-by-level
+// bottom-up (children levels before parent levels). With the serial oracle
+// (max_concurrency = 1) the call order is deterministic; an order-tracking fake
+// records each parent's arity (child count). The circle corpus's 8 -> 4 -> 1
+// shape must summarize the 8 five-child level-1 nodes first, then the 4
+// two-child level-2 nodes, then the 4-child root.
+// -----------------------------------------------------------------------------------
+void run_bottom_up_order() {
+    const std::vector<maintain::LeafInput> leaves = make_circle_corpus();
+    FakeEmbedder emb(2);
+    for (std::size_t j = 0; j < 8; ++j) {
+        const auto [x, y] = circle_point(j);
+        for (std::size_t l = 0; l < 5; ++l) {
+            emb.overrides["L" + std::to_string(j * 10 + l)] = {x, y};
+        }
+    }
+    OrderTrackingLLM llm;
+    maintain::BuildOptions opts;
+    opts.resolution = 1.0F;
+    opts.min_comm_size = 4;
+    opts.k_neighbors = 8;
+    opts.max_concurrency = 1;  // serial oracle -> deterministic call order
+    NoopTreeStore store;
+    (void)maintain::build_tree(leaves, emb, llm, store, opts);
+
+    const std::vector<std::size_t> expected = {5, 5, 5, 5, 5, 5, 5, 5, 2, 2, 2, 2, 4};
+    CHECK(llm.child_counts() == expected,
+          "the deferred pass must summarize bottom-up (8 five-child, 4 two-child, 1 four-child)",
+          "order");
+}
+
 }  // namespace
 
 int main() {
@@ -882,6 +1050,9 @@ int main() {
     run_parallel_parity();
     run_parallel_failure_parity();
     run_parallel_cap_four();
+    run_centroid_discriminator();
+    run_centroid_identity();
+    run_bottom_up_order();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-build-tree-test: ALL CHECKS PASSED\n");

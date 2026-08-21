@@ -62,15 +62,23 @@ Embedding mean_of_embeddings(const std::vector<Embedding> &embeddings) {
     return Embedding{std::move(acc)};
 }
 
-// Create ONE internal node over `child_ids` (ascending), birth-embed it with the
-// mean of the children's own_embeddings, then summarize it bottom-up. The node is
-// made the root of the partial arena BEFORE the summarize so the whole-tree
-// fidelity DP inside summarize_subtree reaches it — at build time the node has no
-// parent yet, so it can only see itself if it is the root. The caller re-roots at
-// convergence.
-NodeId create_summarized_parent(Tree &tree, std::vector<NodeId> child_ids,
-                                const setr::core::Embedder &embedder, const TargetLLM &llm,
-                                const SummarizeOptions &summarize_opts) {
+// The outcome of creating one internal node: its arena id plus its LLM-free
+// centroid (the mean of its children's centroids), which seeds the next level's
+// clustering. The centroid is deliberately NOT stored on the node — it is
+// derived (emb + fid, ADR-0003) — so it is returned to the caller instead.
+struct ParentResult {
+    NodeId id;
+    Embedding centroid;
+};
+
+// Create ONE internal node over `child_ids` (ascending): birth-embed it with the
+// mean of the children's own_embeddings and compute its centroid as the mean of
+// the children's centroids. NO summarization happens here — it is deferred to a
+// single global pass after the hierarchy is built. The node is made the root of
+// the partial arena so the arena always has a root during the build; the caller
+// re-roots at convergence.
+ParentResult create_parent(Tree &tree, std::vector<NodeId> child_ids,
+                           const std::vector<Embedding> &child_centroids) {
     std::vector<Embedding> child_embs;
     child_embs.reserve(child_ids.size());
     for (const NodeId child_id : child_ids) {
@@ -83,8 +91,7 @@ NodeId create_summarized_parent(Tree &tree, std::vector<NodeId> child_ids,
     parent.child_ids = std::move(child_ids);
     const NodeId parent_id = tree.add_node(std::move(parent));
     tree.set_root(parent_id);
-    (void)summarize_subtree(tree, embedder, llm, summarize_opts, parent_id);
-    return parent_id;
+    return ParentResult{parent_id, mean_of_embeddings(child_centroids)};
 }
 
 }  // namespace
@@ -159,122 +166,91 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         tree.add_node(std::move(leaf_node));
     }
 
+    // The current level's nodes and their LLM-free centroids (leaves: centroid =
+    // own_embedding, since fidelity is 0). `levels` records every level of the
+    // hierarchy (levels[0] = leaves) for the deferred summarization pass.
+    constexpr std::size_t kMaxLevels = 16;
     std::vector<NodeId> current;
     current.reserve(leaf_count);
-    std::vector<Embedding> embs;
-    embs.reserve(leaf_count);
+    std::vector<Embedding> centroids;
+    centroids.reserve(leaf_count);
     for (std::size_t i = 0; i < leaf_count; ++i) {
         const NodeId id = static_cast<NodeId>(i);
         current.push_back(id);
-        embs.push_back(tree.node(id).own_embedding);
+        centroids.push_back(tree.node(id).own_embedding);
     }
+    std::vector<std::vector<NodeId>> levels;
+    levels.reserve(kMaxLevels + 1);
+    levels.push_back(current);
 
-    // One worker pool per build_tree call, reused across ALL levels
-    // (ADR-0015 §2). 0 = auto = up to 256 in-flight summarization calls; the
-    // pool spawns workers LAZILY per batch, so a serial-only build (1 community
-    // per level, or opts.max_concurrency == 1) never spawns a thread. The pool
-    // lives for the whole function and joins its workers on scope exit.
+    // One worker pool per build_tree call, reused across ALL levels of the
+    // deferred summarization pass (ADR-0015 §2). 0 = auto = up to 256 in-flight
+    // summarization calls; the pool spawns workers LAZILY per batch, so a
+    // serial-only build (1 node per level, or opts.max_concurrency == 1) never
+    // spawns a thread. The pool lives for the whole function and joins its
+    // workers on scope exit.
     constexpr std::size_t kAutoConcurrencyCap = 256;
     ThreadPool pool(opts.max_concurrency == 0 ? kAutoConcurrencyCap : opts.max_concurrency);
 
-    // Cluster-summarize loop, hard-capped at 16 levels.
-    constexpr std::size_t kMaxLevels = 16;
+    // Cluster loop, hard-capped at 16 levels. Clustering runs over the LLM-free
+    // centroids; NO summarization happens here — every internal node is created
+    // with a placeholder text and birth embedding, and all summarization is
+    // deferred to a single global pass after the hierarchy is built.
     NodeId root = 0;
     bool built = false;
     for (std::size_t level = 0; level < kMaxLevels; ++level) {
         const std::size_t node_count = current.size();
 
-        // a. Exact-kNN + Leiden + small-community merge + natural sub-clustering.
-        const Graph graph = knn_graph(embs, opts.k_neighbors);
+        // a. Exact-kNN + Leiden + small-community merge + natural sub-clustering
+        // over the level's centroids.
+        const Graph graph = knn_graph(centroids, opts.k_neighbors);
         std::vector<std::size_t> part = leiden_communities(graph, opts.resolution);
-        part = merge_small_communities(part, embs, opts.min_comm_size);
-        part = natural_subcluster(part, embs, opts.resolution);
+        part = merge_small_communities(part, centroids, opts.min_comm_size);
+        part = natural_subcluster(part, centroids, opts.resolution);
         const std::size_t community_count =
             part.empty() ? 0 : *std::max_element(part.begin(), part.end()) + 1;
 
         // e. Degenerate guard: no progress (the community count did not decrease
-        // vs the previous level's node count) OR the level cap is reached —
-        // final root over ALL current nodes (single summarize), then stop.
+        // vs the previous level's node count) OR the level cap is reached — a
+        // final root over ALL current nodes (no summarize; the deferred pass
+        // handles it), then stop.
         const bool no_progress = community_count >= node_count;
         const bool cap_reached = level + 1 == kMaxLevels;
         if (no_progress || cap_reached) {
-            root =
-                create_summarized_parent(tree, std::move(current), embedder, llm, opts.summarize);
+            std::vector<Embedding> child_centroids;
+            child_centroids.reserve(centroids.size());
+            for (const Embedding &c : centroids) {
+                child_centroids.push_back(c);
+            }
+            ParentResult parent = create_parent(tree, std::move(current), child_centroids);
+            root = parent.id;
+            levels.push_back({parent.id});
             built = true;
             break;
         }
 
-        // b + c. One internal node per community (ascending id), summarized
-        // bottom-up in creation order. When a level has more than one
-        // community and concurrency is enabled, the level's summarizations
-        // run as ONE batch on the pool (ADR-0015 §2); the serial loop stays
-        // the determinism oracle — the batch must leave a byte-identical
-        // arena (same ids, texts, embeddings, fidelity/loss, depths).
+        // b. One internal node per community (ascending id): the child lists and
+        // birth mean embeddings are computed exactly as before, but no
+        // summarization runs here — the node's centroid (mean of its children's
+        // centroids) is returned to seed the next level's clustering.
         std::vector<NodeId> new_nodes;
+        std::vector<Embedding> new_centroids;
         new_nodes.reserve(community_count);
-        if (community_count > 1 && opts.max_concurrency > 1) {
-            // a + b. Pre-create EVERY parent on the build thread, ascending
-            // community order: the child lists and birth mean embeddings are
-            // computed exactly as the serial path computes them
-            // (mean_of_embeddings over the members' own_embeddings), the text
-            // is "", and add_node hands out the arena ids in the same order the
-            // serial path would (its monotonic counter tracks the same
-            // contiguous arena, so the handed-out ids stay exact). No set_root
-            // yet — the level root is fixed only after the batch joins.
-            for (std::size_t c = 0; c < community_count; ++c) {
-                std::vector<NodeId> child_ids;
-                for (std::size_t i = 0; i < node_count; ++i) {
-                    if (part[i] == c) {
-                        child_ids.push_back(current[i]);
-                    }
+        new_centroids.reserve(community_count);
+        for (std::size_t c = 0; c < community_count; ++c) {
+            std::vector<NodeId> child_ids;
+            std::vector<Embedding> child_centroids;
+            for (std::size_t i = 0; i < node_count; ++i) {
+                if (part[i] == c) {
+                    child_ids.push_back(current[i]);
+                    child_centroids.push_back(centroids[i]);
                 }
-                std::vector<Embedding> child_embs;
-                child_embs.reserve(child_ids.size());
-                for (const NodeId child_id : child_ids) {
-                    child_embs.push_back(tree.node(child_id).own_embedding);
-                }
-                Node parent;
-                parent.text = "";
-                parent.is_leaf = false;
-                parent.own_embedding = mean_of_embeddings(child_embs);
-                parent.child_ids = std::move(child_ids);
-                new_nodes.push_back(tree.add_node(std::move(parent)));
             }
-
-            // c. One job per parent: the read-only draft + a Subtree-scope
-            // commit. Jobs are independent: communities partition this
-            // level's nodes, so each parent's subtree is disjoint — drafts
-            // read only their own subtree, commits write only their own arena
-            // slot plus their own subtree, and no add_node happens during the
-            // batch. On a job exception the batch DRAINS and rethrows the
-            // LOWEST job index's exception — the same type and message the
-            // serial path's first failing community would throw (fail-late vs
-            // serial fail-fast parity); it propagates out of build_tree, and
-            // nothing is persisted because save_tree runs only after the loop.
-            pool.run_batch(community_count,
-                           [&tree, &embedder, &llm, &opts, &new_nodes, d_emb](std::size_t c) {
-                               const NodeId parent_id = new_nodes[c];
-                               SummarizeDraft draft =
-                                   summarize_draft(tree, embedder, llm, opts.summarize, parent_id);
-                               commit_summarize(tree, parent_id, std::move(draft), d_emb,
-                                                SummarizeDpScope::Subtree);
-                           });
-
-            // d. The root state the serial path leaves behind after its last
-            // summarize: the last created parent.
-            tree.set_root(new_nodes.back());
-        } else {
-            for (std::size_t c = 0; c < community_count; ++c) {
-                std::vector<NodeId> child_ids;
-                for (std::size_t i = 0; i < node_count; ++i) {
-                    if (part[i] == c) {
-                        child_ids.push_back(current[i]);
-                    }
-                }
-                new_nodes.push_back(create_summarized_parent(tree, std::move(child_ids), embedder,
-                                                             llm, opts.summarize));
-            }
+            ParentResult parent = create_parent(tree, std::move(child_ids), child_centroids);
+            new_nodes.push_back(parent.id);
+            new_centroids.push_back(std::move(parent.centroid));
         }
+        levels.push_back(new_nodes);
 
         // d. 1 community -> that node is the root.
         if (community_count == 1) {
@@ -282,14 +258,9 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
             built = true;
             break;
         }
-        // d. > 1 communities -> descend one level with the post-summarize
-        // own_embeddings of the new internal nodes.
+        // d. > 1 communities -> descend one level with the new parents' centroids.
         current = std::move(new_nodes);
-        embs.clear();
-        embs.reserve(current.size());
-        for (const NodeId id : current) {
-            embs.push_back(tree.node(id).own_embedding);
-        }
+        centroids = std::move(new_centroids);
     }
     // The loop always breaks (convergence, the degenerate guard, or the cap
     // guard); failing to do so is a logic error, not a data condition.
@@ -298,8 +269,32 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
                                "level cap without converging");
     }
 
-    // The final summarize already ran the canonical fidelity DP from the root;
-    // only the structural depth pass remains.
+    // Deferred global summarization pass, bottom-up (depth 1 .. root): each
+    // level's nodes are summarized via the read-only draft + a Subtree-scope
+    // commit. A level's nodes are disjoint subtrees, so they can be batched on
+    // the pool; the final root (a single-element level) is always serial, and its
+    // Subtree-scope commit IS the canonical whole-tree fidelity DP — so no
+    // separate compute_fidelity_loss is needed after the pass.
+    for (std::size_t depth = 1; depth < levels.size(); ++depth) {
+        const std::vector<NodeId> &level_nodes = levels[depth];
+        const std::size_t level_size = level_nodes.size();
+        if (level_size > 1 && opts.max_concurrency != 1) {
+            pool.run_batch(
+                level_size, [&tree, &embedder, &llm, &opts, &level_nodes, d_emb](std::size_t i) {
+                    const NodeId P = level_nodes[i];
+                    SummarizeDraft draft = summarize_draft(tree, embedder, llm, opts.summarize, P);
+                    commit_summarize(tree, P, std::move(draft), d_emb, SummarizeDpScope::Subtree);
+                });
+        } else {
+            for (const NodeId P : level_nodes) {
+                SummarizeDraft draft = summarize_draft(tree, embedder, llm, opts.summarize, P);
+                commit_summarize(tree, P, std::move(draft), d_emb, SummarizeDpScope::Subtree);
+            }
+        }
+    }
+
+    // The final root's Subtree-scope commit already ran the canonical fidelity DP
+    // from the root; only the structural depth pass remains.
     setr::core::compute_subtree_depths(tree);
     store.save_tree(tree);
     return BuildResult{std::move(tree), root};

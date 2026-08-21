@@ -19,15 +19,15 @@ The user chose the default "try as many as possible": each in-flight summarize i
 
 A new build knob with three regimes: `0` = auto = at most 256 LLM calls in flight; `1` = serial (byte-identical to the pre-concurrency path — the determinism oracle for tests and diffing); `≥ 2` = explicit in-flight cap. Validation lives with the other BuildOptions guards (fail-fast before any mutation or LLM call, ADR-0014 §1): `max_concurrency` is a count and accepts any value including 0; no new validation is needed beyond the existing option preflight.
 
-### 2. Per-level parallel batch in `build_tree`
+### 2. Global level-by-level summarization pass (after the hierarchy is built) — ADR-0019
 
-When `community_count > 1 && max_concurrency > 1`, the level's summarization runs as ONE batch instead of a serial loop:
+The parallel batch is a **global level-by-level pass AFTER the hierarchy is built** (ADR-0019), not a per-level batch interleaved with clustering. The LLM-free cluster loop (ADR-0019) pre-creates every parent (placeholder text, mean birth own_embedding, centroid returned — no summarization), then the deferred pass summarizes bottom-up over the recorded levels (depth `1` .. root):
 
-1. **Pre-create all parent nodes in community order** — placeholder text, mean birth own_embedding (members' mean, ADR-0014 §4), arena ids assigned in exactly the order the serial path would assign them. The per-parent O(N) `next_free_id` linear probe is gone entirely — the batch pre-creates parents with ids known up front (the community list is fixed for the level), and `Tree::add_node` now hands out the next id from a monotonic counter and returns it.
-2. **One job per parent**: each job runs `summarize_draft` (read-only) + `commit_summarize` with `SummarizeDpScope::Subtree` — the DP recompute covers only the parent's own subtree, not the whole tree.
-3. **`tree.set_root(last parent)` after the batch joins** — the same root state the serial path leaves behind (its last summarize ends with the last parent as root).
+1. **Parents are pre-created in the cluster loop** — `create_parent` assigns arena ids via the monotonic counter in community order (identical to the serial order); `Tree::add_node` hands out the next id and returns it. The `next_free_id` linear probe is gone. No `add_node` happens inside the summarization pass — only `commit_summarize` writes.
+2. **One job per parent per level**: each job runs `summarize_draft` (read-only) + `commit_summarize` with `SummarizeDpScope::Subtree` — the DP recompute covers only that level's parent's own subtree.
+3. **When a level has > 1 node and `max_concurrency > 1`**, the level's summarizes run as ONE batch on the ThreadPool; otherwise (single-node level, or `max_concurrency = 1`) the level runs serial. The final root is a single-element level and always summarizes serial.
 
-All other paths remain byte-identical serial: ≤ 1 community (that node IS the root), 2–7 communities (the NEW summarizing root), the degenerate guard (final root over ALL current nodes), and the 1-leaf case (no LLM call at all).
+All other paths remain byte-identical serial: ≤ 1 community (that node IS the root), the degenerate guard (final root over ALL current nodes) as a single-element level, and the 1-leaf case (no LLM call at all).
 
 ### 3. Determinism argument — parallel builds are tree-identical to serial builds
 
@@ -35,8 +35,8 @@ The communities of a level partition the current vertex set, so each parent's su
 
 - **Drafts read only their own subtree** (children summaries + ε-gated anchors, ADR-0012 §1 — all inside that parent's subtree);
 - **Commits write only their own arena slot** (own text + own_embedding) **and their own subtree's fidelity/loss**;
-- **No `add_node` happens during a batch** — the arena's shape is frozen for the level, so arena ids never race;
-- **The serial whole-tree-from-root DP at parent i visits exactly parent i's subtree**: the arena is a FOREST during the build (ADR-0014 §5) and earlier parents are unreachable orphans by the time parent i is root, so the per-parent Subtree DP is bit-identical to what the serial path computed over the same nodes.
+- **No `add_node` happens during the deferred pass** — all parents are pre-created in the LLM-free cluster loop (ADR-0019), so the arena's shape is frozen for the whole pass and arena ids never race;
+- **The Subtree-scope DP at a parent visits exactly that parent's subtree**: each parent is the root of its own disjoint subtree, so the per-parent Subtree DP is bit-identical to what the serial path computed over the same nodes. The final root's Subtree-scope commit IS the whole-tree DP (it is the arena root), so its result equals `compute_fidelity_loss` exactly (fidelity.cpp:137-139).
 
 Temperature-0 LLM + identical prompts → identical summaries regardless of call order (ADR-0012 §3). Therefore parallel builds produce the same tree as serial builds: same arena ids, same texts, same embeddings, same fidelity/loss values.
 

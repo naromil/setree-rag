@@ -1,7 +1,7 @@
 # SETree — Architecture
 
 **Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
-**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0017 (decision records).
+**Companion docs:** CONTEXT.md (glossary), docs/algorithm.md (the algorithm top to bottom, with every debated decision), docs/adr/0001–0019 (decision records).
 
 ## 1. Overview
 
@@ -64,7 +64,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ### 3.4 Maintenance (offline, AI maintainer)
 
-- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — exact kNN → Leiden → min_comm_size merge → naturally sub-cluster (recursive Leiden while it makes progress) → per-community internal nodes summarized bottom-up; convergence to a root (ADR-0014, ADR-0017 §7).
+- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — LLM-free cluster loop: per level, exact kNN → Leiden → min_comm_size merge → natural sub-cluster over the level's **leaf-centroids**, creating one parent per community via a no-summarize `create_parent` (birth = mean of children); then a single deferred global bottom-up summarization pass; convergence to a root (ADR-0014, ADR-0017 §7, ADR-0019).
 - `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
 - `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
 - `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
@@ -75,7 +75,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ## 4. Data flow
 
-**Build path:** leaf assertions → embed once each → level loop (kNN → Leiden → merge → internal nodes → summarize bottom-up) → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
+**Build path:** leaf assertions → embed once each → level loop (clustering LLM-free over leaf-centroids: kNN → Leiden → merge → parents by mean child centroid) → deferred global bottom-up summarization pass → root → whole-tree depths → `save_tree`. Output: a complete tree in the store.
 
 **Query path (per prompt):** embed prompt once (~10ms) → pop children from a global best-first heap by per-child capability (least-capable-parent-first), selecting each and pushing its children → carry-compact → stop on budget or the optional quality floor → TreeCover → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
 

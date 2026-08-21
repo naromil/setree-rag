@@ -50,6 +50,8 @@ Initial tree build is deterministic: **Leiden community detection over a kNN gra
 4. Recurse: each community becomes a parent node; summarizer model produces an offset-aware summary of the community's leaves per the offset-aware summarization requirement (ADR-0001 §3 consequence, clarified by ADR-0003). Embed the summary to get `emb(P)`. Compute `fidelity(P)` and `loss(P)` per ADR-0003 §3-§4.
 5. At the next layer, cluster the parent summaries (embeddings) by the same HNSW-Leiden recipe. Continue until one root node remains.
 
+*Note (ADR-0019): steps 4–5 are superseded. The implemented initial build (ADR-0014, as amended) clusters each level over **leaf-centroids** (LLM-free) and defers all summarization to a single global bottom-up pass after the hierarchy is built — `fidelity(P)`/`loss(P)` are then produced by the canonical DP rather than per-community during the loop. See ADR-0019.*
+
 Rejected alternatives:
 - **(TC1) RAPTOR GMM-soft clustering** (default RAPTOR mode): soft cluster assignments produce a DAG, not a tree; incompatible with the tree-cut invariant which requires exactly one parent per node.
 - **(TC2) RAPTOR hard-assign GMM**: viable but rigid (Gaussian clusters with uniform shape assumption); the Ψ-RAG (ICML 2026) critique of k-means/GMM uniform cluster-shape bias on skewed corpora applies equally to this design's user-KB regime.
@@ -186,6 +188,8 @@ The deterministic initial build (ADR-0004 §2) is implemented as `setr::maintain
 - Communities smaller than `min_comm_size` merge into their most similar neighboring community; communities larger than `arity_cap` (7) are recursively re-partitioned (Leiden on the induced subgraph, with similarity-greedy bisection as the guaranteed-termination fallback).
 - Each community becomes one internal node with a mean-of-members birth embedding, then is summarized bottom-up with the offset-aware summarizer (`summarize_subtree`): level-1 children are leaves (fidelity 0 → no anchors, children-only rewrite); higher levels exercise the (Fb″) anchor walk on real-fidelity children. The Parent-Summary Size Constraint is enforced by the summarizer (ADR-0005 §3 / E4).
 - Small inputs: 0 leaves → empty tree persisted; 1 leaf → that leaf as root; the final level yields the root (1 node) or a summarizing root over 2–7 nodes.
+
+**Amendment (ADR-0019):** this slice-4f build-pipeline note is superseded in the deployable `build_tree`. The level loop now clusters over **leaf-centroids** (LLM-free), building the whole hierarchy before any summarization; there is no per-level `summarize_subtree` and no summarizing root during the loop. All summarization is deferred to a single global bottom-up pass after convergence (ADR-0014 amendment, ADR-0019), and `fidelity`/`loss` are produced by the canonical whole-tree DP via the root's Subtree-scope commit. LLM call count is unchanged (one per internal node); tree shape may differ at level ≥ 2 (centroid clustering vs summary re-embeddings).
 
 ## Amendment (arity-cap enforcement landed): every mutation enforces the cap
 

@@ -73,6 +73,10 @@ _Avoid_: utility, relevance score.
 A single ambient embedding-vector-valued property of a tree node, of dimension `d_emb` (the embedder's ambient dimensionality, fixed across all nodes). Represents the node's drift from its subtree leaves: `fidelity(P) ≈ centroid(leaves(P)) − emb(P)`. Zero fidelity ⇒ the node's summary perfectly represents its leaves. Computed at maintenance time, propagated upward via additive DP, updated incrementally on KB churn. See ADR-0003.
 _Avoid_: drift vector (drift is a colloquial synonym for the geometric concept; fidelity is the canonical name in the ADRs), loss vector (loss is the separate scalar — see below), PCA-fidelity (PCA was abandoned).
 
+**Centroid**:
+A node's leaf-centroid — `emb(P) + fid(P)` — a DERIVED quantity, NOT stored on the Node (ADR-0003). From the fidelity recurrence `fidelity(P) = (mean_i emb(C_i) + fid(C_i)) − emb(P)`, `emb(P) + fid(P) = mean_i (emb(C_i) + fid(C_i))` exactly, so a centroid equals the (size-unweighted) mean of its children's centroids, computed on the fly bottom-up; this equals the mean of all leaf own_embeddings in the node's subtree only when the node's children have equal sizes (leaves: centroid = own_embedding, since fidelity = 0). Used to cluster at build time (ADR-0019: each level's Leiden graph runs over centroids, LLM-free) and as the `leaf_centroid` selection quantity in the Descent Rule (ADR-0018: `emb(C_i) + fid(C_i)`) and the per-child capability score (ADR-0017 §3).
+_Avoid_: summary embedding (the post-summarize re-embed is a different, LLM-derived quantity the build no longer clusters by).
+
 **Loss**:
 A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). See ADR-0003 §4.
 _Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity).

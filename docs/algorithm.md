@@ -1,7 +1,7 @@
 # SETree — The Algorithm, Top to Bottom
 
 **Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
-**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0017 (decisions), architecture.md (modules).
+**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0019 (decisions), architecture.md (modules).
 
 This document states the SETree algorithm end to end. At every point where the design had genuine room for debate — where a reasonable person could have chosen differently — the alternatives considered are recorded next to the choice that shipped. Decisions that were automatic (forced by a constraint) are marked *automatic*.
 
@@ -70,17 +70,18 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
    b. **Leiden** community detection on that graph (ADR-0013).
    c. **min_comm_size merge**: any community with fewer than 4 members merges into its most-similar *neighboring* community (mean-embedding cosine, ties → lowest id); a community with no neighbor stays; iterate to fixpoint.
    d. **Natural sub-clustering** (ADR-0017 §7): any community larger than 7 — or any size — is recursively Leiden-sub-clustered while Leiden makes progress; when it stops, the community becomes one internal node. A community of 500 that Leiden splits into 3 → 3 children; a community of 500 that Leiden does not split → 1 node with 500 children (flat, but genuinely one category).
-   e. Each community becomes **one internal node** (child_ids ascending; birth own_embedding = mean of members' own_embeddings; text empty), then **summarized bottom-up** with the offset-aware summarizer (section 7).
-3. **Convergence** (ADR-0017 §7): 1 community → that node is the root. More than 1 → ascend one level over the post-summarize own_embeddings. Degenerate last resort (community count stops decreasing or the level cap `kMaxLevels = 16`): a final root over all current nodes — wide (many children) but honest, accepted and documented.
-4. **Small inputs**: 0 leaves → empty tree persisted; 1 leaf → the leaf is the root; 2 or more leaves → one internal root over all leaves, summarized once.
-5. `compute_subtree_depths` over the whole tree; `store.save_tree`; return the moved Tree + root.
+   e. Each community becomes **one internal node** (child_ids ascending; birth own_embedding = mean of members' own_embeddings; text empty) via a no-summarize `create_parent`. **No summarization happens in the loop** — each level's graph clusters over the level's *centroids* (ADR-0019), which the loop builds bottom-up as the mean of its children's centroids (leaves: centroid = own_embedding, since fidelity = 0).
+3. **Convergence** (ADR-0017 §7): 1 community → that node is the root. More than 1 → ascend one level over the new parents' centroids. Degenerate last resort (community count stops decreasing or the level cap `kMaxLevels = 16`): a final root over all current nodes, appended as a single-element level — wide (many children) but honest, accepted and documented.
+4. **Deferred global summarization pass** (ADR-0019): after the hierarchy is built, summarize bottom-up over the recorded levels (depth 1 .. root) via `summarize_draft` + `commit_summarize(SummarizeDpScope::Subtree)` — batched on a ThreadPool when a level has > 1 node and `max_concurrency > 1`, else serial (ADR-0015). The final root's Subtree-scope commit IS the canonical whole-tree fidelity DP, so no separate `compute_fidelity_loss` runs.
+5. **Small inputs**: 0 leaves → empty tree persisted; 1 leaf → the leaf is the root; 2 or more leaves → one internal root over all leaves.
+6. `compute_subtree_depths` over the whole tree; `store.save_tree`; return the moved Tree + root.
 
 **Debated decisions:**
 - **Exact kNN vs HNSW** (Q4f-1): v0 ships exact brute-force (deterministic, zero deps, correct at v0 scale). HNSW knobs (M=16, ef_construction=200, ef_search=50, k=32) remain the *documented scale-up contract* (ADR-0006 amendment) — swapping the builder is a behind-the-interface change.
 - **Hand-rolled Leiden vs an external library** (Q4f-2): igraph/NetworKit are not installed; a self-contained deterministic implementation (ADR-0013) keeps the build reproducible. The first transcription had a subtle modularity-gain bug (weakly-bridged cliques merged at γ=1.0); a 24-check verifier caught it and the corrected math (self-loop-preserving aggregation, global m in refinement) is now pinned by tests.
 - **Fanout — not capped** (Q4f-4, superseded by ADR-0017): the original arity cap (recursive Leiden first, similarity-greedy bisection as the guaranteed-progress fallback) was load-bearing only because the old cut descended into ALL of a not-capable node's children, multiplying context by arity (ADR-0004 §2b). Under heap retrieval only the highest-scoring children are popped, so a wide node is not a budget hazard and no bound is needed. Hierarchy is bounded by Leiden resolution and loss-driven regroup; flat is fine when genuinely one category.
-- **Mean-of-members birth embeddings**: birth = mean of members; the summarizer's re-embed of the draft overwrites it. Leaves with zero fidelity make level-1 summarizes clean children-only rewrites; higher levels exercise the anchor walk naturally.
-- **Forest handling (implementation discovery):** `summarize_subtree`'s whole-tree DP walks from `tree.root()`, so each new node is set_root'd *before* its own summarize; the final root is set at convergence. This is a structural necessity, not a choice.
+- **Mean-of-members birth embeddings**: birth = mean of members' own_embeddings. Summarization is deferred to a single global pass after the hierarchy is built (ADR-0019), so the birth embedding is NOT immediately overwritten by a summarizer re-embed during the level loop — it seeds the centroid-based clustering, then the deferred pass replaces it with the draft's re-embed. Leaves with zero fidelity make level-1 summarizes clean children-only rewrites; higher levels exercise the anchor walk naturally.
+- **Forest handling (implementation detail, superseded for the summarize pass):** in the old pipeline each new node was set_root'd *before* its own summarize because `summarize_subtree`'s whole-tree DP walked from `tree.root()`; the final root was set at convergence. Under ADR-0019 the deferred pass uses Subtree-scope commits (each parent is the root of its own disjoint subtree) and the final root is set at convergence before summarization, so the forest/root dance no longer constrains summarization — `create_parent` still calls `set_root` to keep the partial arena rooted during construction.
 
 ---
 
@@ -255,7 +256,9 @@ Only τ, β, α₁ need empirical tuning once the system runs on a real knowledg
 | Summarizer delivery contract (E4) | 0012 |
 | Leiden community detection contract | 0013 |
 | Initial build orchestration (build_tree) | 0014 |
+| Concurrent summarization (per-level LLM batches) | 0015 |
 | Hard arity cap removal — tree cover, heap retrieval, carry model | 0017 |
 | Layer invariant and absolute-space descent for insert | 0018 |
+| Centroid-based clustering + deferred global summarization | 0019 |
 
 Glossary: CONTEXT.md.
