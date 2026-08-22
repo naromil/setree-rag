@@ -9,7 +9,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project. Everyth
 
 CMake >= 3.20, C++20 (extensions OFF), ccache auto-detected. `setr_configure_target` applies `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` to every target, plus `-fsanitize=address,undefined` in Debug or `-O3 -march=native` in Release. ENABLE_SANITIZERS defaults ON in Debug — never benchmark against a Debug build.
 
-```
+```bash
 ./scripts/fetch_all_minilm_l6_v2.sh   # ~90MB embedding model, NOT committed; idempotent
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
@@ -18,7 +18,7 @@ ctest --test-dir build
 
 Benchmark flow (separate Release build tree):
 
-```
+```bash
 ./scripts/fetch_benchmark_corpus.sh
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release
@@ -27,7 +27,7 @@ cmake --build build-release
 
 Formatting: .clang-format = LLVM base, ColumnLimit 100, IndentWidth 4. Run `clang-format -i` on touched files; verify idempotence:
 
-```
+```bash
 clang-format --dry-run --Werror $(git ls-files '*.cpp' '*.hpp' '*.h')
 ```
 
@@ -39,6 +39,7 @@ No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, 
 - `cppcheck --enable=warning,performance,portability,style --std=c++20 --language=c++ --inline-suppr --suppress=missingIncludeSystem --suppress=unusedFunction --check-level=normal -I libs/core/include -I libs/embed/include -I libs/store/include -I libs/maintain/include -I libs/mcp/include $(git ls-files '*.cpp')`
 
 Remaining findings are deliberate — leave them alone:
+
 - ~159 clang-tidy: 146 readability-simplify-boolean-expr inside the CHECK macro (macro DeMorgan, kept on purpose), 13 irreducible readability-identifier-naming (clang-tidy limitation). cert-err33-c is deliberately DISABLED in .clang-tidy (~1141 lines of printf noise) — do not re-enable.
 - ~103 cppcheck, all deferred style: useStlAlgorithm (79), variableScope (18), knownConditionTrueFalse (6, deliberate config-pinning asserts).
 - clangd drops clang-analyzer-* checks (CLI-only) — see .clang-tidy header comment.
@@ -76,4 +77,5 @@ Remaining findings are deliberate — leave them alone:
 
 ## Git hygiene
 
-Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
+- Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
+- Use conventional commit message headers (e.g. feat, fix, refactor, docs, perf, chore). Never use the scope modified as the headers such as core or maintain.

@@ -83,7 +83,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ## Repository layout
 
-```
+```text
 apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack; dev-facing admin tools `reset` and `setr_switch` register together via the combined `register_dev_tools` seam outside the locked v0 surface
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
