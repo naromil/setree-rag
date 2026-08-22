@@ -44,9 +44,9 @@ struct MaintainPassResult {
 // baseline would over-weight deep subtrees.
 //
 // The refresh runs at the END of every tree-modifying operation — build_tree,
-// insert_leaf, and run_maintenance_pass (mutation-driven calibration; the
-// periodic 30s walk is gone). trigger_maintain additionally refreshes BEFORE the
-// pass so the pass gates run on fresh medians.
+// insert_leaf, and run_maintenance_pass (mutation-driven calibration).
+// trigger_maintain additionally refreshes BEFORE the pass so the pass gates run
+// on fresh medians.
 //
 // Edge cases and failure modes:
 //   * An empty tree, or a tree with NO internal nodes, has no median: the store

@@ -36,8 +36,9 @@ float capability_score(const Node &parent, const Node &child, const Embedding &q
 
     // per_level_loss(P) / loss_baseline is a scale-adaptive safeguard (ADR-0006
     // §1): the ratio keeps β unit-free across embedders. loss_baseline is the
-    // median PER-LEVEL loss over internal nodes, auto-computed by the periodic
-    // walk. The raw loss(P) is monotone in subtree depth (ADR-0003 §4 sums one
+    // median PER-LEVEL loss over internal nodes, auto-computed by the
+    // mutation-driven refresh at the end of every tree-modifying operation.
+    // The raw loss(P) is monotone in subtree depth (ADR-0003 §4 sums one
     // term per level), so a deep subtree would over-weight the loss term even
     // when every level is clean; normalizing by (subtree_depth + 1) makes the
     // numerator and the baseline share the same per-level convention. In the

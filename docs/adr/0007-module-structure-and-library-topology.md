@@ -68,7 +68,7 @@ Decision 6's static placeholders are loaded at startup by `apps/mcp-server/confi
 
 1. **JSON via nlohmann-json** (already a pkg-config dependency of libs/mcp + libs/maintain; core stays dep-free).
 2. **App-level placement.** The loader is app source (compiled into the server binary and directly into tests/mcp, the same documented deviation as `mcp_server_tools.cpp`), consistent with Consequence 3 — apps are the only wiring points.
-3. **Key set.** `{calibration: {beta, tau, alpha_1}, default_budget}` ONLY — no dead keys. λ_loss/λ_fid stay locked in MaintainOptions defaults; T_periods/resolution arrive with slice B5 and are rejected by the strict schema until then.
+3. **Key set.** `{calibration: {beta, tau, alpha_1}, default_budget}` ONLY — no dead keys. λ_loss/λ_fid stay locked in MaintainOptions defaults; the B5 addition is exactly one key — `resolution` — still rejected by the strict schema until slice B5 lands.
 4. **Precedence.** CLI > file > built-in defaults. `--config` selects the file; env fallback `SETR_CONFIG`; an empty env value means "not given" (`--config ""` is a usage error, mirroring `--db`).
 5. **Strict rejection.** Unknown keys fail the boot at the top level AND inside calibration (the error names the key). Counter-precedent acknowledged: MCP dispatch ignores unknown tool properties (per-call advisory) — but the startup file is server-owned; a typo would degrade every request.
 6. **α₁ wiring.** The trigger_maintain handler computes ε = α₁ · fidelity_baseline (ADR-0006 §2a) from the live in-memory calibration at handler entry; no maintain-library API change (ε stays caller-supplied).

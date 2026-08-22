@@ -347,12 +347,12 @@ void register_default_tools(
             // in-memory calib at lambda entry. calib is reloaded from the store
             // after every mutation (build/insert refresh the baselines and the
             // handlers reload), so ε carries the calibration from the LAST
-            // MUTATION's refresh — never a 30s walk's stale medians. The pass's
-            // own gates (needs_maintenance) run on the medians trigger_maintain
-            // refreshes internally FIRST, and the pass's end-of-pass refresh
-            // (inside run_maintenance_pass) keeps the store calibrated after the
-            // pass. The caller supplies the concrete baseline-scaled ε
-            // (maintain_subtree contract — maintain_subtree.hpp).
+            // MUTATION's refresh. The pass's own gates (needs_maintenance) run
+            // on the medians trigger_maintain refreshes internally FIRST, and
+            // the pass's end-of-pass refresh (inside run_maintenance_pass)
+            // keeps the store calibrated after the pass. The caller supplies
+            // the concrete baseline-scaled ε (maintain_subtree contract —
+            // maintain_subtree.hpp).
             const maintain::MaintainOptions opts{.epsilon = alpha_1 * calib.fidelity_baseline};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
