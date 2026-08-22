@@ -766,7 +766,7 @@ void run_trigger_maintain_disengaged() {
 
 void run_trigger_maintain_engaged() {
     // The G6 script: C1 consumes two RC2 drafts (both fail their 0 floor — leaf
-    // children), then P's step-3 regroup of the flagged C1 consumes one cluster
+    // children), then P's step-2 regroup of the flagged C1 consumes one cluster
     // call whose single group holds all of S (no-change short-circuit).
     ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true,
                      {"bad1", "bad2", "Group 1: 2; 3"});
@@ -813,7 +813,8 @@ void run_trigger_maintain_engaged() {
 // (fidelity_baseline 1.0, α₁ = 1.0) ε = 1.0 ≤ ‖fid(A)‖ = 5 -> A's anchor block
 // appears in the draft prompt; with kStaleCal (fidelity_baseline 100.0) ε = 100.0
 // > 5 -> no anchor block at all. Both runs gate identically (fresh medians loss 0,
-// fid 5): only P breaches (15 > 2·0); A/B never do (0 !> 0, 5 < 2·5).
+// fid 5): only P breaches (per-level 15/3 = 5.0 > 2·0); A/B never do (0 !> 0,
+// 5 < 2·5).
 void run_trigger_maintain_epsilon_gate() {
     // ε = 1.0: A and B qualify; the identical-embedding leaves tie-break by lower
     // arena id (L1 then L2, L3 then L4).
@@ -827,7 +828,7 @@ void run_trigger_maintain_epsilon_gate() {
         CHECK(!response.contains("error") && !is_tool_error(response),
               "an engaged trigger_maintain must succeed", "maintain epsilon");
         CHECK(tool_text(response).find("nodes_processed=1") != std::string::npos,
-              "only P breaches the fresh loss gate (15 > 2·0); A/B fail both legs",
+              "only P breaches the fresh loss gate (per-level 5.0 > 2·0); A/B fail both legs",
               "maintain epsilon");
         CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
               "P's RC2 must succeed on draft 1 (floor 1.5·5 = 7.5 > recomputed "

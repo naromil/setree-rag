@@ -51,7 +51,7 @@ Supersedes the loose text in ADR-0004 §3c (which referred to "maintainer's disc
 
 Maintainer actions are responses to **two metric gates**, both evaluated over the re-summarized subtree:
 
-1. **Sibling-anomaly gate (RC3).** At any time during a maintenance pass on a parent `P`'s subtree, if some child `C_k` has `loss(C_k) > 3 × median({ loss(C_j) : j ≠ k, C_j sibling of C_k })` — i.e. that child's subtree-deviation is anomalously large relative to its siblings — trigger a re-cluster of `C_k`'s subtree. This gate catches the case where one subtree has accumulated ragged leaves that stretch it semantically beyond what its siblings see.
+1. **Sibling-anomaly gate (RC3).** At any time during a maintenance pass on a parent `P`'s subtree, if some child `C_k` has `per_level_loss(C_k) > 3 × median({ per_level_loss(C_j) : j ≠ k, C_j sibling of C_k })` — i.e. that child's subtree-deviation is anomalously large relative to its siblings — trigger a re-cluster of `C_k`'s subtree. This gate catches the case where one subtree has accumulated ragged leaves that stretch it semantically beyond what its siblings see.
 
 2. **Post-summary floor gate (RC2).** If, after `N = 2` consecutive re-summarization attempts on the same parent, `||fidelity(P)||` cannot be driven below the **re-summary floor** — locked by ADR-0006 §3c as `re_summary_floor(P) = 1.5 × median({ ||fidelity(C_i)|| : i = children of P })` (local-sibling-median, fixed 1.5× multiplier, computed per parent in the maintenance pass) — trigger a re-cluster of the parent's full child set. Re-summarization alone is expected to drive `||fidelity||` down on the first or second try; persistent elevation above the floor indicates ragged cluster boundaries (a structural problem) rather than a bad summary (a content problem).
 
@@ -66,7 +66,7 @@ The maintainer prompt becomes a **tool-call template** with two operations, invo
 The query-time path is:
 1. Embed prompt once: ~5–15ms (sentence embedder, depending on CPU vs GPU).
 2. L2-normalize: <1ms.
-3. Traverse from root; per-node capability eval `dot(q_unit, fidelity(P)) + β · loss(P) < τ`. One dot product (at `d_emb = 768`, ~1500 FLOPs) is <0.1ms per node. Recurse all children if not capable.
+3. Traverse from root; per-node capability eval `dot(q_unit, fidelity(P)) + β · per_level_loss(P) < τ`. One dot product (at `d_emb = 768`, ~1500 FLOPs) is <0.1ms per node. Recurse all children if not capable.
 4. Concatenate tree cut: <1ms.
 5. Hand context+prompt to target LLM (out of scope of this ADR — downstream of retrieval).
 
@@ -106,7 +106,7 @@ The query-time path is:
 The following bullets were pooled for calibration in earlier drafts. ADR-0006 resolves all of them. The three empirical placeholders (`α₁`, `β`, `τ`) are deferred to a calibration note (not a future ADR) once the system runs on a real KB.
 
 - **`τ` (capability threshold)** — RESOLVED by ADR-0006 §1 — (G2) global per-deployment scalar; placeholder, defer to empirical tuning.
-- **`β` (loss-vs-direction scalar weight)** — RESOLVED by ADR-0006 §1 — (B-β) unit-free β via loss normalisation (`β · loss(P) / loss_baseline`); placeholder, defer to empirical tuning.
+- **`β` (loss-vs-direction scalar weight)** — RESOLVED by ADR-0006 §1 — (B-β) unit-free β via loss normalisation (`β · per_level_loss(P) / loss_baseline`); placeholder, defer to empirical tuning.
 - **`T_period` (maintenance pass cadence)** — RESOLVED by ADR-0006 §5 — (TP4) two-tier: 30s baseline-refresh walk + 5min maintenance LLM pass.
 - **`k_min` (small-set LLM-clustering threshold)** — RESOLVED by ADR-0006 §3d — locked at 5.
 - **`ε` (offset-aware fidelity floor)** — RESOLVED by ADR-0006 §2a — (Eps2-restated) `ε = α₁ · fidelity_baseline`; α₁ placeholder.
@@ -151,10 +151,10 @@ The RC4 state machine was refined during implementation review (slice 4d). Only 
 3. **Four entry triggers** (evaluated in order, one structural action max per call, no recursion):
    - **Depth anomaly:** some child C_k has `subtree_depth(C_k) > median(sibling depths) + Δ` (Δ = 1). Action: **flatten** — promote exactly ONE node (C_k's deepest grandchild) up to P; skipped if C_k has < 2 children (the arena has no node deletion, so flatten would strand C_k).
    - **Arity anomaly (T4):** `|children(P)| > 7`. Action: defer to `re_cluster_subtree` (Leiden, slice 4f) — no incremental change. A capability failure multiplies context by arity (ADR-0004 §2b), so fanout is capped at 7 and the breach is a maintenance trigger.
-   - **RC3 sibling anomaly / flag:** a child C_k with `flagged_children.contains(C_k)` or `loss(C_k) > 3 × median(sibling losses)`. Action: **regroup** C_k's CHILDREN (never nodes inserted between P and C_k — loss(C_k) measures C_k's whole subtree, so C_k's own mess is not fixable from above).
+   - **RC3 sibling anomaly / flag:** a child C_k with `flagged_children.contains(C_k)` or `per_level_loss(C_k) > 3 × median(sibling per-level losses)`. Action: **regroup** C_k's CHILDREN (never nodes inserted between P and C_k — per_level_loss(C_k) measures C_k's whole subtree, depth-normalized, so C_k's own mess is not fixable from above).
    - **RC2 re-summary floor:** only when no structural trigger fired. After N = 2 failed re-summarization attempts (`re_summary_floor(P) = 1.5 × median(‖fidelity(C_i)‖)`), the set of leaves is a bad fit for P; set `restructure_needed` and percolate up the sweep.
 4. **Regroup materialization.** The LLM clusters the child set (grammar `Group <n>: <id>; <id>; ...`, exactly-once membership, ≤ 7 per group; |S| ≥ k_min = 5 defers to Leiden). All-singleton or one-group-holds-all outcomes are no-ops. The FIRST non-singleton group re-purposes C_k itself (C_k.child_ids = first group ∪ singletons, singleton relative order preserved); every OTHER non-singleton group becomes a NEW internal sibling under P with mean-of-members birth embedding. Then bottom-up re-summarization (new nodes → C_k → P) and depth refresh.
-5. **`restructure_needed` percolation.** A node cannot fix its own leaf-set fit — its parent can. RC2 failure sets `restructure_needed = true`; `maintenance_sweep` (bottom-up, post-order) carries a sweep-local flagged set and processes a node iff `needs_maintenance(node)` (loss > λ_l·loss_baseline OR ‖fidelity‖ > λ_f·fidelity_baseline) OR any of its children was flagged.
+5. **`restructure_needed` percolation.** A node cannot fix its own leaf-set fit — its parent can. RC2 failure sets `restructure_needed = true`; `maintenance_sweep` (bottom-up, post-order) carries a sweep-local flagged set and processes a node iff `needs_maintenance(node)` (per-level loss > λ_l·loss_baseline OR ‖fidelity‖ > λ_f·fidelity_baseline) OR any of its children was flagged.
 6. **Deep persistent mess** is a full-rebuild candidate (slice 4f HNSW-Leiden machinery), out of re_cluster scope.
 
 ## Amendment (slice 4f landed): |S| ≥ k_min regroup no longer defers

@@ -489,14 +489,18 @@ flatten_and_regroup(Tree &tree, const setr::core::Embedder &embedder, const Targ
     // -----------------------------------------------------------------------
     // Step 2 — RC3 loss anomaly / flagged child → regroup that child's children
     // (ADR-0005 §4.1, ADR-0006 §3a). The candidate is the child of P with the
-    // LOWEST NodeId that is flagged or whose loss exceeds 3 × the median loss of
-    // P's children. When no candidate exists the machine falls through to step 3.
+    // LOWEST NodeId that is flagged or whose PER-LEVEL loss exceeds 3 × the
+    // median PER-LEVEL loss of P's children. Raw loss is depth-monotone
+    // (ADR-0003 §4 sums one term per level), so a deeper child's raw loss is
+    // inflated even when each level is clean — the anomaly gate uses the same
+    // per-level convention as the baselines. When no candidate exists the
+    // machine falls through to step 3.
     // -----------------------------------------------------------------------
     {
         std::vector<float> losses;
         losses.reserve(children.size());
         for (const NodeId child : children) {
-            losses.push_back(tree.node(child).loss);
+            losses.push_back(per_level_loss(tree.node(child)));
         }
         const float anomaly_threshold = 3.0F * median(std::move(losses));
 
@@ -504,7 +508,7 @@ flatten_and_regroup(Tree &tree, const setr::core::Embedder &embedder, const Targ
         NodeId candidate = 0;
         for (const NodeId child : children) {
             const Node &c = tree.node(child);
-            if (!flagged_children.contains(child) && c.loss <= anomaly_threshold) {
+            if (!flagged_children.contains(child) && per_level_loss(c) <= anomaly_threshold) {
                 continue;  // not flagged, not anomalous
             }
             if (!found || child < candidate) {
@@ -710,15 +714,19 @@ void sweep_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLL
 
 bool needs_maintenance(const Node &node, const Calibration &cal, const MaintainOptions &opts) {
     // The RC4 gate (ADR-0006 §3): either metric leg breaching its calibrated
-    // baseline. A node with an empty fidelity (a leaf, or a node the DP has not
-    // touched) contributes norm 0 — never gated by the fidelity leg. The arity
-    // leg was removed (ADR-0017 §7): a wide node is not a budget hazard under
-    // the heap retrieval model, so an over-arity parent is NOT automatically due.
+    // baseline. The loss leg compares the node's PER-LEVEL loss (raw loss
+    // divided by subtree_depth + 1) against the per-level loss_baseline — raw
+    // loss is monotone in subtree depth (ADR-0003 §4 sums one term per level),
+    // so a deep subtree would breach even when every level is clean. A node
+    // with an empty fidelity (a leaf, or a node the DP has not touched)
+    // contributes norm 0 — never gated by the fidelity leg. The arity leg was
+    // removed (ADR-0017 §7): a wide node is not a budget hazard under the heap
+    // retrieval model, so an over-arity parent is NOT automatically due.
     float fidelity_norm_sq = 0.0F;
     for (const float v : node.fidelity) {
         fidelity_norm_sq += v * v;
     }
-    return node.loss > opts.lambda_loss * cal.loss_baseline ||
+    return per_level_loss(node) > opts.lambda_loss * cal.loss_baseline ||
            std::sqrt(fidelity_norm_sq) > opts.lambda_fid * cal.fidelity_baseline;
 }
 

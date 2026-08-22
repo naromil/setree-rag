@@ -49,6 +49,8 @@ loss(P) = ||fidelity(P)|| + mean_i loss(C_i)
 
 This is monotone in subtree deviation and additive in the same way fidelity is — it composes cleanly through the DP without any second pass. `loss` is a scalar in ℝ.
 
+**Use-time normalization (ADR-0006 §1, Option B):** the additive sum-over-levels form above stays the stored definition, but because it is a sum over levels it is monotone in subtree depth; consumers therefore normalize at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` — so capability and maintenance comparisons are depth-fair. The stored `loss` is never consumed raw in comparisons.
+
 Alternatives rejected:
 - (Lα) Sum of leaf distances: requires leaf-scan at every node; expensive on deep trees and rebuild. Not DP-friendly.
 - (Lβ) Variance / spread around centroid: non-additive under DP (Var(X ∪ Y) ≠ Var(X) + Var(Y)); requires tracking pair-counts for exact propagation.
@@ -59,7 +61,7 @@ Alternatives rejected:
 At query time, for prompt `q` and node `P`:
 
 ```
-capability(P, q) = dot( q_unit, fidelity(P) ) + β · loss(P)
+capability(P, q) = dot( q_unit, fidelity(P) ) + β · per_level_loss(P)
 capable iff capability(P, q) < τ
 ```
 

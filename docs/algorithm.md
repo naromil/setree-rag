@@ -116,12 +116,12 @@ Maintenance is the AI-maintainer's job: re-summarize and, when summaries cannot 
 
 ### 5.1 Attention gate — `needs_maintenance`
 
-A node P is processed iff `loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the 30s-refreshed baselines, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
+A node P is processed iff `per_level_loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the 30s-refreshed baselines, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
 
 ### 5.2 Three triggers, one structural action per call, no recursion
 
 1. **Depth anomaly** — a child C_k with `subtree_depth(C_k) > median(sibling depths) + Δ` (Δ = 1; breacher = max depth, tie → lowest id): **flatten** — promote exactly ONE node (C_k's deepest grandchild) up to P. Skipped when C_k has fewer than 2 children (stranding guard — the arena has no node deletion).
-2. **RC3 sibling anomaly / flag** — a child C_k with `loss(C_k) > 3 × median(sibling losses)` (local sibling median, not global baseline) or present in the sweep's flagged set: **regroup** C_k's children.
+2. **RC3 sibling anomaly / flag** — a child C_k with `per_level_loss(C_k) > 3 × median(sibling per-level losses)` (local sibling median, not global baseline) or present in the sweep's flagged set: **regroup** C_k's children.
 3. **RC2 re-summary floor** — only when no structural trigger fired: two summarize attempts against `re_summary_floor(P) = 1.5 × median(‖fidelity(C_i)‖ over children)`; a truncated draft counts as a failed attempt; both fail → `restructure_needed = true`, percolating up the sweep.
 
 ### 5.3 Flatten
@@ -141,7 +141,7 @@ Target: C_k's children S (a local depth-2 slice: P + children + grandchildren �
 ### 5.5 The sweep and the passes (slice 4e, ADR-0004 §4e amendment)
 
 - `maintenance_sweep(tree, embedder, llm, opts, cal)`: post-order walk, pre-recursion children snapshot, process iff gate OR flagged child, leaves skipped, no persistence.
-- `refresh_baselines(tree, store, cal)`: internal-nodes-only walk, lower-middle medians of loss and ‖fidelity‖ → `loss_baseline` / `fidelity_baseline`, persisted to the calibration table. Empty tree or no internal nodes → skip the write and return cal unchanged.
+- `refresh_baselines(tree, store, cal)`: internal-nodes-only walk, lower-middle medians of per-level loss and ‖fidelity‖ → `loss_baseline` / `fidelity_baseline`, persisted to the calibration table. Empty tree or no internal nodes → skip the write and return cal unchanged.
 - `due_for_maintenance(tree, cal, opts)`: the gate-passing internal nodes, ascending — the host's probe.
 - `run_maintenance_pass(tree, embedder, llm, store, cal, opts)`: its own post-order pass mirroring the sweep; **per-node error isolation** — only std::runtime_error is caught per node (++errors, continue); logic_error/out_of_range propagate; failed nodes are not flagged (retried next pass); one `save_tree` at the end.
 - `trigger_maintain`: refresh_baselines THEN run_maintenance_pass with the fresh calibration.
@@ -163,9 +163,9 @@ assemble_context(cover, max_tokens) → std::string
 
 1. **Embed the prompt exactly once** (in-process embedder, L1 topology; ~10ms Release). Fail-fast on empty prompt / empty embedding / dimension mismatch.
 2. **Capability evaluation per (parent, child)** (ADR-0003 §5, ADR-0006 §1, ADR-0017 §3):
-   `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) / loss_baseline`
-   - `q_unit` = L2-normalized prompt embedding; `emb(P)`/`emb(C_i)` = the stored own embeddings; `fid(C_i)` = the child's stored drift; `loss(P)` = the parent's scalar subtree deviation — the per-parent "expand here" pressure, constant across P's children; `loss_baseline` = median loss over internal nodes from the last 30s walk.
-   - The per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean). So the old per-parent signal `dot(q_unit, fidelity(P))` was the MEAN of the per-child directional terms; the per-child form picks the specific child the prompt's direction cares about. It reuses only stored quantities (emb(P), emb(C_i), fid(C_i), loss(P)) — no new DP, no new storage.
+   `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) / loss_baseline`
+   - `q_unit` = L2-normalized prompt embedding; `emb(P)`/`emb(C_i)` = the stored own embeddings; `fid(C_i)` = the child's stored drift; `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` = the parent's scalar subtree deviation normalized per level (use-time form of the DP loss, ADR-0006 §1) — the per-parent "expand here" pressure, constant across P's children; `loss_baseline` = median per-level loss over internal nodes from the last 30s walk.
+   - The per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean). So the old per-parent signal `dot(q_unit, fidelity(P))` was the MEAN of the per-child directional terms; the per-child form picks the specific child the prompt's direction cares about. It reuses only stored quantities (emb(P), emb(C_i), fid(C_i), loss(P), subtree_depth(P)) — no new DP, no new storage.
    - The loss term degrades to 0 when `loss_baseline == 0` (zero-baseline guard — no NaN/inf ever).
    - β (unit-free, loss-normalized — needs re-tuning for the per-child scale) and τ (an OPTIONAL per-child quality floor, default off) are the empirical placeholders; α₁ (ε ratio) is the third (ADR-0006, ADR-0017 §9).
 3. **Tree-cover traversal — one global best-first heap** (ADR-0017 §2): select the root first and push its children. Each step: pop the child with the highest `capability(P, C_i, q)` — the direction in which its parent is least capable — select it, push its children (if internal), and run carry-compaction. Stop when the budget is exhausted (§4) or the best remaining heap child scores below the optional quality floor τ.
@@ -204,7 +204,7 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 
 | Parameter | Role | Status |
 |---|---|---|
-| `loss_baseline` | median loss over internal nodes (30s walk) | auto-computed, refreshed every 30s |
+| `loss_baseline` | median per-level loss over internal nodes (30s walk) | auto-computed, refreshed every 30s |
 | `fidelity_baseline` | median ‖fidelity‖ over internal nodes (30s walk) | auto-computed, refreshed every 30s |
 | `τ` | optional per-child quality floor (default off) | empirical placeholder (tuning pass on a real KB) |
 | `β` | loss-vs-direction weight (loss-normalized, unit-free) | empirical placeholder — needs re-tuning for the per-child scale |

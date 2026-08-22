@@ -31,13 +31,13 @@ This replaces `select_tree_cut`'s recursive DFS entirely. The online invariant i
 ### 3. Capability formula — per-child
 
 ```
-capability(P, C_i, q) = dot(emb(C_i) + fid(C_i) − emb(P), q_unit) + β · loss(P) / loss_baseline
+capability(P, C_i, q) = dot(emb(C_i) + fid(C_i) − emb(P), q_unit) + β · per_level_loss(P) / loss_baseline
 ```
 
-- Uses `loss(P)` (NOT `loss(C_i)`): clean two-role semantics — the loss term is per-parent "expand here" pressure (constant across the children of P); the directional term is the per-child "expand this one first" signal.
+- Uses `per_level_loss(P)` (NOT `loss(C_i)`): clean two-role semantics — the loss term is per-parent "expand here" pressure (constant across the children of P); the directional term is the per-child "expand this one first" signal.
 - `q_unit` = L2-normalized prompt embedding.
 
-**Key mathematical finding:** the per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean). So `dot(q_unit, fidelity(P)) = mean_i dot(q_unit, emb(C_i) + fid(C_i) − emb(P))` — the old per-parent directional signal is the MEAN of the per-child directional terms. The per-child formula picks the specific child whose direction the prompt cares about instead of averaging. It reuses all stored quantities (emb(P), emb(C_i), fid(C_i), loss(P) per ADR-0009); no new DP, no new storage.
+**Key mathematical finding:** the per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean). So `dot(q_unit, fidelity(P)) = mean_i dot(q_unit, emb(C_i) + fid(C_i) − emb(P))` — the old per-parent directional signal is the MEAN of the per-child directional terms. The per-child formula picks the specific child whose direction the prompt cares about instead of averaging. It reuses all stored quantities (emb(P), emb(C_i), fid(C_i), loss(P) and subtree_depth(P) per ADR-0009); no new DP, no new storage.
 
 **Calibration consequence:** the per-child directional term is on a different scale (a single child vector, not the mean — no cancellation, generally larger magnitude); β will likely need re-tuning; τ (if kept as an optional quality floor) is on a different quantity (per-child score, not per-parent).
 
@@ -83,7 +83,7 @@ Shared constant to remove: `kDefaultArityCap = 7` in `libs/maintain/include/setr
 ### 9. Calibration & API
 
 - `Calibration.tau` → `std::optional<float> tau{std::nullopt}`. Default: no quality floor (budget-only stopping). When present: per-child capability threshold.
-- `capability_score` → per-child: `float capability_score(const Node &parent, const Node &child, const Embedding &q_unit, const Calibration &cal)`. Formula: `dot(q_unit, emb(child) + fid(child) − emb(parent)) + β · loss(parent) / loss_baseline`. The old per-parent `capability_score(node, q_unit, cal)` is removed.
+- `capability_score` → per-child: `float capability_score(const Node &parent, const Node &child, const Embedding &q_unit, const Calibration &cal)`. Formula: `dot(q_unit, emb(child) + fid(child) − emb(parent)) + β · per_level_loss(parent) / loss_baseline`. The old per-parent `capability_score(node, q_unit, cal)` is removed.
 - `is_capable` → removed. The quality-floor check is a one-liner in the heap loop.
 - `select_tree_cut` → `select_tree_cover`, returns `TreeCover`.
 - `retrieve` → returns `TreeCover`.

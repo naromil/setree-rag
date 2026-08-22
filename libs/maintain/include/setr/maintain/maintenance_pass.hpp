@@ -32,11 +32,16 @@ struct MaintainPassResult {
 };
 
 // The 30-second baseline refresh (ADR-0006 §1, §2a): a pure, read-only walk that
-// collects the LOSS and ||fidelity|| of every INTERNAL node (leaves are 0/0 by
-// definition and never counted), takes the lower-middle median of each (even
-// count → index (n-1)/2 — the same convention as the flatten median), persists
-// both via store.save_calibration_baselines, and returns a Calibration whose
+// collects the PER-LEVEL loss (raw loss divided by subtree_depth + 1) and
+// ||fidelity|| of every INTERNAL node (leaves are 0/0 by definition and never
+// counted), takes the lower-middle median of each (even count → index (n-1)/2 —
+// the same convention as the flatten median), persists both via
+// store.save_calibration_baselines, and returns a Calibration whose
 // loss_baseline/fidelity_baseline are refreshed while beta/tau are preserved.
+// The per-level convention keeps the baseline on the same scale as the
+// capability score and the maintenance gates, which normalize raw loss the same
+// way — raw loss is monotone in subtree depth (ADR-0003 §4), so a raw-loss
+// baseline would over-weight deep subtrees.
 //
 // Edge cases and failure modes:
 //   * An empty tree, or a tree with NO internal nodes, has no median: the store

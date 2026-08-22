@@ -18,18 +18,20 @@ struct Calibration {
     // quality floor — budget-only stopping. When present, popping stops when the best
     // remaining heap child scores below it.
     std::optional<float> tau{std::nullopt};
-    float loss_baseline{1.0f};      // median loss over internal nodes (default 1.0)
+    float loss_baseline{1.0f};      // median PER-LEVEL loss over internal nodes (default 1.0)
     float fidelity_baseline{1.0f};  // median ||fidelity|| over internal nodes (default 1.0)
 };
 
 // Per-child capability score (ADR-0017 §3, §9):
-//   capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) / loss_baseline
+//   capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) /
+//   loss_baseline
 // `q_unit` is the L2-normalized prompt embedding. The directional term is per-child —
 // the specific child whose direction the prompt cares about — while the loss term is
 // per-parent "expand here" pressure (constant across P's children). All quantities are
 // stored (ADR-0009): child.own_embedding, child.fidelity, parent.own_embedding,
-// parent.loss. Empty vectors contribute nothing (no directional signal from that
-// component).
+// parent.loss — the loss term normalizes parent.loss per level (per_level_loss,
+// fidelity.hpp) so a deep subtree's accumulated loss does not over-weight the score.
+// Empty vectors contribute nothing (no directional signal from that component).
 float capability_score(const Node &parent, const Node &child, const Embedding &q_unit,
                        const Calibration &cal);
 

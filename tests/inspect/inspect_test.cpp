@@ -686,7 +686,7 @@ void run_health_warnings() {
         inspect::load_inspection(loaded, loss_base, fid_base, std::nullopt, true);
     CHECK(ins.warnings.size() == 2, "health tree must warn exactly 2 times (loss, fidelity)",
           "health warnings");
-    CHECK(ins.warnings[0] == "node 0 loss exceeds 2.0x loss baseline",
+    CHECK(ins.warnings[0] == "node 0 per-level loss exceeds 2.0x loss baseline",
           "node 0 loss 2.5 vs baseline 1.0 must warn", "health warnings");
     CHECK(ins.warnings[1] == "node 1 fidelity exceeds 2.0x fidelity baseline",
           "node 1 fidelity norm ~2.10 vs baseline 1.0 must warn", "health warnings");
@@ -695,7 +695,7 @@ void run_health_warnings() {
 
     const inspect::Inspection zero =
         inspect::load_inspection(loaded, 0.0F, 0.0F, std::nullopt, true);
-    CHECK(!has_warning(zero, "loss exceeds"),
+    CHECK(!has_warning(zero, "per-level loss exceeds"),
           "zero loss baseline must suppress loss warnings (no NaN guard)", "health warnings");
     CHECK(!has_warning(zero, "fidelity exceeds"),
           "zero fidelity baseline must suppress fidelity warnings (no NaN guard)",
@@ -1006,13 +1006,13 @@ void run_format_warnings() {
           "format warnings");
 
     inspect::Inspection ins;
-    ins.warnings = {"node 0 loss exceeds 2.0x loss baseline"};
+    ins.warnings = {"node 0 per-level loss exceeds 2.0x loss baseline"};
     const std::string text = inspect::format_warnings(ins);
     const std::vector<std::string> lines = non_empty_lines(text);
     CHECK(lines.size() == 2, "warnings block must be header + one line per warning",
           "format warnings");
     CHECK(lines[0] == "warnings:", "warnings block must open with 'warnings:'", "format warnings");
-    CHECK(lines[1] == "  node 0 loss exceeds 2.0x loss baseline",
+    CHECK(lines[1] == "  node 0 per-level loss exceeds 2.0x loss baseline",
           "each warning must be indented by two spaces", "format warnings");
 }
 

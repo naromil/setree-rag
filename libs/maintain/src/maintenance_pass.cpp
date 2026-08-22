@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "setr/core/fidelity.hpp"
+
 namespace setr::maintain {
 
 namespace {
@@ -121,7 +123,9 @@ Calibration refresh_baselines(const Tree &tree, setr::core::TreeStore &store,
         return cal;  // no root to walk — skip the store write entirely
     }
 
-    // One read-only walk collecting the internal nodes' loss and ||fidelity||.
+    // One read-only walk collecting the internal nodes' PER-LEVEL loss (raw loss
+    // divided by subtree_depth + 1 — the same convention the capability score
+    // and maintenance gates use) and ||fidelity||.
     std::vector<float> losses;
     std::vector<float> norms;
     for (const NodeId id : collect_all_ids(tree)) {
@@ -129,7 +133,7 @@ Calibration refresh_baselines(const Tree &tree, setr::core::TreeStore &store,
         if (node.is_leaf) {
             continue;  // leaves are 0/0 by definition; only internal nodes count
         }
-        losses.push_back(node.loss);
+        losses.push_back(per_level_loss(node));
         norms.push_back(fidelity_norm(node));
     }
     if (losses.empty()) {

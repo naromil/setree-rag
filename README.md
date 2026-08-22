@@ -78,7 +78,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 - Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request.
 - `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
 - `beta`/`tau`/`alpha_1` must be finite numbers and `alpha_1 >= 0`; `default_budget` is an integer >= 1. `alpha_1` sets the summarizer's ε floor: ε = α₁ · fidelity_baseline.
-- The dynamic baselines (`loss_baseline`, `fidelity_baseline`) are **not** config — they live in the store's calibration table, refreshed by the maintenance walk.
+- The dynamic baselines are **not** config — they live in the store's calibration table, refreshed by the maintenance walk: `loss_baseline` = median per-level loss over internal nodes, `fidelity_baseline` = median ‖fidelity‖ over internal nodes.
 - `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
 
 ## Repository layout

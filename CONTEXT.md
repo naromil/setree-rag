@@ -68,7 +68,7 @@ An optional per-child capability threshold τ. When the best remaining heap chil
 _Avoid_: capable (superseded as standalone term), sufficient, good-enough.
 
 **Capability Score**:
-A scalar computed at query time for a (parent, child) pair: `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) / loss_baseline`. The per-parent directional signal `dot(q_unit, fidelity(P))` is the mean of the per-child directional terms; the per-child formula picks the specific child whose direction the prompt cares about.
+A scalar computed at query time for a (parent, child) pair: `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) / loss_baseline`. The per-parent directional signal `dot(q_unit, fidelity(P))` is the mean of the per-child directional terms; the per-child formula picks the specific child whose direction the prompt cares about.
 _Avoid_: utility, relevance score.
 
 ### Fidelity (build-time per-node signal)
@@ -82,7 +82,7 @@ A node's leaf-centroid — `emb(P) + fid(P)` — a DERIVED quantity, NOT stored 
 _Avoid_: summary embedding (the post-summarize re-embed is a different, LLM-derived quantity the build no longer clusters by).
 
 **Loss**:
-A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). See ADR-0003 §4.
+A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). Because the DP form is a sum over levels it is monotone in subtree depth; consumers therefore use it normalized per level at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` (ADR-0006 §1, Option B). See ADR-0003 §4.
 _Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity).
 
 **Offset-Aware Summarization**:

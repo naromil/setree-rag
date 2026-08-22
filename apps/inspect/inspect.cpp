@@ -25,6 +25,8 @@
 
 #include "sqlite3.h"
 
+#include "setr/core/fidelity.hpp"
+
 #include "inspect.hpp"
 
 namespace setr::inspect {
@@ -442,12 +444,14 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fi
     }
 
     // Per-node health warnings in node id order (walked nodes only; a `wanted`
-    // extra does not participate).
+    // extra does not participate). The loss warning compares PER-LEVEL loss
+    // (raw loss divided by subtree_depth + 1) against the per-level baseline —
+    // the same convention as the capability score and maintenance gates.
     for (const auto &[node_id, index] : state.walked_index) {
         const NodeInfo &info = inspection.nodes[index];
-        if (loss_baseline > 0.0F && info.loss > 2.0F * loss_baseline) {
+        if (loss_baseline > 0.0F && per_level_loss(tree.node(node_id)) > 2.0F * loss_baseline) {
             inspection.warnings.push_back("node " + std::to_string(node_id) +
-                                          " loss exceeds 2.0x loss baseline");
+                                          " per-level loss exceeds 2.0x loss baseline");
         }
         if (fidelity_baseline > 0.0F && info.fidelity_norm > 2.0F * fidelity_baseline) {
             inspection.warnings.push_back("node " + std::to_string(node_id) +

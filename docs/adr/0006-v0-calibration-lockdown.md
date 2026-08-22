@@ -29,10 +29,10 @@ Two cross-cutting disciplines govern the calibration:
 **Amendment (ADR-0017): superseded by the per-child capability score.** The per-parent formula below is replaced. Retrieval no longer makes a per-node binary "capable" decision; it is a global best-first heap (ADR-0017 §2) that pops, for each selected parent, the child with the highest per-child score:
 
 ```
-capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss(P) / loss_baseline
+capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) / loss_baseline
 ```
 
-- Reuses stored quantities only (ADR-0009): `emb(P)` (parent's own embedding), `emb(C_i)` and `fid(C_i)` (child's own embedding and ambient fidelity), `loss(P)` (parent's scalar subtree-deviation). No new DP, no new storage.
+- Reuses stored quantities only (ADR-0009): `emb(P)` (parent's own embedding), `emb(C_i)` and `fid(C_i)` (child's own embedding and ambient fidelity), `loss(P)` and `subtree_depth(P)` (parent's scalar subtree-deviation and its per-level divisor — the loss term is consumed as `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)`). No new DP, no new storage.
 - Two-role semantics: the loss term is per-parent "expand here" pressure (constant across the children of P); the directional term is the per-child "expand this one first" signal.
 - **Key mathematical finding:** `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean), so the old per-parent directional signal `dot(q_unit, fidelity(P))` equals the MEAN of the per-child directional terms. The per-child formula picks the specific child whose direction the prompt cares about instead of averaging.
 - **Calibration changes:** `τ` becomes `std::optional<float>`, default `nullopt` — no quality floor, budget-only stopping; when present it is a per-child capability threshold (popping stops when the best remaining heap child scores below it). `is_capable` is removed — the floor check is a one-liner in the heap loop. `β` will likely need re-tuning: the per-child directional term is on a different scale (a single child vector, not the mean — no cancellation, generally larger magnitude); the default `beta{1.0f}` stays as a placeholder and re-tuning is a separate empirical task (ADR-0017 §9).
@@ -42,17 +42,19 @@ capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · loss
 At query time, for prompt `q` and node `P`:
 
 ```
-capability(P, q) = dot(q_unit, fidelity(P)) + β · loss(P) / loss_baseline
+capability(P, q) = dot(q_unit, fidelity(P)) + β · per_level_loss(P) / loss_baseline
 capable iff capability(P, q) < τ
 ```
 
 Where:
 - `q_unit` is the L2-normalised prompt embedding (ADR-0003 §5).
 - `fidelity(P)` is the node's ambient embedding-vector-valued drift from its subtree leaves (ADR-0003 §1-§3).
-- `loss(P)` is the node's scalar subtree-deviation metric (ADR-0003 §4).
+- `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` is the use-time form of the node's scalar subtree-deviation metric: the DP loss `loss(P)` (ADR-0003 §4) stays the additive sum over levels and is consumed only per-level (see below).
 - `τ` is a **global per-deployment scalar**, tuned empirically. (G2) — not (G1) hard-coded, not (G3) per-node adaptive, not (G4) fully scale-free. (G4) full normalisation is explicitly deferred — optional future calibration ADR, not on the locked v0 roadmap.
 - `β` is a **unit-free scalar placeholder** (deferred to empirical tuning), normalised by `loss_baseline` so it does not need re-tuning when the embedder changes.
-- `loss_baseline = median({ loss(N) : N is an internal node visited in the last periodic walk })`, cached and refreshed every `T_period_baseline` (= 30s, see §5 below).
+- `loss_baseline = median({ per_level_loss(N) : N is an internal node visited in the last periodic walk })`, cached and refreshed every `T_period_baseline` (= 30s, see §5 below).
+
+**Per-level loss at use time (Option B).** The DP loss stays the additive sum over levels — `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)` (ADR-0003 §4) — but every consumer normalizes it by the node's number of levels at use time: `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)`. Raw `loss(P)` is monotone in subtree depth (each level contributes a non-negative term to the sum), so an unnormalized baseline would be biased toward deep subtrees; the per-level form makes the baseline depth-fair — a shallow and a deep subtree with the same per-level deviation compare on equal footing. `subtree_depth` is already a stored field (ADR-0009 §3), so the normalization is pure arithmetic at use time. `fidelity_baseline` needs no such adjustment (‖fidelity‖ is already depth-independent).
 
 **Two corrections to the earlier (B-β) framing** (locked by the user during Q19):
 - `loss_baseline` is computed over **internal nodes ONLY** — not all nodes. Leaves have `fidelity(leaf) = 0` by definition (a leaf is its own representative; no children to drift from) and therefore `loss(leaf) = ||0|| + mean_i 0 = 0`. Including leaves in the median would drag the baseline toward 0 and make β trivially large.
@@ -61,7 +63,7 @@ Where:
 Alternatives rejected:
 - (G1) Hard-coded global τ: not tunable per deployment.
 - (G3) Per-node adaptive τ: requires per-node calibration data; premature for v0.
-- (G4) Full normalisation (`cos(q_unit, fidelity_unit)` + β · loss / loss_baseline, scale-free τ): a clean future option, explicitly deferred. v0 ships (G2).
+- (G4) Full normalisation (`cos(q_unit, fidelity_unit)` + β · per_level_loss / loss_baseline, scale-free τ): a clean future option, explicitly deferred. v0 ships (G2).
 - (B-α) Dimensional β tuned jointly with τ against raw `loss(P)`: requires re-tuning β whenever the embedder changes; the (B-β) loss-normalised form is embedder-independent at fixed β.
 
 ### 2. Offset-Aware Summarizer Parameters — (Eps2-restated) + (α1) + (k1)
@@ -74,7 +76,7 @@ The (Fb″) offset-aware template (ADR-0005 §3) takes three calibration paramet
 
 **Correction over the earlier (Eps2) framing** (locked by the user during Q20): the ε gate tests `||fidelity(C_k)||`, so its baseline should be the pure drift-magnitude distribution (`fidelity_baseline`), not the subtree-aggregated loss distribution (`loss_baseline`). Using `loss_baseline` as the gate reference would compare apples (node-only fidelity magnitude) to oranges (subtree-aggregated loss scaled by children's losses).
 
-This means the periodic walk computes **two side-effect medians** — one over `||fidelity||` and one over `loss` — over the internal nodes it visits. Both cached, both refreshed in lockstep every 30s. The maintenance machinery doesn't get more expensive.
+This means the periodic walk computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep every 30s. The maintenance machinery doesn't get more expensive.
 
 **2b. α — own-fidelity gate threshold (α1).** Locked **α = 0.5**. Internal node `X` is accepted as an anchor candidate iff `||fidelity(X)|| < α · ||fidelity(C_k)||`; otherwise skipped (fall back to lower-ranked candidates or to leaves). Leaves pass trivially (their fidelity is zero by definition).
 
@@ -94,7 +96,7 @@ Alternatives rejected:
 **3a. anomaly-multiplier (RC3 sibling anomaly).** Locked **3×**, computed locally per re-cluster candidate. The gate reads:
 
 ```
-loss(C_k) > 3 × median({ loss(C_j) : j ≠ k, C_j sibling of C_k at C_k's parent })
+per_level_loss(C_k) > 3 × median({ per_level_loss(C_j) : j ≠ k, C_j sibling of C_k at C_k's parent })
 ```
 
 The median is over **siblings of `C_k` at the candidate's parent**, computed per re-cluster candidate, NOT against a global `loss_baseline`. This is the apples-to-apples framing (loss-vs-loss within the same parent context).
@@ -134,7 +136,7 @@ Alternatives rejected:
 
 **TP4 locked.** Two independent cadences:
 
-- **Baseline refresh walk every 30 seconds.** One tree walk + two side-effect median computations (over `||fidelity||` and over `loss`) over internal nodes visited. No LLM cost. Keeps `loss_baseline` and `fidelity_baseline` fresh so capability decisions stay well-calibrated.
+- **Baseline refresh walk every 30 seconds.** One tree walk + two side-effect median computations (over `||fidelity||` and over per-level loss) over internal nodes visited. No LLM cost. Keeps `loss_baseline` and `fidelity_baseline` fresh so capability decisions stay well-calibrated.
 - **Maintenance LLM pass every 5 minutes.** Fires between threshold-triggered events (which are the demand-driven front line per ADR-0004 §3b). The maintenance LLM pass is the *scheduler-of-last-resort* — high-churn subtrees will have already been re-summarized by threshold triggers before the 5-minute tick arrives. Keeps LLM cost aligned with actual LLM cost (only the maintenance pass burns LLM tokens), not with baseline cost (which is arithmetic-only).
 
 Both cadences are per-deployment config with the above as v0 ship defaults.
@@ -143,7 +145,7 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 
 | Parameter | v0 value | Role | Refresh / Config |
 |---|---|---|---|
-| `loss_baseline` | (none — auto-computed) | median `loss(P)` over internal nodes; denominator in capability score | refreshed every 30s periodic walk |
+| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score | refreshed every 30s periodic walk |
 | `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | refreshed every 30s periodic walk |
 | `τ` | none (optional) | per-child capability quality floor; default no floor — budget-only stopping (ADR-0017) | global per-deployment config, `std::optional<float>` |
 | `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score (per-child form — re-tuning pending, ADR-0017) | global, static (unit-free via loss normalisation) |
@@ -163,7 +165,7 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 
 ## What stays locked from earlier ADRs
 
-- **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · loss(P) < τ`). Superseded by the per-child formula (ADR-0017 §3); retained here as the historical structure. This ADR's calibration of β and τ carries over to the per-child form, with β flagged for re-tuning.
+- **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · per_level_loss(P) < τ`). Superseded by the per-child formula (ADR-0017 §3); retained here as the historical structure. This ADR's calibration of β and τ carries over to the per-child form, with β flagged for re-tuning.
 - **ADR-0005 §3** — offset-aware summarizer template structure (Fb″ subtree anchor search + α-gate + T2 soft dedupe + uniform invocation). This ADR specifies the calibration of ε, α, k_anchor; the template itself is unchanged.
 - **ADR-0005 §4** — RC4 state-machine structure (RC3 sibling anomaly + RC2 post-summary floor). This ADR specifies the calibration of anomaly-multiplier, N, k_min, and locks the RC2 post-summary floor formula (R-α) that ADR-0005 §4.2 left as placeholder.
 - **ADR-0004 §2b** — arity ≤ 7 hard cap. REMOVED by ADR-0017; the small-community merge floor is REMOVED by ADR-0020 (singletons carry forward).
@@ -173,7 +175,7 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 
 - **(G1) hard-coded global τ:** not tunable per deployment; (G2) supersedes.
 - **(G3) per-node adaptive τ:** requires per-node calibration data; premature for v0. Future option.
-- **(G4) full normalisation (cos(q_unit, fidelity_unit) + β · loss / loss_baseline):** a clean future option. Explicitly deferred — not on the v0 locked roadmap.
+- **(G4) full normalisation (cos(q_unit, fidelity_unit) + β · per_level_loss / loss_baseline):** a clean future option. Explicitly deferred — not on the v0 locked roadmap.
 - **(B-α) dimensional β tuned against raw `loss(P)`:** requires re-tuning β whenever the embedder changes. (B-β) loss-normalised form is embedder-independent at fixed β.
 - **(Eps1) absolute ε:** requires embedder-specific tuning; (Eps2-restated) scale-adapts via `fidelity_baseline`.
 - **(Eps3) per-node ε = median over C's siblings:** would compute a different baseline per parent; not comparable across the tree. (Eps2-restated) gives one baseline for all nodes.

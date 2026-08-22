@@ -483,10 +483,11 @@ core::Tree make_success_tree() {
 // is id 4):
 //   P(0, {0.5,0.5}) -> C1(1, {5.5,0.5}) -> L1(2, {1,0}), L2(3, {0,1})
 //                      C2(4, {0.5,0.5}) -> D(5, {0.5,0.5}) -> L3(6, {1,0}), L4(7, {0,1})
-// DP result — internal losses {C1: 5.0, C2: 0.0, D: 0.0, P: 2.5}, norms {5.0, 0, 0, 0}:
-// the loss median is sorted{0,0,2.5,5.0}[1] = 0 and the fidelity median is 0, so the
-// refreshed baselines are (0, 0) and C1 (5.0 > 0) plus P (2.5 > 0) fire the gate —
-// while a stale (100, 100) calibration would gate nothing.
+// DP result — internal losses {C1: 5.0, C2: 0.0, D: 0.0, P: 2.5}, norms {5.0, 0, 0, 0};
+// with depths {C1: 1, C2: 2, D: 1, P: 3} the PER-LEVEL losses are {C1: 2.5, C2: 0.0,
+// D: 0.0, P: 0.625}: the loss median is sorted{0,0,0.625,2.5}[1] = 0 and the fidelity
+// median is 0, so the refreshed baselines are (0, 0) and C1 (2.5 > 0) plus P
+// (0.625 > 0) fire the gate — while a stale (100, 100) calibration would gate nothing.
 core::Tree make_skewed_tree() {
     core::Tree t;
     core::Node p;
@@ -661,6 +662,40 @@ void run_refresh_baselines_medians_and_persistence() {
         const auto stored = store.load_calibration_baselines();
         CHECK(floats_close(stored.first, 2.0F) && floats_close(stored.second, 1.5F),
               "the refresh must persist (2.0, 1.5) to the store", "g1a");
+    }
+
+    // (a2) Depth-normalized loss baseline (Option B): refresh_baselines collects
+    // the PER-LEVEL loss of every internal node. The same raw losses {1.0, 2.0,
+    // 4.0} at subtree_depth {0, 1, 3} normalize to per-level {1.0, 1.0, 1.0} —
+    // the median is 1.0, NOT the raw-loss median 2.0. The baseline must share
+    // the per-level convention of the gates that consume it.
+    {
+        const TempDb db;
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree = make_three_level_tree();
+        core::compute_fidelity_loss(tree, 2);  // DP-honest baseline first
+        // Then hand-set the internal nodes' state (root=0, A=1, B=4) — the DP
+        // would overwrite these; subtree_depth is set explicitly.
+        tree.node(0).fidelity = {0.5F, 0.0F};
+        tree.node(0).loss = 1.0F;
+        tree.node(0).subtree_depth = 0;
+        tree.node(1).fidelity = {1.5F, 0.0F};
+        tree.node(1).loss = 2.0F;
+        tree.node(1).subtree_depth = 1;
+        tree.node(4).fidelity = {2.5F, 0.0F};
+        tree.node(4).loss = 4.0F;
+        tree.node(4).subtree_depth = 3;
+
+        const core::Calibration in{0.7F, 0.9F, 1.0F, 1.0F};
+        const core::Calibration out = maintain::refresh_baselines(tree, store, in);
+
+        CHECK(floats_close(out.loss_baseline, 1.0F),
+              "per-level losses {1.0, 1.0, 1.0} must median to 1.0 (not the raw 2.0)", "g1a-depth");
+        CHECK(floats_close(out.fidelity_baseline, 1.5F),
+              "||fidelity|| median of {0.5, 1.5, 2.5} must stay 1.5", "g1a-depth");
+        const auto stored = store.load_calibration_baselines();
+        CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.5F),
+              "the refresh must persist (1.0, 1.5) to the store", "g1a-depth");
     }
 
     // (b) Even count: four internals with ||fidelity|| {0.5, 1.5, 2.5, 3.5}. The
@@ -852,7 +887,7 @@ void run_maintenance_pass_end_to_end() {
         emb.overrides["bad3"] = {0.8F, 0.2F};
         emb.overrides["bad4"] = {0.8F, 0.2F};
         // C1 consumes 2 drafts, C2 consumes 2 drafts; P is then driven by its
-        // flagged children and its step-3 regroup of flagged C1 needs ONE valid
+        // flagged children and its step-2 regroup of flagged C1 needs ONE valid
         // cluster response (which short-circuits: one group holds all of S).
         FakeLLM llm({"bad1", "bad2", "bad3", "bad4", "Group 1: 3; 4"});
         const core::Calibration cal{1.0F, 1.0F, 0.01F, 0.01F};
@@ -883,7 +918,7 @@ void run_maintenance_pass_end_to_end() {
         CHECK(tree.node(1).text == "bad2", "C1's final summary is its second RC2 draft", "g3a");
         CHECK(tree.node(2).text == "bad4", "C2's final summary is its second RC2 draft", "g3a");
         CHECK(tree.node(0).text == "P",
-              "P's step-3 regroup of flagged C1 short-circuits (one group holds "
+              "P's step-2 regroup of flagged C1 short-circuits (one group holds "
               "all of S): P is untouched",
               "g3a");
         CHECK(emb_approx(tree.node(1).own_embedding, make_emb({0.7F, 0.3F})) &&
@@ -962,7 +997,7 @@ void run_per_node_error_isolation() {
         emb.overrides["bad2"] = {0.7F, 0.3F};
         // Post-order visits C1 (id 1) before C2 (id 2): C1 consumes its two drafts,
         // C2's FIRST call is the transport-failure sentinel, and the trailing two
-        // entries are what P's step-3 cluster retry consumes (both malformed ->
+        // entries are what P's step-2 cluster retry consumes (both malformed ->
         // the regroup defers).
         FakeLLM llm({"bad1", "bad2", "!!!THROW!!!", "bad3", "bad4"});
         const core::Calibration cal{1.0F, 1.0F, 0.01F, 0.01F};

@@ -25,7 +25,7 @@ struct MaintainOptions {
                               // descendant X is an eligible anchor only while
                               // ||fidelity(X)|| < alpha · ||fidelity(C)|| (strict).
     float lambda_loss{2.0F};  // needs_maintenance gate multiplier on the loss leg:
-                              // node.loss > lambda_loss · cal.loss_baseline
+                              // per_level_loss(node) > lambda_loss · cal.loss_baseline
                               // (placeholder, ADR-0006 §3).
     float lambda_fid{2.0F};   // needs_maintenance gate multiplier on the
                               // fidelity-magnitude leg:
@@ -59,9 +59,13 @@ struct MaintainResult {
 
 // The RC4 maintenance gate (ADR-0006 §3): a node needs maintenance iff either leg
 // breaches its calibrated baseline —
-//   node.loss > opts.lambda_loss · cal.loss_baseline
+//   per_level_loss(node) > opts.lambda_loss · cal.loss_baseline
 //   || node.fidelity || > opts.lambda_fid · cal.fidelity_baseline
-// A total, pure predicate over stored state: it never throws and never mutates.
+// The loss leg compares the node's PER-LEVEL loss (raw loss divided by
+// subtree_depth + 1) against the per-level loss_baseline: raw loss is monotone
+// in subtree depth (ADR-0003 §4 sums one term per level), so a deep subtree
+// would breach even when every level is clean. A total, pure predicate over
+// stored state: it never throws and never mutates.
 // `||node.fidelity||` is the L2 norm of the stored vector; an EMPTY fidelity
 // contributes norm 0 (leaves, and nodes whose DP has not run, are never gated by
 // the fidelity leg — the sweep skips leaves anyway). The arity leg was removed
@@ -93,9 +97,11 @@ bool needs_maintenance(const setr::core::Node &node, const setr::core::Calibrati
 //
 //   Step 2 — RC3 loss anomaly / flagged child → regroup that child's children.
 //     Find the child C_k of P with the LOWEST NodeId such that
-//     flagged_children.contains(C_k) OR loss(C_k) > 3 · median(loss of P's
-//     children). If none, fall through to step 3. Otherwise regroup C_k's children
-//     S:
+//     flagged_children.contains(C_k) OR per_level_loss(C_k) > 3 ·
+//     median(per_level_loss of P's children). The loss comparison is PER-LEVEL
+//     (raw loss divided by subtree_depth + 1) — raw loss is depth-monotone, so a
+//     deeper child's raw loss would be inflated even when each level is clean.
+//     If none, fall through to step 3. Otherwise regroup C_k's children S:
 //       * S.size() ≥ k_min (5) → the deterministic Leiden path: cluster S via
 //         cluster_children_into_groups (Leiden over the complete graph on
 //         positive-sim pairs — no arity bound; group nodes hold whatever Leiden

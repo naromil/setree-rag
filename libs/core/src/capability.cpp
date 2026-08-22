@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
 #include "setr/core/tree_node.hpp"
 
 namespace setr::core {
@@ -33,16 +34,21 @@ float capability_score(const Node &parent, const Node &child, const Embedding &q
     }
     const float directional = q_unit.dot(Embedding{std::move(direction)});
 
-    // loss(P) / loss_baseline is a scale-adaptive safeguard (ADR-0006 §1): the ratio
-    // keeps β unit-free across embedders. loss_baseline is the median loss over
-    // internal nodes, auto-computed by the periodic walk. In the capable regime the
-    // whole tree is perfectly representative, so loss_baseline is 0 (every internal
-    // node's loss is 0) — dividing by it would yield β·inf/β·NaN and corrupt every
-    // decision. When it is 0 the normalized ratio contributes nothing, so degrade to
-    // a zero loss term and keep the formula exact in the normal (loss_baseline > 0) case.
+    // per_level_loss(P) / loss_baseline is a scale-adaptive safeguard (ADR-0006
+    // §1): the ratio keeps β unit-free across embedders. loss_baseline is the
+    // median PER-LEVEL loss over internal nodes, auto-computed by the periodic
+    // walk. The raw loss(P) is monotone in subtree depth (ADR-0003 §4 sums one
+    // term per level), so a deep subtree would over-weight the loss term even
+    // when every level is clean; normalizing by (subtree_depth + 1) makes the
+    // numerator and the baseline share the same per-level convention. In the
+    // capable regime the whole tree is perfectly representative, so
+    // loss_baseline is 0 (every internal node's loss is 0) — dividing by it
+    // would yield β·inf/β·NaN and corrupt every decision. When it is 0 the
+    // normalized ratio contributes nothing, so degrade to a zero loss term and
+    // keep the formula exact in the normal (loss_baseline > 0) case.
     float loss_ratio = 0.0F;
     if (cal.loss_baseline > 0.0F) {
-        loss_ratio = parent.loss / cal.loss_baseline;
+        loss_ratio = per_level_loss(parent) / cal.loss_baseline;
     }
     const float loss_term = cal.beta * loss_ratio;
     return directional + loss_term;

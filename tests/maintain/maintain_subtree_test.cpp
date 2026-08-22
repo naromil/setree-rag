@@ -410,7 +410,7 @@ core::Tree make_rc2_tree() {
 // G4/G4b regroup arena: P(0) -> C1(1, internal), C2(2, internal), C3(3, internal);
 // C2 -> a(4), b(5), c(6) with the explicit 2-dim embeddings [1,0], [0,1], [0.7,0.7];
 // C1 -> c1a(7); C3 -> c3a(8). Each test hand-sets the stored child losses AFTER the
-// canonical DP — the step-3 gate (3 × median loss, or a flagged child) reads them
+// canonical DP — the step-2 gate (3 × median loss, or a flagged child) reads them
 // BEFORE any summarize, and every summarize ends with a whole-tree recompute that
 // overwrites hand-set values (post-call assertions verify DP mechanics, never the
 // hand-set triggers).
@@ -481,7 +481,7 @@ core::Tree make_g4_tree() {
 
 // G4c k_min arena: P(0) -> C1(1), C2(2), C3(3); C2 has FIVE leaf children
 // (ids 4..8) instead of make_g4_tree's three — the smallest set that routes the
-// step-3 regroup to the deterministic Leiden regroup (|S| ≥ k_min = 5). C1/C3
+// step-2 regroup to the deterministic Leiden regroup (|S| ≥ k_min = 5). C1/C3
 // keep their own leaves at 9/10 (renumbered so 4..8 are free for C2's children).
 core::Tree make_g4c_tree() {
     core::Tree t;
@@ -679,7 +679,7 @@ core::Tree make_flatten_gate_tree() {
 
 // G4f LLM-path P-capacity-gate arena: P(0) with SEVEN children (at the cap) —
 // C1(1), C2(2), C3(3), C4(4) internal plus three leaves (5..7). C2 holds FOUR
-// leaf children (8..11) — |S| = 4 < k_min routes the step-3 regroup to the LLM
+// leaf children (8..11) — |S| = 4 < k_min routes the step-2 regroup to the LLM
 // path. With the sibling losses hand-set to 0.5/3.0/0.5/0.5 the median is 0.5
 // (threshold 1.5) and C2 is the ONLY loss anomaly. The scripted 2-group cluster
 // (both non-singleton) would append ONE new sibling of C2 under P — pushing P
@@ -772,9 +772,10 @@ core::Tree make_llm_p_gate_tree() {
 
 // -----------------------------------------------------------------------------------
 // G1 — needs_maintenance gate (ADR-0006 §3): a pure predicate over stored state —
-// node.loss > lambda_loss · cal.loss_baseline OR ||node.fidelity|| >
-// lambda_fid · cal.fidelity_baseline, both STRICT; an empty fidelity contributes
-// norm 0 and never throws.
+// per_level_loss(node) > lambda_loss · cal.loss_baseline OR ||node.fidelity|| >
+// lambda_fid · cal.fidelity_baseline, both STRICT; the loss leg compares the
+// PER-LEVEL loss (raw loss / (subtree_depth + 1)) against the per-level baseline;
+// an empty fidelity contributes norm 0 and never throws.
 // -----------------------------------------------------------------------------------
 void run_g1_needs_maintenance_gate() {
     const core::Calibration cal;           // loss_baseline = 1, fidelity_baseline = 1
@@ -810,6 +811,26 @@ void run_g1_needs_maintenance_gate() {
         n.loss = 1.0F;
         CHECK(!maintain::needs_maintenance(n, cal, opts), "loss 1 below 2·1 must not breach",
               "g1-below");
+    }
+
+    // Depth-normalized loss leg (Option B): the gate compares PER-LEVEL loss
+    // (raw loss / (subtree_depth + 1)) against the per-level baseline. Raw loss
+    // 5.0 at depth 4 is per-level 1.0 — NOT a breach of 2·1; the same raw loss
+    // at depth 0 is per-level 5.0 — a breach. The raw-loss comparison would
+    // over-weight the deep subtree.
+    {
+        core::Node n;
+        n.loss = 5.0F;
+        n.subtree_depth = 4;
+        CHECK(!maintain::needs_maintenance(n, cal, opts),
+              "raw loss 5.0 at depth 4 (per-level 1.0) must NOT breach 2·1", "g1-depth");
+    }
+    {
+        core::Node n;
+        n.loss = 5.0F;
+        n.subtree_depth = 0;
+        CHECK(maintain::needs_maintenance(n, cal, opts),
+              "raw loss 5.0 at depth 0 (per-level 5.0) must breach 2·1", "g1-depth");
     }
 
     // Empty fidelity (a leaf, or a node the DP has not touched): norm 0, never
@@ -1176,7 +1197,7 @@ void run_g8_leaf_parent_guard() {
 
 // -----------------------------------------------------------------------------------
 // G4 — step 2 RC3 loss-anomaly regroup (ADR-0005 §4.1, ADR-0006 §3a): a child whose
-// stored loss exceeds 3 × the sibling median is regrouped — its children are
+// per-level loss exceeds 3 × the sibling median is regrouped — its children are
 // LLM-clustered and the FIRST non-singleton group re-purposes the anomalous child
 // (its members, then the singleton members in their original relative order). With
 // only ONE non-singleton group in the response no sibling node is materialized:
@@ -1186,7 +1207,7 @@ void run_g8_leaf_parent_guard() {
 void run_g4_rc3_regroup_mechanics() {
     core::Tree tree = make_g4_tree();
     core::compute_fidelity_loss(tree, 2);  // canonical DP state, as in production
-    // Hand-set the stored child losses the step-3 gate reads BEFORE any summarize:
+    // Hand-set the stored child losses the step-2 gate reads BEFORE any summarize:
     // median 0.5 -> 3× = 1.5, so C2's 3.0 breaches the loss-anomaly leg (the only
     // trigger — no flagged children are passed).
     tree.node(1).loss = 0.5F;
@@ -1201,7 +1222,7 @@ void run_g4_rc3_regroup_mechanics() {
     const maintain::MaintainResult res =
         maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
 
-    CHECK(res.regrouped, "C2's loss anomaly must fire the step-3 regroup", "g4-regroup");
+    CHECK(res.regrouped, "C2's loss anomaly must fire the step-2 regroup", "g4-regroup");
     CHECK(!res.flattened && !res.deferred && !res.truncated && !res.restructure_needed,
           "no other flag may fire alongside the regroup", "g4-regroup");
 
@@ -1266,12 +1287,85 @@ void run_g4b_flag_triggers_regroup() {
     const maintain::MaintainResult res = maintain::maintain_subtree(
         tree, emb, llm, maintain::MaintainOptions{}, 0, std::unordered_set<core::NodeId>{2});
 
-    CHECK(res.regrouped, "the flag alone must fire the step-3 regroup", "g4b-flag");
+    CHECK(res.regrouped, "the flag alone must fire the step-2 regroup", "g4b-flag");
     CHECK(!res.flattened && !res.deferred && !res.truncated && !res.restructure_needed,
           "no other flag may fire alongside the regroup", "g4b-flag");
     CHECK(tree.node(2).child_ids == std::vector<core::NodeId>({4, 5, 6}),
           "C2 must be re-purposed exactly as in G4", "g4b-repurpose");
     CHECK(llm.call_count() == 3, "clustering + C2 + P = 3 calls", "g4b-calls");
+}
+
+// -----------------------------------------------------------------------------------
+// G4d — the depth-bias regression (Option B): the step-2 anomaly gate compares
+// PER-LEVEL loss (raw loss / (subtree_depth + 1)), so a DEEPER child's inflated
+// raw loss no longer triggers the regroup when its per-level loss is in line
+// with its siblings. Raw losses {0.5, 3.0, 0.5} at depths {0, 3, 0} give
+// per-level {0.5, 0.75, 0.5}: the raw comparison (3.0 > 3 × median 0.5 = 1.5)
+// would breach C2, the per-level comparison (0.75 ≤ 1.5) does not. delta = 10
+// disables the flatten step (C2's hand-set depth 3 would otherwise breach the
+// depth-anomaly gate); the machine falls through to RC2, which succeeds on the
+// first draft. The contrast block runs the SAME raw losses at uniform depth 0
+// (per-level = raw): there the regroup DOES fire — proving the depth
+// normalization, not the loss values, defused the trigger.
+// -----------------------------------------------------------------------------------
+void run_g4d_depth_normalized_regroup_trigger() {
+    // (a) Deep child, per-level in line: no regroup.
+    {
+        core::Tree tree = make_g4_tree();
+        core::compute_fidelity_loss(tree, 2);  // canonical DP state, as in production
+        // Hand-set the stored child losses AND depths the step-2 gate reads
+        // BEFORE any summarize (depths simulate a deeper subtree; the gate reads
+        // stored state, exactly as it reads stored losses).
+        tree.node(1).loss = 0.5F;
+        tree.node(2).loss = 3.0F;
+        tree.node(3).loss = 0.5F;
+        tree.node(1).subtree_depth = 0;
+        tree.node(2).subtree_depth = 3;
+        tree.node(3).subtree_depth = 0;
+        FakeEmbedder emb(2);
+        emb.overrides["a fact alpha"] = {1.0F, 0.0F};
+        emb.overrides["b fact beta"] = {0.0F, 1.0F};
+        emb.overrides["c fact gamma"] = {0.7F, 0.7F};
+        emb.overrides["d1"] = {0.2F, 0.2F};  // P's draft lands fidelity below the RC2 floor
+        FakeLLM llm({"d1"});
+
+        const maintain::MaintainResult res = maintain::maintain_subtree(
+            tree, emb, llm, maintain::MaintainOptions{.delta = 10}, 0, {});
+
+        CHECK(!res.regrouped,
+              "C2's per-level loss 0.75 must NOT breach 3 × median 0.5 (raw 3.0 would)",
+              "g4d-depth");
+        CHECK(!res.flattened && !res.deferred,
+              "no structural step may fire alongside the skipped regroup", "g4d-depth");
+        CHECK(!res.truncated && !res.restructure_needed,
+              "RC2 must succeed on the first draft (fidelity below the floor)", "g4d-depth");
+        CHECK(llm.call_count() == 1, "exactly one RC2 draft, no clustering call", "g4d-depth");
+        CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3}),
+              "P's children must be untouched (no regroup)", "g4d-depth");
+    }
+
+    // (b) Contrast: the SAME raw losses at uniform depth 0 (per-level = raw) —
+    // C2's 3.0 breaches 3 × median 0.5 = 1.5 and the regroup fires.
+    {
+        core::Tree tree = make_g4_tree();
+        core::compute_fidelity_loss(tree, 2);
+        tree.node(1).loss = 0.5F;
+        tree.node(2).loss = 3.0F;
+        tree.node(3).loss = 0.5F;
+        FakeEmbedder emb(2);
+        emb.overrides["a fact alpha"] = {1.0F, 0.0F};
+        emb.overrides["b fact beta"] = {0.0F, 1.0F};
+        emb.overrides["c fact gamma"] = {0.7F, 0.7F};
+        FakeLLM llm({"Group 1: 4; 5\nGroup 2: 6\n", "d1", "d2", "d3"});
+
+        const maintain::MaintainResult res =
+            maintain::maintain_subtree(tree, emb, llm, maintain::MaintainOptions{}, 0, {});
+
+        CHECK(res.regrouped,
+              "the same raw losses at depth 0 (per-level = raw) must fire the regroup",
+              "g4d-depth");
+        CHECK(llm.call_count() == 3, "clustering + C2 + P = 3 calls", "g4d-depth");
+    }
 }
 
 // -----------------------------------------------------------------------------------
@@ -1285,7 +1379,7 @@ void run_g4b_flag_triggers_regroup() {
 void run_g4c_kmin_regrouped() {
     core::Tree tree = make_g4c_tree();
     core::compute_fidelity_loss(tree, 2);  // canonical DP state, as in production
-    // The step-3 gate reads stored child losses BEFORE any summarize; C2 is the
+    // The step-2 gate reads stored child losses BEFORE any summarize; C2 is the
     // loss anomaly (3.0 > 3 × median(0.5, 0.5, 0.5) = 1.5), exactly as in G4.
     tree.node(1).loss = 0.5F;
     tree.node(2).loss = 3.0F;
@@ -1616,6 +1710,7 @@ int main() {
     run_g8_leaf_parent_guard();
     run_g4_rc3_regroup_mechanics();
     run_g4b_flag_triggers_regroup();
+    run_g4d_depth_normalized_regroup_trigger();
     run_g4c_kmin_regrouped();
     run_g4d_cluster_failure_caught();
     run_g4e_no_change_short_circuits();

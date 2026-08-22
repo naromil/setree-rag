@@ -472,6 +472,51 @@ void run_loss_baseline_zero() {
 }
 
 // -----------------------------------------------------------------------------------
+// (g2) Depth-normalized loss term (Option B): capability_score divides the
+//     parent's raw loss by (subtree_depth + 1) before comparing against the
+//     per-level loss_baseline, so two parents with the SAME raw loss but
+//     different subtree depths produce DIFFERENT loss terms — the deeper parent
+//     contributes less (its loss is spread over more levels). The directional
+//     term is 0 here (empty embeddings, zero fidelity), so the score equals the
+//     loss term exactly; all values are binary-exact.
+// -----------------------------------------------------------------------------------
+void run_per_level_loss_term() {
+    TestEmbedder emb;
+    const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
+    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/std::nullopt, /*loss_baseline=*/2.0F};
+
+    core::Node shallow;  // raw loss 4.0 at subtree_depth 1 -> per-level 2.0
+    shallow.loss = 4.0F;
+    shallow.subtree_depth = 1;
+    core::Node deep;  // raw loss 4.0 at subtree_depth 3 -> per-level 1.0
+    deep.loss = 4.0F;
+    deep.subtree_depth = 3;
+    core::Node child;  // empty embedding/fidelity: no directional contribution
+
+    const float shallow_term =
+        core::capability_score(shallow, child, q_unit, cal);  // 1.0 · (4/2)/2 = 1.0
+    const float deep_term =
+        core::capability_score(deep, child, q_unit, cal);  // 1.0 · (4/4)/2 = 0.5
+    CHECK(shallow_term == 1.0F,
+          "loss 4 at depth 1: per-level 2.0 / baseline 2.0 must be a term of 1.0",
+          "per-level loss");
+    CHECK(deep_term == 0.5F,
+          "loss 4 at depth 3: per-level 1.0 / baseline 2.0 must be a term of 0.5",
+          "per-level loss");
+    CHECK(shallow_term != deep_term,
+          "the same raw loss at different depths must produce different loss terms",
+          "per-level loss");
+
+    // Zero-baseline guard with normalization in place: loss_baseline == 0 still
+    // yields a zero loss term (no NaN/inf) even for a deep parent.
+    const core::Calibration zero{/*beta=*/1.0F, /*tau=*/std::nullopt, /*loss_baseline=*/0.0F};
+    const float zero_score = core::capability_score(deep, child, q_unit, zero);
+    CHECK(std::isfinite(zero_score) && zero_score == 0.0F,
+          "loss_baseline==0 must yield a zero loss term with normalization (no inf/NaN)",
+          "per-level loss zero");
+}
+
+// -----------------------------------------------------------------------------------
 // (h) Fidelity/embedding dimension mismatch must fail fast (logic_error) — the single
 //     boundary check performs it once (no per-node embedding, Major #3).
 // -----------------------------------------------------------------------------------
@@ -1190,6 +1235,7 @@ int main() {
     run_zero_budget();
     run_exact_fit_allowed();
     run_loss_baseline_zero();
+    run_per_level_loss_term();
     run_dimension_mismatch_throws();
     run_empty_tree();
     run_root_over_budget();

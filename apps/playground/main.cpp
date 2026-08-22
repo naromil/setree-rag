@@ -167,7 +167,8 @@ int main() {
             b_mean[d] = (b1[d] + b2[d] + b3[d]) / 3.0F;
         }
         // emb(B) = b_centroid - q_unit  =>  fidelity(B) = b_centroid - emb(B) = q_unit.
-        // capability(B) = dot(q_unit, q_unit) + β·loss(B)/baseline = 1 + β > τ (τ=0.5).
+        // capability(B) = dot(q_unit, q_unit) + β·per_level_loss(B)/baseline = 1 + 0.5β > τ
+        // (τ=0.5).
         for (std::size_t d = 0; d < kDim; ++d) {
             b_mean[d] -= q_unit.values[d];
         }
@@ -190,6 +191,7 @@ int main() {
     // ========================================================================
     std::cout << "=== Additive fidelity/loss DP (dim=" << kDim << ") ===\n";
     core::compute_fidelity_loss(tree, kDim);
+    core::compute_subtree_depths(tree);
     print_fidelity(tree, kRoot, 0);
 
     // ========================================================================

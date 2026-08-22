@@ -50,7 +50,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 - `Tree` — flat index-based arena; `NodeId` is the arena index (stable across load/save cycles, ADR-0010); `add_node` hands out ids from a monotonic counter and returns them, and the tree maintains/exposes `size()`, `max_id()`, `leaf_count()`, `internal_count()`.
 - `Embedding` — float vector + normalize/dot/cosine.
 - Fidelity DP: `fidelity(P) = mean_i emb(child_i) − emb(P) + mean_i fidelity(child_i)`; `loss(P) = ‖fidelity(P)‖ + mean_i loss(child_i)`; leaves 0/0 (ADR-0003, ADR-0009). Whole-tree recompute `compute_fidelity_loss(tree, d_emb)` + `compute_subtree_depths(tree)` after every change.
-- Capability (per child): `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β·loss(P)/loss_baseline` — the per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P)`, so `dot(q_unit, fidelity(P))` is the mean of those terms; the per-child form picks the specific child the prompt's direction cares about. Stopping also honors the optional per-child quality floor τ (default off); zero-baseline guard (loss term → 0, no NaN) (ADR-0003 §5, ADR-0006 §1, ADR-0017 §3).
+- Capability (per child): `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β·per_level_loss(P)/loss_baseline` — the per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P)`, so `dot(q_unit, fidelity(P))` is the mean of those terms; the per-child form picks the specific child the prompt's direction cares about. Stopping also honors the optional per-child quality floor τ (default off); zero-baseline guard (loss term → 0, no NaN) (ADR-0003 §5, ADR-0006 §1, ADR-0017 §3).
 
 ### 3.2 Query surface (online)
 
@@ -68,7 +68,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 - `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
 - `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
 - `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
-- `refresh_baselines(tree, store, cal) → Calibration` — 30s internal-node medians → loss_baseline/fidelity_baseline persisted.
+- `refresh_baselines(tree, store, cal) → Calibration` — 30s internal-node medians (per-level loss, ‖fidelity‖) → loss_baseline/fidelity_baseline persisted.
 - `run_maintenance_pass(...) → MaintainPassResult` — per-node error isolation (only std::runtime_error caught), one save per pass.
 - `trigger_maintain(...)` — refresh baselines, then run the pass.
 - `TargetLLM` abstract interface + `OpenAiCompatibleLlm` — one client covers cloud and local via required `base_url`; bounded transient-only retries (ADR-0011).
@@ -83,7 +83,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ## 5. Calibration
 
-- **Auto (30s walk):** `loss_baseline`, `fidelity_baseline` — medians over internal nodes, persisted to the calibration table.
+- **Auto (30s walk):** `loss_baseline` (median per-level loss), `fidelity_baseline` (median ‖fidelity‖) — medians over internal nodes, persisted to the calibration table.
 - **Empirical placeholders (tuning pass on a real KB):** τ (optional quality floor, default off), β (needs re-tuning for the per-child scale), α₁.
 - **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; k = 32; 30s/5min cadence (ADR-0006).
 

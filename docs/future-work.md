@@ -10,7 +10,7 @@ The biggest open item. Everything in the calibration pool (ADR-0006) ships at a 
 
 1. **τ, β, α₁ — the three empirical placeholders** (*open*). τ (the optional per-child quality floor — default off) and β (loss-vs-direction weight) shape the capability score; α₁ sets the offset-aware summarizer's fidelity floor ε = α₁·fidelity_baseline. All three are locked in structure, uncalibrated in value (ADR-0006 §1, §2); β additionally needs re-tuning for the per-child directional scale (item 2).
 2. **β re-tuning — per-child directional scale** (*open*, ADR-0017 §3/§9). The per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is on a different scale from the old per-parent mean — a single child vector, no cancellation, generally larger magnitude — so `beta{1.0f}` stays a placeholder until a calibration round on a real knowledge base.
-3. **Maintenance-gate lambdas λ_l = λ_f = 2.0** (*open*). The `needs_maintenance` OR-gate (loss > λ_l·loss_baseline OR ‖fidelity‖ > λ_f·fidelity_baseline) uses unitless placeholder multipliers; same empirical pool as (1).
+3. **Maintenance-gate lambdas λ_l = λ_f = 2.0** (*open*). The `needs_maintenance` OR-gate (per-level loss > λ_l·loss_baseline OR ‖fidelity‖ > λ_f·fidelity_baseline) uses unitless placeholder multipliers; same empirical pool as (1).
 4. **Re-summarization threshold formula** (*open*). Threshold-triggered early re-summary (a ‖fidelity‖/loss breach scheduling re-summarization before the periodic pass) is designed at the mechanism level (ADR-0004 §3b) but the exact trigger formula was never pinned.
 
 ## B. Product surfaces promised in the topology

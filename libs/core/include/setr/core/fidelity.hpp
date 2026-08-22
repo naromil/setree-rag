@@ -77,4 +77,19 @@ void compute_subtree_fidelity_loss(Tree &tree, NodeId id, std::size_t d_emb);
 //                          relies on, so the two passes can share one guard style)
 void compute_subtree_depths(Tree &tree);
 
+// The per-level loss of a node — the depth-normalized form of the stored loss,
+// used at USE TIME (capability scoring, maintenance gates, baselines). loss(P)
+// sums one term per level (ADR-0003 §4), so it is monotone in subtree depth: a
+// deep subtree accumulates loss even when every level is clean. Dividing by
+// (subtree_depth + 1) yields the mean per-level deviation, the convention every
+// loss comparison shares. A stale/unset subtree_depth (0) degrades to raw loss
+// (divide by 1) — the pre-normalization behavior. Leaves yield 0 (their loss is
+// 0 by definition).
+//
+// @param node the node whose stored loss is normalized
+// @return node.loss / (node.subtree_depth + 1)
+inline float per_level_loss(const Node &node) {
+    return node.loss / (static_cast<float>(node.subtree_depth) + 1.0F);
+}
+
 }  // namespace setr::core
