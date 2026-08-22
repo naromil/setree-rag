@@ -8,7 +8,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up over their leaf-centroids (exact kNN + Leiden), with all summaries generated in a single deferred pass, into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
 - **Query time:** the prompt is embedded once and the tree is walked greedily from a single global best-first heap. Each step pops the child with the highest per-child **capability score** (the direction in which its parent is least capable) and selects it. The result is a **tree cover** — every leaf covered at least once, with carried nodes (all their children selected) hidden from output — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
-- **Maintenance time:** an AI maintainer re-summarizes and re-clusters driven by metric gates (depth anomalies, sibling-loss anomalies, re-summary floors), while a periodic walk keeps the calibration baselines fresh. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
+- **Maintenance time:** an AI maintainer re-summarizes and re-clusters driven by metric gates (depth anomalies, sibling-loss anomalies, re-summary floors), while the calibration baselines refresh automatically after every tree-modifying operation. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
 
 ## Quickstart
 
@@ -78,7 +78,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 - Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request.
 - `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
 - `beta`/`tau`/`alpha_1` must be finite numbers and `alpha_1 >= 0`; `default_budget` is an integer >= 1. `alpha_1` sets the summarizer's ε floor: ε = α₁ · fidelity_baseline.
-- The dynamic baselines are **not** config — they live in the store's calibration table, refreshed by the maintenance walk: `loss_baseline` = median per-level loss over internal nodes, `fidelity_baseline` = median ‖fidelity‖ over internal nodes.
+- The dynamic baselines are **not** config — they live in the store's calibration table, refreshed automatically after every tree-modifying operation (build, insert, maintain): `loss_baseline` = median per-level loss over internal nodes, `fidelity_baseline` = median ‖fidelity‖ over internal nodes.
 - `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
 
 ## Repository layout

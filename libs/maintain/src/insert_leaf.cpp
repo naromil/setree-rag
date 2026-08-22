@@ -9,6 +9,7 @@
 
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
 
 namespace setr::maintain {
 
@@ -250,6 +251,11 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
 
     // Persist the mutated tree (R2-a: the save happens inside insert_leaf).
     store.save_tree(tree);
+
+    // Mutation-driven calibration (ADR-0006 §1/§2a): refresh the baselines over
+    // the mutated tree and persist them. The return value is discarded — the
+    // store write is the point; callers reload from the store.
+    (void)refresh_baselines(tree, store, core::Calibration{});
 
     return InsertResult{leaf_id, std::move(affected_path)};
 }

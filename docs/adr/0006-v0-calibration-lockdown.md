@@ -19,7 +19,7 @@ This ADR locks the full v0 calibration pool. The design is fully specced for v0 
 
 Two cross-cutting disciplines govern the calibration:
 
-1. **Scale-adaptivity via two auto-computed baselines, refreshed on the same periodic walk.** No absolute-scale constants hard-coded per embedder; calibrations that would otherwise need embedder-specific tuning instead reference one of two medians computed over internal nodes during the periodic walk.
+1. **Scale-adaptivity via two auto-computed baselines, refreshed after every tree-modifying operation.** No absolute-scale constants hard-coded per embedder; calibrations that would otherwise need embedder-specific tuning instead reference one of two medians computed over internal nodes by the mutation-driven refresh.
 2. **Local sibling-median framing for tree-internal gates.** RC3 sibling anomaly, RC2 post-summary floor: both compute medians over the candidate's own siblings at the same parent, not against global baselines. Apples-to-apples (loss-vs-loss, fidelity-vs-fidelity within the same parent context).
 
 ## Decisions
@@ -52,13 +52,13 @@ Where:
 - `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` is the use-time form of the node's scalar subtree-deviation metric: the DP loss `loss(P)` (ADR-0003 §4) stays the additive sum over levels and is consumed only per-level (see below).
 - `τ` is a **global per-deployment scalar**, tuned empirically. (G2) — not (G1) hard-coded, not (G3) per-node adaptive, not (G4) fully scale-free. (G4) full normalisation is explicitly deferred — optional future calibration ADR, not on the locked v0 roadmap.
 - `β` is a **unit-free scalar placeholder** (deferred to empirical tuning), normalised by `loss_baseline` so it does not need re-tuning when the embedder changes.
-- `loss_baseline = median({ per_level_loss(N) : N is an internal node visited in the last periodic walk })`, cached and refreshed every `T_period_baseline` (= 30s, see §5 below).
+- `loss_baseline = median({ per_level_loss(N) : N is an internal node visited by the last refresh })`, cached and refreshed as the automatic next step of every tree-modifying operation (build, insert, maintain; see §5 below).
 
 **Per-level loss at use time (Option B).** The DP loss stays the additive sum over levels — `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)` (ADR-0003 §4) — but every consumer normalizes it by the node's number of levels at use time: `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)`. Raw `loss(P)` is monotone in subtree depth (each level contributes a non-negative term to the sum), so an unnormalized baseline would be biased toward deep subtrees; the per-level form makes the baseline depth-fair — a shallow and a deep subtree with the same per-level deviation compare on equal footing. `subtree_depth` is already a stored field (ADR-0009 §3), so the normalization is pure arithmetic at use time. `fidelity_baseline` needs no such adjustment (‖fidelity‖ is already depth-independent).
 
 **Two corrections to the earlier (B-β) framing** (locked by the user during Q19):
 - `loss_baseline` is computed over **internal nodes ONLY** — not all nodes. Leaves have `fidelity(leaf) = 0` by definition (a leaf is its own representative; no children to drift from) and therefore `loss(leaf) = ||0|| + mean_i 0 = 0`. Including leaves in the median would drag the baseline toward 0 and make β trivially large.
-- `loss_baseline` is refreshed on the **existing periodic walk** (per ADR-0004 §3b's M4 model), NOT on a separate "rebuild pass." There is no separate rebuild in v0; the periodic walk already runs.
+- `loss_baseline` is refreshed as the **automatic next step of every tree-modifying operation** (per ADR-0004 §3b's M4 model), NOT on a separate "rebuild pass." There is no separate rebuild in v0; build, insert, and maintain already refresh it as part of their flow.
 
 Alternatives rejected:
 - (G1) Hard-coded global τ: not tunable per deployment.
@@ -71,12 +71,12 @@ Alternatives rejected:
 The (Fb″) offset-aware template (ADR-0005 §3) takes three calibration parameters:
 
 **2a. ε — per-child fidelity floor (Eps2-restated).** ε = α₁ · `fidelity_baseline`, where:
-- `fidelity_baseline = median({ ||fidelity(N)|| : N is an internal node visited in the last periodic walk })`, cached and refreshed on the same periodic walk as `loss_baseline` (every `T_period_baseline` = 30s).
+- `fidelity_baseline = median({ ||fidelity(N)|| : N is an internal node visited by the last refresh })`, cached and refreshed as the automatic next step of every tree-modifying operation (build, insert, maintain).
 - `α₁` is a **unitless scalar placeholder** (deferred to empirical tuning). The ε gate reads: a child `C_k` contributes anchors to the offset-aware prompt iff `||fidelity(C_k)|| ≥ α₁ · fidelity_baseline`.
 
 **Correction over the earlier (Eps2) framing** (locked by the user during Q20): the ε gate tests `||fidelity(C_k)||`, so its baseline should be the pure drift-magnitude distribution (`fidelity_baseline`), not the subtree-aggregated loss distribution (`loss_baseline`). Using `loss_baseline` as the gate reference would compare apples (node-only fidelity magnitude) to oranges (subtree-aggregated loss scaled by children's losses).
 
-This means the periodic walk computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep every 30s. The maintenance machinery doesn't get more expensive.
+This means every tree-modifying operation computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep after every mutation. The maintenance machinery doesn't get more expensive.
 
 **2b. α — own-fidelity gate threshold (α1).** Locked **α = 0.5**. Internal node `X` is accepted as an anchor candidate iff `||fidelity(X)|| < α · ||fidelity(C_k)||`; otherwise skipped (fall back to lower-ranked candidates or to leaves). Leaves pass trivially (their fidelity is zero by definition).
 
@@ -132,21 +132,20 @@ Alternatives rejected:
 
 **Arity constraint interaction (superseded by ADR-0017):** the arity ≤ 7 cap is removed, so no post-hoc re-partition exists. A flat community of any size is legal when Leiden does not split it (ADR-0017 §7); singleton communities carry forward to the next level's Leiden instead of being force-merged (ADR-0020).
 
-### 5. T_period — (TP4) Two-Tier Cadence
+### 5. T_period — (TP4) Maintenance Cadence
 
-**TP4 locked.** Two independent cadences:
+**TP4 locked (amended by slice B7).** One host-driven cadence:
 
-- **Baseline refresh walk every 30 seconds.** One tree walk + two side-effect median computations (over `||fidelity||` and over per-level loss) over internal nodes visited. No LLM cost. Keeps `loss_baseline` and `fidelity_baseline` fresh so capability decisions stay well-calibrated.
-- **Maintenance LLM pass every 5 minutes.** Fires between threshold-triggered events (which are the demand-driven front line per ADR-0004 §3b). The maintenance LLM pass is the *scheduler-of-last-resort* — high-churn subtrees will have already been re-summarized by threshold triggers before the 5-minute tick arrives. Keeps LLM cost aligned with actual LLM cost (only the maintenance pass burns LLM tokens), not with baseline cost (which is arithmetic-only).
+- **Maintenance LLM pass every 5 minutes.** Fires between threshold-triggered events (which are the demand-driven front line per ADR-0004 §3b). The maintenance LLM pass is the *scheduler-of-last-resort* — high-churn subtrees will have already been re-summarized by threshold triggers before the 5-minute tick arrives. Keeps LLM cost aligned with actual LLM cost (only the maintenance pass burns LLM tokens).
 
-Both cadences are per-deployment config with the above as v0 ship defaults.
+The maintenance cadence is per-deployment config with 5min as the v0 ship default.
 
 ## v0 Calibration Pool — Final Locked State
 
 | Parameter | v0 value | Role | Refresh / Config |
 |---|---|---|---|
-| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score | refreshed every 30s periodic walk |
-| `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | refreshed every 30s periodic walk |
+| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score | auto-computed; refreshed after every tree-modifying operation (build, insert, maintain) |
+| `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | auto-computed; refreshed after every tree-modifying operation (build, insert, maintain) |
 | `τ` | none (optional) | per-child capability quality floor; default no floor — budget-only stopping (ADR-0017) | global per-deployment config, `std::optional<float>` |
 | `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score (per-child form — re-tuning pending, ADR-0017) | global, static (unit-free via loss normalisation) |
 | `α₁` | placeholder — defer to empirical | per-child fidelity floor ratio: ε = α₁ · fidelity_baseline | global, static (unit-free via fidelity normalisation) |
@@ -158,10 +157,9 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 | `k_min` | 5 | Leiden→LLM fallback threshold | global, static |
 | `resolution` | 1.0 | Leiden cluster resolution | per-deployment config |
 | HNSW knobs | M=16, ef_construction=200, ef_search=50, k=32 | HNSW graph construction / search depth | lib-internal, not exposed |
-| `T_period_baseline` | 30s | baseline refresh walk cadence | per-deployment config |
 | `T_period_maintenance` | 5min | maintenance LLM pass cadence | per-deployment config |
 
-**Net: only `(α₁, β, τ)` need an empirical tuning step once the system runs on a real KB.** Everything else either ships at a defensible default or auto-adapts via the periodic walk.
+**Net: only `(α₁, β, τ)` need an empirical tuning step once the system runs on a real KB.** Everything else either ships at a defensible default or auto-adapts via the mutation-driven refresh.
 
 ## What stays locked from earlier ADRs
 
@@ -186,11 +184,11 @@ Both cadences are per-deployment config with the above as v0 ship defaults.
 
 ## Consequences
 
-1. **Only three parameters need empirical tuning (`α₁, β, τ`).** Everything else ships at a defensible default or auto-adapts via the periodic walk. This is a small calibration surface — a single empirical tuning pass can lock all three concurrently.
+1. **Only three parameters need empirical tuning (`α₁, β, τ`).** Everything else ships at a defensible default or auto-adapts via the mutation-driven refresh. This is a small calibration surface — a single empirical tuning pass can lock all three concurrently.
 
-2. **Embedder swaps don't trigger recalibration of β or α₁.** Both are normalised by auto-computed baselines (`loss_baseline`, `fidelity_baseline`) that re-derive on the next 30s walk after an embedder change. Only `τ` is potentially embedder-sensitive (because the un-normalised fidelity direction can shift scale when the embedder changes); for v0 this is acceptable under (G2)'s per-deployment tuning model.
+2. **Embedder swaps don't trigger recalibration of β or α₁.** Both are normalised by auto-computed baselines (`loss_baseline`, `fidelity_baseline`) that re-derive on the next mutation's refresh after an embedder change. Only `τ` is potentially embedder-sensitive (because the un-normalised fidelity direction can shift scale when the embedder changes); for v0 this is acceptable under (G2)'s per-deployment tuning model.
 
-3. **The two periodic-walk medians are the calibration substrate.** One tree walk produces both `loss_baseline` and `fidelity_baseline` as side-effects; both cache cleanly across the 30s interval. This means capability and offset-aware decisions share the same calibration source — they don't drift apart from each other.
+3. **The two mutation-refresh medians are the calibration substrate.** One refresh walk produces both `loss_baseline` and `fidelity_baseline` as side-effects; both cache cleanly between mutations. This means capability and offset-aware decisions share the same calibration source — they don't drift apart from each other.
 
 4. **Maintenance is fully metric-gated.** Every maintainer action (re-summarize or re-cluster) is a response to a concrete metric breach. No LLM-judgement in any trigger; the LLM only generates content once a metric has invoked it. (This consequence was already stated in ADR-0005 §6 Consequence 1; this ADR fills in the concrete metric formulas that ADR-0005 left as placeholders.)
 
@@ -206,7 +204,7 @@ None at the ADR level. The three empirical placeholders (`α₁, β, τ`) are de
 - ADR-0003 Open Questions "Threshold τ and β calibration" — resolved by this ADR §1.
 - ADR-0005 §3 — offset-aware summarizer template (this ADR calibrates its ε, α, k_anchor).
 - ADR-0005 §4 — RC4 state-machine (this ADR calibrates its anomaly-multiplier, N, k_min, re-summary floor).
-- ADR-0005 §5 — query-time latency budget (the 30s baseline cadence here is the cheaper tier; the 5min maintenance cadence is the expensive tier; both consistent with L4).
+- ADR-0005 §5 — query-time latency budget (the mutation-driven baseline refresh here is the cheaper tier — arithmetic-only, no LLM; the 5min maintenance cadence is the expensive tier; both consistent with L4).
 - ADR-0004 §2b — arity ≤ 7 hard cap (removed by ADR-0017; the merge floor it bounded is removed by ADR-0020).
 - RUMS (Fisher et al., arXiv 2604.14473, 2026) — Pearson ceiling warning; motivates the conservative threshold-model choice (G2 rather than (G4) scale-free).
 
@@ -226,7 +224,7 @@ Date: 2026-08-08
 
 ADR-0006 §2a left α₁ as an empirical placeholder with no shipped value. Slice B6 ships the static-config default **α₁ = 1.0** (`calibration.alpha_1` in the startup JSON, CLI > file > defaults) and wires it into the MCP `trigger_maintain` handler: the summarizer ε is now computed as **ε = α₁ · fidelity_baseline** from the live in-memory calibration at handler entry — previously the handler ran `MaintainOptions{}`, which defaulted ε to 0.0.
 
-1. **Behavior change on pass 1 after boot.** With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last walk's medians. The ≤1 pass lag is KEPT deliberately: `trigger_maintain` refreshes the baselines internally first — the pass's own gates run on fresh medians, while ε carries the calibration from the previous reload.
+1. **Behavior change on pass 1 after boot.** With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last mutation's refresh medians. The ≤1 pass lag is KEPT deliberately: `trigger_maintain` refreshes the baselines internally first — the pass's own gates run on fresh medians, while ε carries the calibration from the last mutation's refresh (the calibration is reloaded after every tree-modifying operation, so ε is never more than one mutation stale).
 2. **α₁ remains an empirical placeholder in value.** 1.0 is the shipped default, overridable per deployment via config; the eventual calibration pass (ADR-0006 Consequence 1) can change it with no code change.
 3. **No maintain-library API change.** ε stays caller-supplied per `maintain_subtree.hpp` (the `MaintainOptions.epsilon` field); only the app-side handler computes the calibrated form.
 
@@ -244,3 +242,15 @@ The E15 benchmark harness (`apps/benchmark`, `setr-benchmark`) now measures the 
 2. **Exact kNN remains the v0 algorithm until a rung is flagged.** No change to slice-4f clause 1: brute-force cosine similarity over L2-normalized embeddings, `O(n²·d)`, `k = 32`, similarity clamped at 0, ties to lowest NodeId.
 3. **The HNSW knob contract is unchanged** (slice-4f clause 2): `M = 16`, `ef_construction = 200`, `ef_search = 50`, `k = 32` — only the index becomes approximate; the neighborhood-size contract that shapes the tree is preserved exactly.
 4. **The E14 latency budget is measured per rung as well.** The harness reports `query_total` P50/P99 over held-out queries per size (PASS iff P50 ≤ 100 ms and P99 ≤ 1000 ms), turning the ADR-0005 §5 analytic budget into a measurement as corpora scale.
+
+## Amendment (slice B7): mutation-driven baseline refresh
+
+Date: 2026-08-22
+
+`loss_baseline` and `fidelity_baseline` are no longer refreshed on a periodic 30s walk. They are now refreshed as the **automatic next step of every tree-modifying operation**: `refresh_baselines` runs at the end of `build_tree`, `insert_leaf`, and `run_maintenance_pass`. `trigger_maintain` keeps its pre-pass refresh so the pass's own gates run on fresh medians.
+
+1. **The 30s periodic walk is removed.** It never existed in code — `refresh_baselines`' only caller was `trigger_maintain`. Baselines now refresh exactly when the tree changes, which is when calibration-relevant medians can shift; a quiet tree needs no refresh.
+2. **The 5-minute maintenance cadence remains host-driven.** `run_maintenance_pass` stays on the host-owned 5min cadence (per-deployment config, ADR-0004 §3b / slice 4e); it is unchanged except that it now ends by refreshing the baselines.
+3. **ε and the capability score always read post-mutation medians.** Because every build/insert/maintain ends with a refresh, the stored calibration is never older than the last mutation; capability and offset-aware decisions share one fresh calibration source.
+
+**Failure window: the baseline refresh is a second store write after `save_tree`.** The end-of-operation refresh runs after `store.save_tree` has already succeeded, so its calibration write is a second store write. If `save_calibration_baselines` throws — rare, same SQLite file, so disk-full/I/O only — the tree is persisted with stale baselines and the in-memory tree is not adopted by the caller (the exception propagates). This partial-persistence divergence self-heals on the next tree-modifying operation, which refreshes the baselines again; fail-fast propagation is intentional and unchanged.

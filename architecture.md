@@ -68,7 +68,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 - `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
 - `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
 - `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
-- `refresh_baselines(tree, store, cal) → Calibration` — 30s internal-node medians (per-level loss, ‖fidelity‖) → loss_baseline/fidelity_baseline persisted.
+- `refresh_baselines(tree, store, cal) → Calibration` — internal-node medians (per-level loss, ‖fidelity‖), refreshed after every mutation → loss_baseline/fidelity_baseline persisted.
 - `run_maintenance_pass(...) → MaintainPassResult` — per-node error isolation (only std::runtime_error caught), one save per pass.
 - `trigger_maintain(...)` — refresh baselines, then run the pass.
 - `TargetLLM` abstract interface + `OpenAiCompatibleLlm` — one client covers cloud and local via required `base_url`; bounded transient-only retries (ADR-0011).
@@ -79,13 +79,13 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 **Query path (per prompt):** embed prompt once (~10ms) → pop children from a global best-first heap by per-child capability (least-capable-parent-first), selecting each and pushing its children → carry-compact → stop on budget or the optional quality floor → TreeCover → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
 
-**Maintenance path (host-owned timer):** every 30s `refresh_baselines` (pure arithmetic); every 5min `run_maintenance_pass` (gate → re-summarize → flatten/regroup/defer; errors isolated; one save); `insert_leaf` runs synchronously on each new atomic fact (pure arithmetic + save).
+**Maintenance path (host-owned timer):** every 5min `run_maintenance_pass` (gate → re-summarize → flatten/regroup/defer; errors isolated; one save); `refresh_baselines` (pure arithmetic) runs automatically at the end of every tree-modifying operation (build, insert, maintain); `insert_leaf` runs synchronously on each new atomic fact (pure arithmetic + save).
 
 ## 5. Calibration
 
-- **Auto (30s walk):** `loss_baseline` (median per-level loss), `fidelity_baseline` (median ‖fidelity‖) — medians over internal nodes, persisted to the calibration table.
+- **Auto (after every tree-modifying operation):** `loss_baseline` (median per-level loss), `fidelity_baseline` (median ‖fidelity‖) — medians over internal nodes, persisted to the calibration table.
 - **Empirical placeholders (tuning pass on a real KB):** τ (optional quality floor, default off), β (needs re-tuning for the per-child scale), α₁.
-- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; k = 32; 30s/5min cadence (ADR-0006).
+- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; k = 32; 5min maintenance cadence (ADR-0006); baselines refresh after every mutation.
 
 ## 6. Latency budget and invariants
 

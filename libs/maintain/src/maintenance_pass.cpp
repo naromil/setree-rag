@@ -173,11 +173,18 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     MaintainPassResult result;
     if (tree.empty()) {
         store.save_tree(tree);  // an empty tree persists harmlessly (replace-all)
+        // Mutation-driven calibration: an empty tree has no median, so the
+        // refresh skips its write and returns cal unchanged.
+        (void)refresh_baselines(tree, store, cal);
         return result;
     }
     std::unordered_set<NodeId> flagged;
     pass_from(tree, embedder, llm, cal, opts, tree.root(), flagged, result);
     store.save_tree(tree);  // persists ONCE at the end — partial progress survives
+    // Mutation-driven calibration (ADR-0006 §1/§2a): refresh the baselines over
+    // the post-pass tree and persist them. The return value is discarded — the
+    // store write is the point; callers reload from the store.
+    (void)refresh_baselines(tree, store, cal);
     return result;
 }
 

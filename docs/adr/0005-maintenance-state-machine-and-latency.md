@@ -107,7 +107,7 @@ The following bullets were pooled for calibration in earlier drafts. ADR-0006 re
 
 - **`τ` (capability threshold)** — RESOLVED by ADR-0006 §1 — (G2) global per-deployment scalar; placeholder, defer to empirical tuning.
 - **`β` (loss-vs-direction scalar weight)** — RESOLVED by ADR-0006 §1 — (B-β) unit-free β via loss normalisation (`β · per_level_loss(P) / loss_baseline`); placeholder, defer to empirical tuning.
-- **`T_period` (maintenance pass cadence)** — RESOLVED by ADR-0006 §5 — (TP4) two-tier: 30s baseline-refresh walk + 5min maintenance LLM pass.
+- **`T_period` (maintenance pass cadence)** — RESOLVED by ADR-0006 §5 — (TP4, amended by ADR-0006 slice B7) single host-driven 5min maintenance LLM pass; baselines refresh automatically after every tree-modifying operation.
 - **`k_min` (small-set LLM-clustering threshold)** — RESOLVED by ADR-0006 §3d — locked at 5.
 - **`ε` (offset-aware fidelity floor)** — RESOLVED by ADR-0006 §2a — (Eps2-restated) `ε = α₁ · fidelity_baseline`; α₁ placeholder.
 - **`k_anchor` (anchor count per child)** — RESOLVED by ADR-0006 §2c — locked at 3.

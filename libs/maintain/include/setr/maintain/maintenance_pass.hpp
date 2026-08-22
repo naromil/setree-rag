@@ -31,8 +31,8 @@ struct MaintainPassResult {
     bool restructure_pending{false};  // any node asked its parent to regroup it
 };
 
-// The 30-second baseline refresh (ADR-0006 §1, §2a): a pure, read-only walk that
-// collects the PER-LEVEL loss (raw loss divided by subtree_depth + 1) and
+// The mutation-driven baseline refresh (ADR-0006 §1, §2a): a pure, read-only walk
+// that collects the PER-LEVEL loss (raw loss divided by subtree_depth + 1) and
 // ||fidelity|| of every INTERNAL node (leaves are 0/0 by definition and never
 // counted), takes the lower-middle median of each (even count → index (n-1)/2 —
 // the same convention as the flatten median), persists both via
@@ -42,6 +42,11 @@ struct MaintainPassResult {
 // capability score and the maintenance gates, which normalize raw loss the same
 // way — raw loss is monotone in subtree depth (ADR-0003 §4), so a raw-loss
 // baseline would over-weight deep subtrees.
+//
+// The refresh runs at the END of every tree-modifying operation — build_tree,
+// insert_leaf, and run_maintenance_pass (mutation-driven calibration; the
+// periodic 30s walk is gone). trigger_maintain additionally refreshes BEFORE the
+// pass so the pass gates run on fresh medians.
 //
 // Edge cases and failure modes:
 //   * An empty tree, or a tree with NO internal nodes, has no median: the store
@@ -85,6 +90,9 @@ std::vector<core::NodeId> due_for_maintenance(const core::Tree &tree, const core
 //   * After the walk the tree is persisted ONCE via store.save_tree(tree):
 //     partial progress survives; failed nodes were never modified. An empty tree
 //     is still persisted (harmlessly — TreeStore's replace-all semantics).
+//   * The pass ENDS with a mutation-driven baseline refresh:
+//     refresh_baselines(tree, store, cal) recomputes and persists the medians
+//     over the post-pass tree (an empty tree skips the refresh's write).
 //   * The result accumulates per-node counts: flattened/regrouped/deferred/
 //     truncated sum the corresponding MaintainResult flags; nodes_processed
 //     counts the nodes the gate-or-flag fired on (including the ones whose
@@ -104,8 +112,10 @@ MaintainPassResult run_maintenance_pass(core::Tree &tree, const core::Embedder &
 // calibration baselines FIRST (fresh baselines drive the pass gates — a pass run
 // against stale baselines would gate at yesterday's medians), then runs
 // run_maintenance_pass with the refreshed Calibration (beta/tau preserved).
-// Returns the pass result. Empty tree: refresh_baselines skips its write,
-// run_maintenance_pass persists the empty tree and returns an empty result.
+// run_maintenance_pass itself ends with its own post-pass refresh, so the store
+// stays calibrated after the pass. Returns the pass result. Empty tree:
+// refresh_baselines skips its write, run_maintenance_pass persists the empty
+// tree and returns an empty result.
 MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embedder,
                                     const TargetLLM &llm, core::TreeStore &store,
                                     const core::Calibration &cal, const MaintainOptions &opts);

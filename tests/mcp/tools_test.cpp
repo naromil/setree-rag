@@ -793,7 +793,8 @@ void run_trigger_maintain_engaged() {
           "maintain engaged");
 
     // The handler reloads the freshly-persisted baselines into calib: the stale
-    // (100, 100) must be replaced by the refreshed medians (0, 0).
+    // (100, 100) must be replaced by the medians the pass's end-of-pass refresh
+    // persisted (0, 0 — the skewed arena's post-pass medians).
     CHECK(floats_close(fx.calib.loss_baseline, 0.0F),
           "calib.loss_baseline must be reloaded from the store after the pass", "maintain engaged");
     CHECK(floats_close(fx.calib.fidelity_baseline, 0.0F),
@@ -808,13 +809,14 @@ void run_trigger_maintain_engaged() {
 }
 
 // The ε discriminator test (slice B6): ε = α₁ · fidelity_baseline is computed from
-// the LIVE calib at handler entry (≤1 pass lag — the pass gates still run on the
-// baselines trigger_maintain refreshes internally first). With kRetrieveCal
-// (fidelity_baseline 1.0, α₁ = 1.0) ε = 1.0 ≤ ‖fid(A)‖ = 5 -> A's anchor block
-// appears in the draft prompt; with kStaleCal (fidelity_baseline 100.0) ε = 100.0
-// > 5 -> no anchor block at all. Both runs gate identically (fresh medians loss 0,
-// fid 5): only P breaches (per-level 15/3 = 5.0 > 2·0); A/B never do (0 !> 0,
-// 5 < 2·5).
+// the LIVE calib at handler entry. calib is reloaded after every mutation, so ε
+// carries the calibration from the last mutation's refresh (the fixture saves the
+// arena directly, so the served calib is exactly what the fixture constructed).
+// With kRetrieveCal (fidelity_baseline 1.0, α₁ = 1.0) ε = 1.0 ≤ ‖fid(A)‖ = 5 -> A's
+// anchor block appears in the draft prompt; with kStaleCal (fidelity_baseline
+// 100.0) ε = 100.0 > 5 -> no anchor block at all. Both runs gate identically
+// (fresh medians loss 0, fid 5): only P breaches (per-level 15/3 = 5.0 > 2·0); A/B
+// never do (0 !> 0, 5 < 2·5).
 void run_trigger_maintain_epsilon_gate() {
     // ε = 1.0: A and B qualify; the identical-embedding leaves tie-break by lower
     // arena id (L1 then L2, L3 then L4).
@@ -842,11 +844,15 @@ void run_trigger_maintain_epsilon_gate() {
         CHECK(user.find("Anchors for child 2: L3 fact; L4 fact") != std::string::npos,
               "ε = 1.0 must qualify B the same way", "maintain epsilon");
 
-        // The handler reloads the freshly-persisted baselines into calib: the
-        // hand-set medians (loss 0, fid 5) must replace the served (1, 1).
+        // The handler reloads the freshly-persisted baselines into calib. The
+        // pass's end-of-pass refresh (inside run_maintenance_pass) now overwrites
+        // the pre-pass medians (loss 0, fid 5) with the POST-pass medians: after
+        // P's successful rewrite the whole-tree DP leaves A/B at zero drift and P
+        // at ‖fid‖ ≈ 0.707, so the medians are (0, 0) — the served (1, 1) must be
+        // replaced by those.
         CHECK(floats_close(fx.calib.loss_baseline, 0.0F) &&
-                  floats_close(fx.calib.fidelity_baseline, 5.0F),
-              "the post-pass reload must expose the refreshed medians", "maintain epsilon");
+                  floats_close(fx.calib.fidelity_baseline, 0.0F),
+              "the post-pass reload must expose the post-pass medians", "maintain epsilon");
     }
 
     // ε = 100.0: the same arena, the same gates — but no anchor block may reach

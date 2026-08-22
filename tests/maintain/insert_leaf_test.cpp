@@ -1093,6 +1093,41 @@ void run_insert_no_split() {
     CHECK(tree.node(root).subtree_depth == 1, "root's subtree depth must be 1", "no-split");
 }
 
+// -----------------------------------------------------------------------------------
+// (8) Mutation-driven calibration (ADR-0006 §1/§2a): insert_leaf ends with a
+// baseline refresh — after an insert into a REAL store, load_calibration_baselines
+// returns the mutated tree's medians (not the (1.0, 1.0) defaults).
+// -----------------------------------------------------------------------------------
+void run_insert_refreshes_baselines() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree = make_three_branch_tree();
+        store.save_tree(tree);  // initial (canonical) tree on disk
+        core::compute_fidelity_loss(tree, 2);
+        core::compute_subtree_depths(tree);
+        FakeEmbedder emb(2);
+        emb.overrides["cluster-b fact"] = {10.0F, 0.0F};
+
+        // Precondition: nothing saved yet -> the store serves the defaults.
+        const auto before = store.load_calibration_baselines();
+        CHECK(std::fabs(static_cast<double>(before.first) - 1.0) <= kTol &&
+                  std::fabs(static_cast<double>(before.second) - 1.0) <= kTol,
+              "precondition: the store must start at the (1.0, 1.0) defaults", "calib-insert");
+
+        (void)maintain::insert_leaf(tree, emb, store, "cluster-b fact");
+
+        // Post-insert medians over the 9-node tree (internal nodes root, A, B):
+        //   B: fidelity {0, 0.5}, loss 0.5; A: 0/0; root: fidelity {0, 0.25}, loss 0.5.
+        //   per-level losses (depths root=2, A=1, B=1): {0.5/3, 0/2, 0.5/2} = {1/6, 0, 1/4}
+        //     -> lower-middle median 1/6; norms {0.25, 0, 0.5} -> median 0.25.
+        const auto stored = store.load_calibration_baselines();
+        CHECK(std::fabs(static_cast<double>(stored.first) - 1.0 / 6.0) <= kTol &&
+                  std::fabs(static_cast<double>(stored.second) - 0.25) <= kTol,
+              "the insert's end-of-pass refresh must persist the tree's medians", "calib-insert");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1111,6 +1146,7 @@ int main() {
     run_fail_fast();
     run_corrupted_leaf_child_fail_fast();
     run_insert_no_split();
+    run_insert_refreshes_baselines();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-insert-leaf-test: ALL CHECKS PASSED\n");

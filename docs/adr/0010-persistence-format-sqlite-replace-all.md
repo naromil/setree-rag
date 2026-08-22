@@ -16,7 +16,7 @@ ADR-0007 Decision 5 chose SQLite as the embedded database for tree storage. The 
 - `nodes(id INTEGER PRIMARY KEY, text TEXT NOT NULL, is_leaf INTEGER NOT NULL, fidelity BLOB NOT NULL, loss REAL NOT NULL, subtree_depth INTEGER NOT NULL, own_embedding BLOB NOT NULL)` — one row per node; vectors serialized as blobs (see §2); subtree_depth added in slice 4d (ADR-0009 §3).
 - `edges(parent_id INTEGER NOT NULL, child_id INTEGER NOT NULL, child_order INTEGER NOT NULL, PRIMARY KEY(parent_id, child_id))` — sibling order preserved by child_order.
 - `root(node_id INTEGER NOT NULL)` — at most one row; empty table when no tree is saved.
-- `calibration(key TEXT PRIMARY KEY, value REAL NOT NULL)` — rows 'loss_baseline' (median per-level loss over internal nodes) and 'fidelity_baseline' (median ‖fidelity‖ over internal nodes), written by the maintainer's periodic walk (ADR-0006), read at every capability evaluation.
+- `calibration(key TEXT PRIMARY KEY, value REAL NOT NULL)` — rows 'loss_baseline' (median per-level loss over internal nodes) and 'fidelity_baseline' (median ‖fidelity‖ over internal nodes), written by maintain's mutation-driven refresh (ADR-0006), read at every capability evaluation.
 
 ### 2. Serialization — stable little-endian
 

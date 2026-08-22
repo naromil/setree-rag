@@ -99,7 +99,16 @@ struct BuildResult {
 // needed after the pass. Wrappers are never in `levels`, so no summarization
 // ever runs on them.
 //
-// After the pass: compute_subtree_depths(tree), then store.save_tree(tree).
+// After the pass: compute_subtree_depths(tree), then store.save_tree(tree), then
+// refresh_baselines(tree, store, core::Calibration{}) — the build ends with a
+// mutation-driven baseline refresh (ADR-0006 §1/§2a), so calibration is fresh
+// from the first mutation on (the refresh's return value is discarded; callers
+// reload from the store). Persistence is a two-write sequence: save_tree first,
+// then the refresh's save_calibration_baselines. If the second write throws, the
+// store holds the new tree with stale baselines while the caller's in-memory
+// tree is not adopted — a partial-persistence window that self-heals on the next
+// tree-modifying operation (which refreshes the baselines again); the exception
+// propagates uncaught (fail fast).
 //
 // Deterministic: all clustering primitives tie-break toward the lowest id, the
 // summarize step runs at temperature 0.0, and the arena order is fixed by input

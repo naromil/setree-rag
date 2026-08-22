@@ -31,7 +31,7 @@ Rejected: application-first (daemon/service over IPC) as the primary shape — t
 ### 3. Two libraries with one-way dependency — online/offline seam as a linker error
 
 - **`setr_core`** — the ONLINE surface: embedder interface, tree read path, capability eval `dot(q_unit, fidelity(P)) + β·per_level_loss(P)/loss_baseline < τ`, tree-cut greedy traversal + context assembly under budget, calibration read side (loss_baseline, fidelity_baseline, τ, β, α₁). Depends on **NOTHING**.
-- **`setr_maintain`** — the OFFLINE surface: HNSW-Leiden build, synchronous insertion + fidelity/loss DP propagation to root (PD1), RC4 maintainer state-machine (`re_summarize_subtree` / `re_cluster_subtree`), the (Fb″) offset-aware summarizer, periodic walks (30s baselines / 5min LLM pass), and the TargetLLM client (maintenance only). Depends on **core**, never the reverse.
+- **`setr_maintain`** — the OFFLINE surface: HNSW-Leiden build, synchronous insertion + fidelity/loss DP propagation to root (PD1), RC4 maintainer state-machine (`re_summarize_subtree` / `re_cluster_subtree`), the (Fb″) offset-aware summarizer, the 5min maintenance LLM pass plus mutation-driven baseline refresh, and the TargetLLM client (maintenance only). Depends on **core**, never the reverse.
 
 This enforces ADR-0002 §6's online invariant (target LLM never invoked at query time) as a **linker error**, not a code-review catch. A query-only consumer (a chat host doing only `retrieve()`, with the tree built elsewhere) links just the small online library with no LLM/HNSW/Leiden baggage.
 
@@ -42,7 +42,7 @@ libs/
   core/      → setr_core     (domain types: tree/node/leaf/fidelity/loss; Embedder INTERFACE; TreeStore INTERFACE; capability eval; tree-cut traversal; context assembly; calibration read)  — dep-free
   embed/     → setr_embed    (Embedder impls; L1 in-process ONNX Runtime default; L2/L3 behind config)  — links core
   store/     → setr_store    (SQLite TreeStore impl: schema, migrations, prepared statements)  — links core
-  maintain/  → setr_maintain (HNSW-Leiden build; insert_leaf; RC4 state-machine; (Fb″) offset-aware summarizer; periodic walks; TargetLLM interface + impls)  — links core+embed+store, never reversed
+  maintain/  → setr_maintain (HNSW-Leiden build; insert_leaf; RC4 state-machine; (Fb″) offset-aware summarizer; maintenance pass + baseline refresh; TargetLLM interface + impls)  — links core+embed+store, never reversed
   mcp/       → setr_mcp      (MCP server: retrieve + trigger_maintain tools)
 apps/
   playground/                    (the old src/main.cpp demo — moved here)
@@ -58,7 +58,7 @@ Tree persistence is **SQLite** (embedded DB), not snapshot-to-RAM. Chosen for in
 ### 6. Calibration config placement
 
 - **Static placeholders** (τ, β, α₁) → **config file** (TOML/JSON) loaded at startup. Tunable without recompile.
-- **Dynamic baselines** (loss_baseline = median per-level loss over internal nodes, fidelity_baseline = median ‖fidelity‖ over internal nodes) → **SQLite calibration table**: written by maintain's 30s periodic walk, read by core at each capability eval. Persists and shares correctly across processes.
+- **Dynamic baselines** (loss_baseline = median per-level loss over internal nodes, fidelity_baseline = median ‖fidelity‖ over internal nodes) → **SQLite calibration table**: written by maintain's mutation-driven refresh (after every tree-modifying operation), read by core at each capability eval. Persists and shares correctly across processes.
 
 ## Amendment (slice B6): config file loader placement and schema
 

@@ -12,6 +12,7 @@
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/maintain/clustering.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
 #include "setr/maintain/summarize_draft.hpp"
 #include "setr/maintain/thread_pool.hpp"
 
@@ -180,9 +181,11 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     Tree tree;
     const std::size_t leaf_count = leaves.size();
 
-    // 0 leaves: an empty tree (root id 0), persisted like any other build.
+    // 0 leaves: an empty tree (root id 0), persisted like any other build. The
+    // baseline refresh skips its write for an empty tree (no median exists).
     if (leaf_count == 0) {
         store.save_tree(tree);
+        (void)refresh_baselines(tree, store, core::Calibration{});
         return BuildResult{std::move(tree), 0};
     }
 
@@ -204,6 +207,8 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         setr::core::compute_fidelity_loss(tree, d_emb);
         setr::core::compute_subtree_depths(tree);
         store.save_tree(tree);
+        // A leaf-only tree has no internal nodes: the refresh skips its write.
+        (void)refresh_baselines(tree, store, core::Calibration{});
         return BuildResult{std::move(tree), 0};
     }
 
@@ -388,6 +393,10 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     // from the root; only the structural depth pass remains.
     setr::core::compute_subtree_depths(tree);
     store.save_tree(tree);
+    // Mutation-driven calibration (ADR-0006 §1/§2a): refresh the baselines over
+    // the built tree and persist them. The return value is discarded — the store
+    // write is the point; callers reload from the store.
+    (void)refresh_baselines(tree, store, core::Calibration{});
     return BuildResult{std::move(tree), root};
 }
 

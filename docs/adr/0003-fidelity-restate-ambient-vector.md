@@ -94,7 +94,7 @@ Alternatives rejected:
 
 ## Open Questions (not resolved by this ADR)
 
-- RESOLVED by ADR-0006 §1 — (G2) global τ + (B-β) loss-normalised β; `loss_baseline` refreshed on the periodic walk.
+- RESOLVED by ADR-0006 §1 — (G2) global τ + (B-β) loss-normalised β; `loss_baseline` refreshed after every tree-modifying operation (ADR-0006 slice B7).
 - RESOLVED by ADR-0004 §2 — (TC7) HNSW-Leiden build + AI-maintainer re-cluster.
 - RESOLVED by ADR-0004 §1 — (LG3) single-sentence atomic assertions.
 - RESOLVED by ADR-0005 §1-§2 — (PD1) propagate to root unconditionally in v0.

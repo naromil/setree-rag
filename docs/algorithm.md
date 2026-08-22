@@ -116,7 +116,7 @@ Maintenance is the AI-maintainer's job: re-summarize and, when summaries cannot 
 
 ### 5.1 Attention gate — `needs_maintenance`
 
-A node P is processed iff `per_level_loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the 30s-refreshed baselines, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
+A node P is processed iff `per_level_loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the baselines — refreshed after every tree-modifying operation, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
 
 ### 5.2 Three triggers, one structural action per call, no recursion
 
@@ -141,7 +141,7 @@ Target: C_k's children S (a local depth-2 slice: P + children + grandchildren �
 ### 5.5 The sweep and the passes (slice 4e, ADR-0004 §4e amendment)
 
 - `maintenance_sweep(tree, embedder, llm, opts, cal)`: post-order walk, pre-recursion children snapshot, process iff gate OR flagged child, leaves skipped, no persistence.
-- `refresh_baselines(tree, store, cal)`: internal-nodes-only walk, lower-middle medians of per-level loss and ‖fidelity‖ → `loss_baseline` / `fidelity_baseline`, persisted to the calibration table. Empty tree or no internal nodes → skip the write and return cal unchanged.
+- `refresh_baselines(tree, store, cal)`: internal-nodes-only walk, lower-middle medians of per-level loss and ‖fidelity‖ → `loss_baseline` / `fidelity_baseline`, persisted to the calibration table. Runs automatically as the next step after every tree-modifying operation (end of `build_tree`, `insert_leaf`, `run_maintenance_pass`); `trigger_maintain` additionally refreshes first so the pass's gates run on fresh medians. Empty tree or no internal nodes → skip the write and return cal unchanged.
 - `due_for_maintenance(tree, cal, opts)`: the gate-passing internal nodes, ascending — the host's probe.
 - `run_maintenance_pass(tree, embedder, llm, store, cal, opts)`: its own post-order pass mirroring the sweep; **per-node error isolation** — only std::runtime_error is caught per node (++errors, continue); logic_error/out_of_range propagate; failed nodes are not flagged (retried next pass); one `save_tree` at the end.
 - `trigger_maintain`: refresh_baselines THEN run_maintenance_pass with the fresh calibration.
@@ -149,7 +149,7 @@ Target: C_k's children S (a local depth-2 slice: P + children + grandchildren �
 
 **Debated decisions:**
 - **Trigger model** (Q14): event-driven synchronous (blows chat latency — rejected), event-driven batched, periodic-only, or hybrid. Chosen: **M4 hybrid** — synchronous cheap insertion (placement + DP propagation, pure arithmetic, no LLM) + periodic/asynchronous expensive maintenance (re-summarization, re-clustering). Re-summarization fires on a dual trigger: periodic (5-min LLM pass) OR threshold (‖fidelity‖/loss breach, detected automatically as leaves insert).
-- **Cadence** (Q22, TP4): baseline refresh walk every 30s (no LLM — the two medians) + maintenance LLM pass every 5 minutes. Latency irrelevant (maintenance is offline).
+- **Cadence** (Q22, TP4): baseline refresh after every tree-modifying operation (no LLM — the two medians) + maintenance LLM pass every 5 minutes (host-driven). Latency irrelevant (maintenance is offline).
 - **Error isolation** (4e Q4, F2): one bad node (e.g. transient LLM failure) must not abort the whole pass; a logic_error is corruption and must surface.
 
 ---
@@ -164,7 +164,7 @@ assemble_context(cover, max_tokens) → std::string
 1. **Embed the prompt exactly once** (in-process embedder, L1 topology; ~10ms Release). Fail-fast on empty prompt / empty embedding / dimension mismatch.
 2. **Capability evaluation per (parent, child)** (ADR-0003 §5, ADR-0006 §1, ADR-0017 §3):
    `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) / loss_baseline`
-   - `q_unit` = L2-normalized prompt embedding; `emb(P)`/`emb(C_i)` = the stored own embeddings; `fid(C_i)` = the child's stored drift; `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` = the parent's scalar subtree deviation normalized per level (use-time form of the DP loss, ADR-0006 §1) — the per-parent "expand here" pressure, constant across P's children; `loss_baseline` = median per-level loss over internal nodes from the last 30s walk.
+   - `q_unit` = L2-normalized prompt embedding; `emb(P)`/`emb(C_i)` = the stored own embeddings; `fid(C_i)` = the child's stored drift; `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` = the parent's scalar subtree deviation normalized per level (use-time form of the DP loss, ADR-0006 §1) — the per-parent "expand here" pressure, constant across P's children; `loss_baseline` = median per-level loss over internal nodes from the last mutation's refresh.
    - The per-child directional term `emb(C_i) + fid(C_i) − emb(P)` is exactly the i-th summand of `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean). So the old per-parent signal `dot(q_unit, fidelity(P))` was the MEAN of the per-child directional terms; the per-child form picks the specific child the prompt's direction cares about. It reuses only stored quantities (emb(P), emb(C_i), fid(C_i), loss(P), subtree_depth(P)) — no new DP, no new storage.
    - The loss term degrades to 0 when `loss_baseline == 0` (zero-baseline guard — no NaN/inf ever).
    - β (unit-free, loss-normalized — needs re-tuning for the per-child scale) and τ (an OPTIONAL per-child quality floor, default off) are the empirical placeholders; α₁ (ε ratio) is the third (ADR-0006, ADR-0017 §9).
@@ -204,8 +204,8 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 
 | Parameter | Role | Status |
 |---|---|---|
-| `loss_baseline` | median per-level loss over internal nodes (30s walk) | auto-computed, refreshed every 30s |
-| `fidelity_baseline` | median ‖fidelity‖ over internal nodes (30s walk) | auto-computed, refreshed every 30s |
+| `loss_baseline` | median per-level loss over internal nodes | auto-computed, refreshed after every tree-modifying operation (build, insert, maintain) |
+| `fidelity_baseline` | median ‖fidelity‖ over internal nodes | auto-computed, refreshed after every tree-modifying operation (build, insert, maintain) |
 | `τ` | optional per-child quality floor (default off) | empirical placeholder (tuning pass on a real KB) |
 | `β` | loss-vs-direction weight (loss-normalized, unit-free) | empirical placeholder — needs re-tuning for the per-child scale |
 | `α₁` | ε ratio for the anchor gate | empirical placeholder |
@@ -218,11 +218,11 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 | k_min = 5 | Leiden→LLM clustering threshold | locked |
 | re_summary_floor = 1.5×median | RC2 floor | locked |
 | Δ = 1 | depth-anomaly slack | locked |
-| T_period 30s / 5min | baseline refresh / LLM pass | locked (TP4 two-tier) |
+| T_period 5min | maintenance LLM pass | locked (TP4); baselines refresh after every mutation |
 | resolution 1.0 | Leiden ship default (per-deployment config) | locked (HC2) |
 | k = 32 | kNN neighbors | locked |
 
-Only τ, β, α₁ need empirical tuning once the system runs on a real knowledge base; everything else ships at a defensible default or auto-adapts via the periodic walk. **Scale-adaptivity discipline (automatic):** no absolute-scale constants tied to one embedder — gates reference the two auto baselines, and the fixed multipliers are unitless.
+Only τ, β, α₁ need empirical tuning once the system runs on a real knowledge base; everything else ships at a defensible default or auto-adapts via the mutation-driven refresh. **Scale-adaptivity discipline (automatic):** no absolute-scale constants tied to one embedder — gates reference the two auto baselines, and the fixed multipliers are unitless.
 
 ---
 

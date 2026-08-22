@@ -33,10 +33,16 @@ struct InsertOptions {};
 // Leiden re-clustering), attaches it to the accepting leaf-parent, DP-propagates
 // fidelity/loss to the root (PD1, via the canonical Subtree-scope
 // `core::compute_subtree_fidelity_loss` along the affected path), and persists the
-// mutated tree through `store` (R2-a). Purely arithmetic + one embedder call + one
-// save: NO TargetLLM and NO conflict resolution — refuting-fact reconciliation
-// happens at maintenance time in the RC4 state-machine, never here (ADR-0004 §1b
-// amendment, ADR-0007 §9). See insert_leaf.cpp for the propagation rationale.
+// mutated tree through `store` (R2-a). The operation ENDS with a baseline refresh
+// (mutation-driven calibration, ADR-0006 §1/§2a): `refresh_baselines(tree, store,
+// core::Calibration{})` recomputes the loss/fidelity medians over the mutated
+// tree and persists them, so calibration is always fresh after a mutation (the
+// return value is discarded — the store write is the point; callers reload from
+// the store).
+// Purely arithmetic + one embedder call + one save: NO TargetLLM and NO conflict
+// resolution — refuting-fact reconciliation happens at maintenance time in the
+// RC4 state-machine, never here (ADR-0004 §1b amendment, ADR-0007 §9). See
+// insert_leaf.cpp for the propagation rationale.
 //
 // Contracts (fail fast, before mutating the tree):
 //   * `assertion_text` must be blank-free (else std::invalid_argument).

@@ -1,12 +1,12 @@
 // maintenance_pass tests (slice 4e) — the host-facing pass layer (ADR-0004 §3b,
-// ADR-0006 §3): the 30-second calibration-baseline refresh (lower-middle medians
-// over internal nodes, persisted via the store), the read-only due_for_maintenance
-// probe, the 5-minute run_maintenance_pass cadence with per-node runtime-error
-// isolation and a single end-of-pass save, and the trigger_maintain
-// refresh-then-pass convenience. The arity-cap cases (slice 4f intent) drive the
-// pass over the 8-child arena: due_for_maintenance's arity leg, the deterministic
-// step-2 repair, the pre-existing-breach round-trip, and the healthy at-cap
-// control.
+// ADR-0006 §3): the mutation-driven calibration-baseline refresh (lower-middle
+// medians over internal nodes, persisted via the store), the read-only
+// due_for_maintenance probe, the 5-minute run_maintenance_pass cadence with
+// per-node runtime-error isolation and a single end-of-pass save, and the
+// trigger_maintain refresh-then-pass convenience. The arity-cap cases (slice 4f
+// intent) drive the pass over the 8-child arena: due_for_maintenance's arity
+// leg, the deterministic step-2 repair, the pre-existing-breach round-trip, and
+// the healthy at-cap control.
 //
 // Zero-dependency assert harness (mirrors tests/maintain/insert_leaf_test.cpp and
 // summarize_subtree_test.cpp): CHECK macro + main returning failure. A FakeEmbedder
@@ -981,6 +981,50 @@ void run_maintenance_pass_end_to_end() {
 }
 
 // -----------------------------------------------------------------------------------
+// G3c — mutation-driven calibration (ADR-0006 §1/§2a): run_maintenance_pass ends
+// with a baseline refresh — after a pass over a REAL store, the store holds the
+// post-pass tree's medians (not the (1.0, 1.0) defaults).
+// -----------------------------------------------------------------------------------
+void run_maintenance_pass_refreshes_baselines() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        core::Tree tree = make_three_level_tree();
+        core::compute_fidelity_loss(tree, 2);
+        core::compute_subtree_depths(tree);
+        // Hand-set the internal nodes' state (root=0, A=1, B=4) — the DP would
+        // overwrite these.
+        tree.node(0).fidelity = {0.5F, 0.0F};
+        tree.node(0).loss = 1.0F;
+        tree.node(1).fidelity = {1.5F, 0.0F};
+        tree.node(1).loss = 2.0F;
+        tree.node(4).fidelity = {2.5F, 0.0F};
+        tree.node(4).loss = 4.0F;
+
+        // A stale (100, 100) calibration gates nothing (per-level losses 1/3, 1.0,
+        // 2.0 and norms 0.5, 1.5, 2.5 are all << 200), so the pass walks the tree
+        // without processing a node or calling the LLM.
+        FakeEmbedder emb(2);
+        FakeLLM llm({});
+        const core::Calibration cal{1.0F, 1.0F, 100.0F, 100.0F};
+
+        const maintain::MaintainPassResult res =
+            maintain::run_maintenance_pass(tree, emb, llm, store, cal, maintain::MaintainOptions{});
+
+        CHECK(res.nodes_processed == 0 && res.errors == 0,
+              "the stale calibration must gate nothing", "g3c");
+        CHECK(llm.call_count() == 0, "no gated node -> no LLM call", "g3c");
+
+        // The pass's end-of-pass refresh persists the tree's medians: per-level
+        // losses {1/3, 1.0, 2.0} (depths root=2, A=1, B=1) -> lower-middle median
+        // 1.0; norms {0.5, 1.5, 2.5} -> median 1.5.
+        const auto stored = store.load_calibration_baselines();
+        CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.5F),
+              "the pass must persist the refreshed medians (1.0, 1.5)", "g3c");
+    }
+}
+
+// -----------------------------------------------------------------------------------
 // G4 — per-node error isolation: a mid-pass transport failure is caught, counted,
 // and does not touch or flag the failed node; the rest of the pass completes.
 // -----------------------------------------------------------------------------------
@@ -1160,6 +1204,7 @@ int main() {
     run_due_for_maintenance();
     run_due_for_maintenance_arity();
     run_maintenance_pass_end_to_end();
+    run_maintenance_pass_refreshes_baselines();
     run_per_node_error_isolation();
     run_corruption_propagates();
     run_trigger_maintain_refresh_then_pass();

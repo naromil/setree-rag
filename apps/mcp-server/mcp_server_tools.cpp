@@ -344,14 +344,15 @@ void register_default_tools(
                 return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
             }
             // ε = α₁ · fidelity_baseline (ADR-0006 §2a), computed HERE from the
-            // in-memory calib at lambda entry. ≤1 pass lag, KEPT deliberately:
-            // trigger_maintain refreshes the baselines internally FIRST — the
-            // pass's own gates (needs_maintenance) run on the fresh medians,
-            // while ε carries the calibration from the PREVIOUS reload. Pass-1
-            // after boot: a fresh-DB boot gates at ε from the store-default
-            // baselines, a stale-DB boot at ε from the last walk's medians. The
-            // caller supplies the concrete baseline-scaled ε (maintain_subtree
-            // contract — maintain_subtree.hpp).
+            // in-memory calib at lambda entry. calib is reloaded from the store
+            // after every mutation (build/insert refresh the baselines and the
+            // handlers reload), so ε carries the calibration from the LAST
+            // MUTATION's refresh — never a 30s walk's stale medians. The pass's
+            // own gates (needs_maintenance) run on the medians trigger_maintain
+            // refreshes internally FIRST, and the pass's end-of-pass refresh
+            // (inside run_maintenance_pass) keeps the store calibrated after the
+            // pass. The caller supplies the concrete baseline-scaled ε
+            // (maintain_subtree contract — maintain_subtree.hpp).
             const maintain::MaintainOptions opts{.epsilon = alpha_1 * calib.fidelity_baseline};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
@@ -366,7 +367,7 @@ void register_default_tools(
     server.register_tool(
         "insert", "Inserts a single atomic assertion into the knowledge tree as a new leaf.",
         kInsertInputSchema,
-        [&tree, &embedder, &store](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &calib](const nlohmann::json &arguments) -> mcp::McpToolResult {
             const std::string assertion = arguments.at("assertion").get<std::string>();
             if (is_blank(assertion)) {
                 return mcp::McpToolResult{"insert: assertion must not be blank",
@@ -384,9 +385,14 @@ void register_default_tools(
                         /*is_error=*/true};
                 }
             }
-            // Deterministic, no-LLM insertion; persists inside.
+            // Deterministic, no-LLM insertion; persists inside. The insert ends
+            // with a baseline refresh (mutation-driven calibration), so reload
+            // the freshly-persisted medians into calib for subsequent retrieves.
             const maintain::InsertResult result =
                 maintain::insert_leaf(tree, embedder, store, assertion);
+            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
+            calib.loss_baseline = loss_baseline;
+            calib.fidelity_baseline = fidelity_baseline;
             return mcp::McpToolResult{"inserted: id=" + std::to_string(result.new_node) +
                                           " affected_path=[" + join_ids(result.affected_path) + "]",
                                       /*is_error=*/false};
@@ -457,12 +463,26 @@ void register_default_tools(
             opts.summarize.epsilon = alpha_1 * calib.fidelity_baseline;
             opts.max_concurrency = max_concurrency;
 
-            // build_tree clusters a LOCAL arena and persists it inside; on any throw
-            // neither `tree` nor `store` is touched. Adopt the arena only on success
-            // (plain value move; ids stay stable, so `result.root` remains valid).
+            // build_tree clusters a LOCAL arena and persists it inside via a
+            // two-write sequence: (1) save_tree persists the new tree, then (2)
+            // the end-of-pass refresh_baselines persists the calibration
+            // baselines. If write (2) throws, the store holds the new tree with
+            // stale baselines while the in-memory `tree` is NOT adopted (the
+            // exception propagates before the move below) — a partial-persistence
+            // window that self-heals on the next tree-modifying operation (which
+            // refreshes the baselines again). The exception still propagates
+            // uncaught (fail fast). Adopt the arena only on success (plain value
+            // move; ids stay stable, so `result.root` remains valid). The build
+            // ends with a baseline refresh (mutation-driven calibration), so
+            // reload the freshly-persisted medians into calib for subsequent
+            // retrieves.
             maintain::BuildResult result =
                 maintain::build_tree(leaves, embedder, llm->get(), store, opts);
             tree = std::move(result.tree);
+
+            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
+            calib.loss_baseline = loss_baseline;
+            calib.fidelity_baseline = fidelity_baseline;
 
             const core::Node &root_node = tree.node(result.root);
             const ArenaTallies tallies = tally_arena(tree);
