@@ -6,6 +6,7 @@ add_library(setr_core STATIC
     src/fidelity.cpp
     src/capability.cpp
     src/tree_cover.cpp
+    src/tree_walk.cpp
     src/context.cpp
     src/query.cpp
     src/tokens.cpp

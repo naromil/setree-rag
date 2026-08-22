@@ -3,43 +3,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "setr/core/fidelity.hpp"
+#include "setr/core/tree_walk.hpp"
 
 namespace setr::maintain {
 
 namespace {
 
 using setr::core::Calibration;
+using setr::core::collect_all_ids;
 using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
-
-// DFS-from-root enumeration of every node in the arena (mirrors the store's
-// collect_all_ids): Tree exposes no size()/iteration API, so a well-formed tree
-// is enumerated by starting at root() and following children(), visiting each
-// node exactly once. The visited set guards a malformed cyclic arena from
-// infinite recursion.
-std::vector<NodeId> collect_all_ids(const Tree &tree) {
-    std::vector<NodeId> ids;
-    std::unordered_set<NodeId> visited;
-    std::function<void(NodeId)> visit = [&](NodeId id) {
-        if (!visited.insert(id).second) {
-            return;
-        }
-        ids.push_back(id);
-        for (const NodeId child : tree.children(id)) {
-            visit(child);
-        }
-    };
-    visit(tree.root());
-    return ids;
-}
 
 // The deterministic lower-middle median — sort ascending, take index (n-1)/2
 // (the LOWER of the two middles for an even count), the same convention as the

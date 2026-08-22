@@ -3,19 +3,19 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "setr/core/tree_node.hpp"
+#include "setr/core/tree_walk.hpp"
 
 namespace setr::store {
 
 namespace {
 
+using setr::core::collect_all_ids;
 using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
@@ -210,29 +210,6 @@ class BlobReader {
     const char *what_;
 };
 
-// ---------------------------------------------------------------------------
-// Tree enumeration. The flat Tree arena assigns every node a contiguous index
-// 0..N-1 (add_node assigns the next arena index); Tree::size() counts them, but
-// a DFS from root() is kept deliberately: it enumerates only nodes reachable
-// from root(), so a corrupt tree with orphaned nodes never persists
-// unreachable nodes.
-// ---------------------------------------------------------------------------
-std::vector<NodeId> collect_all_ids(const Tree &tree) {
-    std::vector<NodeId> ids;
-    std::unordered_set<NodeId> visited;
-    std::function<void(NodeId)> visit = [&](NodeId id) {
-        if (!visited.insert(id).second) {
-            return;
-        }
-        ids.push_back(id);
-        for (const NodeId child : tree.children(id)) {
-            visit(child);
-        }
-    };
-    visit(tree.root());
-    return ids;
-}
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -334,6 +311,8 @@ void SqliteTreeStore::save_tree(const Tree &tree) {
 
         // An empty tree persists an empty set (no nodes/edges/root rows). The DFS
         // below cannot run on an empty arena because there is no root to visit.
+        // DFS-from-root is deliberate: it enumerates only nodes reachable from
+        // root(), so a corrupt tree with orphaned nodes never persists them.
         if (!tree.empty()) {
             std::vector<NodeId> ids = collect_all_ids(tree);
             const char *insert_node =
