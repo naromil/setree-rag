@@ -76,4 +76,4 @@ Remaining findings are deliberate — leave them alone:
 
 ## Git hygiene
 
-Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `tests/real_case/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `tests/real_case/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
+Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
