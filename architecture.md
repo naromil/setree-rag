@@ -17,10 +17,17 @@ SETree is a retrieval algorithm for LLMs that organizes a user knowledge base in
                       ┌─────────────────────────────────────────────┐
                       │  SQLite TreeStore (single source of truth)  │
                       └─────────────────────────────────────────────┘
-                                        ▲ writes
+                                        ▲ writes (single-writer —
+                                        │  the queue serializes them)
                       ┌─────────────────────────────────────────────┐
-   host-owned timer   │  maintenance path (offline, AI maintainer)  │
-   ─────────────────► │  build_tree / insert_leaf / maintenance_*   │
+   server process     │  mutation path: poll → reload tree +        │
+   ─────────────────► │  baselines → mutate → persist; busy → queue │
+                      └─────────────────────────────────────────────┘
+                      ┌─────────────────────────────────────────────┐
+   maintainer process │  drain loop: refresh_baselines → component  │
+   (separate, crash   │  rebuild (LLM-free) → whole-tree fidelity   │
+   isolated)          │  re-summarization → refresh_baselines;      │
+   ─────────────────► │  staleness check (startup + periodic)       │
                       └─────────────────────────────────────────────┘
 ```
 
@@ -64,12 +71,15 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ### 3.4 Maintenance (offline, AI maintainer)
 
-- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — LLM-free cluster loop: per level, exact kNN → Leiden → natural sub-cluster over the level's **leaf-centroids**, creating one parent per community of size ≥ 2 via a no-summarize `create_parent` (birth = mean of children); singleton communities carry forward to the next level's Leiden, and a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (Layer Invariant, ADR-0018 §1); then a single deferred global bottom-up summarization pass; convergence to a root (ADR-0014, ADR-0017 §7, ADR-0019, ADR-0020).
+*(ADR-0021: the RC4 local-repair machinery below — `maintain_subtree`, `maintenance_sweep`, the `run_maintenance_pass` cadence — is superseded by the event-driven component rebuild: the drain loop runs `refresh_baselines` → structural phase (component rebuild over lossy regions, build-tree loop) → whole-tree fidelity re-summarization → `refresh_baselines`. The functions below remain the historical entry points until the rebuild lands.)*
+
+- `build_tree(leaves, embedder, llm, store, opts) → BuildResult` — LLM-free cluster loop: per level, exact kNN → Leiden → natural sub-cluster over the level's **leaf-centroids**, creating one parent per community of size ≥ 2 via a no-summarize `create_parent` (birth = mean of children); singleton communities carry forward to the next level's Leiden, and a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (Layer Invariant, ADR-0018 §1); then a single deferred global bottom-up summarization pass; convergence to a root (ADR-0014, ADR-0017 §7, ADR-0019, ADR-0020). *(ADR-0021: the clustering loop is extracted into a shared primitive reused by the component rebuild.)*
+- **The component rebuild (ADR-0021)** — the structural phase of the drain loop: for each lossy node P (topmost-first, not yet claimed), traverse its subtree — lossy nodes join the component, 1-child internals are transparent (wrappers), leaves and healthy ≥ 2-child nodes are endpoints; a component with ≥ 5 endpoints is re-clustered by the `build_tree` multi-level loop (endpoints as atomic vertices, centroids as features, k = min(32, n−1)), the new hierarchy is spliced under P, a converged single node splices P away (append-only arena, `child_ids` rewrite), and leaf endpoints that become children of branch-parents are wrapped (Layer Invariant).
 - `summarize_subtree(tree, embedder, llm, opts, P) → SummarizeResult{truncated}` — offset-aware (Fb″) anchor walk; E4 bounded size enforcement; ≤ 2 LLM calls; never over-budget (ADR-0012).
-- `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call.
-- `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`.
-- `refresh_baselines(tree, store, cal) → Calibration` — internal-node medians (per-level loss, ‖fidelity‖), refreshed after every mutation → loss_baseline/fidelity_baseline persisted.
-- `run_maintenance_pass(...) → MaintainPassResult` — per-node error isolation (only std::runtime_error caught), one save per pass.
+- `maintain_subtree(tree, embedder, llm, opts, P, flagged) → MaintainResult` — three triggers (depth→flatten, RC3/flag→regroup, RC2→restructure_needed); one structural action per call. *(Superseded by ADR-0021: structure is now rebuilt at component scope, not depth-2 patched.)*
+- `maintenance_sweep(...)` — post-order, flag percolation, gate = `needs_maintenance`. *(Superseded by ADR-0021; the loss leg of the gate now selects rebuild components, the fidelity leg selects whole-tree re-summarization targets.)*
+- `refresh_baselines(tree, store, cal) → Calibration` — internal-node medians (per-level loss, ‖fidelity‖), refreshed after every mutation → loss_baseline/fidelity_baseline persisted. *(ADR-0021: a drain-pass phase, run first and after any mutating pass.)*
+- `run_maintenance_pass(...) → MaintainPassResult` — per-node error isolation (only std::runtime_error caught), one save per pass. *(ADR-0021: the 5-min cadence is removed; a pass runs when the mutation queue is non-empty or the staleness check fires — `last_mutation_at > last_maintained_at`.)*
 - `trigger_maintain(...)` — refresh baselines, then run the pass.
 - `TargetLLM` abstract interface + `OpenAiCompatibleLlm` — one client covers cloud and local via required `base_url`; bounded transient-only retries (ADR-0011).
 
@@ -79,13 +89,13 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 **Query path (per prompt):** embed prompt once (~10ms) → pop children from a global best-first heap by per-child capability (least-capable-parent-first), selecting each and pushing its children → carry-compact → stop on budget or the optional quality floor → TreeCover → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
 
-**Maintenance path (host-owned timer):** every 5min `run_maintenance_pass` (gate → re-summarize → flatten/regroup/defer; errors isolated; one save); `refresh_baselines` (pure arithmetic) runs automatically at the end of every tree-modifying operation (build, insert, maintain); `insert_leaf` runs synchronously on each new atomic fact (pure arithmetic + save).
+**Maintenance path (two processes, event-driven — ADR-0021):** the server polls the store version before each mutation and reloads tree + baselines, then applies the mutation (pure arithmetic + `save_tree`) and signals; if the maintainer is busy, the mutation is queued (not applied). The maintainer is a **separate process** (crash isolation) running the drain loop — passes until the queue is empty. Each pass: `refresh_baselines` → structural component rebuild (top-down, LLM-free: lossy components over their endpoints, re-clustered with the `build_tree` loop) → whole-tree fidelity re-summarization (LLM-bound, RC2 floor rule) → `refresh_baselines` (only if mutated). The staleness check (`last_mutation_at > last_maintained_at`, startup + periodic) is the recovery guarantee; the routine 5-minute pass is removed. `insert_leaf` remains synchronous on each new atomic fact (pure arithmetic + save).
 
 ## 5. Calibration
 
 - **Auto (after every tree-modifying operation):** `loss_baseline` (median per-level loss), `fidelity_baseline` (median ‖fidelity‖) — medians over internal nodes, persisted to the calibration table.
 - **Empirical placeholders (tuning pass on a real KB):** τ (optional quality floor, default off), β (needs re-tuning for the per-child scale), α₁.
-- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; k = 32; 5min maintenance cadence (ADR-0006); baselines refresh after every mutation.
+- **Fixed defaults:** λ_l = λ_f = 2.0; ε = α₁·fidelity_baseline; α = 0.5; k_anchor = 3; anomaly-multiplier 3× (local sibling median); N = 2; k_min = 5; re_summary_floor 1.5×; Δ = 1; resolution 1.0; k = 32; baselines refresh after every mutation. *(ADR-0021: k_min is removed (the LLM-facilitated path is gone); Δ and N are historical (the RC4 machinery is superseded); the routine 5-minute maintenance cadence is removed — the component floor (5 endpoints, SETR_CONFIG), the staleness check, and the cost caps are the new maintenance parameters.)*
 
 ## 6. Latency budget and invariants
 

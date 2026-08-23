@@ -89,6 +89,24 @@ _Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity
 A maintenance-pipeline requirement: when an AI maintainer generates a parent summary from children's summaries, the prompt to the summarizer takes each child's fidelity vector as input and the resulting summary counters the known biases/loss-directions of each child. See ADR-0001 §3 consequence; clarified in ADR-0003; concrete template specified in ADR-0005 §3.
 _Avoid_: bias-corrected summary, fid-guided summary.
 
+### Maintenance
+
+**Component**:
+The connected region of lossy nodes that the maintenance pass rebuilds together. A node joins the component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the `needs_maintenance` gate; the fidelity leg never drives a rebuild. The component traversal stops at endpoints; a component with fewer than the configurable floor (5 endpoints) is skipped this pass and retried on the next event. See ADR-0021.
+_Avoid_: cluster (reserved for the build recipe's Leiden communities), problem region, hot subtree.
+
+**Endpoint**:
+A node where the component traversal stops and the rebuild's vertex set begins: a **leaf** or a healthy internal node with **≥ 2 children**. One-child internals are transparent to the traversal (Layer-Invariant wrappers only — ADR-0020) and are never endpoints. Endpoints are preserved as-is; only the lossy nodes above them are re-partitioned. See ADR-0021.
+_Avoid_: boundary point, member vertex.
+
+**Drain Loop**:
+The maintainer's run-until-empty loop: passes execute until the mutation queue is cleared. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (immediately when the maintainer is idle; via the queue when busy). See ADR-0021.
+_Avoid_: debouncer (a role description, not the term), worker loop.
+
+**Staleness Check**:
+The cheap, LLM-free recovery guarantee of the event-driven workflow: on startup and periodically, a pass runs whenever `last_mutation_at > last_maintained_at`. Replaces the routine 5-minute maintenance pass as the only periodic component of maintenance. See ADR-0021 Decision 8.
+_Avoid_: periodic pass, 5-minute timer.
+
 ### Embedding model
 
 **Embedder**:

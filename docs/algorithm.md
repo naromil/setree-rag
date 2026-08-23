@@ -65,7 +65,7 @@ An internal node's text is an LLM-generated summary of its children's content �
 Given a set of leaf assertions, the initial build assembles the whole tree deterministically:
 
 1. **Embed every leaf exactly once** (own_embedding = embed(text)).
-2. **Level loop** (cap 16): 
+2. **Level loop** (cap 16):
    a. Build the level's similarity graph: **exact kNN** (brute-force cosine on normalized embeddings, similarities clamped at 0 — negative similarity is never an edge, per-vertex top-k by (sim desc, id asc), undirected symmetric edges weighted by similarity, k = 32).
    b. **Leiden** community detection on that graph (ADR-0013).
    c. **Singleton carry-forward** (ADR-0020): a community of size 1 creates no parent — the member is carried to the next level's Leiden (in practice a carried singleton leaf does not rejoin a community — Leiden merge gains for an isolated vertex tend to be ≤ 0 — but this is not a proven guarantee). A carried singleton leaf is wrapped (1-child internal node carrying the leaf's text and embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent, keeping the parent's children homogeneous (Layer Invariant, ADR-0018 §1).
@@ -116,9 +116,11 @@ Maintenance is the AI-maintainer's job: re-summarize and, when summaries cannot 
 
 > **A node cannot fix its own leaf-set fit — its parent can.** If P cannot be re-summarized to represent its leaves (RC2 fails twice), the leaf set is a bad fit for P; re-shaping *inside* P is futile. If C_k's loss is anomalous (RC3), the mess is C_k's whole subtree; regrouping must target C_k's *children*, not insert nodes between P and C_k.
 
+**Superseded by ADR-0021 (2026-08-23):** the RC4 machinery below — §5.2's three triggers (depth anomaly → flatten, RC3 → regroup, RC2 escalation), §5.3 Flatten, §5.4 Regroup's local depth-2 slice, and §5.5's cadence — is the historical maintenance workflow. Maintenance is now the **event-driven component rebuild** of §5.6: the tree must converge to what `build_tree` (§3) would produce for the same leaf multiset. The historical text is retained; the loss leg of `needs_maintenance` (§5.1) still drives structure (now the component traversal), while the fidelity leg now routes to the whole-tree re-summarization leg (§5.6 phase 3).
+
 ### 5.1 Attention gate — `needs_maintenance`
 
-A node P is processed iff `per_level_loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the baselines — refreshed after every tree-modifying operation, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep.
+A node P is processed iff `per_level_loss(P) > λ_l·loss_baseline` OR `‖fidelity(P)‖ > λ_f·fidelity_baseline` (λ_l = λ_f = 2.0 unitless placeholders, auto-scaled by the baselines — refreshed after every tree-modifying operation, ADR-0006). The same predicate drives `due_for_maintenance` and the threshold-triggered early sweep. *(ADR-0021: the gate stays, but the two legs now route to different actions — the loss leg selects rebuild components, the fidelity leg selects re-summarization targets.)*
 
 ### 5.2 Three triggers, one structural action per call, no recursion
 
@@ -151,9 +153,33 @@ Target: C_k's children S (a local depth-2 slice: P + children + grandchildren �
 - **Host-owned scheduling** (4e Q1): the library exposes pure functions; NO background threads in libs. The host owns the cadence.
 
 **Debated decisions:**
-- **Trigger model** (Q14): event-driven synchronous (blows chat latency — rejected), event-driven batched, periodic-only, or hybrid. Chosen: **M4 hybrid** — synchronous cheap insertion (placement + DP propagation, pure arithmetic, no LLM) + periodic/asynchronous expensive maintenance (re-summarization, re-clustering). Re-summarization fires on a dual trigger: periodic (5-min LLM pass) OR threshold (‖fidelity‖/loss breach, detected automatically as leaves insert).
-- **Cadence** (Q22, TP4): baseline refresh after every tree-modifying operation (no LLM — the two medians) + maintenance LLM pass every 5 minutes (host-driven). Latency irrelevant (maintenance is offline).
+
+- **Trigger model** (Q14): event-driven synchronous (blows chat latency — rejected), event-driven batched, periodic-only, or hybrid. Chosen: **M4 hybrid** — synchronous cheap insertion (placement + DP propagation, pure arithmetic, no LLM) + periodic/asynchronous expensive maintenance (re-summarization, re-clustering). Re-summarization fires on a dual trigger: periodic (5-min LLM pass) OR threshold (‖fidelity‖/loss breach, detected automatically as leaves insert). *(Superseded by ADR-0021: the periodic 5-min leg is gone — the workflow is event-driven per-mutation with a queue, and the staleness check is the only periodic component. The dual-trigger threshold leg is replaced by the churn counter + divergence probe of ADR-0021 §2.)*
+- **Cadence** (Q22, TP4 — superseded by ADR-0021): baseline refresh after every tree-modifying operation (no LLM — the two medians) + maintenance LLM pass every 5 minutes (host-driven). Latency irrelevant (maintenance is offline). *(ADR-0021: no routine 5-min pass — a pass runs only when the mutation queue needs draining or the staleness check fires: `last_mutation_at > last_maintained_at` → run a pass.)*
 - **Error isolation** (4e Q4, F2): one bad node (e.g. transient LLM failure) must not abort the whole pass; a logic_error is corruption and must surface.
+
+### 5.6 Event-driven component-rebuild maintenance (ADR-0021)
+
+The redesigned workflow replaces the RC4 structural machinery (§5.2–§5.5) with a **component rebuild** that converges the tree to the shape `build_tree` (§3) would produce for the same leaf multiset. It is event-driven, strictly per-mutation, and the maintainer runs as a **separate process**.
+
+**The queue/drain protocol.** On mutation arrival the server checks the maintainer: idle → apply (poll the store version, reload tree + baselines, mutate, persist) and signal; busy → queue the mutation (do NOT apply). The maintainer runs a **drain loop** — passes until the queue is empty. The drain loop is the debouncer: bursts of mutations coalesce into one drain cycle, and each mutation is applied exactly once (immediately or via the queue).
+
+**The pass.** Each drain pass:
+
+1. `refresh_baselines` — always.
+2. **Structural phase (top-down, LLM-free).** For each lossy node P (topmost-first, not yet claimed by a component), traverse P's subtree: a lossy node (`per_level_loss(P) > λ_l·loss_baseline`) joins the component and the traversal continues; a 1-child internal is transparent (a Layer-Invariant wrapper only — ADR-0020) and passed through; a leaf or a healthy ≥ 2-child internal is an **endpoint**, preserved as-is. A component with ≥ 5 endpoints is rebuilt with the **build_tree multi-level loop** (Decision 9): the endpoints are the atomic vertices, their centroids the features — `knn_graph(centroids, k=min(32, n−1))` → `leiden_communities(γ)` → `natural_subcluster` → materialize each community ≥ 2 as an internal node (mean own_embeddings, mean centroids, text "") → carry singletons forward → repeat until one node remains. The new hierarchy is spliced under P; leaf endpoints that become children of a branch-parent are wrapped (Layer Invariant, ADR-0018 §1). If the loop converges to a single node and P has no other children, P is spliced away — its parent adopts the converged node (`child_ids` rewrite; the arena stays append-only — no deletion; if P is the root, the converged node becomes the new root). A component with fewer than 5 endpoints is skipped and retried on the next event.
+3. **Summarization phase (bottom-up, LLM-bound).** Summarize the new internal nodes and P (its children changed), then run the **whole-tree fidelity re-summarization**: a whole-tree bottom-up pass re-summarizes every node whose `‖fidelity(P)‖ ≥ re_summary_floor(P) = 1.5 × median({ ‖fidelity(C_i)‖ : children of P })` (the RC2 floor rule, ADR-0006 §3c, now the driver of the whole-tree leg rather than a retry escalation).
+4. `refresh_baselines` — only if the pass mutated.
+
+**Trigger.** The routine 5-minute pass is removed. The workflow is event-driven per-mutation; a **staleness check** is the recovery guarantee — on startup and periodically (a cheap, LLM-free check), a pass runs whenever `last_mutation_at > last_maintained_at`. The churn counter (inserts since the last rebuild) and the divergence probe (the tree has drifted from a Leiden-buildable shape) drive the automatic triggers in the host cadence; their exact thresholds are open (ADR-0021 Open items). Safety rails: cost caps (max LLM calls per pass; minimum interval between full rebuilds) and build-then-swap atomicity (the rebuild materializes the complete new hierarchy before any splice).
+
+**Acceptance.** After the workflow converges, the partition equals a fresh `build_tree` over the same leaf multiset — both deterministic, exact up to arena ids. The equality is by construction: rebuild and build share the same clustering loop primitive (extracted from `build_tree`; `leiden.hpp` unchanged) and the same endpoint/wrapper/splice rules.
+
+**Debated decisions:**
+
+- **The structural phase is LLM-free** (ADR-0021 Decisions 1, 6, 12): every rebuild uses the build recipe; the LLM-facilitated path (`k_min`) is removed — a sub-floor component is skipped and retried, never LLM-clustered.
+- **Component membership is the loss leg only** (ADR-0021 Decision 5): fidelity anomalies drive the re-summarization leg, not rebuilds — rebuilds run only on structurally lossy regions.
+- **Rebuild is the build loop, not a bare Leiden call** (ADR-0021 Decision 9): the multi-level loop (including singleton carry-forward and wrappers) is what makes the rebuild converge to the build shape.
 
 ---
 
@@ -220,10 +246,11 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 | `k_anchor` | anchors per child (3) | locked |
 | anomaly-multiplier (3×) | RC3 sibling anomaly | locked (local sibling median) |
 | N = 2 | RC2 re-summary attempts | locked |
-| k_min = 5 | Leiden→LLM clustering threshold | locked |
-| re_summary_floor = 1.5×median | RC2 floor | locked |
-| Δ = 1 | depth-anomaly slack | locked |
-| T_period 5min | maintenance LLM pass | locked (TP4); baselines refresh after every mutation |
+| k_min = 5 | Leiden→LLM clustering threshold | REMOVED by ADR-0021 (the LLM-facilitated path is gone; sub-floor components skip + retry) |
+| re_summary_floor = 1.5×median | RC2 floor — now the whole-tree fidelity re-summarization driver (ADR-0021) | locked |
+| Δ = 1 | depth-anomaly slack | historical (flatten superseded by ADR-0021) |
+| T_period 5min | routine maintenance LLM pass | REMOVED by ADR-0021 — no routine pass; event-driven per-mutation with queue; staleness check (`last_mutation_at > last_maintained_at`) is the recovery trigger |
+| component floor = 5 endpoints | min endpoints for a component rebuild (ADR-0021) | per-deployment config (SETR_CONFIG) |
 | resolution 1.0 | Leiden ship default (per-deployment config) | locked (HC2) |
 | k = 32 | kNN neighbors | locked |
 
