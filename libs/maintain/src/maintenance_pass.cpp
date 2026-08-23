@@ -4,12 +4,13 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree_walk.hpp"
+#include "setr/maintain/component_rebuild.hpp"
+#include "setr/maintain/summarize_subtree.hpp"
 
 namespace setr::maintain {
 
@@ -41,57 +42,36 @@ float fidelity_norm(const Node &node) {
     return std::sqrt(norm_sq);
 }
 
-// ---------------------------------------------------------------------------
-// run_maintenance_pass recursion — mirrors maintenance_sweep's traversal:
-// post-order, children snapshotted BEFORE recursing, one sweep-local flagged set
-// shared across the whole walk.
-// ---------------------------------------------------------------------------
-void pass_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
-               const Calibration &cal, const MaintainOptions &opts, NodeId P,
-               std::unordered_set<NodeId> &flagged, MaintainPassResult &result) {
+// Post-order (children-before-parent) whole-tree fidelity re-summarization
+// recursion (ADR-0021 Decision 7): re-summarize P iff the fidelity leg fires on
+// P's stored fidelity — ||fidelity(P)|| > opts.lambda_fid · cal.fidelity_baseline.
+// Children are processed first so a parent's gate reads fidelity that already
+// reflects its re-summarized children (each summarize_subtree recomputes the
+// whole-tree DP). Leaves are skipped entirely (empty fidelity -> norm 0).
+void fidelity_pass_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+                        const SummarizeOptions &summarize_opts, float threshold, NodeId P,
+                        std::size_t &re_summarized) {
     const Node &p = tree.node(P);
     if (p.is_leaf) {
-        return;  // leaves are never maintained
+        return;  // leaves are never re-summarized
     }
-
-    // Post-order: snapshot children BEFORE recursing — a child's regroup appends
-    // new children to P; they are freshly summarized and skipped this pass.
+    // Post-order: snapshot children BEFORE recursing (summarize_subtree never
+    // appends children, but the snapshot keeps the walk stable).
     const std::vector<NodeId> children = tree.children(P);
     for (const NodeId child : children) {
-        pass_from(tree, embedder, llm, cal, opts, child, flagged, result);
+        fidelity_pass_from(tree, embedder, llm, summarize_opts, threshold, child, re_summarized);
     }
-
-    // Process P iff the gate fires OR a flagged child must not be skipped because
-    // its parent fails the gate.
-    const Node &p_now = tree.node(P);
-    bool has_flagged_child = false;
-    for (const NodeId child : children) {
-        if (flagged.contains(child)) {
-            has_flagged_child = true;
-            break;
-        }
-    }
-    if (!needs_maintenance(p_now, cal, opts) && !has_flagged_child) {
+    // Re-summarize P iff the fidelity leg fires on its (now fresh) stored fidelity.
+    if (fidelity_norm(tree.node(P)) <= threshold) {
         return;
     }
-    ++result.nodes_processed;
-
-    // Per-node error isolation: a std::runtime_error (an LLM failure — e.g. the
-    // clustering retry exhausted) is counted and the sweep continues; the failed
-    // node was never modified and is retried next pass. std::logic_error /
+    // Per-node error isolation: a std::runtime_error (an LLM failure) is isolated
+    // to its node — untouched, retried next pass, NOT counted. std::logic_error /
     // std::out_of_range are NOT caught here — a corrupted arena fails loudly.
     try {
-        const MaintainResult r = maintain_subtree(tree, embedder, llm, opts, P, flagged);
-        result.flattened += static_cast<std::size_t>(r.flattened);
-        result.regrouped += static_cast<std::size_t>(r.regrouped);
-        result.deferred += static_cast<std::size_t>(r.deferred);
-        result.truncated += static_cast<std::size_t>(r.truncated);
-        if (r.restructure_needed) {
-            result.restructure_pending = true;
-            flagged.insert(P);
-        }
-    } catch (const std::runtime_error &) {
-        ++result.errors;
+        (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
+        ++re_summarized;
+    } catch (const std::runtime_error &e) {
     }
 }
 
@@ -128,6 +108,22 @@ Calibration refresh_baselines(const Tree &tree, setr::core::TreeStore &store,
     return Calibration{cal.beta, cal.tau, median_loss, median_fid};
 }
 
+bool needs_maintenance(const Node &node, const Calibration &cal, const MaintainOptions &opts) {
+    // The maintenance gate (ADR-0006 §3, kept by ADR-0021 Decision 5): either
+    // metric leg breaching its calibrated baseline. The loss leg compares the
+    // node's PER-LEVEL loss (raw loss divided by subtree_depth + 1) against the
+    // per-level loss_baseline — raw loss is monotone in subtree depth (ADR-0003
+    // §4 sums one term per level), so a deep subtree would breach even when every
+    // level is clean. A node with an empty fidelity (a leaf, or a node the DP has
+    // not touched) contributes norm 0 — never gated by the fidelity leg.
+    float fidelity_norm_sq = 0.0F;
+    for (const float v : node.fidelity) {
+        fidelity_norm_sq += v * v;
+    }
+    return per_level_loss(node) > opts.lambda_loss * cal.loss_baseline ||
+           std::sqrt(fidelity_norm_sq) > opts.lambda_fid * cal.fidelity_baseline;
+}
+
 std::vector<NodeId> due_for_maintenance(const Tree &tree, const Calibration &cal,
                                         const MaintainOptions &opts) {
     if (tree.empty()) {
@@ -158,13 +154,49 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
         (void)refresh_baselines(tree, store, cal);
         return result;
     }
-    std::unordered_set<NodeId> flagged;
-    pass_from(tree, embedder, llm, cal, opts, tree.root(), flagged, result);
-    store.save_tree(tree);  // persists ONCE at the end — partial progress survives
-    // Mutation-driven calibration (ADR-0006 §1/§2a): refresh the baselines over
-    // the post-pass tree and persist them. The return value is discarded — the
-    // store write is the point; callers reload from the store.
-    (void)refresh_baselines(tree, store, cal);
+
+    // Phase 1 — refresh baselines (always): fresh medians drive the pass gates.
+    const Calibration fresh = refresh_baselines(tree, store, cal);
+
+    // Phase 2 — structural phase (LLM-free up to summarization): find the lossy
+    // components and rebuild each one at or above the min-component-size floor
+    // (ADR-0021 Decisions 5/9/12). rebuild_component isolates std::runtime_error
+    // per node internally and reports the count; std::logic_error /
+    // std::out_of_range propagate (a corrupted arena fails loudly).
+    const std::vector<Component> components = find_components(tree, fresh, opts);
+    result.components_found = components.size();
+    for (const Component &component : components) {
+        result.nodes_processed += component.node_count;
+        const ComponentRebuildResult rebuild =
+            rebuild_component(tree, embedder, llm, opts, component.topmost, component.endpoints);
+        if (rebuild.rebuilt) {
+            ++result.components_rebuilt;
+        } else if (rebuild.skipped) {
+            ++result.components_skipped;
+        }
+        result.errors += rebuild.errors;
+    }
+
+    // Phase 3 — summarization phase (LLM-bound): a whole-tree fidelity DP FIRST
+    // so the fidelity leg gates on fresh fidelity (a stale ancestor whose
+    // children changed is caught), then the whole-tree re-summarization
+    // (ADR-0021 Decision 7). re_summarize_fidelity_pass isolates
+    // std::runtime_error per node internally and returns the count.
+    compute_fidelity_loss(tree, embedder.dim());
+    result.nodes_re_summarized = re_summarize_fidelity_pass(tree, embedder, llm, opts, fresh);
+    result.nodes_processed += result.nodes_re_summarized;
+
+    // Persist ONCE at the end — partial progress survives; failed nodes were
+    // never modified.
+    store.save_tree(tree);
+
+    // Phase 4 — refresh baselines ONLY if the pass mutated (a read-only pass
+    // leaves the medians untouched). "Mutated" = components_rebuilt > 0 ||
+    // nodes_re_summarized > 0.
+    const bool mutated = result.components_rebuilt > 0 || result.nodes_re_summarized > 0;
+    if (mutated) {
+        (void)refresh_baselines(tree, store, fresh);
+    }
     return result;
 }
 
@@ -172,9 +204,24 @@ MaintainPassResult trigger_maintain(Tree &tree, const setr::core::Embedder &embe
                                     const TargetLLM &llm, setr::core::TreeStore &store,
                                     const Calibration &cal, const MaintainOptions &opts) {
     // Fresh baselines first: they drive the pass gates, so the pass must run
-    // against the calibration the host just wrote (beta/tau preserved).
+    // against the calibration the host just wrote (beta/tau preserved). The
+    // pass's own phase-1 refresh is a harmless/idempotent repeat.
     const Calibration fresh = refresh_baselines(tree, store, cal);
     return run_maintenance_pass(tree, embedder, llm, store, fresh, opts);
+}
+
+std::size_t re_summarize_fidelity_pass(Tree &tree, const setr::core::Embedder &embedder,
+                                       const TargetLLM &llm, const MaintainOptions &opts,
+                                       const Calibration &cal) {
+    if (tree.empty()) {
+        return 0;  // nothing to re-summarize
+    }
+    const float threshold = opts.lambda_fid * cal.fidelity_baseline;
+    const SummarizeOptions summarize_opts{
+        .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
+    std::size_t re_summarized = 0;
+    fidelity_pass_from(tree, embedder, llm, summarize_opts, threshold, tree.root(), re_summarized);
+    return re_summarized;
 }
 
 }  // namespace setr::maintain

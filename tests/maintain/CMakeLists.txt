@@ -38,30 +38,6 @@ setr_configure_target(setr_maintain_summarize_subtree_test)
 add_test(NAME setr_maintain_summarize_subtree_test COMMAND
     setr_maintain_summarize_subtree_test)
 
-# The RC4 maintainer state-machine test (slice 4d) is the same pattern — pure
-# arithmetic + fake embedder/LLM doubles, setr_maintain only, no store. PART 2
-# (regroup + sweep groups G4/G4b/G4c/G4d/G4e/G6) appends to the SAME test source.
-add_executable(setr_maintain_maintain_subtree_test maintain_subtree_test.cpp)
-target_link_libraries(setr_maintain_maintain_subtree_test PRIVATE setr_maintain)
-set_target_properties(setr_maintain_maintain_subtree_test PROPERTIES
-    OUTPUT_NAME "setr-maintain-maintain-subtree-test")
-setr_configure_target(setr_maintain_maintain_subtree_test)
-add_test(NAME setr_maintain_maintain_subtree_test COMMAND
-    setr_maintain_maintain_subtree_test)
-
-# The slice 4e host-facing pass test follows the insert_leaf pattern: pure arithmetic
-# + fake doubles, with the persistence cases (baseline medians, end-of-pass save,
-# trigger_maintain round-trip) driving the REAL SqliteTreeStore against a temp file —
-# hence setr_maintain + setr_store.
-add_executable(setr_maintain_maintenance_pass_test maintenance_pass_test.cpp)
-target_link_libraries(setr_maintain_maintenance_pass_test PRIVATE
-    setr_maintain setr_store)
-set_target_properties(setr_maintain_maintenance_pass_test PROPERTIES
-    OUTPUT_NAME "setr-maintain-maintenance-pass-test")
-setr_configure_target(setr_maintain_maintenance_pass_test)
-add_test(NAME setr_maintain_maintenance_pass_test COMMAND
-    setr_maintain_maintenance_pass_test)
-
 # The slice 4f Leiden test is pure arithmetic over hand-built Graph fixtures —
 # setr_maintain only, no store.
 add_executable(setr_maintain_leiden_test leiden_test.cpp)
@@ -94,6 +70,31 @@ setr_configure_target(setr_maintain_thread_pool_test)
 add_test(NAME setr_maintain_thread_pool_test COMMAND
     setr_maintain_thread_pool_test)
 
+# The ADR-0021 component-rebuild test (structural phase): the loss-leg component
+# scan and the per-component rebuild (partition equality with the shared
+# cluster_hierarchy primitive, splice-P-away, below-floor skip, WholeTree-scope
+# ancestor fidelity, fail-fast guards). Pure arithmetic + fake embedder/LLM
+# doubles — setr_maintain only, no store.
+add_executable(setr_maintain_component_rebuild_test component_rebuild_test.cpp)
+target_link_libraries(setr_maintain_component_rebuild_test PRIVATE setr_maintain)
+set_target_properties(setr_maintain_component_rebuild_test PROPERTIES
+    OUTPUT_NAME "setr-maintain-component-rebuild-test")
+setr_configure_target(setr_maintain_component_rebuild_test)
+add_test(NAME setr_maintain_component_rebuild_test COMMAND
+    setr_maintain_component_rebuild_test)
+
+# The ADR-0021 whole-tree fidelity re-summarization leg (Phase 3): the
+# fidelity-leg gate, leaf-parent handling, per-node error isolation, and the
+# stale-ancestor case. Pure arithmetic + fake embedder/LLM doubles —
+# setr_maintain only, no store.
+add_executable(setr_maintain_fidelity_pass_test fidelity_pass_test.cpp)
+target_link_libraries(setr_maintain_fidelity_pass_test PRIVATE setr_maintain)
+set_target_properties(setr_maintain_fidelity_pass_test PROPERTIES
+    OUTPUT_NAME "setr-maintain-fidelity-pass-test")
+setr_configure_target(setr_maintain_fidelity_pass_test)
+add_test(NAME setr_maintain_fidelity_pass_test COMMAND
+    setr_maintain_fidelity_pass_test)
+
 # The ADR-0021 cluster_hierarchy primitive test (Phase 1 follow-up): the shared
 # multi-level clustering loop's partition equality with build_tree and the
 # root-clobber regression guard. Pure arithmetic + fake doubles — setr_maintain
@@ -105,3 +106,19 @@ set_target_properties(setr_maintain_cluster_hierarchy_test PROPERTIES
 setr_configure_target(setr_maintain_cluster_hierarchy_test)
 add_test(NAME setr_maintain_cluster_hierarchy_test COMMAND
     setr_maintain_cluster_hierarchy_test)
+
+# The ADR-0021 maintenance-pass test (host-facing pass layer): the mutation-driven
+# baseline refresh, the due_for_maintenance probe, the 4-phase drain pass
+# (run_maintenance_pass) with per-node error isolation and a single end-of-pass
+# save, the trigger_maintain refresh-then-pass convenience, and the ADR-0021
+# acceptance test (greedy-insert drift -> rebuild partition equals
+# cluster_hierarchy). Persistence cases link the REAL SqliteTreeStore (setr_store)
+# against a temp file; the rest are pure arithmetic + fake doubles.
+add_executable(setr_maintain_maintenance_pass_test maintenance_pass_test.cpp)
+target_link_libraries(setr_maintain_maintenance_pass_test PRIVATE
+    setr_maintain setr_store)
+set_target_properties(setr_maintain_maintenance_pass_test PROPERTIES
+    OUTPUT_NAME "setr-maintain-maintenance-pass-test")
+setr_configure_target(setr_maintain_maintenance_pass_test)
+add_test(NAME setr_maintain_maintenance_pass_test COMMAND
+    setr_maintain_maintenance_pass_test)

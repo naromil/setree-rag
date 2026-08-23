@@ -159,12 +159,11 @@ std::string join_ids(const std::vector<core::NodeId> &ids) {
 
 std::string describe_pass(const maintain::MaintainPassResult &pass) {
     return "maintenance pass complete: nodes_processed=" + std::to_string(pass.nodes_processed) +
-           ", flattened=" + std::to_string(pass.flattened) +
-           ", regrouped=" + std::to_string(pass.regrouped) +
-           ", deferred=" + std::to_string(pass.deferred) +
-           ", truncated=" + std::to_string(pass.truncated) +
-           ", errors=" + std::to_string(pass.errors) +
-           ", restructure_pending=" + (pass.restructure_pending ? "true" : "false");
+           ", components_found=" + std::to_string(pass.components_found) +
+           ", components_rebuilt=" + std::to_string(pass.components_rebuilt) +
+           ", components_skipped=" + std::to_string(pass.components_skipped) +
+           ", nodes_re_summarized=" + std::to_string(pass.nodes_re_summarized) +
+           ", errors=" + std::to_string(pass.errors);
 }
 
 // The three SQLite sidecar siblings of a db file (`-wal`, `-shm`, `-journal`).
@@ -351,8 +350,8 @@ void register_default_tools(
             // on the medians trigger_maintain refreshes internally FIRST, and
             // the pass's end-of-pass refresh (inside run_maintenance_pass)
             // keeps the store calibrated after the pass. The caller supplies
-            // the concrete baseline-scaled ε (maintain_subtree contract —
-            // maintain_subtree.hpp).
+            // the concrete baseline-scaled ε (maintenance_pass contract —
+            // maintenance_pass.hpp).
             const maintain::MaintainOptions opts{.epsilon = alpha_1 * calib.fidelity_baseline};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);

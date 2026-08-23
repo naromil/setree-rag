@@ -335,25 +335,27 @@ struct ServerFixture {
     }
 };
 
-// The ε-gate arena (slice B6) — the ONLY arena that exercises the summarizer's ε
-// gate through trigger_maintain (the G6 arena cannot: its summarize calls are C1's
-// RC2 drafts whose children are leaves ‖fid‖ = 0, and C1's ‖fid‖ = 5.0 only matters
-// when C1 is a child of a summarized node, which never happens in G6):
+// The ε-gate arena (slice B6) — the arena whose P is the topmost lossy node with
+// two healthy internal endpoints {A, B} (2 endpoints < min_component_size 5), so
+// the ADR-0021 pass SKIPS P's component and re-summarizes nothing (after the
+// whole-tree DP every fidelity is 0). The summarizer's ε gate itself is covered at
+// the summarize_subtree level (tests/maintain/summarize_subtree_test.cpp
+// run_epsilon_gate); this fixture exercises the component-skip path through
+// trigger_maintain:
 //   P(0, loss 15, ‖fid‖ 0) -> A(1, ‖fid‖ 5.0) -> L1(2), L2(3)
 //                            B(4, ‖fid‖ 5.0) -> L3(5), L4(6)
 //
 // Fidelity/loss is HAND-SET (the make_epsilon_tree pattern — never
 // compute_fidelity_loss first, it would overwrite); the arena stays DP-valid
 // (every internal has children, every own_embedding set, depths computed) so the
-// pass's final whole-tree recompute succeeds.
+// pass's whole-tree recompute succeeds.
 //
 // CRITICAL embedding convention: embeddings follow the pattern's centroid chain
 // (emb(P) = mean of A/B embs, emb(A) = mean of L1/L2 embs, emb(B) = mean of L3/L4
 // embs) and leaves within a child get IDENTICAL embeddings with zero fidelities —
-// REQUIRED because the first summarize's whole-tree DP fidelity recompute
-// overwrites the hand-set fidelities, so RC2 draft-1 success (recomputed
-// ‖fid(P)‖ ≈ 0.707 < floor 7.5) and the anchor tie-break order (lower id first,
-// collect_anchors) both depend on this convention.
+// REQUIRED because the pass's whole-tree DP fidelity recompute overwrites the
+// hand-set fidelities, leaving every node at zero fidelity (so nothing is
+// re-summarized) while P's hand-set loss keeps it the topmost lossy node.
 void build_epsilon_arena(core::Tree &t) {
     core::Node p;
     p.text = "P";
@@ -398,10 +400,10 @@ void build_epsilon_arena(core::Tree &t) {
     t.node(4).child_ids = {5, 6};
     t.set_root(0);
 
-    // Hand-set fidelity/loss — the ε-gate and RC2-floor inputs. Every node needs
-    // an ambient-dimension fidelity (the anchor walk / floor demand it). NEVER
-    // recomputed before the pass; the pass's own summarize recomputes the
-    // whole-tree DP after its draft, which is fine.
+    // Hand-set fidelity/loss — the gate inputs. Every node needs an
+    // ambient-dimension fidelity (the anchor walk / floor demand it). NEVER
+    // recomputed before the pass; the pass's own whole-tree DP recompute
+    // overwrites them, which is fine.
     t.node(0).fidelity = {0.0F, 0.0F};
     t.node(0).loss = 15.0F;
     t.node(1).fidelity = {5.0F, 0.0F};
@@ -765,11 +767,11 @@ void run_trigger_maintain_disengaged() {
 }
 
 void run_trigger_maintain_engaged() {
-    // The G6 script: C1 consumes two RC2 drafts (both fail their 0 floor — leaf
-    // children), then P's step-2 regroup of the flagged C1 consumes one cluster
-    // call whose single group holds all of S (no-change short-circuit).
-    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true,
-                     {"bad1", "bad2", "Group 1: 2; 3"});
+    // The G6 skewed fixture under the ADR-0021 pass: the lossy component
+    // {P, endpoints {L1, L2, D}} has 3 endpoints < min_component_size 5, so the
+    // structural phase SKIPS it (components_found=1, components_skipped=1,
+    // components_rebuilt=0); the fidelity leg then re-summarizes C1 (norm 5.0 > 0).
+    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true, {"bad1", "bad2"});
     CHECK(floats_close(fx.calib.loss_baseline, 100.0F),
           "precondition: the server serves stale baselines", "maintain engaged");
 
@@ -781,20 +783,26 @@ void run_trigger_maintain_engaged() {
           "an engaged trigger_maintain must succeed", "maintain engaged");
 
     const std::string summary = tool_text(response);
-    CHECK(summary.find("nodes_processed=2") != std::string::npos,
-          "C1 + P must be processed under the fresh (0, 0) baselines", "maintain engaged");
-    CHECK(summary.find("restructure_pending=true") != std::string::npos,
-          "C1's failed RC2 floor must escalate restructure", "maintain engaged");
+    CHECK(summary.find("nodes_processed=3") != std::string::npos,
+          "2 component nodes + 1 re-summarized under the fresh (0, 0) baselines",
+          "maintain engaged");
+    CHECK(summary.find("components_found=1") != std::string::npos,
+          "one lossy component (P's region)", "maintain engaged");
+    CHECK(summary.find("components_skipped=1") != std::string::npos,
+          "3 endpoints < min_component_size 5 -> skipped", "maintain engaged");
+    CHECK(summary.find("components_rebuilt=0") != std::string::npos, "nothing rebuilt",
+          "maintain engaged");
+    CHECK(summary.find("nodes_re_summarized=1") != std::string::npos, "C1's fidelity leg fires",
+          "maintain engaged");
     CHECK(summary.find("errors=0") != std::string::npos, "the pass must report no isolated errors",
           "maintain engaged");
 
-    CHECK(fx.llm.has_value() && fx.llm->call_count() == 3,
-          "the pass must consume exactly the scripted calls (2 drafts + 1 cluster)",
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 1, "only C1's re-summarize calls the LLM",
           "maintain engaged");
 
     // The handler reloads the freshly-persisted baselines into calib: the stale
-    // (100, 100) must be replaced by the medians the pass's end-of-pass refresh
-    // persisted (0, 0 — the skewed arena's post-pass medians).
+    // (100, 100) must be replaced by the medians the pass persisted (0, 0 — the
+    // skewed arena's post-pass medians).
     CHECK(floats_close(fx.calib.loss_baseline, 0.0F),
           "calib.loss_baseline must be reloaded from the store after the pass", "maintain engaged");
     CHECK(floats_close(fx.calib.fidelity_baseline, 0.0F),
@@ -804,22 +812,18 @@ void run_trigger_maintain_engaged() {
     // C1's rewritten summary.
     store::SqliteTreeStore reader(fx.db.path);
     const core::Tree loaded = reader.load_tree();
-    CHECK(!loaded.empty() && loaded.node(1).text == "bad2",
+    CHECK(!loaded.empty() && loaded.node(1).text == "bad1",
           "the pass's end-of-pass save must round-trip C1's new summary", "maintain engaged");
 }
 
-// The ε discriminator test (slice B6): ε = α₁ · fidelity_baseline is computed from
-// the LIVE calib at handler entry. calib is reloaded after every mutation, so ε
-// carries the calibration from the last mutation's refresh (the fixture saves the
-// arena directly, so the served calib is exactly what the fixture constructed).
-// With kRetrieveCal (fidelity_baseline 1.0, α₁ = 1.0) ε = 1.0 ≤ ‖fid(A)‖ = 5 -> A's
-// anchor block appears in the draft prompt; with kStaleCal (fidelity_baseline
-// 100.0) ε = 100.0 > 5 -> no anchor block at all. Both runs gate identically
-// (fresh medians loss 0, fid 5): only P breaches (per-level 15/3 = 5.0 > 2·0); A/B
-// never do (0 !> 0, 5 < 2·5).
+// The ε-gate discriminator (slice B6) is covered at the summarize_subtree level
+// (tests/maintain/summarize_subtree_test.cpp run_epsilon_gate). Under the
+// ADR-0021 pass the epsilon arena's P is NOT re-summarized — after the whole-tree
+// DP (Phase 3) its fidelity is 0, below the fidelity threshold — so the
+// trigger_maintain path no longer exercises the summarizer's ε gate. It exercises
+// the component-skip path instead: P's component {A, B} has 2 endpoints < 5, so it
+// is skipped and nothing is re-summarized.
 void run_trigger_maintain_epsilon_gate() {
-    // ε = 1.0: A and B qualify; the identical-embedding leaves tie-break by lower
-    // arena id (L1 then L2, L3 then L4).
     {
         EpsilonFixture fx(kRetrieveCal, /*engage_llm=*/true, {"ok"},
                           /*alpha_1=*/1.0F);
@@ -829,34 +833,29 @@ void run_trigger_maintain_epsilon_gate() {
             "maintain epsilon");
         CHECK(!response.contains("error") && !is_tool_error(response),
               "an engaged trigger_maintain must succeed", "maintain epsilon");
-        CHECK(tool_text(response).find("nodes_processed=1") != std::string::npos,
-              "only P breaches the fresh loss gate (per-level 5.0 > 2·0); A/B fail both legs",
+        const std::string summary = tool_text(response);
+        CHECK(summary.find("nodes_processed=1") != std::string::npos,
+              "P's component has 1 node (P)", "maintain epsilon");
+        CHECK(summary.find("components_found=1") != std::string::npos, "one lossy component (P)",
               "maintain epsilon");
-        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
-              "P's RC2 must succeed on draft 1 (floor 1.5·5 = 7.5 > recomputed "
-              "‖fid(P)‖ ≈ 0.707)",
+        CHECK(summary.find("components_skipped=1") != std::string::npos,
+              "2 endpoints < min_component_size 5 -> skipped", "maintain epsilon");
+        CHECK(summary.find("components_rebuilt=0") != std::string::npos, "nothing rebuilt",
               "maintain epsilon");
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- engage_llm fixture sets fx.llm
-        const std::string user = fx.llm->requests()[0].messages[1].content;
-        CHECK(user.find("Anchors for child 1: L1 fact; L2 fact") != std::string::npos,
-              "ε = 1.0 must qualify A and emit its anchors in id-tie-break order",
-              "maintain epsilon");
-        CHECK(user.find("Anchors for child 2: L3 fact; L4 fact") != std::string::npos,
-              "ε = 1.0 must qualify B the same way", "maintain epsilon");
+        CHECK(summary.find("nodes_re_summarized=0") != std::string::npos,
+              "no node is re-summarized (all fidelities 0 after the DP)", "maintain epsilon");
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
+              "nothing is re-summarized, so the LLM is never called", "maintain epsilon");
 
         // The handler reloads the freshly-persisted baselines into calib. The
-        // pass's end-of-pass refresh (inside run_maintenance_pass) now overwrites
-        // the pre-pass medians (loss 0, fid 5) with the POST-pass medians: after
-        // P's successful rewrite the whole-tree DP leaves A/B at zero drift and P
-        // at ‖fid‖ ≈ 0.707, so the medians are (0, 0) — the served (1, 1) must be
-        // replaced by those.
+        // pass's Phase 1 refresh persists the pre-pass medians (loss 0, fid 5);
+        // nothing mutated, so Phase 4 does not refresh again.
         CHECK(floats_close(fx.calib.loss_baseline, 0.0F) &&
-                  floats_close(fx.calib.fidelity_baseline, 0.0F),
-              "the post-pass reload must expose the post-pass medians", "maintain epsilon");
+                  floats_close(fx.calib.fidelity_baseline, 5.0F),
+              "the post-pass reload must expose the Phase-1 medians (0, 5)", "maintain epsilon");
     }
 
-    // ε = 100.0: the same arena, the same gates — but no anchor block may reach
-    // the draft prompt.
+    // The stale-ε variant behaves identically (the ε gate is not exercised here).
     {
         EpsilonFixture fx(kStaleCal, /*engage_llm=*/true, {"ok"},
                           /*alpha_1=*/1.0F);
@@ -867,35 +866,27 @@ void run_trigger_maintain_epsilon_gate() {
         CHECK(!response.contains("error") && !is_tool_error(response),
               "an engaged trigger_maintain must succeed", "maintain epsilon stale");
         CHECK(tool_text(response).find("nodes_processed=1") != std::string::npos,
-              "the gates still run on fresh medians, not the stale ε baseline",
-              "maintain epsilon stale");
-        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
-              "P's RC2 must still succeed on draft 1", "maintain epsilon stale");
-        // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- engage_llm fixture sets fx.llm
-        const std::string user = fx.llm->requests()[0].messages[1].content;
-        CHECK(user.find("Anchors for child") == std::string::npos,
-              "ε = 100.0 must gate A and B out: no anchor block in the draft prompt",
-              "maintain epsilon stale");
-        CHECK(user.find("Child 1: A") != std::string::npos &&
-                  user.find("Child 2: B") != std::string::npos,
-              "the child summary lines must still be present without anchors",
-              "maintain epsilon stale");
+              "the pass still runs on fresh medians", "maintain epsilon stale");
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
+              "nothing is re-summarized under the stale ε too", "maintain epsilon stale");
     }
 }
 
 void run_trigger_maintain_extra_arguments_ignored() {
     // A bogus extra argument passes dispatch (unknown properties are ignored) and
-    // the pass still runs to completion.
-    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true,
-                     {"bad1", "bad2", "Group 1: 2; 3"});
+    // the pass still runs to completion — the same G6 skip + fidelity-leg result
+    // as run_trigger_maintain_engaged.
+    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true, {"bad1", "bad2"});
     const nlohmann::json response = send(
         fx.server,
         R"({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"trigger_maintain","arguments":{"foo":1}}})",
         "maintain extra arg");
     CHECK(!response.contains("error") && !is_tool_error(response),
           "an extra unknown argument must not block the pass", "maintain extra arg");
-    CHECK(tool_text(response).find("nodes_processed=2") != std::string::npos,
+    CHECK(tool_text(response).find("nodes_processed=3") != std::string::npos,
           "the pass must still process the gated nodes", "maintain extra arg");
+    CHECK(tool_text(response).find("components_skipped=1") != std::string::npos,
+          "the lossy component is still skipped below the floor", "maintain extra arg");
 }
 
 // -----------------------------------------------------------------------------------

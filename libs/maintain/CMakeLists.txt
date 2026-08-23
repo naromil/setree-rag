@@ -37,8 +37,8 @@ add_library(setr_maintain STATIC
     src/leiden.cpp
     src/clustering.cpp
     src/cluster_hierarchy.cpp
+    src/component_rebuild.cpp
     src/build_tree.cpp
-    src/maintain_subtree.cpp
     src/openai_compatible_llm.cpp
     src/summarize_draft.cpp
     src/summarize_subtree.cpp
