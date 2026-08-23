@@ -93,3 +93,15 @@ set_target_properties(setr_maintain_thread_pool_test PROPERTIES
 setr_configure_target(setr_maintain_thread_pool_test)
 add_test(NAME setr_maintain_thread_pool_test COMMAND
     setr_maintain_thread_pool_test)
+
+# The ADR-0021 cluster_hierarchy primitive test (Phase 1 follow-up): the shared
+# multi-level clustering loop's partition equality with build_tree and the
+# root-clobber regression guard. Pure arithmetic + fake doubles — setr_maintain
+# only, no store.
+add_executable(setr_maintain_cluster_hierarchy_test cluster_hierarchy_test.cpp)
+target_link_libraries(setr_maintain_cluster_hierarchy_test PRIVATE setr_maintain)
+set_target_properties(setr_maintain_cluster_hierarchy_test PROPERTIES
+    OUTPUT_NAME "setr-maintain-cluster-hierarchy-test")
+setr_configure_target(setr_maintain_cluster_hierarchy_test)
+add_test(NAME setr_maintain_cluster_hierarchy_test COMMAND
+    setr_maintain_cluster_hierarchy_test)
