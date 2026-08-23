@@ -128,8 +128,7 @@ Checks: >-
 CheckOptions:
   readability-identifier-naming.FunctionCase: lower_case
   readability-identifier-naming.VariableCase: lower_case
-  readability-identifier-naming.ConstantCase: CamelCase
-  readability-identifier-naming.ConstantPrefix: k
+  readability-identifier-naming.ConstantCase: aNy_CasE
   readability-identifier-naming.LocalConstantCase: aNy_CasE
   readability-identifier-naming.EnumConstantCase: aNy_CasE
   readability-identifier-naming.ClassCase: CamelCase
