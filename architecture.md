@@ -7,7 +7,7 @@
 
 SETree is a retrieval algorithm for LLMs that organizes a user knowledge base into a **hierarchical summary tree** and, at query time, produces a coherent context by selecting a **tree cover** through that tree — greedily expanding, from a single global best-first heap, the child whose parent is least capable in the direction the prompt cares about — until the context budget is reached. Extraction is fast (query path P50 ≤ 100ms, hard cap 1000ms) and the target LLM is **never invoked at query time** (online invariant, ADR-0002 §6). Maintenance (summarization, re-clustering, calibration) runs offline, driven by an AI maintainer.
 
-```
+```text
                       ┌─────────────────────────────────────────────┐
    host app / MCP     │  query path (online, ≤1000ms hard cap)      │
    ─────────────────► │  retrieve() → tree cover → assemble_context()  │
@@ -29,7 +29,7 @@ SETree is a retrieval algorithm for LLMs that organizes a user knowledge base in
 All libraries are static; the namespace convention is `setr::<lib>` (core uses `setr::core`).
 
 | Directory | Target | Responsibility | Depends on |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `libs/core` | `setr_core` | Domain types (Tree/Node/Embedding), abstract `Embedder` + `TreeStore` interfaces, fidelity/loss DP, capability score, tree-cover traversal, context assembly, query surface, token estimator | NOTHING (dependency-free — the online invariant is enforced as a linker error) |
 | `libs/embed` | `setr_embed` | Concrete `Embedder`: all-MiniLM-L6-v2 via ONNX Runtime, hand-rolled WordPiece tokenizer | core, onnxruntime |
 | `libs/store` | `setr_store` | Concrete `TreeStore`: SQLite persistence (schema, LE blob serialization, calibration table) | core, sqlite3 |
@@ -90,7 +90,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 ## 6. Latency budget and invariants
 
 | Target | Value |
-|---|---|
+| --- | --- |
 | Query path P50 | ≤ 100ms |
 | Query path P99 | ≤ 1000ms |
 | Hard cap | 1000ms (the design breaks above it — fall back to RAPTOR-style retrieval) |

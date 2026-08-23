@@ -77,6 +77,7 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
 6. `compute_subtree_depths` over the whole tree; `store.save_tree`; return the moved Tree + root.
 
 **Debated decisions:**
+
 - **Exact kNN vs HNSW** (Q4f-1): v0 ships exact brute-force (deterministic, zero deps, correct at v0 scale). HNSW knobs (M=16, ef_construction=200, ef_search=50, k=32) remain the *documented scale-up contract* (ADR-0006 amendment) — swapping the builder is a behind-the-interface change.
 - **Hand-rolled Leiden vs an external library** (Q4f-2): igraph/NetworKit are not installed; a self-contained deterministic implementation (ADR-0013) keeps the build reproducible. The first transcription had a subtle modularity-gain bug (weakly-bridged cliques merged at γ=1.0); a 24-check verifier caught it and the corrected math (self-loop-preserving aggregation, global m in refinement) is now pinned by tests.
 - **Fanout — not capped** (Q4f-4, superseded by ADR-0017): the original arity cap (recursive Leiden first, similarity-greedy bisection as the guaranteed-progress fallback) was load-bearing only because the old cut descended into ALL of a not-capable node's children, multiplying context by arity (ADR-0004 §2b). Under heap retrieval only the highest-scoring children are popped, so a wide node is not a budget hazard and no bound is needed. Hierarchy is bounded by Leiden resolution and loss-driven regroup; flat is fine when genuinely one category.
@@ -99,6 +100,7 @@ Given a set of leaf assertions, the initial build assembles the whole tree deter
 `insert_leaf` is **deterministic and conflict-blind**: it takes the host-prepared atomic fact and never resolves semantic conflicts. Conflicts are reconciled during maintenance (re-clustering/re-summarization in the RC4 machine) — the ADR-0004 §1b amendment moved that responsibility from insertion time to maintenance time.
 
 **Debated decisions:**
+
 - **Placement strategy** (4b Q1): global best attachment (embedding search over all leaves — expensive), shallow (root-only — poor fidelity), or top-down greedy descent. Chosen: **top-down greedy** (D1) — deterministic, cheap, and its mistakes are exactly what maintenance re-clustering corrects (misfiles are caught by the loss/fidelity signals).
 - **Descent formula** (ADR-0018 §2): the old marginal-drift comparison (`delta_attach`/`delta_descend` via `marginal_attach_norm`) was directionless and suffered an O(1/n) dilution pathology — a leaf perfectly fitting a small niche cluster under a large root stopped at the root. Replaced by the absolute-space cosine rule over `emb + fid` (the same quantity the retrieval capability score's directional term uses).
 - **Stop rule** (S1 → γ → none, ADR-0018 §2 amended): the cohesion-based γ stop rule (descend only while some child is strictly closer than the children's cohesion; γ-fail created a new internal node) was removed after real-data verification: it fired constantly (a single-child branch-parent has cohesion 1.0) and fragmented the tree into 18–30 singleton branches on a 30-insert replay. Insert is now pure greedy descent to a leaf-parent; maintenance is the sole structure authority.
@@ -133,6 +135,7 @@ Promote the deepest grandchild of the breaching child to P (removed from its par
 Target: C_k's children S (a local depth-2 slice: P + children + grandchildren — never the full leaf set). If |S| ≥ 5 (k_min): the same deterministic Leiden-based helper re-clusters S, materialized uniformly under C_k — no re-purpose shape, no P-insertion — so C_k.child_ids becomes [singleton members + new group node ids] in helper order and P is never touched (its summary stays valid). If |S| < 5: the LLM clusters S with a strict grammar (`Group <n>: <id>; <id>; ...` — exactly-once membership, numbers 1..G, temperature 0, a soft ≤ 512-token ask in the prompt — no wire max_tokens, ADR-0011 amendment — one internal retry then a caught error → deferred, tree untouched). Both paths short-circuit on all-singletons or one-group-holds-all (no change). LLM-path materialization: the FIRST non-singleton group re-purposes C_k itself (C_k = first group ∪ singletons, singleton relative order preserved); every OTHER non-singleton group becomes a NEW internal sibling under P (mean-of-members birth embedding). Then summarize bottom-up (new nodes → C_k → P; the deterministic path skips P) + depth refresh. Result flag: `regrouped`.
 
 **Debated decisions:**
+
 - **Scope** (4d Q4): full-leaf processing vs a local depth-2 slice. Chosen: depth-2 (cheap; combined with insert_leaf it can express every tree shape; balance as trend).
 - **Flatten promotes exactly one node** (4d Q5): vs "re-balance the whole subtree" — the arena has no deletion, so the minimal shape-changing move is promoting one grandchild; deeper mess is a full-rebuild candidate (4f machinery), out of re_cluster scope.
 - **Flag percolation** (RC2): a node whose own RC2 fails sets `restructure_needed`; the sweep carries a sweep-local flagged set; a parent processes iff it passes the gate OR any child was flagged — because a parent's loss-vs-siblings comparison is not guaranteed to fire when one child is a bad fit.
@@ -156,7 +159,7 @@ Target: C_k's children S (a local depth-2 slice: P + children + grandchildren �
 
 ## 6. Querying — `retrieve` (slices 1+3; ADR-0005 §5, ADR-0007 Decision 7)
 
-```
+```cpp
 retrieve(tree, embedder, cal, prompt, max_tokens, tau) → TreeCover
 assemble_context(cover, max_tokens) → std::string
 ```
@@ -173,6 +176,7 @@ assemble_context(cover, max_tokens) → std::string
 5. **assemble_context**: depth-indented lines in tree order (DFS from root), skipping carried nodes, with a fail-fast guard — a multi-node cover whose token_count exceeds the budget is corrupt (only the degenerate single-root case may exceed).
 
 **Debated decisions:**
+
 - **Capability definition** (Q4): chosen (B3) — RUMS-style conditional mutual information framing: a node is capable when using its summary produces responses that do not materially differ from using its full subtree leaves, `I(response; leaves | summary, prompt) < τ`.
 - **Capability predictor** (Q3/Q5/Q8): full RUMS-style offline distillation (a learned classifier) vs a deterministic geometric score. **Chosen for v0: the geometric score — no training data, sub-ms, embedder-only.** Distillation is abandoned for v0/v1 (label pipeline cost, retraining churn, and RUMS's own Pearson ~0.39 utility ceiling) and is a future upgrade slot only. The cover-at-least-once invariant and the heap's selective expansion bound the cost of a wrong score: a wrongly high-scoring child wastes budget on a stale summary; a wrongly low-scoring child simply is not popped — nothing is silently dropped.
 - **Prompt-conditioned vs prompt-agnostic fidelity** (Q5): chosen prompt-agnostic fidelity (computed at build time) + live prompt-relevance gate at query time — the only shape that fits the 1000ms budget (ADR-0002 §6: no target-LLM calls online).
@@ -194,6 +198,7 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 **Delivery contract (ADR-0012)**: temperature 0.0; the client NEVER sends `max_tokens` on the wire (ADR-0011 amendment — the body is `{model, messages, temperature}`), so thinking (`reasoning_content`) is unbounded and never counted and the endpoint always returns a complete answer. `content` is the ONLY summary source — `reasoning_content` is captured by the client for wire fidelity and diagnostics (ADR-0011 amendment) but is NEVER used as summary text; blank content triggers ONE retry with a byte-IDENTICAL request (same messages, no bound to raise); E4 size enforcement keys to M (the truncated total M_sent when truncation fired — the children text actually sent): soft ask in the prompt → ONE corrective re-prompt naming the concrete token count → hard-truncate floor (character limit 4m+3, cut at the last whitespace/.!? boundary, no ellipsis; an over-M retry text truncates directly). Never over-budget; bounded at ≤ 2 LLM calls; a residual empty draft after both calls commits without throwing (no fail-loud); `SummarizeResult{truncated}` feeds the RC2 diagnostics. Mutation discipline: draft embedded before any mutation; whole-tree DP on success; no partial mutation on throw. An optional soft OUTPUT cap (`SummarizeOptions::summary_token_cap`, ship default 100 via `kDefaultSummaryTokenCap`) is an ASK ONLY — when engaged (cap > 0 and < M) it shapes system rule 5 and the budget line's requirement clause (B = min(M, cap)), but never keys the E4 comparison, the correction line, or the 4·M+3 floor; the budget line's context clause keeps M (ADR-0012 amendments). Children are sent FULL unless their total tokens exceed the target LLM's context window, in which case the inputs are hard-truncated to fit and M becomes the truncated total M_sent at every site that keys to M — the Parent-Summary Size Constraint, the budget line's context clause, and the E4 hard-truncate floor (ADR-0017 §8). The order in which children texts are sent (and thus which get truncated) is child creation order; proportional allocation is future work.
 
 **Debated decisions:**
+
 - **What goes in the prompt** (4c Q1, C1): children summaries + ε-gated anchors ONLY; leaves never dumped wholesale. The anchor walk replaces the earlier idea of PCA directions (abandoned with ADR-0001) and of vocab-anchored phrase matching (external-vocab dependency) — the subtree walk + α-gate + zero-fidelity-leaf fallback produce concrete content with no external anchor vocabulary.
 - **Bias counter** (4c Q2): (T1) strict must-re-cover instruction (brittle on sibling overlap) vs (T2) soft bias-counter dedupe. Chosen: (T2) for v0, with (T1)/(T3) as a future empirical fallback.
 - **When it runs**: always, with a uniform template (even zero-fidelity children produce anchor-free prompts) — one code path, no special cases.
@@ -203,7 +208,7 @@ The summarizer produces parent summaries that **counter known drift**: it is tol
 ## 8. The calibration pool (ADR-0006, fully specified)
 
 | Parameter | Role | Status |
-|---|---|---|
+| --- | --- | --- |
 | `loss_baseline` | median per-level loss over internal nodes | auto-computed, refreshed after every tree-modifying operation (build, insert, maintain) |
 | `fidelity_baseline` | median ‖fidelity‖ over internal nodes | auto-computed, refreshed after every tree-modifying operation (build, insert, maintain) |
 | `τ` | optional per-child quality floor (default off) | empirical placeholder (tuning pass on a real KB) |
@@ -241,7 +246,7 @@ Only τ, β, α₁ need empirical tuning once the system runs on a real knowledg
 ## 10. Decision index
 
 | Topic | ADR |
-|---|---|
+| --- | --- |
 | Fidelity formulation (superseded PCA) | 0001 |
 | Capability decision — semantic embedding approach | 0002 |
 | Fidelity restate — ambient vector, loss scalar, capability score | 0003 |

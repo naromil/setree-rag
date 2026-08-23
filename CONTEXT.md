@@ -101,7 +101,7 @@ _Avoid_: text encoder, embedding API.
 The maximum token count allowed in the final tree cover's combined context. The greedy heap expansion is bounded by this budget. (Originally specified in the user's first message.)
 _Avoid_: context length limit, token cap.
 
-**Parent-Summary Size Constraint** *(maintenance-time invariant, PART 1)*:
+**Parent-Summary Size Constraint** _(maintenance-time invariant, PART 1)_:
 A parent summary's token size must never exceed the sum of its children's token sizes: `estimate_tokens(summary(P)) ≤ Σ_i estimate_tokens(child_i.text)`. Enforced at summarization time (initial build AND re-summarization) by the offset-aware summarizer. It makes the hierarchy budget-monotone — ascending to an ancestor never increases context cost — which is what guarantees that carrying a node (removing it from output when all its children are selected) is always a strict-or-equal saving. Enforced in `libs/maintain` (future); recorded and relied upon in `tree_cover.hpp` and ADR-0002 §2 (amended by ADR-0017). A SOFT per-node output budget also exists as an opt-in/ship knob (`summary_token_cap`, ship default 100 via `kDefaultSummaryTokenCap`; ADR-0012 amendment): it ASKS the summarizer for ≤ cap tokens but never hard-truncates inputs — children's texts are always sent full, except when their total tokens exceed the LLM context window, in which case the inputs are hard-truncated to fit (ADR-0017) — so the _Avoid_ term below — "don't rely on a hard cap" — keeps its meaning.
 _Avoid_: token cap on summaries.
 
