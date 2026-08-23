@@ -6,10 +6,12 @@
 # stats. config.cpp is the startup config loader (slice B6, ADR-0007 Decision 6):
 # strict JSON schema for the static calibration placeholders + the retrieve
 # default budget, CLI > file > defaults precedence.
+find_package(Threads REQUIRED)
 add_executable(setr_mcp_server
     main.cpp
     mcp_server_tools.cpp
     config.cpp
+    maintenance_worker.cpp
 )
 
 target_link_libraries(setr_mcp_server PRIVATE
@@ -18,6 +20,7 @@ target_link_libraries(setr_mcp_server PRIVATE
     setr_embed
     setr_store
     setr_maintain
+    Threads::Threads
 )
 
 # Hyphen in binary name, underscore in CMake target name (mirrors the playground).

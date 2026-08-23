@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -46,6 +47,7 @@
 #include <nlohmann/json.hpp>
 #include <unistd.h>
 
+#include "maintenance_worker.hpp"
 #include "mcp_server_tools.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
@@ -313,6 +315,7 @@ struct ServerFixture {
     std::optional<FakeLLM> llm;
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
     mcp::McpServer server;
+    std::mutex tree_mutex;
 
     // `cal` is the calibration the server serves with; `script` scripts the FakeLLM
     // when the LLM is engaged; `alpha_1` is the ε ratio passed to
@@ -330,8 +333,9 @@ struct ServerFixture {
             llm_ref.emplace(*llm);
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
-                                          default_budget, alpha_1);
-        setr::app::register_dev_tools(server, tree, store, calib);
+                                          default_budget, tree_mutex, alpha_1,
+                                          /*max_concurrency=*/0, nullptr);
+        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, nullptr);
     }
 };
 
@@ -429,6 +433,7 @@ struct EpsilonFixture {
     std::optional<FakeLLM> llm;
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
     mcp::McpServer server;
+    std::mutex tree_mutex;
 
     EpsilonFixture(const core::Calibration &cal, bool engage_llm, std::vector<std::string> script,
                    float alpha_1)
@@ -440,8 +445,9 @@ struct EpsilonFixture {
             llm_ref.emplace(*llm);
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
-                                          /*default_budget=*/4096, alpha_1);
-        setr::app::register_dev_tools(server, tree, store, calib);
+                                          /*default_budget=*/4096, tree_mutex, alpha_1,
+                                          /*max_concurrency=*/0, nullptr);
+        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, nullptr);
     }
 };
 
@@ -631,6 +637,7 @@ template <typename EmbedderT> struct EmptyStoreFixture {
     std::optional<FakeLLM> llm;
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
     mcp::McpServer server;
+    std::mutex tree_mutex;
 
     EmptyStoreFixture(bool engage_llm, std::vector<std::string> script,
                       std::optional<std::size_t> throw_on_call = std::nullopt,
@@ -642,11 +649,125 @@ template <typename EmbedderT> struct EmptyStoreFixture {
             llm_ref.emplace(*llm);
         }
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
-                                          /*default_budget=*/4096,
-                                          /*alpha_1=*/1.0F, max_concurrency);
-        setr::app::register_dev_tools(server, tree, store, calib);
+                                          /*default_budget=*/4096, tree_mutex,
+                                          /*alpha_1=*/1.0F, max_concurrency, nullptr);
+        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, nullptr);
     }
 };
+
+// -----------------------------------------------------------------------------------
+// (Phase 4) async-contract fixture: a server wired to a MaintenanceWorker
+// -----------------------------------------------------------------------------------
+
+// Forward declaration: the JSON-RPC tools/call line for a build of `assertions`
+// (defined below with the other build helpers, used here by the async build ack).
+std::string build_call_line(const std::vector<std::string> &assertions, int id);
+
+// The async-contract fixture: a server whose modification tools (insert, build,
+// trigger_maintain) are wired to a real MaintenanceWorker (host wiring, phase 3).
+// The worker is constructed WITHOUT auto-starting its thread (start() is never
+// called), so the test drives drain_once() explicitly as a synchronous test seam:
+// invoke the tool (which enqueues + returns the ack), then call worker.drain_once()
+// so assertions can observe the applied state. The worker must be constructed
+// BEFORE register_default_tools (which captures &worker) and outlive the server.
+struct AsyncFixture {
+    TempDb db;
+    store::SqliteTreeStore store;
+    core::Tree tree;  // default-constructed: the empty arena
+    FnvFakeEmbedder embedder;
+    core::Calibration calib;
+    std::optional<FakeLLM> llm;
+    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
+    mcp::McpServer server;
+    std::mutex tree_mutex;
+    std::unique_ptr<setr::app::MaintenanceWorker> worker;
+
+    AsyncFixture(bool engage_llm, std::vector<std::string> script, std::size_t max_concurrency = 0)
+        : store(db.path), calib(kRetrieveCal),
+          server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"}) {
+        if (engage_llm) {
+            llm.emplace(std::move(script));
+            llm_ref.emplace(*llm);
+        }
+        const maintain::TargetLLM *llm_ptr = llm.has_value() ? &*llm : nullptr;
+        worker = std::make_unique<setr::app::MaintenanceWorker>(
+            tree, embedder, llm_ptr, store, calib, /*alpha_1=*/1.0F, max_concurrency, tree_mutex);
+        setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
+                                          /*default_budget=*/4096, tree_mutex,
+                                          /*alpha_1=*/1.0F, max_concurrency, worker.get());
+        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, worker.get());
+    }
+};
+
+// -----------------------------------------------------------------------------------
+// (Phase 4) async contract: insert/build/trigger_maintain return acks, then drain
+// -----------------------------------------------------------------------------------
+
+void run_async_insert_ack() {
+    AsyncFixture fx(/*engage_llm=*/false, {});
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":200,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"async alpha fact"}}})",
+        "async insert");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "an async insert must return an ack, not an error", "async insert");
+    CHECK(tool_text(response) == "insert queued", "the async insert must return the pinned ack",
+          "async insert");
+    CHECK(fx.tree.empty(), "the tree must be untouched before the drain", "async insert");
+
+    // The synchronous test seam: drain the worker to apply the queued insert.
+    const std::size_t drained = fx.worker->drain_once();
+    CHECK(drained == 1, "the drain must apply the queued insert", "async insert");
+    CHECK(fx.tree.size() == 2, "the insert must apply (birth root + leaf)", "async insert");
+}
+
+void run_async_build_ack() {
+    const std::vector<std::string> assertions = {"alpha", "beta", "gamma", "delta"};
+    std::vector<std::string> script;
+    for (std::size_t i = 1; i <= 8; ++i) {
+        script.push_back("draft " + std::to_string(i));
+    }
+    AsyncFixture fx(/*engage_llm=*/true, std::move(script));
+    const nlohmann::json response =
+        send(fx.server, build_call_line(assertions, 201), "async build");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "an async build must return an ack, not an error", "async build");
+    CHECK(tool_text(response) == "build queued", "the async build must return the pinned ack",
+          "async build");
+    CHECK(fx.tree.empty(), "the tree must be untouched before the drain", "async build");
+
+    const std::size_t drained = fx.worker->drain_once();
+    CHECK(drained == 1, "the drain must apply the queued build", "async build");
+    CHECK(fx.tree.leaf_count() == assertions.size(), "every input assertion must be a leaf",
+          "async build");
+    CHECK(!fx.tree.node(fx.tree.root()).is_leaf, "the built root must be internal", "async build");
+}
+
+void run_async_trigger_maintain_ack() {
+    AsyncFixture fx(/*engage_llm=*/true, {"bad1", "bad2"});
+    // Pre-populate the G6 skewed tree so the pass has something to re-summarize
+    // (the fidelity leg fires on C1, calling the LLM).
+    core::Tree t;
+    build_skewed_tree(t);
+    core::compute_fidelity_loss(t, kDim);
+    core::compute_subtree_depths(t);
+    fx.store.save_tree(t);
+    fx.tree = fx.store.load_tree();
+
+    const nlohmann::json response = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":202,"method":"tools/call","params":{"name":"trigger_maintain","arguments":{}}})",
+        "async maintain");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "an async trigger_maintain must return an ack, not an error", "async maintain");
+    CHECK(tool_text(response) == "maintenance requested",
+          "the async trigger_maintain must return the pinned ack", "async maintain");
+
+    const std::size_t drained = fx.worker->drain_once();
+    CHECK(drained == 0, "an empty queue drains to zero", "async maintain");
+    CHECK(fx.llm.has_value() && fx.llm->call_count() > 0,
+          "the drain must run the requested maintenance pass", "async maintain");
+}
 
 // -----------------------------------------------------------------------------------
 // (a) retrieve: happy path + budget honoring
@@ -1000,8 +1121,10 @@ void run_insert_persistence_round_trip() {
         // captures the optional by reference, so a temporary would dangle.
         const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+        std::mutex tree_mutex;
         setr::app::register_default_tools(server, tree, embedder, store, no_llm, calib,
-                                          /*default_budget=*/4096);
+                                          /*default_budget=*/4096, tree_mutex, /*alpha_1=*/1.0F,
+                                          /*max_concurrency=*/0, nullptr);
 
         const nlohmann::json a = send(
             server,
@@ -1057,8 +1180,10 @@ void run_insert_leaf_root_refusal() {
     // Disengaged optional that OUTLIVES the server (see run_insert_persistence_round_trip).
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
     mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+    std::mutex tree_mutex;
     setr::app::register_default_tools(server, tree, embedder, store, no_llm, calib,
-                                      /*default_budget=*/4096);
+                                      /*default_budget=*/4096, tree_mutex, /*alpha_1=*/1.0F,
+                                      /*max_concurrency=*/0, nullptr);
 
     const nlohmann::json response = send(
         server,
@@ -1160,8 +1285,10 @@ void run_insert_descends_retrieval_visible() {
         // Disengaged optional that OUTLIVES the server (see run_insert_persistence_round_trip).
         const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+        std::mutex tree_mutex;
         setr::app::register_default_tools(server, tree, embedder, store, no_llm, calib,
-                                          /*default_budget=*/4096);
+                                          /*default_budget=*/4096, tree_mutex, /*alpha_1=*/1.0F,
+                                          /*max_concurrency=*/0, nullptr);
 
         const nlohmann::json inserted = send(
             server,
@@ -1471,8 +1598,10 @@ void run_build_failure_atomicity() {
             // reference — see run_insert_persistence_round_trip).
             const std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref(llm);
             mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
+            std::mutex tree_mutex;
             setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
-                                              /*default_budget=*/4096);
+                                              /*default_budget=*/4096, tree_mutex, /*alpha_1=*/1.0F,
+                                              /*max_concurrency=*/0, nullptr);
 
             const nlohmann::json response = send(
                 server,
@@ -1548,15 +1677,16 @@ struct ConcurrencyBuildFixture {
     ContentFakeLLM llm;
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
     mcp::McpServer server;
+    std::mutex tree_mutex;
 
     explicit ConcurrencyBuildFixture(std::size_t max_concurrency)
         : store(db.path), calib(kRetrieveCal),
           server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"}) {
         llm_ref.emplace(llm);
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
-                                          /*default_budget=*/4096,
-                                          /*alpha_1=*/1.0F, max_concurrency);
-        setr::app::register_dev_tools(server, tree, store, calib);
+                                          /*default_budget=*/4096, tree_mutex,
+                                          /*alpha_1=*/1.0F, max_concurrency, nullptr);
+        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, nullptr);
     }
 };
 
@@ -2179,7 +2309,8 @@ void run_reset_read_only_guard() {
     core::Tree tree;  // empty in-memory arena; the guard fires before it is used
     core::Calibration calib = kRetrieveCal;
     mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
-    setr::app::register_dev_tools(server, tree, read_only_store, calib);
+    std::mutex tree_mutex;
+    setr::app::register_dev_tools(server, tree, read_only_store, calib, tree_mutex, nullptr);
 
     const nlohmann::json response = send(
         server,
@@ -2366,7 +2497,8 @@ void run_switch_guards() {
         core::Tree tree;
         core::Calibration calib = kRetrieveCal;
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
-        setr::app::register_dev_tools(server, tree, read_only_store, calib);
+        std::mutex tree_mutex;
+        setr::app::register_dev_tools(server, tree, read_only_store, calib, tree_mutex, nullptr);
 
         const nlohmann::json response = send(
             server,
@@ -2632,7 +2764,8 @@ void run_switch_sidecar_removal_failure() {
     store.save_tree(tree);
     core::Calibration calib = kRetrieveCal;
     mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
-    setr::app::register_dev_tools(server, tree, store, calib);
+    std::mutex tree_mutex;
+    setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, nullptr);
 
     const std::string db = db_path.string();
     const std::string temp = db + ".switch-tmp";
@@ -2707,7 +2840,8 @@ void run_switch_rename_failure() {
     store.save_tree(tree);
     core::Calibration calib = kRetrieveCal;
     mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-tools-test", "0.0.0"});
-    setr::app::register_dev_tools(server, tree, store, calib);
+    std::mutex tree_mutex;
+    setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, nullptr);
 
     const std::string db = db_path.string();
     const std::string temp = db + ".switch-tmp";
@@ -2792,10 +2926,48 @@ void run_switch_archive_guards() {
     std::filesystem::remove(sentinel, cleanup_ec);
 }
 
+void run_switch_worker_busy_rejection() {
+    // A populated source db (passes every source guard) so the busy guard is the
+    // only thing that can reject the switch. The AsyncFixture wires a real
+    // MaintenanceWorker (no auto-start) into register_dev_tools.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    AsyncFixture fx(/*engage_llm=*/false, {});
+    // Enqueue a mutation WITHOUT draining: the worker is not idle.
+    fx.worker->enqueue_insert("busy fact");
+
+    const nlohmann::json busy = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"("}}})",
+        "switch busy");
+    CHECK(!busy.contains("error") && is_tool_error(busy),
+          "a switch while the worker is busy must be an isError result", "switch busy");
+    CHECK(tool_text(busy) == "setr_switch: worker busy, retry later",
+          "the busy rejection must carry the exact pinned message", "switch busy");
+
+    // Drain the worker, then a subsequent switch succeeds (no longer busy).
+    fx.worker->drain_once();
+    const nlohmann::json ok = send(
+        fx.server,
+        R"({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"setr_switch","arguments":{"source_path":")" +
+            source + R"("}}})",
+        "switch after drain");
+    CHECK(!ok.contains("error") && !is_tool_error(ok),
+          "a switch after the worker drains must succeed", "switch after drain");
+    CHECK(tool_text(ok).find("setr_switch complete: tree switched") != std::string::npos,
+          "the post-drain switch must complete", "switch after drain");
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(bugprone-exception-escape) -- test main throws by design
 int main() {
+    run_async_insert_ack();
+    run_async_build_ack();
+    run_async_trigger_maintain_ack();
     run_retrieve_happy_path();
     run_retrieve_explicit_budget();
     run_retrieve_validation_split();
@@ -2842,6 +3014,7 @@ int main() {
     run_switch_sidecar_removal_failure();
     run_switch_rename_failure();
     run_switch_archive_guards();
+    run_switch_worker_busy_rejection();
 
     if (g_failures == 0) {
         std::printf("setr-mcp-tools-test: ALL CHECKS PASSED\n");

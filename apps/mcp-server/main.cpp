@@ -6,12 +6,14 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "config.hpp"
+#include "maintenance_worker.hpp"
 #include "mcp_server_tools.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/tree.hpp"
@@ -362,11 +364,30 @@ int main(int argc, char *argv[]) {
             llm_ref.emplace(*llm);
         }
 
+        // The in-process maintenance worker (host wiring, phase 1): the sole
+        // writer to the tree, running maintenance asynchronously after queued
+        // mutations. It is constructed and started here and wired into the tool
+        // registrations below (phase 3): the modification tools (trigger_maintain,
+        // insert, build, reset) enqueue and ack, and the worker applies them
+        // asynchronously. The worker and the tool handlers share `tree_mutex`
+        // guarding `tree` + `calib` (phase 2): the worker holds it for the whole
+        // drain, the handlers lock it briefly around their reads/writes. The
+        // worker takes α₁ (not a frozen MaintainOptions) and rebuilds ε = α₁ ·
+        // fidelity_baseline per drain from the current calib (ADR-0006 §2a). The
+        // LLM pointer is null when none is configured; in that case the worker
+        // applies mutations but never runs a pass.
+        std::mutex tree_mutex;
+        app::MaintenanceWorker worker(tree, onnx_embedder, llm ? &*llm : nullptr, tree_store, calib,
+                                      cfg.alpha_1, cfg.max_concurrency, tree_mutex);
+        worker.start();
+
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
-                                          cfg.default_budget, cfg.alpha_1, cfg.max_concurrency);
-        setr::app::register_dev_tools(server, tree, tree_store, calib);
+                                          cfg.default_budget, tree_mutex, cfg.alpha_1,
+                                          cfg.max_concurrency, &worker);
+        setr::app::register_dev_tools(server, tree, tree_store, calib, tree_mutex, &worker);
         mcp::serve_stdio(server, std::cin, std::cout);
+        worker.stop();  // EOF on stdin: stop and join the worker before exiting
         return EXIT_SUCCESS;
     } catch (const std::exception &ex) {
         std::fprintf(stderr, "setr-mcp-server: fatal: %s\n", ex.what());

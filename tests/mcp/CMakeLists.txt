@@ -22,7 +22,8 @@ set_target_properties(setr_mcp_test PROPERTIES OUTPUT_NAME "setr-mcp-test")
 setr_configure_target(setr_mcp_test)
 add_test(NAME setr_mcp_test COMMAND setr_mcp_test)
 
-add_executable(setr_mcp_tools_test tools_test.cpp ../../apps/mcp-server/mcp_server_tools.cpp)
+add_executable(setr_mcp_tools_test tools_test.cpp ../../apps/mcp-server/mcp_server_tools.cpp
+               ../../apps/mcp-server/maintenance_worker.cpp)
 target_include_directories(setr_mcp_tools_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/mcp-server)
 target_link_libraries(setr_mcp_tools_test PRIVATE
@@ -30,6 +31,24 @@ target_link_libraries(setr_mcp_tools_test PRIVATE
 set_target_properties(setr_mcp_tools_test PROPERTIES OUTPUT_NAME "setr-mcp-tools-test")
 setr_configure_target(setr_mcp_tools_test)
 add_test(NAME setr_mcp_tools_test COMMAND setr_mcp_tools_test)
+
+#  * setr_mcp_maintenance_worker_test (maintenance_worker_test.cpp) — the in-process
+#    async maintenance worker (host wiring, phase 4). Same documented deviation as
+#    the tools test: the app seam source (maintenance_worker.cpp) is compiled
+#    DIRECTLY into this test so the worker is exercised for real. The worker uses
+#    std::thread (the stop-terminates-the-loop group) -> Threads. setr_maintain +
+#    setr_store for the mutation/pass/persistence path.
+find_package(Threads REQUIRED)
+add_executable(setr_mcp_maintenance_worker_test maintenance_worker_test.cpp
+               ../../apps/mcp-server/maintenance_worker.cpp)
+target_include_directories(setr_mcp_maintenance_worker_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/mcp-server)
+target_link_libraries(setr_mcp_maintenance_worker_test PRIVATE
+    setr_maintain setr_store Threads::Threads)
+set_target_properties(setr_mcp_maintenance_worker_test PROPERTIES
+    OUTPUT_NAME "setr-mcp-maintenance-worker-test")
+setr_configure_target(setr_mcp_maintenance_worker_test)
+add_test(NAME setr_mcp_maintenance_worker_test COMMAND setr_mcp_maintenance_worker_test)
 
 #  * setr_mcp_config_test (config_test.cpp) — the startup config loader seam
 #    (slice B6): load_config_file's fail-fast strict schema (unknown keys, wrong

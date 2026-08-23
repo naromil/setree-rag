@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -16,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "maintenance_worker.hpp"
 #include "setr/core/context.hpp"
 #include "setr/core/query.hpp"
 #include "setr/maintain/build_tree.hpp"
@@ -287,8 +289,8 @@ void register_default_tools(
     mcp::McpServer &server, core::Tree &tree, const core::Embedder &embedder,
     core::TreeStore &store,
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
-    core::Calibration &calib, std::size_t default_budget, float alpha_1,
-    std::size_t max_concurrency) {
+    core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex, float alpha_1,
+    std::size_t max_concurrency, MaintenanceWorker *worker) {
     server.register_tool(
         "retrieve",
         "Retrieves context for a prompt from the knowledge tree. The `budget` (in "
@@ -296,7 +298,7 @@ void register_default_tools(
         "selected within the budget, so a smaller budget yields a more selective "
         "(smaller) context.",
         kRetrieveInputSchema,
-        [&tree, &embedder, &calib,
+        [&tree, &embedder, &calib, &tree_mutex,
          default_budget](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Semantic checks ONLY (the dispatch layer already validated shape,
             // types, and required fields against the schema).
@@ -329,7 +331,13 @@ void register_default_tools(
                 budget = static_cast<std::size_t>(requested);
             }
 
-            const core::TreeCover cut = core::retrieve(tree, embedder, calib, prompt, budget);
+            const core::TreeCover cut = [&] {
+                // The worker may be mid-drain (mutating tree/calib); lock the
+                // shared tree mutex around the read so retrieve serves a
+                // consistent tree + fresh medians.
+                std::lock_guard<std::mutex> lock(tree_mutex);
+                return core::retrieve(tree, embedder, calib, prompt, budget);
+            }();
             const std::string context = core::assemble_context(cut, budget);
             return mcp::McpToolResult{context, /*is_error=*/false};
         });
@@ -337,11 +345,23 @@ void register_default_tools(
     server.register_tool(
         "trigger_maintain", "Runs one maintenance pass over the knowledge tree.",
         kTriggerMaintainInputSchema,
-        [&tree, &embedder, &store, &calib, &llm,
-         alpha_1](const nlohmann::json &) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &calib, &llm, alpha_1,
+         worker](const nlohmann::json &) -> mcp::McpToolResult {
+            // Guard — the LLM gate, UNCONDITIONAL: every pass requires the Target
+            // LLM for summarization. The server deliberately boots without LLM
+            // config (retrieve works); trigger_maintain is one of the surfaces
+            // that needs it.
             if (!llm.has_value()) {
                 return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
             }
+            // With a worker wired (phase 3), request an asynchronous pass and
+            // ack immediately; the worker runs it and reloads the baselines.
+            if (worker != nullptr) {
+                worker->request_maintain();
+                return mcp::McpToolResult{"maintenance requested", /*is_error=*/false};
+            }
+            // Synchronous fallback (no worker — the test seam): run the pass
+            // here and report its summary, exactly as before phase 3.
             // ε = α₁ · fidelity_baseline (ADR-0006 §2a), computed HERE from the
             // in-memory calib at lambda entry. calib is reloaded from the store
             // after every mutation (build/insert refresh the baselines and the
@@ -366,27 +386,42 @@ void register_default_tools(
     server.register_tool(
         "insert", "Inserts a single atomic assertion into the knowledge tree as a new leaf.",
         kInsertInputSchema,
-        [&tree, &embedder, &store, &calib](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &calib, &tree_mutex,
+         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             const std::string assertion = arguments.at("assertion").get<std::string>();
             if (is_blank(assertion)) {
                 return mcp::McpToolResult{"insert: assertion must not be blank",
                                           /*is_error=*/true};
             }
-            // A leaf root (the single-leaf build shape) is a malformed maintenance
-            // tree: insert_leaf would throw a raw logic_error at the descent. Shield
-            // the client with a friendly refusal instead.
-            if (!tree.empty()) {
-                const core::Node &root_node = tree.node(tree.root());
-                if (root_node.is_leaf) {
-                    return mcp::McpToolResult{
-                        "insert: tree root is a leaf (id=" + std::to_string(root_node.id) +
-                            ") — cannot insert below a leaf root (single-leaf build)",
-                        /*is_error=*/true};
+            // Leaf-root guard, checked under tree_mutex_ (best-effort — the
+            // worker re-checks at apply time). A leaf root (the single-leaf build
+            // shape) is a malformed maintenance tree: insert_leaf would throw a
+            // raw logic_error at the descent. Shield the client with a friendly
+            // refusal instead.
+            {
+                std::lock_guard<std::mutex> lock(tree_mutex);
+                if (!tree.empty()) {
+                    const core::Node &root_node = tree.node(tree.root());
+                    if (root_node.is_leaf) {
+                        return mcp::McpToolResult{
+                            "insert: tree root is a leaf (id=" + std::to_string(root_node.id) +
+                                ") — cannot insert below a leaf root (single-leaf build)",
+                            /*is_error=*/true};
+                    }
                 }
             }
-            // Deterministic, no-LLM insertion; persists inside. The insert ends
-            // with a baseline refresh (mutation-driven calibration), so reload
-            // the freshly-persisted medians into calib for subsequent retrieves.
+            // With a worker wired (phase 3), enqueue the leaf insertion and ack
+            // immediately; the worker applies it (and runs a maintenance pass)
+            // asynchronously and reloads the baselines.
+            if (worker != nullptr) {
+                worker->enqueue_insert(assertion);
+                return mcp::McpToolResult{"insert queued", /*is_error=*/false};
+            }
+            // Synchronous fallback (no worker — the test seam): deterministic,
+            // no-LLM insertion; persists inside. The insert ends with a baseline
+            // refresh (mutation-driven calibration), so reload the
+            // freshly-persisted medians into calib for subsequent retrieves.
+            std::lock_guard<std::mutex> lock(tree_mutex);
             const maintain::InsertResult result =
                 maintain::insert_leaf(tree, embedder, store, assertion);
             const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
@@ -400,20 +435,24 @@ void register_default_tools(
     server.register_tool(
         "build", "Builds a fresh knowledge tree from atomic assertions (only into an empty store).",
         kBuildInputSchema,
-        [&tree, &embedder, &store, &llm, &calib, alpha_1,
-         max_concurrency](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &llm, &calib, &tree_mutex, alpha_1, max_concurrency,
+         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
             // Target LLM for summarization (the 1-assertion shape build_tree could
             // serve without it is closed by the size guard below, not this gate).
             if (!llm.has_value()) {
                 return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
             }
-            // Guard 2 — build replaces an empty store only.
-            if (!tree.empty()) {
-                return mcp::McpToolResult{"build: tree is not empty (" +
-                                              std::to_string(tally_arena(tree).nodes) +
-                                              " nodes) — build only replaces an empty store",
-                                          /*is_error=*/true};
+            // Guard 2 — build replaces an empty store only. Checked under
+            // tree_mutex_ (best-effort — the worker re-checks at apply time).
+            {
+                std::lock_guard<std::mutex> lock(tree_mutex);
+                if (!tree.empty()) {
+                    return mcp::McpToolResult{"build: tree is not empty (" +
+                                                  std::to_string(tally_arena(tree).nodes) +
+                                                  " nodes) — build only replaces an empty store",
+                                              /*is_error=*/true};
+                }
             }
             // Guard 3 — dispatch checks required-presence and top-level types only;
             // the schema's minItems: 1 is advisory (same as retrieve's budget minimum).
@@ -447,6 +486,21 @@ void register_default_tools(
                 }
             }
 
+            // With a worker wired (phase 3), enqueue the build and ack immediately;
+            // the worker builds asynchronously (and reloads the baselines).
+            if (worker != nullptr) {
+                std::vector<std::string> texts;
+                texts.reserve(assertions.size());
+                for (const auto &item : assertions) {
+                    texts.push_back(item.get<std::string>());
+                }
+                worker->enqueue_build(std::move(texts));
+                return mcp::McpToolResult{"build queued", /*is_error=*/false};
+            }
+
+            // Synchronous fallback (no worker — the test seam): build here and
+            // report the summary, exactly as before phase 3.
+            std::lock_guard<std::mutex> lock(tree_mutex);
             std::vector<maintain::LeafInput> leaves;
             leaves.reserve(assertions.size());
             for (const auto &item : assertions) {
@@ -494,7 +548,11 @@ void register_default_tools(
 
     server.register_tool(
         "stats", "Reports structural statistics and calibration baselines for the knowledge tree.",
-        kStatsInputSchema, [&tree, &store](const nlohmann::json &) -> mcp::McpToolResult {
+        kStatsInputSchema,
+        [&tree, &store, &tree_mutex](const nlohmann::json &) -> mcp::McpToolResult {
+            // The worker may be mid-drain (mutating tree); lock the shared tree
+            // mutex around the read so stats reports a consistent tree.
+            std::lock_guard<std::mutex> lock(tree_mutex);
             // load_calibration_baselines never throws: with nothing ever saved it
             // returns the (1.0, 1.0) defaults — report those gracefully.
             const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
@@ -520,18 +578,25 @@ void register_default_tools(
 }
 
 void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteTreeStore &store,
-                        core::Calibration &calib) {
+                        core::Calibration &calib, std::mutex &tree_mutex,
+                        MaintenanceWorker *worker) {
     server.register_tool(
         "reset",
         "Resets the knowledge tree: optionally archives the db, then deletes it and "
         "starts a fresh empty store.",
         kResetInputSchema,
-        [&tree, &store, &calib](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &store, &calib, &tree_mutex,
+         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — a read-only store can never be reset: its connection
             // stays read-only across reopen and its file must be deleted.
             if (const std::optional<std::string> error = require_read_write_store(store, "reset")) {
                 return mcp::McpToolResult{*error, /*is_error=*/true};
             }
+
+            // Hold the shared tree mutex for the whole handler: the archive copy
+            // reads the live db file, which the worker (the sole writer) mutates
+            // during a drain — locking prevents a torn archive copy.
+            std::lock_guard<std::mutex> lock(tree_mutex);
 
             // archive_path is optional; when present it must pass every boundary
             // guard of the shared archive helper (which also performs the copy).
@@ -547,6 +612,18 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                 }
                 archive = archive_path;
             }
+
+            // With a worker wired (phase 3), enqueue the reset and ack immediately;
+            // the worker performs the destructive sequence asynchronously. NOTE:
+            // the pre-reset snapshot tallies the synchronous path reported are
+            // LOST in the async model — the worker logs instead.
+            if (worker != nullptr) {
+                worker->enqueue_reset();
+                return mcp::McpToolResult{"reset queued", /*is_error=*/false};
+            }
+
+            // Synchronous fallback (no worker — the test seam): perform the whole
+            // reset here, exactly as before phase 3.
 
             // Snapshot the pre-reset arena BEFORE any mutation so the result text
             // reports what was cleared (nodes/leaves/root).
@@ -602,7 +679,8 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
         "the file this server tracks (existing tracked data is lost; the server keeps "
         "tracking the same file path).",
         kSwitchInputSchema,
-        [&tree, &store, &calib](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &store, &calib, &tree_mutex,
+         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — a read-only store can never be switched: its connection
             // stays read-only across reopen and its file must be replaced.
             if (const std::optional<std::string> error =
@@ -662,6 +740,19 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                         /*is_error=*/true};
                 }
                 archive = archive_path;
+            }
+
+            // setr_switch must NOT race the worker (the sole writer to the tree):
+            // acquire the shared tree mutex for the whole switch and require the
+            // worker to be idle (queue empty AND not mid-drain). Acquiring
+            // tree_mutex_ already blocks until any in-flight drain completes; the
+            // is_idle() check additionally refuses a switch while mutations are
+            // queued but not yet drained. If the worker is busy, fail loudly and
+            // let the client retry.
+            std::lock_guard<std::mutex> lock(tree_mutex);
+            if (worker != nullptr && !worker->is_idle()) {
+                return mcp::McpToolResult{"setr_switch: worker busy, retry later",
+                                          /*is_error=*/true};
             }
 
             // Pre-flight: open the source read-only and load its tree BEFORE any
