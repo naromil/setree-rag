@@ -104,11 +104,11 @@ A node left **unreferenced** in the append-only arena after a rebuild — reacha
 _Avoid_: orphan, garbage node, leaked node (the arena keeps it deliberately — no deletion).
 
 **Drain Loop**:
-The maintainer's run-until-empty loop: passes execute until the mutation queue is cleared. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (immediately when the maintainer is idle; via the queue when busy). See ADR-0021.
-_Avoid_: debouncer (a role description, not the term), worker loop.
+The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one maintenance pass, repeating until empty. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (the worker is the sole writer; the server thread only enqueues). See ADR-0021 Decision 4 (amended 2026-08-23 — in-process worker).
+_Avoid_: debouncer (a role description, not the term).
 
 **Staleness Check**:
-The cheap, LLM-free recovery guarantee of the event-driven workflow: on startup and periodically, a pass runs whenever `last_mutation_at > last_maintained_at`. Replaces the routine 5-minute maintenance pass as the only periodic component of maintenance. See ADR-0021 Decision 8.
+The cheap, LLM-free recovery guarantee of the event-driven workflow: on startup and periodically, a pass runs whenever `last_mutation_at > last_maintained_at`. Replaces the routine 5-minute maintenance pass as the only periodic component of maintenance. See ADR-0021 Decision 8. *As of the async-worker implementation (2026-08-23), the staleness check is **specified but not yet wired** — the per-mutation trigger is implemented; the startup/periodic check requires the store to track timestamps and is deferred (ADR-0021 Open items).*
 _Avoid_: periodic pass, 5-minute timer.
 
 ### Embedding model
@@ -144,7 +144,7 @@ _Avoid_: query, question (question implies a narrower class than what the system
 ### Protocol (MCP)
 
 **MCP tool**:
-One callable operation the server exposes to an MCP client (the Model Context Protocol's tool surface). The v0 tool set is five, registered in order: `retrieve(prompt, budget?) → context`; `trigger_maintain() → maintenance summary` (the "maintain" operation); `insert(assertion) → single-assertion insert` (no LLM needed); `build(assertions[]) → full tree build` (requires the Target LLM); `stats() → read-only tree/calibration summary`. The sixth and seventh dev-facing tools — `reset(archive_path?)`, an in-session store reset with an optional archive copy of the db, and `setr_switch(source_path, archive_path?)`, a hot-switch of the tracked database from another setr db file — are registered together, in that order, via the combined `register_dev_tools` seam right after the five, outside the locked v0 surface. Tool registration happens ONLY in the app (`apps/mcp-server`), never in the protocol library — apps are the sole wiring points (ADR-0007). A tool call whose arguments pass the dispatch schema checks but fail the handler's semantic checks (empty prompt, budget < 1) returns an `isError` tool result, not a protocol error.
+One callable operation the server exposes to an MCP client (the Model Context Protocol's tool surface). The v0 tool set is five, registered in order: `retrieve(prompt, budget?) → context`; `trigger_maintain() → "maintenance requested" ack` (the "maintain" operation — enqueues a maintenance pass to the in-process worker); `insert(assertion) → "insert queued" ack` (no LLM needed — enqueues the insert); `build(assertions[]) → "build queued" ack` (requires the Target LLM — enqueues the build); `stats() → read-only tree/calibration summary`. The sixth and seventh dev-facing tools — `reset(archive_path?)`, an in-session store reset with an optional archive copy of the db, and `setr_switch(source_path, archive_path?)`, a hot-switch of the tracked database from another setr db file — are registered together, in that order, via the combined `register_dev_tools` seam right after the five, outside the locked v0 surface. Tool registration happens ONLY in the app (`apps/mcp-server`), never in the protocol library — apps are the sole wiring points (ADR-0007). A tool call whose arguments pass the dispatch schema checks but fail the handler's semantic checks (empty prompt, budget < 1) returns an `isError` tool result, not a protocol error.
 _Avoid_: command, endpoint, plugin.
 
 **JSON-RPC 2.0**:

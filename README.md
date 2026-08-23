@@ -8,7 +8,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up over their leaf-centroids (exact kNN + Leiden), with all summaries generated in a single deferred pass, into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
 - **Query time:** the prompt is embedded once and the tree is walked greedily from a single global best-first heap. Each step pops the child with the highest per-child **capability score** (the direction in which its parent is least capable) and selects it. The result is a **tree cover** — every leaf covered at least once, with carried nodes (all their children selected) hidden from output — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
-- **Maintenance time:** maintenance is event-driven and strictly per-mutation. A separate maintainer process runs a drain loop: each pass refreshes the calibration baselines, runs a top-down, LLM-free structural phase (lossy nodes form connected components; every component with ≥5 endpoints is re-clustered with the build_tree multi-level Leiden loop — knn_graph → leiden_communities → natural_subcluster → materialize → carry singletons forward — and P becomes the root of the rebuilt hierarchy, adopting the primitive root's children while the primitive root becomes a dead node), then a whole-tree fidelity re-summarization (RC2 floor rule), then refreshes baselines again. The routine 5-minute pass is replaced by a staleness check (on startup and periodically, if last_mutation_at > last_maintained_at, run a pass), so after maintenance converges the tree looks like it was rebuilt with the build recipe. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
+- **Maintenance time:** maintenance is event-driven and strictly per-mutation. An **in-process worker thread** (the sole writer to the tree) runs a drain loop: each pass refreshes the calibration baselines, runs a top-down, LLM-free structural phase (lossy nodes form connected components; every component with ≥5 endpoints is re-clustered with the build_tree multi-level Leiden loop — knn_graph → leiden_communities → natural_subcluster → materialize → carry singletons forward — and P becomes the root of the rebuilt hierarchy, adopting the primitive root's children while the primitive root becomes a dead node), then a whole-tree fidelity re-summarization (RC2 floor rule), then refreshes baselines again. The routine 5-minute pass is replaced by a staleness check (on startup and periodically, if last_mutation_at > last_maintained_at, run a pass — **specified; its wiring is deferred, the per-mutation trigger is implemented**), so after maintenance converges the tree looks like it was rebuilt with the build recipe. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 20 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 21 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
 
@@ -63,6 +63,8 @@ printf '%s\n' \
 Note: `kb.db` need not hold a pre-existing tree — a fresh database is populated via the `build` tool (which requires at least 2 assertions; a single-assertion `build` is refused, since such a tree could never grow) or via the first `insert`, which creates an internal root — further `insert` calls succeed. Until it holds a tree, `retrieve` returns an empty context.
 
 `--llm-base-url` must point at a live OpenAI-compatible chat-completions endpoint (e.g. llama-server, Ollama, vLLM, or a tiny local stub) — otherwise `build` (and `trigger_maintain`) return an `isError` tool result.
+
+**Async modifications:** `insert`, `build`, and `trigger_maintain` are **asynchronous** — they enqueue work to the in-process maintenance worker and return an **ack** immediately ("insert queued" / "build queued" / "maintenance requested") rather than a synchronous result. The worker applies the queued mutations (sole writer) and runs a maintenance pass after draining. `retrieve` and `stats` remain synchronous.
 
 ### Server config file (optional)
 

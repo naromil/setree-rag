@@ -91,6 +91,16 @@ Both feed the host's trigger cadence. Safety rails:
 
 **Rationale:** the store is the single source of truth (architecture.md §7); the server never applies a mutation onto a stale in-memory snapshot — it polls, reloads, and then mutates. A separate process contains a maintainer crash (the server keeps serving; the store holds the last committed tree) and contains an out-of-control maintainer (cost caps, Decision 2). The queue/busy signaling between the two processes is a mechanism concern; the contract is the drain protocol above.
 
+> **Amended 2026-08-23 (implementation — in-process worker, host wiring):** the separate-process topology above is **superseded by an in-process queue + drain-loop worker thread** (`apps/mcp-server/maintenance_worker.{hpp,cpp}`, namespace `setr::app`). The user chose in-process over the separate-process topology: **crash isolation is traded for simplicity** — a maintainer crash now takes the whole server down (the store still holds the last committed tree), but the wiring collapses to a single process with no IPC. The drain protocol itself is unchanged.
+>
+> Concretely: **modifications are queued first and executed by a single-writer worker thread** — the server thread only ever enqueues (`enqueue_insert` / `enqueue_build` / `enqueue_reset`) and never mutates the tree directly; the worker is the sole writer. The drain loop **fully clears the queue, then runs one maintenance pass, repeating until empty** (`drain_once`: apply the whole queue, then one pass if an LLM is configured and an insert was applied or a pass was requested; a build alone never triggers a pass — a fresh tree is healthy). Reads are serialized with writes by a shared `tree_mutex_` held for the whole drain; the queue mutex and `tree_mutex_` are distinct and never held in a deadlock-prone order.
+>
+> **Modifications are async and return no synchronous result** — the MCP tool contract changed: `insert`/`build`/`trigger_maintain` now return **acks** ("insert queued" / "build queued" / "maintenance requested") instead of synchronous results. The library (`run_maintenance_pass` / `insert_leaf` / `build_tree`) is **unchanged**; only the app-level wiring is async.
+>
+> **The staleness check (Decision 8) is retained as specified; its wiring is deferred** — it requires the store to track timestamps (`last_mutation_at` / `last_maintained_at`), a library change out of scope for the async-worker implementation; the **per-mutation trigger is the implemented recovery mechanism**. See the Decision 8 amendment and Open items.
+
+> **Amended 2026-08-23 (implementation — reset archive placement):** for the app-level `reset(archive_path?)` tool (ADR-0007 Phase 4), the archive-vs-destructive split is: **archiving happens synchronously in the reset handler under `tree_mutex_`** — the client receives the `archived=` result and any refusal/failure as a synchronous `isError` with the pinned error texts — and only the **destructive reset** (close store, delete db, reopen, replace the in-memory tree with an empty arena) is **enqueued to the worker** and runs asynchronously. This is how the code already behaves; recorded here to make the placement explicit.
+
 ### 5. Component membership: loss leg only
 
 **Chosen:** a node joins the lossy component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the `needs_maintenance` gate. Fidelity anomalies are handled by re-summarization, not by rebuild.
@@ -120,6 +130,8 @@ The recompute scope also changed: a **whole-tree `core::compute_fidelity_loss(tr
 **Chosen:** the routine 5-minute maintenance LLM pass (ADR-0006 §5, TP4) is removed. A **staleness check** replaces it: on startup and periodically (a cheap, LLM-free check), if `last_mutation_at > last_maintained_at` → run a pass.
 
 **Rationale:** the periodic pass was a scheduler-of-last-resort that fired regardless of demand — wasted LLM cycles on a quiet tree, and no faster reaction to a burst than the queue already provides. The staleness check is demand-driven and it is the **recovery guarantee**: if the process died and in-memory queue state was lost, the next startup/periodic check sees the store's `last_mutation_at` ahead of `last_maintained_at` and runs a pass anyway. The event-driven path is the front line; the staleness check closes the gap.
+
+> **Amended 2026-08-23 (implementation — async-worker wiring):** the staleness check is **specified but not yet wired**. The **per-mutation trigger IS implemented** (the drain loop runs on queue activity), but the **startup/periodic check** (`last_mutation_at > last_maintained_at`) is **deferred**: it requires the store to track timestamps (`last_mutation_at` / `last_maintained_at`), a library change that collides with the "library unchanged" framing of the async-worker implementation. In-process, a crash loses queued mutations, and any un-passed drift persists until the next mutation — the per-mutation trigger is the recovery mechanism that IS implemented. Decision 8's *specified* guarantee stands; only its wiring is deferred. See Open items.
 
 ### 9. Rebuild = the build_tree multi-level loop, not a bare Leiden call
 
@@ -163,7 +175,7 @@ After the workflow converges — the queue drained, the last pass finished, the 
 
 3. **The routine 5-minute cadence is gone.** No `T_period` timer; the staleness check is the only periodic component. `refresh_baselines` after every tree-modifying operation is unchanged (ADR-0006 slice B7).
 
-4. **The maintainer is a separate process.** A new binary (or lifecycle) owns the drain loop; the server polls and reloads before each mutation. This changes the deployment topology (architecture.md §4) and adds the queue/IPC wiring.
+4. **The maintainer is an in-process worker thread.** *(Amended 2026-08-23 — the original "separate process" consequence is superseded by the in-process queue + drain-loop worker thread, Decision 4 amendment.)* The worker thread owns the drain loop and is the sole writer to the tree; the server thread enqueues mutations and never mutates directly. This changes the deployment topology (architecture.md §4) — a single process, no IPC — and trades crash isolation for simplicity.
 
 5. **The store single-writer invariant is preserved by queue serialization.** Mutations and passes are mutually exclusive by the protocol; the server applies only when the maintainer is idle.
 
@@ -181,9 +193,10 @@ After the workflow converges — the queue drained, the last pass finished, the 
 
 - **Churn-counter threshold and divergence-probe values** (Decision 2). The exact trigger thresholds are open; they bind on a real corpus and are deferred to the calibration round.
 - **Cost-cap values** (Decision 2): max LLM calls per pass and the minimum interval between full rebuilds are open and per-deployment.
-- **Queue/IPC mechanics** (Decision 4). The busy-idle signal and queue transport are open; the protocol above is the contract.
+- **Queue mechanics** (Decision 4). The separate-process IPC transport is **moot** — the implementation is an **in-process queue + drain-loop worker thread** (Decision 4 amendment, 2026-08-23), so there is no cross-process busy-idle signal to build. The in-process queue/drain protocol is implemented; what remains open is the **staleness-check wiring** (below), which is the only un-implemented recovery piece.
 - **Summary-reuse v1** (Consequence 8). Reusing summaries with an unchanged child id-set is deferred.
 - **Staleness-check period** (Decision 8). The periodic interval of the cheap check is per-deployment; the existence of the check is decided.
+- **Staleness-check wiring deferred** (Decision 8). The staleness check is **specified but not yet wired** for the async-worker implementation: the **per-mutation trigger is implemented**, but the **startup/periodic check** (`last_mutation_at > last_maintained_at`) requires the store to track timestamps — a library change out of scope for the current async-worker work ("library unchanged"). In-process, a crash loses queued mutations, and any un-passed drift persists until the next mutation (the per-mutation trigger is the implemented recovery mechanism).
 - **Endpoints-as-large-subtrees = accepted v0 limitation** (user decision 2026-08-23). The rebuild treats each endpoint as an **atomic vertex** (Decision 9), so a component whose endpoints are few but large subtrees produces a **shallow** rebuilt hierarchy — the hierarchy is balanced by **endpoint count**, not **leaf count** (a full leaf rebuild would be balanced by leaf count). Accepted as a v0 limitation, not implemented now: weighted-by-leaf-count or recursive leaf-dissolving rebuilds are future work (see future-work.md).
 
 ## Cross-references
