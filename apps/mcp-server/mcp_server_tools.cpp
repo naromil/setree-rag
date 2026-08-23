@@ -346,7 +346,7 @@ void register_default_tools(
             // in-memory calib at lambda entry. calib is reloaded from the store
             // after every mutation (build/insert refresh the baselines and the
             // handlers reload), so ε carries the calibration from the LAST
-            // MUTATION's refresh. The pass's own gates (needs_maintenance) run
+            // MUTATION's refresh. The pass's own gates (the maintenance gate) run
             // on the medians trigger_maintain refreshes internally FIRST, and
             // the pass's end-of-pass refresh (inside run_maintenance_pass)
             // keeps the store calibrated after the pass. The caller supplies
@@ -424,7 +424,7 @@ void register_default_tools(
             }
             // Guard 4 — a 1-assertion build is a dead end: the 1-leaf path yields a
             // leaf root that insert cannot grow and trigger_maintain never visits
-            // (its needs_maintenance gate is metric-only), so reject at the boundary.
+            // (its maintenance gate is metric-only), so reject at the boundary.
             if (assertions.size() < 2) {
                 return mcp::McpToolResult{"build: assertions must contain at least 2 assertions",
                                           /*is_error=*/true};

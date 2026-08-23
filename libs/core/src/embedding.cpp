@@ -45,4 +45,29 @@ float cosine_similarity(const Embedding &a, const Embedding &b) {
     return static_cast<float>(a.dot(b) / denominator);
 }
 
+Embedding mean_embedding(const std::vector<Embedding> &embeddings) {
+    if (embeddings.empty()) {
+        throw std::logic_error("mean_embedding: at least one embedding is required");
+    }
+    const std::size_t dim = embeddings.front().values.size();
+    for (const Embedding &e : embeddings) {
+        if (e.values.size() != dim) {
+            throw std::logic_error(
+                "mean_embedding: embedding dimension " + std::to_string(e.values.size()) +
+                " disagrees with the first embedding's dimension " + std::to_string(dim));
+        }
+    }
+    std::vector<float> acc(dim, 0.0F);
+    for (const Embedding &e : embeddings) {
+        for (std::size_t k = 0; k < dim; ++k) {
+            acc[k] += e.values[k];
+        }
+    }
+    const float count = static_cast<float>(embeddings.size());
+    for (std::size_t k = 0; k < dim; ++k) {
+        acc[k] /= count;
+    }
+    return Embedding{std::move(acc)};
+}
+
 }  // namespace setr::core

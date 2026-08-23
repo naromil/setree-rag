@@ -9,10 +9,10 @@
 # maintenance of one subtree (depth-anomaly flatten, arity-breach deferral,
 # RC3/flagged-child regroup with LLM clustering for sets < k_min and Leiden
 # deferred, RC2 re-summary floor with restructure escalation) plus the
-# needs_maintenance gate and the post-order maintenance_sweep walk — and the
+# maintenance gate and the post-order maintenance_sweep walk — and the
 # host-facing pass layer (slice 4e, ADR-0004 §3b / ADR-0006 §3): the
 # mutation-driven calibration-baseline refresh (lower-middle medians over
-# internal nodes), the read-only due_for_maintenance probe, and the 5min
+# internal nodes), and the 5min
 # run_maintenance_pass cadence with per-node runtime-error isolation and a single
 # end-of-pass save_tree (plus the trigger_maintain convenience). The maintainers
 # depend only on core's abstract Embedder/TreeStore/TargetLLM interfaces (the

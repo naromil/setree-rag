@@ -85,7 +85,7 @@ namespace setr::app {
 // The maintenance pass runs under MaintainOptions{.epsilon = alpha_1 ·
 // fidelity_baseline} (ADR-0006 §2a) plus the locked v0 knobs (k_anchor=3, α=0.5,
 // λ_loss=λ_fid=2.0, resolution=1.0, min_component_size=5): the pass gates
-// (needs_maintenance) run on the baselines trigger_maintain refreshes internally
+// (the maintenance gate) run on the baselines trigger_maintain refreshes internally
 // FIRST, while ε carries the in-memory calibration at handler entry (≤1 pass lag
 // — see mcp_server_tools.cpp). build wires the same ε into
 // SummarizeOptions.epsilon at its handler entry.

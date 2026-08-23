@@ -1,7 +1,6 @@
 #include "setr/maintain/component_rebuild.hpp"
 
 #include <cstddef>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -27,7 +26,7 @@ using setr::core::Tree;
     throw std::logic_error(message);
 }
 
-// True when the node breaches the loss leg of the needs_maintenance gate
+// True when the node breaches the loss leg of the maintenance gate
 // (ADR-0021 Decision 5): per_level_loss(node) > lambda_loss · loss_baseline. The
 // loss leg is the subtree-deviation signal that drives the rebuild; the fidelity
 // leg drives re-summarization instead (Phase 3), never a rebuild.
@@ -87,41 +86,6 @@ std::vector<NodeId> topmost_first_ids(const Tree &tree) {
     return order;
 }
 
-// The parent of `id` in a well-formed tree, found by walking from the root;
-// std::nullopt when `id` is the root (or unreachable — a corrupt arena).
-std::optional<NodeId> find_parent(const Tree &tree, NodeId id) {
-    if (tree.empty() || tree.root() == id) {
-        return std::nullopt;
-    }
-    std::vector<NodeId> stack{tree.root()};
-    std::unordered_set<NodeId> visited{tree.root()};
-    while (!stack.empty()) {
-        const NodeId cur = stack.back();
-        stack.pop_back();
-        for (const NodeId child : tree.node(cur).child_ids) {
-            if (child == id) {
-                return cur;
-            }
-            if (visited.insert(child).second) {
-                stack.push_back(child);
-            }
-        }
-    }
-    return std::nullopt;
-}
-
-// The endpoint centroid = own_embedding + fidelity (ADR-0003 §3; leaves have
-// zero fidelity, so a leaf's centroid is its own_embedding). The centroid is
-// derived, never stored — the same convention as the build recipe.
-Embedding endpoint_centroid(const Node &endpoint, std::size_t d_emb) {
-    Embedding centroid;
-    centroid.values.resize(d_emb);
-    for (std::size_t k = 0; k < d_emb; ++k) {
-        centroid.values[k] = endpoint.own_embedding.values[k] + endpoint.fidelity[k];
-    }
-    return centroid;
-}
-
 }  // namespace
 
 std::vector<Component> find_components(const Tree &tree, const Calibration &cal,
@@ -178,6 +142,15 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
     if (endpoints.empty()) {
         malformed("component_rebuild: endpoints must be non-empty");
     }
+    // Below the min-component-size floor (ADR-0021 Decision 12): skip, no
+    // mutation — the component's loss leg stays breached and the next event
+    // retries it. Checked right after the cheap structural guards (before the
+    // dimension/descendant validation) so a below-floor component — the common
+    // case, a single shallow lossy node — skips without paying for the O(subtree)
+    // descendant walk and the per-endpoint dimension checks.
+    if (endpoints.size() < opts.min_component_size) {
+        return ComponentRebuildResult{.skipped = true};
+    }
     const std::size_t d_emb = embedder.dim();
     if (d_emb == 0) {
         throw std::logic_error("component_rebuild: embedder.dim() must be positive");
@@ -221,19 +194,12 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
         }
     }
 
-    // Below the min-component-size floor (ADR-0021 Decision 12): skip, no
-    // mutation — the component's loss leg stays breached and the next event
-    // retries it.
-    if (endpoints.size() < opts.min_component_size) {
-        return ComponentRebuildResult{.skipped = true};
-    }
-
     // Endpoint centroids = own_embedding + fidelity (ADR-0003; leaves have zero
     // fidelity so centroid = own_embedding).
     std::vector<Embedding> endpoint_centroids;
     endpoint_centroids.reserve(endpoints.size());
     for (const NodeId endpoint : endpoints) {
-        endpoint_centroids.push_back(endpoint_centroid(tree.node(endpoint), d_emb));
+        endpoint_centroids.push_back(setr::core::centroid(tree.node(endpoint)));
     }
 
     // Cluster the endpoints with the shared build primitive (ADR-0021 Decision
@@ -246,41 +212,16 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
                           /*k_neighbors=*/32, d_emb);
     const NodeId new_root = result.root;
 
-    // Splice the new hierarchy root under P (ADR-0021 procedure): P's children
-    // become exactly the new root. The arena stays append-only — the old lossy
-    // region's nodes remain in the arena, unreferenced.
-    tree.node(P).child_ids = {new_root};
+    // P becomes the root of the rebuilt hierarchy (ADR-0021 Decision 11): P
+    // adopts the primitive root's children and own_embedding. The primitive's
+    // new_root becomes a dead (unreferenced) node left in the arena — the arena
+    // stays append-only, the old lossy region's nodes remain unreferenced too.
+    tree.node(P).child_ids = tree.node(new_root).child_ids;
+    tree.node(P).own_embedding = tree.node(new_root).own_embedding;
 
-    // If the rebuild converged to a single node (the hierarchy is exactly one
-    // internal node over the endpoints — levels = [endpoints, [root]]), P is now
-    // a redundant single-child internal, a shape the build never produces
-    // (ADR-0021 Decision 11). Splice P away: P's parent adopts the converged
-    // node via a child_ids rewrite; if P is the tree root, the converged node
-    // becomes the new root. The dead P node stays in the arena, unreferenced.
-    bool spliced_away = false;
-    if (result.levels.size() == 2) {
-        if (P == tree.root()) {
-            tree.set_root(new_root);
-        } else {
-            const std::optional<NodeId> parent = find_parent(tree, P);
-            if (!parent) {
-                malformed("component_rebuild: P id=" + std::to_string(P) +
-                          " is not reachable from the root");
-            }
-            std::vector<NodeId> &parent_children = tree.node(*parent).child_ids;
-            for (NodeId &child : parent_children) {
-                if (child == P) {
-                    child = new_root;
-                    break;
-                }
-            }
-        }
-        spliced_away = true;
-    }
-
-    // Summarize the new internal nodes bottom-up (levels[1..] — levels[0] is the
-    // endpoints), then P (its children changed) unless P was spliced away (a dead
-    // node is not summarized). WholeTree scope — NOT build's Subtree scope — so
+    // Summarize the new internal nodes bottom-up (levels[1..size-1] — levels[0]
+    // is the endpoints, the last level is the dead root, never summarized), then
+    // P (its children changed). WholeTree scope — NOT build's Subtree scope — so
     // every ancestor gets fresh fidelity after each commit (ADR-0021 Decision 7).
     // Per-node std::runtime_error isolation: a failed node is untouched and
     // retried next pass; std::logic_error / std::out_of_range propagate (a
@@ -289,8 +230,12 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
         .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
     ComponentRebuildResult out;
     out.rebuilt = true;
+    // new_nodes counts every materialized internal node (levels[1..], including
+    // the dead root) — used only by tests.
     for (std::size_t depth = 1; depth < result.levels.size(); ++depth) {
         out.new_nodes += result.levels[depth].size();
+    }
+    for (std::size_t depth = 1; depth + 1 < result.levels.size(); ++depth) {
         for (const NodeId node : result.levels[depth]) {
             try {
                 (void)summarize_subtree(tree, embedder, llm, summarize_opts, node);
@@ -299,12 +244,10 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
             }
         }
     }
-    if (!spliced_away) {
-        try {
-            (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
-        } catch (const std::runtime_error &) {
-            ++out.errors;
-        }
+    try {
+        (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
+    } catch (const std::runtime_error &) {
+        ++out.errors;
     }
     return out;
 }

@@ -92,12 +92,16 @@ _Avoid_: bias-corrected summary, fid-guided summary.
 ### Maintenance
 
 **Component**:
-The connected region of lossy nodes that the maintenance pass rebuilds together. A node joins the component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the `needs_maintenance` gate; the fidelity leg never drives a rebuild. The component traversal stops at endpoints; a component with fewer than the configurable floor (5 endpoints) is skipped this pass and retried on the next event. See ADR-0021.
+The connected region of lossy nodes that the maintenance pass rebuilds together. A node joins the component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the `needs_maintenance` gate; the fidelity leg never drives a rebuild. *(2026-08-23: the `needs_maintenance`/`due_for_maintenance` functions are removed — this gate predicate is now evaluated inline by the component scan; see ADR-0021 Consequence 7.)* The component traversal stops at endpoints; a component with fewer than the configurable floor (5 endpoints) is skipped this pass and retried on the next event. See ADR-0021.
 _Avoid_: cluster (reserved for the build recipe's Leiden communities), problem region, hot subtree.
 
 **Endpoint**:
 A node where the component traversal stops and the rebuild's vertex set begins: a **leaf** or a healthy internal node with **≥ 2 children**. One-child internals are transparent to the traversal (Layer-Invariant wrappers only — ADR-0020) and are never endpoints. Endpoints are preserved as-is; only the lossy nodes above them are re-partitioned. See ADR-0021.
 _Avoid_: boundary point, member vertex.
+
+**Dead Node**:
+A node left **unreferenced** in the append-only arena after a rebuild — reachable by no `child_ids` from the root. In the P-as-root rebuild (ADR-0021 Decision 11), the primitive's `new_root` becomes the dead node: P adopts its `child_ids` and `own_embedding`, so the primitive root is no longer referenced (the arena stays append-only — nothing is deleted). The old lossy region's nodes are likewise unreferenced. A dead node is never a query/cover vertex.
+_Avoid_: orphan, garbage node, leaked node (the arena keeps it deliberately — no deletion).
 
 **Drain Loop**:
 The maintainer's run-until-empty loop: passes execute until the mutation queue is cleared. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (immediately when the maintainer is idle; via the queue when busy). See ADR-0021.

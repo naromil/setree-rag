@@ -46,10 +46,10 @@ The redesigned workflow, event-driven, with the maintainer as a separate process
              → materialize communities ≥2 as internal nodes
                (mean own_embeddings, mean centroids, text "")
              → carry singletons forward → repeat until one node remains
-           splice the new hierarchy under P
-           if it converges to a single node and P has no other children:
-             splice P away (P's parent adopts the converged node)
-           wrap leaf endpoints under branch nodes (Layer Invariant, ADR-0018 §1)
+            splice the new hierarchy under P (P is the root of the rebuilt
+            hierarchy: P adopts the primitive root's child_ids and own_embedding;
+            the primitive root becomes a dead node)
+            wrap leaf endpoints under branch nodes (Layer Invariant, ADR-0018 §1)
          else: skip, retry on the next event
     3. summarization phase (bottom-up, LLM-bound):
        summarize the new internal nodes + P (its children changed)
@@ -113,6 +113,8 @@ Both feed the host's trigger cadence. Safety rails:
 
 The recompute scope also changed: a **whole-tree `core::compute_fidelity_loss(tree, d_emb)` now runs BEFORE the fidelity pass**, so the pass gates on FRESH fidelity — a stale ancestor whose children changed (a rebuilt component spliced under it, a converged node spliced into it, Decision 11) is caught, never skipped because its stored fidelity is stale. Each successful re-summarization recomputes the whole-tree DP, so a parent's gate reads fidelity that already reflects its re-summarized children (bottom-up). Distinction: the whole-tree leg recomputes every ancestor's **fidelity** (the DP), while only the target node's **summary text** is rewritten.
 
+> **Amended 2026-08-23 (implementation — P-as-root, Decision 11):** the two splice-P-away references above are superseded. A rebuilt component is not spliced under P as a new sub-root, and no converged node is spliced into an ancestor — **P itself is the root of the rebuilt hierarchy and stays in place** (Decision 11 amendment). What still stales an ancestor: P's `own_embedding` (and children) change when it adopts the primitive root's, so P's ancestors' fidelity recomputes stale and the whole-tree leg catches them — the "P changed" rationale is unchanged, only its mechanism.
+
 ### 8. Routine 5-minute pass removed — staleness check instead
 
 **Chosen:** the routine 5-minute maintenance LLM pass (ADR-0006 §5, TP4) is removed. A **staleness check** replaces it: on startup and periodically (a cheap, LLM-free check), if `last_mutation_at > last_maintained_at` → run a pass.
@@ -124,6 +126,8 @@ The recompute scope also changed: a **whole-tree `core::compute_fidelity_loss(tr
 **Chosen:** the rebuild runs the *same* multi-level loop as `build_tree` over the component's endpoints: endpoints are atomic vertices, their centroids are the features, and the recipe is `knn_graph(centroids, k=min(32, n−1))` → `leiden_communities(γ)` → `natural_subcluster` → materialize every community ≥ 2 as an internal node (mean own_embeddings, mean centroids, text "") → carry singletons forward → repeat until one node remains. `leiden.hpp` is unchanged. **The loop is extracted from `build_tree` into a reusable primitive shared by build and rebuild.**
 
 **Rationale:** the only way the acceptance test (below) can hold is to reuse the identical clustering on the same vertices: the same primitives (`knn_graph`, `leiden_communities`, `natural_subcluster`), the same singleton carry-forward, the same wrapper rule, the same materialization order. A "bare Leiden call" on the endpoint set would produce a flat one-level partition, not the build's multi-level hierarchy — it would not converge to a build. Extraction into a shared primitive forces build and rebuild to agree by construction; `leiden.hpp`'s contract (ADR-0013) is untouched.
+
+> **Amended 2026-08-23 (user decision):** because endpoints are atomic vertices, a component with few but large endpoints produces a **shallow** rebuilt hierarchy (balanced by endpoint count, not leaf count) — accepted as a v0 limitation; see Open items.
 
 ### 10. One-child internals are transparent
 
@@ -137,6 +141,8 @@ The recompute scope also changed: a **whole-tree `core::compute_fidelity_loss(tr
 
 **Rationale:** a P left with no other children after the splice is a redundant single-child internal that is not a wrapper — a shape the build never produces. Splicing P away makes the rebuilt region look like a build region. The arena's append-only constraint (no deletion) means "splice" is exactly a `child_ids` rewrite in P's parent; the dead node stays in the arena, unreferenced. P's parent's summary is now stale (its child set changed), and the whole-tree fidelity pass re-summarizes it — this is precisely the "P changed" case that pass exists for.
 
+> **Amended 2026-08-23 (implementation — P-as-root):** the splice-P-away rule above is **retired**. In the implemented `rebuild_component` (`libs/maintain/include/setr/maintain/component_rebuild.hpp`), **P is the root of the rebuilt hierarchy**: P adopts the primitive root's `child_ids` and `own_embedding`, and the primitive's root becomes a **dead (unreferenced) node** left in the append-only arena. P is never spliced away, and the tree root is never rewritten — a non-root rebuild preserves the tree root. P's adopted children are homogeneous (all internal after `cluster_hierarchy`'s wrapping, or all leaves in the converged all-leaf case), so P stays a valid leaf-parent (Layer Invariant, ADR-0018 §1). P's summary goes stale (its children and own_embedding changed) — the whole-tree fidelity leg (Decision 7) recomputes it and, if its fidelity leg fires, rewrites its summary text; it is never skipped.
+
 ### 12. Min component size = 5 endpoints, configurable
 
 **Chosen:** a component must have ≥ 5 endpoints for the rebuild to run. The floor is configurable via `SETR_CONFIG`.
@@ -146,6 +152,8 @@ The recompute scope also changed: a **whole-tree `core::compute_fidelity_loss(tr
 ## Acceptance test
 
 After the workflow converges — the queue drained, the last pass finished, the staleness check clean — the rebuilt region's partition equals the partition a fresh `build_tree` over the same leaf multiset would produce. Both are deterministic; the results coincide exactly up to arena ids. This is testable: run the rebuild over a component's endpoints, run `build_tree` over the same endpoints, and compare the child-sets of every internal node (modulo the arena's append-only id allocation). The equality is by construction: the rebuild and the build share the same loop primitive (Decision 9), the same vertex set (Decision 10), the same materialization order, and the same Layer-Invariant wrapper and splice rules (Decisions 10/11).
+
+> **Amended 2026-08-23 (implementation — P-as-root, Decision 11):** the "splice rules" above are now the **P-as-root** rule: P is the root of the rebuilt hierarchy (P adopts the primitive root's `child_ids` and `own_embedding`; the primitive root becomes a dead node); the splice-P-away rule is retired. The child-set equality claim is unaffected — it compares the rebuilt region's internal child-sets against the build's, independent of whether the converged top is P itself or a spliced-away node.
 
 ## Consequences
 
@@ -159,9 +167,11 @@ After the workflow converges — the queue drained, the last pass finished, the 
 
 5. **The store single-writer invariant is preserved by queue serialization.** Mutations and passes are mutually exclusive by the protocol; the server applies only when the maintainer is idle.
 
-6. **`build_tree` is refactored: the clustering loop becomes a shared primitive.** `build_tree` and the rebuild both call it; `leiden.hpp` is unchanged. The rebuild layer owns the splice/wrapper integration (Decisions 10/11).
+6. **`build_tree` is refactored: the clustering loop becomes a shared primitive.** `build_tree` and the rebuild both call it; `leiden.hpp` is unchanged. The rebuild layer owns the root-adoption/wrapper integration (Decisions 10/11 — P is the root of the rebuilt hierarchy; the splice-P-away rule is retired, amended 2026-08-23).
 
 7. **`k_min` is gone from the maintenance surface.** The LLM-facilitated cluster path in `maintain_subtree.cpp` disappears; the `MaintainOptions` knobs it needed (the LLM-cluster path's grammar and retry) leave with it. The `needs_maintenance` gate stays — but the two legs now route to different actions: loss → rebuild, fidelity → re-summarization.
+
+> **Amended 2026-08-23 (user decision):** the `needs_maintenance` and `due_for_maintenance` library functions are **removed** (a separate code change from the P-as-root implementation). The gate's two predicates — the **loss leg** (`per_level_loss(P) > λ_l·loss_baseline`, the component scan's membership test, Decision 5) and the **fidelity leg** (`‖fidelity(P)‖ > λ_f·fidelity_baseline`, the whole-tree re-summarization trigger, Decision 7) — are now evaluated **inline** by the structural and re-summarization passes rather than through a shared `needs_maintenance` function. The threshold concept (ADR-0006 §3) is unchanged; only the function entry point is gone. Where this ADR says "the loss/fidelity leg of the `needs_maintenance` gate", read "the gate predicate, now evaluated inline."
 
 8. **Summary reuse (v1).** v0 re-summarizes everything the pass touches: the new internal nodes, P, and the whole-tree fidelity leg. v1 may reuse a summary whose child id-set is unchanged (the deterministic trigger is the id-set); this is an open item, not a decision.
 
@@ -174,6 +184,7 @@ After the workflow converges — the queue drained, the last pass finished, the 
 - **Queue/IPC mechanics** (Decision 4). The busy-idle signal and queue transport are open; the protocol above is the contract.
 - **Summary-reuse v1** (Consequence 8). Reusing summaries with an unchanged child id-set is deferred.
 - **Staleness-check period** (Decision 8). The periodic interval of the cheap check is per-deployment; the existence of the check is decided.
+- **Endpoints-as-large-subtrees = accepted v0 limitation** (user decision 2026-08-23). The rebuild treats each endpoint as an **atomic vertex** (Decision 9), so a component whose endpoints are few but large subtrees produces a **shallow** rebuilt hierarchy — the hierarchy is balanced by **endpoint count**, not **leaf count** (a full leaf rebuild would be balanced by leaf count). Accepted as a v0 limitation, not implemented now: weighted-by-leaf-count or recursive leaf-dissolving rebuilds are future work (see future-work.md).
 
 ## Cross-references
 

@@ -1,9 +1,8 @@
 // maintenance_pass tests (ADR-0021) — the host-facing pass layer: the
 // mutation-driven calibration-baseline refresh (lower-middle medians over
-// internal nodes, persisted via the store), the read-only due_for_maintenance
-// probe, and the 4-phase drain pass (run_maintenance_pass) with per-node
-// runtime-error isolation and a single end-of-pass save, plus the
-// trigger_maintain refresh-then-pass convenience.
+// internal nodes, persisted via the store) and the 4-phase drain pass
+// (run_maintenance_pass) with per-node runtime-error isolation and a single
+// end-of-pass save, plus the trigger_maintain refresh-then-pass convenience.
 //
 // The pass (ADR-0021 procedure) is a 4-phase drain:
 //   Phase 1 — refresh_baselines (always).
@@ -239,8 +238,8 @@ std::size_t node_count(const core::Tree &t) {
 }
 
 // A full-shape snapshot of a flat arena — every node's child set, text, fidelity and
-// loss — used by the "tree not mutated" assertions: due_for_maintenance must leave
-// the arena byte-for-byte identical.
+// loss — used by the "tree not mutated" assertions: the pass must leave the arena
+// byte-for-byte identical.
 struct TreeSnapshot {
     std::vector<std::vector<core::NodeId>> child_ids;
     std::vector<std::string> texts;
@@ -818,125 +817,6 @@ void run_refresh_baselines_empty_and_leaf_only() {
 }
 
 // -----------------------------------------------------------------------------------
-// G2 — due_for_maintenance: the read-only gate probe
-// -----------------------------------------------------------------------------------
-
-void run_due_for_maintenance() {
-    {
-        // Exactly two of the three internals pass the 0.1/0.1-baseline gate
-        // (threshold 0.2): A(1) with norm 1.0 and B(4) with norm 0.9; the root's
-        // norm 0.05 stays below. Losses are 0, so the loss leg never fires.
-        core::Tree tree = make_three_level_tree();
-        core::compute_fidelity_loss(tree, 2);
-        tree.node(0).fidelity = {0.05F, 0.0F};
-        tree.node(0).loss = 0.0F;
-        tree.node(1).fidelity = {1.0F, 0.0F};
-        tree.node(1).loss = 0.0F;
-        tree.node(4).fidelity = {0.9F, 0.0F};
-        tree.node(4).loss = 0.0F;
-
-        const core::Calibration cal{1.0F, 1.0F, 0.1F, 0.1F};
-        const maintain::MaintainOptions opts;
-        const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
-
-        const std::vector<core::NodeId> due = maintain::due_for_maintenance(tree, cal, opts);
-
-        CHECK(due == std::vector<core::NodeId>({1, 4}),
-              "the two gate-passing internals must be returned in ASCENDING NodeId "
-              "order",
-              "g2");
-        CHECK(due.size() == 2, "exactly two nodes due", "g2");
-        for (const core::NodeId id : due) {
-            CHECK(!tree.node(id).is_leaf, "leaves must never be due for maintenance", "g2");
-        }
-        CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
-              "due_for_maintenance must be read-only: the arena is untouched", "g2");
-    }
-
-    {
-        core::Tree empty;
-        const core::Calibration cal{1.0F, 1.0F, 0.1F, 0.1F};
-        const std::vector<core::NodeId> due =
-            maintain::due_for_maintenance(empty, cal, maintain::MaintainOptions{});
-        CHECK(due.empty(), "an empty tree has nothing due", "g2-empty");
-    }
-}
-
-// -----------------------------------------------------------------------------------
-// G2b — due_for_maintenance arity leg removed (ADR-0017 §7): an internal node
-// holding more than 7 children with healthy metrics is NOT due — the arity leg
-// was removed, so only the loss/fidelity legs gate.
-// -----------------------------------------------------------------------------------
-
-// G7 due arena — the arity-leg probe shape: root(0) holds its children in the
-// DELIBERATELY non-ascending order {2, 1, 3}, so the DFS collect order (root, 2,
-// 12..19, 1, 4..11, 3, 20..26) differs from id order and the probe's ascending
-// sort is what the test pins:
-//   node 1 (8 leaves 4..11)  — over the cap: due, all metrics healthy
-//   node 2 (8 leaves 12..19) — over the cap: due, all metrics healthy
-//   node 3 (7 leaves 20..26) — exactly at the cap: NOT due
-core::Tree make_arity_due_tree() {
-    core::Tree t;
-    core::Node root;
-    root.text = "root";
-    root.is_leaf = false;
-    root.own_embedding = make_emb({0.0F, 0.0F});
-    root.loss = 0.0F;
-    root.fidelity = {0.0F, 0.0F};
-    t.add_node(std::move(root));
-
-    for (std::size_t i = 1; i <= 3; ++i) {
-        core::Node internal;
-        internal.text = "N" + std::to_string(i);
-        internal.is_leaf = false;
-        internal.own_embedding = make_emb({0.0F, 0.0F});
-        internal.loss = 0.0F;
-        internal.fidelity = {0.0F, 0.0F};
-        t.add_node(std::move(internal));
-    }
-
-    // 8 leaves for node 1 (ids 4..11), 8 for node 2 (ids 12..19), 7 for node 3
-    // (ids 20..26).
-    const std::array<std::size_t, 3> child_counts{8, 8, 7};
-    std::size_t leaf_id = 4;
-    for (std::size_t i = 0; i < 3; ++i) {
-        std::vector<core::NodeId> children;
-        for (std::size_t k = 0; k < child_counts[i]; ++k) {
-            core::Node leaf;
-            leaf.text = "leaf";
-            leaf.is_leaf = true;
-            leaf.own_embedding = make_emb({static_cast<float>(leaf_id), 0.0F});
-            leaf.loss = 0.0F;
-            leaf.fidelity = {0.0F, 0.0F};
-            t.add_node(std::move(leaf));
-            children.push_back(static_cast<core::NodeId>(leaf_id));
-            ++leaf_id;
-        }
-        t.node(static_cast<core::NodeId>(i + 1)).child_ids = std::move(children);
-    }
-
-    t.node(0).child_ids = {2, 1, 3};
-    t.set_root(0);
-    return t;
-}
-
-void run_due_for_maintenance_arity() {
-    core::Tree tree = make_arity_due_tree();
-    const core::Calibration cal;           // loss_baseline 1, fidelity_baseline 1
-    const maintain::MaintainOptions opts;  // lambda_loss 2, lambda_fid 2
-    const TreeSnapshot before = snapshot_tree(tree, node_count(tree));
-
-    const std::vector<core::NodeId> due = maintain::due_for_maintenance(tree, cal, opts);
-
-    // All three internals have healthy metrics (loss 0, fidelity 0): with the
-    // arity leg removed, none are due — a wide node is not a budget hazard.
-    CHECK(due.empty(), "8-child internals with healthy metrics must NOT be due (arity leg removed)",
-          "arity-due");
-    CHECK(snapshot_equal(before, snapshot_tree(tree, node_count(tree))),
-          "due_for_maintenance must be read-only: the arena is untouched", "arity-due");
-}
-
-// -----------------------------------------------------------------------------------
 // G3 — run_maintenance_pass end-to-end + persistence (skewed tree: skip + fidelity
 // leg)
 // -----------------------------------------------------------------------------------
@@ -1013,20 +893,19 @@ void run_maintenance_pass_rebuild() {
         CHECK(res.components_found == 1, "one lossy component (P)", "g3b");
         CHECK(res.components_rebuilt == 1, "P's 8-leaf component is rebuilt", "g3b");
         CHECK(res.components_skipped == 0, "8 endpoints >= 5 -> not skipped", "g3b");
-        // nodes_processed = 1 component node (P) + 5 re-summarized (the 3 new
-        // internals + P + root).
-        CHECK(res.nodes_processed == 6, "1 component node + 5 re-summarized", "g3b");
-        CHECK(res.nodes_re_summarized == 5, "the new internals + P + root re-summarized", "g3b");
+        // nodes_processed = 1 component node (P) + 4 re-summarized (the 2 new
+        // level-1 parents + P + root; the dead root is never summarized).
+        CHECK(res.nodes_processed == 5, "1 component node + 4 re-summarized", "g3b");
+        CHECK(res.nodes_re_summarized == 4, "the new internals + P + root re-summarized", "g3b");
         CHECK(res.errors == 0, "no isolated errors", "g3b");
-        CHECK(llm.call_count() == 9, "4 rebuild summarizes + 5 fidelity re-summarizes", "g3b");
+        CHECK(llm.call_count() == 7, "3 rebuild summarizes + 4 fidelity re-summarizes", "g3b");
 
-        // The rebuild splices a new hierarchy under P: P's only child is the new
-        // hierarchy root, and the tree root is preserved (P is not spliced away —
-        // the 8-leaf component converges to a multi-node hierarchy).
-        const core::NodeId new_root = tree.node(1).child_ids[0];
-        CHECK(tree.node(1).child_ids.size() == 1, "P's children become the new hierarchy root",
+        // P is the root of the rebuilt hierarchy: P keeps its children (the
+        // adopted level-1 parents), and the tree root is preserved.
+        const core::NodeId rebuilt_root = 1;
+        CHECK(tree.node(1).child_ids.size() == 2, "P's children are the adopted level-1 parents",
               "g3b");
-        CHECK(!tree.node(new_root).is_leaf, "the new hierarchy root is internal", "g3b");
+        CHECK(!tree.node(1).is_leaf, "P remains internal", "g3b");
         CHECK(tree.root() == 0, "a non-root rebuild preserves the tree root", "g3b");
 
         // The rebuilt region's partition equals cluster_hierarchy over the same 8
@@ -1047,7 +926,7 @@ void run_maintenance_pass_rebuild() {
         }
         const maintain::ClusterHierarchyResult ch =
             maintain::cluster_hierarchy(fresh, members, centroids, opts.resolution, 32, 2);
-        CHECK(canonical_shape(tree, new_root) == canonical_shape(fresh, ch.root),
+        CHECK(canonical_shape(tree, rebuilt_root) == canonical_shape(fresh, ch.root),
               "the rebuilt region's partition must equal cluster_hierarchy over the "
               "same leaf endpoints (modulo arena ids)",
               "g3b");
@@ -1109,10 +988,10 @@ void run_per_node_error_isolation() {
         store::SqliteTreeStore store(db.path);
         core::Tree tree = make_rebuild_pass_tree();
         FakeEmbedder emb(2);
-        // The rebuild summarizes the new internals (13, 14, 15) then P; P's
-        // summarize (the 4th rebuild call) throws. The fidelity leg then
-        // re-summarizes with the "ok" fallback.
-        FakeLLM llm({"s1", "s2", "s3", "!!!THROW!!!"});
+        // The rebuild summarizes the new level-1 parents (13, 14) then P; P's
+        // summarize (the 3rd rebuild call) throws. The dead root (15) is never
+        // summarized. The fidelity leg then re-summarizes with the "ok" fallback.
+        FakeLLM llm({"s1", "s2", "!!!THROW!!!"});
         const core::Calibration cal{1.0F, 1.0F, 1.0F, 1.0F};
         const maintain::MaintainOptions opts;
 
@@ -1123,9 +1002,9 @@ void run_per_node_error_isolation() {
         CHECK(res.components_rebuilt == 1, "the rebuild still runs", "g4");
         // P's summarize throws, so P's own_embedding stays {0.5,0.5} and its fidelity
         // is 0 after the rebuild — the fidelity leg does not re-summarize P.
-        CHECK(res.nodes_processed == 5, "1 component node + 4 re-summarized", "g4");
-        CHECK(res.nodes_re_summarized == 4, "the new internals + root re-summarized (not P)", "g4");
-        CHECK(llm.call_count() == 8, "4 rebuild calls (the throw counts) + 4 fidelity calls", "g4");
+        CHECK(res.nodes_processed == 4, "1 component node + 3 re-summarized", "g4");
+        CHECK(res.nodes_re_summarized == 3, "the new internals + root re-summarized (not P)", "g4");
+        CHECK(llm.call_count() == 6, "3 rebuild calls (the throw counts) + 3 fidelity calls", "g4");
         CHECK(tree.node(1).text == "P", "the failed P must be untouched (retried next pass)", "g4");
     }
 
@@ -1299,8 +1178,9 @@ void run_acceptance_rebuild_partition_matches_build() {
               "A's component must be rebuilt", "accept");
 
         // The rebuilt region's partition equals cluster_hierarchy over the same 7
-        // leaf endpoints (modulo arena ids and id-order tie-breaking).
-        const core::NodeId new_root = tree.node(1).child_ids[0];
+        // leaf endpoints (modulo arena ids and id-order tie-breaking). A itself is
+        // the root of the rebuilt hierarchy.
+        const core::NodeId rebuilt_root = 1;
         core::Tree fresh_tree;
         std::vector<core::NodeId> members;
         std::vector<core::Embedding> centroids;
@@ -1317,7 +1197,7 @@ void run_acceptance_rebuild_partition_matches_build() {
         }
         const maintain::ClusterHierarchyResult ch =
             maintain::cluster_hierarchy(fresh_tree, members, centroids, opts.resolution, 32, 2);
-        CHECK(canonical_shape(tree, new_root) == canonical_shape(fresh_tree, ch.root),
+        CHECK(canonical_shape(tree, rebuilt_root) == canonical_shape(fresh_tree, ch.root),
               "the rebuilt region's partition must equal cluster_hierarchy over the "
               "same leaf endpoints (modulo arena ids)",
               "accept");
@@ -1329,8 +1209,6 @@ void run_acceptance_rebuild_partition_matches_build() {
 int main() {
     run_refresh_baselines_medians_and_persistence();
     run_refresh_baselines_empty_and_leaf_only();
-    run_due_for_maintenance();
-    run_due_for_maintenance_arity();
     run_maintenance_pass_end_to_end();
     run_maintenance_pass_rebuild();
     run_maintenance_pass_refreshes_baselines();

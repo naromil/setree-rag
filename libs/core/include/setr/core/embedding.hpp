@@ -26,4 +26,11 @@ struct Embedding {
 // Cosine similarity between two same-dimension embeddings.
 float cosine_similarity(const Embedding &a, const Embedding &b);
 
+// The mean of the given embeddings, UNNORMALIZED (the birth embedding of a parent
+// is the mean of its children's own_embeddings). Fail fast on inconsistent or
+// empty inputs: an empty vector or children that disagree in dimension is a
+// corrupt tree, so std::logic_error is thrown. The result is deliberately NOT
+// normalized — callers that need a unit vector normalize it themselves.
+Embedding mean_embedding(const std::vector<Embedding> &embeddings);
+
 }  // namespace setr::core

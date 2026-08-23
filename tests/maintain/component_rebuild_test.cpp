@@ -3,7 +3,7 @@
 // (rebuild_component): the loss-leg traversal with transparent 1-child
 // pass-through and healthy endpoints, the topmost-first claim, the rebuild's
 // partition equality with the shared cluster_hierarchy primitive, the
-// splice-P-away rule (incl. P-as-root), the below-floor skip + retry, the
+// P-as-rebuilt-root rule (incl. P-as-root), the below-floor skip + retry, the
 // preserved tree root after a non-root rebuild, the fresh ancestor fidelity
 // from the WholeTree summarization scope, and the fail-fast guards.
 //
@@ -384,7 +384,7 @@ core::Tree make_component_tree() {
 
 // The rebuild arena — root(0) -> P(1, lossy) -> 8 leaves (ids 2..9). The leaves
 // split 4+4 into two orthogonal clusters ({1,0} x4, {0,1} x4), so the shared
-// primitive's hierarchy is multi-node (8 -> 2 -> 1) and P is NOT spliced away.
+// primitive's hierarchy is multi-node (8 -> 2 -> 1) and P stays the rebuilt root.
 core::Tree make_rebuild_tree() {
     core::Tree t;
     core::Node root;
@@ -416,10 +416,11 @@ core::Tree make_rebuild_tree() {
     return t;
 }
 
-// The splice arena — root(0) -> P(1, lossy) -> 5 leaves (ids 2..6), all at the
-// SAME embedding {0.5, 0.5}: the shared primitive converges to a single node, so
-// P is spliced away (P's parent adopts the converged node).
-core::Tree make_splice_tree() {
+// The rebuilt-root arena — root(0) -> P(1, lossy) -> 5 leaves (ids 2..6), all at
+// the SAME embedding {0.5, 0.5}: the shared primitive converges to a single node,
+// so P is the root of the rebuilt hierarchy (P adopts the primitive root's
+// children; the primitive root becomes a dead node).
+core::Tree make_rebuilt_root_tree() {
     core::Tree t;
     core::Node root;
     root.text = "root";
@@ -450,9 +451,10 @@ core::Tree make_splice_tree() {
     return t;
 }
 
-// The splice-as-root arena — P(0, lossy) IS the tree root, with 5 leaves (ids
-// 1..5) all at {0.5, 0.5}: the converged single node becomes the new root.
-core::Tree make_splice_root_tree() {
+// The rebuilt-root-as-root arena — P(0, lossy) IS the tree root, with 5 leaves
+// (ids 1..5) all at {0.5, 0.5}: P stays the root of the rebuilt hierarchy (the
+// primitive root becomes a dead node; the tree root is never rewritten).
+core::Tree make_rebuilt_root_as_root_tree() {
     core::Tree t;
     core::Node p;
     p.text = "P";
@@ -560,10 +562,12 @@ void run_rebuild_partition_matches_cluster_hierarchy() {
     CHECK(res.new_nodes == 3, "the 8-leaf component must materialize 3 internal nodes (8->2->1)",
           "partition");
     CHECK(res.errors == 0, "no summarize failures", "partition");
-    CHECK(llm.call_count() == 4, "p1 + p2 + root + P = 4 summarize calls", "partition");
+    CHECK(llm.call_count() == 3,
+          "p1 + p2 + P = 3 summarize calls (the dead root is not summarized)", "partition");
 
-    // The new hierarchy root is P's only child (P is not spliced away here).
-    const core::NodeId new_root = tree.node(1).child_ids[0];
+    // P itself is the root of the rebuilt hierarchy: P's children are the adopted
+    // children (the primitive root's children).
+    const core::NodeId rebuilt_root = 1;
 
     // The oracle: the same endpoints and centroids through the shared primitive on
     // a fresh arena. The rebuild's partition must equal it modulo arena ids.
@@ -583,18 +587,18 @@ void run_rebuild_partition_matches_cluster_hierarchy() {
     const maintain::ClusterHierarchyResult ch =
         maintain::cluster_hierarchy(fresh, members, centroids, opts.resolution, 32, 2);
 
-    CHECK(canonical_shape(tree, new_root) == canonical_shape(fresh, ch.root),
+    CHECK(canonical_shape(tree, rebuilt_root) == canonical_shape(fresh, ch.root),
           "the rebuild's partition must equal cluster_hierarchy's over the same "
           "endpoints and centroids (modulo arena ids)",
           "partition");
 }
 
 // -----------------------------------------------------------------------------------
-// G3 — splice P away (incl. P-as-root)
+// G3 — P as the rebuilt root (incl. P-as-root)
 // -----------------------------------------------------------------------------------
 
-void run_splice_p_away() {
-    core::Tree tree = make_splice_tree();
+void run_p_as_rebuilt_root() {
+    core::Tree tree = make_rebuilt_root_tree();
     FakeEmbedder emb(2);
     FakeLLM llm({"splice"});
     maintain::MaintainOptions opts;
@@ -605,30 +609,39 @@ void run_splice_p_away() {
     CHECK(res.rebuilt && !res.skipped, "the rebuild must run", "splice");
     CHECK(res.new_nodes == 1, "identical endpoints converge to a single node", "splice");
     CHECK(res.errors == 0, "no summarize failures", "splice");
-    CHECK(llm.call_count() == 1, "only the converged node is summarized (P is dead)", "splice");
+    CHECK(llm.call_count() == 1, "only P is summarized (the dead root is not)", "splice");
 
-    // P's parent (root 0) adopts the converged node; P (id 1) is dead.
-    const core::NodeId new_root = tree.node(0).child_ids[0];
-    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({new_root}),
-          "P's parent must adopt the converged node", "splice");
-    CHECK(new_root != 1, "the adopted node must not be P itself", "splice");
-    CHECK(!tree.node(new_root).is_leaf, "the adopted node must be internal", "splice");
-    CHECK(tree.root() == 0, "a non-root splice must preserve the tree root", "splice");
+    // P is the root of the rebuilt hierarchy: P keeps its children (the adopted
+    // leaves) and remains the root's child; the tree root is preserved.
+    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1}), "P remains the root's child",
+          "splice");
+    CHECK(tree.node(1).child_ids == std::vector<core::NodeId>({2, 3, 4, 5, 6}),
+          "P keeps its children (the adopted leaves)", "splice");
+    CHECK(!tree.node(1).is_leaf, "P remains internal", "splice");
+    CHECK(tree.root() == 0, "a non-root rebuild must preserve the tree root", "splice");
 
-    // The dead P node stays in the arena, unreferenced.
-    bool p_referenced = false;
+    // The dead node is the primitive's new_root (a new id, not P), unreferenced.
+    std::vector<core::NodeId> dead;
     for (std::size_t i = 0; i < tree.size(); ++i) {
-        const std::vector<core::NodeId> &children =
-            tree.node(static_cast<core::NodeId>(i)).child_ids;
-        if (std::find(children.begin(), children.end(), 1) != children.end()) {
-            p_referenced = true;
+        bool referenced = false;
+        for (std::size_t j = 0; j < tree.size(); ++j) {
+            const std::vector<core::NodeId> &children =
+                tree.node(static_cast<core::NodeId>(j)).child_ids;
+            if (std::find(children.begin(), children.end(), static_cast<core::NodeId>(i)) !=
+                children.end()) {
+                referenced = true;
+            }
+        }
+        if (!referenced && static_cast<core::NodeId>(i) != tree.root()) {
+            dead.push_back(static_cast<core::NodeId>(i));
         }
     }
-    CHECK(!p_referenced, "the spliced-away P must be unreferenced (append-only arena)", "splice");
+    CHECK(dead.size() == 1 && dead[0] != 1,
+          "exactly one dead node (the primitive's new_root), not P", "splice");
 }
 
-void run_splice_p_as_root() {
-    core::Tree tree = make_splice_root_tree();
+void run_p_as_root_rebuild() {
+    core::Tree tree = make_rebuilt_root_as_root_tree();
     FakeEmbedder emb(2);
     FakeLLM llm({"splice"});
     maintain::MaintainOptions opts;
@@ -640,20 +653,31 @@ void run_splice_p_as_root() {
     CHECK(res.new_nodes == 1, "identical endpoints converge to a single node", "splice-root");
     CHECK(res.errors == 0, "no summarize failures", "splice-root");
 
-    // P was the root: the converged node becomes the new root.
-    const core::NodeId new_root = tree.root();
-    CHECK(new_root != 0, "the new root must not be the spliced-away P", "splice-root");
-    CHECK(!tree.node(new_root).is_leaf, "the new root must be internal", "splice-root");
+    // P stays the root (id 0) and keeps its children; the dead node is the
+    // primitive's new_root (a new id, not P).
+    CHECK(tree.root() == 0, "P remains the tree root", "splice-root");
+    CHECK(tree.node(0).child_ids == std::vector<core::NodeId>({1, 2, 3, 4, 5}),
+          "P keeps its children (the adopted leaves)", "splice-root");
+    CHECK(!tree.node(0).is_leaf, "P remains internal", "splice-root");
 
-    bool p_referenced = false;
+    // The dead node is the primitive's new_root (a new id, not P), unreferenced.
+    std::vector<core::NodeId> dead;
     for (std::size_t i = 0; i < tree.size(); ++i) {
-        const std::vector<core::NodeId> &children =
-            tree.node(static_cast<core::NodeId>(i)).child_ids;
-        if (std::find(children.begin(), children.end(), 0) != children.end()) {
-            p_referenced = true;
+        bool referenced = false;
+        for (std::size_t j = 0; j < tree.size(); ++j) {
+            const std::vector<core::NodeId> &children =
+                tree.node(static_cast<core::NodeId>(j)).child_ids;
+            if (std::find(children.begin(), children.end(), static_cast<core::NodeId>(i)) !=
+                children.end()) {
+                referenced = true;
+            }
+        }
+        if (!referenced && static_cast<core::NodeId>(i) != tree.root()) {
+            dead.push_back(static_cast<core::NodeId>(i));
         }
     }
-    CHECK(!p_referenced, "the spliced-away root P must be unreferenced", "splice-root");
+    CHECK(dead.size() == 1 && dead[0] != 0,
+          "exactly one dead node (the primitive's new_root), not P", "splice-root");
 }
 
 // -----------------------------------------------------------------------------------
@@ -736,8 +760,8 @@ void run_ancestor_fidelity_fresh() {
 void run_per_node_error_isolation() {
     core::Tree tree = make_rebuild_tree();
     FakeEmbedder emb(2);
-    // p1, p2, root succeed; P's summarize (the LAST call) throws.
-    FakeLLM llm({"s1", "s2", "s3", "!!!THROW!!!"});
+    // p1, p2 succeed; P's summarize (the LAST call) throws.
+    FakeLLM llm({"s1", "s2", "!!!THROW!!!"});
     maintain::MaintainOptions opts;
 
     const maintain::ComponentRebuildResult res =
@@ -746,7 +770,7 @@ void run_per_node_error_isolation() {
     CHECK(res.rebuilt && !res.skipped, "the rebuild must run", "iso");
     CHECK(res.errors == 1, "P's summarize runtime_error must be isolated and counted", "iso");
     CHECK(res.new_nodes == 3, "all three new internal nodes are materialized", "iso");
-    CHECK(llm.call_count() == 4, "all four summarize calls happen (the throw counts)", "iso");
+    CHECK(llm.call_count() == 3, "p1 + p2 + P = 3 summarize calls (the throw counts)", "iso");
     CHECK(tree.node(1).text == "P", "the failed P must be untouched (retried next pass)", "iso");
 }
 
@@ -804,43 +828,46 @@ void run_guards_fail_fast() {
               "guard");
     }
 
-    // embedder.dim() == 0 -> std::logic_error.
+    // embedder.dim() == 0 -> std::logic_error. Uses an 8-endpoint component so
+    // the below-floor skip (Fix 3) does not short-circuit the dimension guard.
     {
-        core::Tree tree = make_below_floor_tree();
+        core::Tree tree = make_rebuild_tree();
         FakeEmbedder emb(0);
         FakeLLM llm({});
         const bool threw = throws_logic_error([&] {
             (void)maintain::rebuild_component(tree, emb, llm, maintain::MaintainOptions{}, 1,
-                                              {2, 3, 4});
+                                              {2, 3, 4, 5, 6, 7, 8, 9});
         });
         CHECK(threw, "embedder.dim()==0 -> std::logic_error", "guard");
         CHECK(llm.call_count() == 0, "the dim guard must fire before any LLM call", "guard");
     }
 
-    // endpoint own_embedding wrong dim -> std::logic_error.
+    // endpoint own_embedding wrong dim -> std::logic_error. Uses an 8-endpoint
+    // component so the below-floor skip does not short-circuit the dimension guard.
     {
-        core::Tree tree = make_below_floor_tree();
+        core::Tree tree = make_rebuild_tree();
         tree.node(2).own_embedding = make_emb({0.5F});  // wrong dim
         FakeEmbedder emb(2);
         FakeLLM llm({});
         const bool threw = throws_logic_error([&] {
             (void)maintain::rebuild_component(tree, emb, llm, maintain::MaintainOptions{}, 1,
-                                              {2, 3, 4});
+                                              {2, 3, 4, 5, 6, 7, 8, 9});
         });
         CHECK(threw, "endpoint own_embedding wrong dim -> std::logic_error", "guard");
         CHECK(llm.call_count() == 0, "the own_embedding guard must fire before any LLM call",
               "guard");
     }
 
-    // endpoint fidelity wrong dim -> std::logic_error.
+    // endpoint fidelity wrong dim -> std::logic_error. Uses an 8-endpoint
+    // component so the below-floor skip does not short-circuit the dimension guard.
     {
-        core::Tree tree = make_below_floor_tree();
+        core::Tree tree = make_rebuild_tree();
         tree.node(2).fidelity = {0.5F};  // wrong dim
         FakeEmbedder emb(2);
         FakeLLM llm({});
         const bool threw = throws_logic_error([&] {
             (void)maintain::rebuild_component(tree, emb, llm, maintain::MaintainOptions{}, 1,
-                                              {2, 3, 4});
+                                              {2, 3, 4, 5, 6, 7, 8, 9});
         });
         CHECK(threw, "endpoint fidelity wrong dim -> std::logic_error", "guard");
         CHECK(llm.call_count() == 0, "the fidelity guard must fire before any LLM call", "guard");
@@ -852,8 +879,8 @@ void run_guards_fail_fast() {
 int main() {
     run_find_components_traversal();
     run_rebuild_partition_matches_cluster_hierarchy();
-    run_splice_p_away();
-    run_splice_p_as_root();
+    run_p_as_rebuilt_root();
+    run_p_as_root_rebuild();
     run_below_floor_skip_and_retry();
     run_root_preserved_after_non_root_rebuild();
     run_ancestor_fidelity_fresh();

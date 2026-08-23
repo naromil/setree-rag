@@ -77,5 +77,4 @@ Remaining findings are deliberate — leave them alone:
 
 ## Git hygiene
 
-- Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
-- Use conventional commit message headers (e.g. feat, fix, refactor, docs, perf, chore). Never use the scope modified as the headers such as core or maintain.
+Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external opencode subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).

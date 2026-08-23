@@ -20,35 +20,6 @@ using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
 
-// Mean of the given embeddings, UNNORMALIZED (the birth embedding of a parent is
-// the mean of its children's own_embeddings). Fail fast on inconsistent or empty
-// inputs: a parent whose children disagree in dimension is a corrupt tree.
-Embedding mean_of_embeddings(const std::vector<Embedding> &embeddings) {
-    if (embeddings.empty()) {
-        throw std::logic_error("cluster_hierarchy: a new parent must have at least one child");
-    }
-    const std::size_t dim = embeddings.front().values.size();
-    for (const Embedding &e : embeddings) {
-        if (e.values.size() != dim) {
-            throw std::logic_error("cluster_hierarchy: child own_embedding dimension " +
-                                   std::to_string(e.values.size()) +
-                                   " disagrees with the first child's dimension " +
-                                   std::to_string(dim));
-        }
-    }
-    std::vector<float> acc(dim, 0.0F);
-    for (const Embedding &e : embeddings) {
-        for (std::size_t k = 0; k < dim; ++k) {
-            acc[k] += e.values[k];
-        }
-    }
-    const float count = static_cast<float>(embeddings.size());
-    for (std::size_t k = 0; k < dim; ++k) {
-        acc[k] /= count;
-    }
-    return Embedding{std::move(acc)};
-}
-
 // The outcome of creating one internal node: its arena id plus its LLM-free
 // centroid (the mean of its children's centroids), which seeds the next level's
 // clustering. The centroid is deliberately NOT stored on the node — it is
@@ -76,10 +47,10 @@ ParentResult create_parent(Tree &tree, std::vector<NodeId> child_ids,
     Node parent;
     parent.text = "";
     parent.is_leaf = false;
-    parent.own_embedding = mean_of_embeddings(child_embs);
+    parent.own_embedding = setr::core::mean_embedding(child_embs);
     parent.child_ids = std::move(child_ids);
     const NodeId parent_id = tree.add_node(std::move(parent));
-    return ParentResult{parent_id, mean_of_embeddings(child_centroids)};
+    return ParentResult{parent_id, setr::core::mean_embedding(child_centroids)};
 }
 
 // Create a 1-child internal wrapper over a carried-forward singleton LEAF so a

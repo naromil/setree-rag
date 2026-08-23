@@ -57,11 +57,7 @@ core::Embedding leaf_centroid(const core::Tree &tree, core::NodeId id, std::size
                   " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
                   " (got " + std::to_string(node.fidelity.size()) + ")");
     }
-    std::vector<float> sum(d_emb, 0.0F);
-    for (std::size_t k = 0; k < d_emb; ++k) {
-        sum[k] = node.own_embedding.values[k] + node.fidelity[k];
-    }
-    return core::Embedding{std::move(sum)};
+    return core::centroid(node);
 }
 
 // One internal child of a descent frame with its leaf-centroid precomputed once —

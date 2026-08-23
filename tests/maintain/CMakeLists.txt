@@ -3,7 +3,7 @@
 # summarize_subtree API (slice 4c), the RC4 maintainer state machine
 # maintain_subtree (slice 4d, PART 1: gate, flatten, arity deferral, RC2 floor,
 # guards), and the host-facing maintenance-pass layer (slice 4e: baseline refresh,
-# due_for_maintenance, run_maintenance_pass with per-node error isolation, and
+# run_maintenance_pass with per-node error isolation, and
 # trigger_maintain). The OpenAiCompatibleLlm test exercises the real
 # libcurl + JSON wire path against an in-process TCP mock server (loopback only, no
 # subprocess, no external network), so it runs un-gated inside ctest. The mock server
@@ -72,7 +72,7 @@ add_test(NAME setr_maintain_thread_pool_test COMMAND
 
 # The ADR-0021 component-rebuild test (structural phase): the loss-leg component
 # scan and the per-component rebuild (partition equality with the shared
-# cluster_hierarchy primitive, splice-P-away, below-floor skip, WholeTree-scope
+# cluster_hierarchy primitive, P-as-rebuilt-root, below-floor skip, WholeTree-scope
 # ancestor fidelity, fail-fast guards). Pure arithmetic + fake embedder/LLM
 # doubles — setr_maintain only, no store.
 add_executable(setr_maintain_component_rebuild_test component_rebuild_test.cpp)
@@ -108,7 +108,7 @@ add_test(NAME setr_maintain_cluster_hierarchy_test COMMAND
     setr_maintain_cluster_hierarchy_test)
 
 # The ADR-0021 maintenance-pass test (host-facing pass layer): the mutation-driven
-# baseline refresh, the due_for_maintenance probe, the 4-phase drain pass
+# baseline refresh, the 4-phase drain pass
 # (run_maintenance_pass) with per-node error isolation and a single end-of-pass
 # save, the trigger_maintain refresh-then-pass convenience, and the ADR-0021
 # acceptance test (greedy-insert drift -> rebuild partition equals

@@ -12,7 +12,7 @@ namespace setr::core {
 // internal nodes (ADR-0006 §1, §2a), written by maintain's mutation-driven refresh
 // (at the end of every tree-modifying operation) and read here at each capability
 // evaluation (`fidelity_baseline` also anchors the offset-aware ε floor and the
-// needs_maintenance gate).
+// maintenance gate).
 struct Calibration {
     float beta{1.0f};  // loss-vs-direction weight (placeholder, unit-free via normalization)
     // Optional per-child capability threshold (ADR-0017 §4, §9). Default nullopt: no

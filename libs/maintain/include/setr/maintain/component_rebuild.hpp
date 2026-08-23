@@ -27,7 +27,7 @@ struct Component {
 
 // The outcome of one component rebuild (ADR-0021 Decisions 9/11/12).
 struct ComponentRebuildResult {
-    bool rebuilt{false};       // the rebuild ran and spliced a new hierarchy
+    bool rebuilt{false};       // the rebuild ran and P became the rebuilt root
     bool skipped{false};       // below the min-component-size floor: no mutation
     std::size_t new_nodes{0};  // internal nodes the rebuild materialized (the
                                // levels[1..] of the shared primitive; wrappers
@@ -39,7 +39,7 @@ struct ComponentRebuildResult {
 
 // The structural phase's component scan (ADR-0021 Decision 5/10): top-down,
 // topmost-first, over the lossy nodes not yet claimed by a component. A node
-// joins a component iff it breaches the loss leg of the needs_maintenance gate —
+// joins a component iff it breaches the loss leg of the maintenance gate —
 // per_level_loss(node) > opts.lambda_loss · cal.loss_baseline (the fidelity leg
 // drives re-summarization, never a rebuild). For each topmost lossy node P the
 // scan traverses P's subtree:
@@ -59,10 +59,9 @@ std::vector<Component> find_components(const setr::core::Tree &tree,
 // Rebuild ONE component (ADR-0021 Decisions 9/11/12): re-cluster the component's
 // endpoints with the shared build primitive (cluster_hierarchy — the same
 // multi-level loop as build_tree, k_neighbors pinned to 32, the build default;
-// knn_graph clamps k >= n-1 to the complete graph on positive-sim pairs), splice
-// the new hierarchy under P, splice P away when the rebuild converges to a single
-// node, then summarize the new internal nodes bottom-up (levels[1..]) and P via
-// summarize_subtree.
+// knn_graph clamps k >= n-1 to the complete graph on positive-sim pairs), make P
+// the root of the rebuilt hierarchy, then summarize the new internal nodes
+// bottom-up (levels[1..size-1]) and P via summarize_subtree.
 //
 // Endpoint centroids are derived per ADR-0003: centroid = own_embedding +
 // fidelity (leaves have zero fidelity, so a leaf's centroid is its own_embedding).
@@ -71,26 +70,33 @@ std::vector<Component> find_components(const setr::core::Tree &tree,
 //
 // Below the min-component-size floor (endpoints.size() < opts.min_component_size,
 // ADR-0021 Decision 12) the rebuild is SKIPPED: skipped=true, no mutation — the
-// component's loss leg stays breached and the next event retries it.
+// component's loss leg stays breached and the next event retries it. The below-
+// floor skip runs right after the cheap structural guards (P exists / internal /
+// has children / endpoints non-empty) and BEFORE the endpoint dimension and
+// descendant validation, so a below-floor component — the common case, a single
+// shallow lossy node — skips without paying for the O(subtree) descendant walk
+// and the per-endpoint dimension checks. find_components is the only producer of
+// components, so a skipped component is never validated (its endpoints are never
+// dimension- or descendant-checked).
 //
-// Splice rules (ADR-0021 Decision 11): the new hierarchy root becomes P's only
-// child. If the rebuild converged to a single node (the hierarchy is exactly one
-// internal node over the endpoints), P is now a redundant single-child internal —
-// a shape the build never produces — so P is spliced away: P's parent adopts the
-// converged node via a child_ids rewrite; if P is the tree root, the converged
-// node becomes the new root. The arena stays append-only — the dead P node (and
-// the old lossy region) stays in the arena, unreferenced. P's parent's SUMMARY
-// TEXT goes stale (its child set changed); the whole-tree fidelity leg (Phase 3)
-// recomputes that ancestor's FIDELITY (the DP) and, if its fidelity leg fires,
-// rewrites its summary text — so the stale text is caught, never skipped.
+// Root rule (ADR-0021 Decision 11): P itself becomes the root of the rebuilt
+// hierarchy — P adopts the primitive root's children and own_embedding. The
+// primitive's new_root becomes a dead (unreferenced) node left in the arena; the
+// arena stays append-only, so the old lossy region's nodes remain unreferenced
+// too. The splice-P-away rule is retired: P is never spliced away, and the tree
+// root is never rewritten (a non-root rebuild preserves the tree root). P's
+// adopted children are homogeneous (all internal after cluster_hierarchy's
+// wrapping, or all leaves in the converged all-leaf case), so P stays a valid
+// leaf-parent (Layer Invariant, ADR-0018 §1).
 //
 // Summarization uses summarize_subtree's WholeTree scope — NOT build_tree's
 // Subtree scope — so every ancestor gets FRESH FIDELITY after each commit (the
 // DP recompute); only the target node's SUMMARY TEXT is rewritten (ADR-0021
 // Decision 7). Per-node std::runtime_error isolation: a failed node is
 // untouched and retried next pass; std::logic_error / std::out_of_range
-// propagate (a corrupted arena fails loudly). When P is spliced away it is dead,
-// so P itself is not summarized (only the new internal nodes are).
+// propagate (a corrupted arena fails loudly). The new internal nodes are
+// summarized bottom-up over levels[1..size-1] (the last level is the dead root,
+// never summarized), then P (its children changed) is always summarized.
 //
 // Contracts (fail fast, BEFORE any mutation or LLM call):
 //   * P must exist; Tree::node(P) throws std::out_of_range (a std::logic_error

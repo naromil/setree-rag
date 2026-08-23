@@ -31,9 +31,9 @@ float median(std::vector<float> values) {
 }
 
 // The L2 norm of a node's stored fidelity. An EMPTY fidelity contributes 0 — the
-// same convention as needs_maintenance (leaves, and nodes whose DP has not run,
-// are never gated) — so the baseline walk is a pure read of stored state that
-// never throws.
+// same convention as the maintenance gate (leaves, and nodes whose DP has not
+// run, are never gated) — so the baseline walk is a pure read of stored state
+// that never throws.
 float fidelity_norm(const Node &node) {
     float norm_sq = 0.0F;
     for (const float v : node.fidelity) {
@@ -71,7 +71,9 @@ void fidelity_pass_from(Tree &tree, const setr::core::Embedder &embedder, const 
     try {
         (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
         ++re_summarized;
-    } catch (const std::runtime_error &e) {
+    } catch (const std::runtime_error
+                 &) { /* intentionally swallowed: per-node error isolation — the node is left
+                         untouched and retried next pass; fidelity-pass errors are not counted */
     }
 }
 
@@ -106,41 +108,6 @@ Calibration refresh_baselines(const Tree &tree, setr::core::TreeStore &store,
     const float median_fid = median(std::move(norms));
     store.save_calibration_baselines(median_loss, median_fid);  // failure propagates
     return Calibration{cal.beta, cal.tau, median_loss, median_fid};
-}
-
-bool needs_maintenance(const Node &node, const Calibration &cal, const MaintainOptions &opts) {
-    // The maintenance gate (ADR-0006 §3, kept by ADR-0021 Decision 5): either
-    // metric leg breaching its calibrated baseline. The loss leg compares the
-    // node's PER-LEVEL loss (raw loss divided by subtree_depth + 1) against the
-    // per-level loss_baseline — raw loss is monotone in subtree depth (ADR-0003
-    // §4 sums one term per level), so a deep subtree would breach even when every
-    // level is clean. A node with an empty fidelity (a leaf, or a node the DP has
-    // not touched) contributes norm 0 — never gated by the fidelity leg.
-    float fidelity_norm_sq = 0.0F;
-    for (const float v : node.fidelity) {
-        fidelity_norm_sq += v * v;
-    }
-    return per_level_loss(node) > opts.lambda_loss * cal.loss_baseline ||
-           std::sqrt(fidelity_norm_sq) > opts.lambda_fid * cal.fidelity_baseline;
-}
-
-std::vector<NodeId> due_for_maintenance(const Tree &tree, const Calibration &cal,
-                                        const MaintainOptions &opts) {
-    if (tree.empty()) {
-        return {};  // nothing to probe
-    }
-    std::vector<NodeId> due;
-    for (const NodeId id : collect_all_ids(tree)) {
-        const Node &node = tree.node(id);
-        if (node.is_leaf) {
-            continue;  // leaves never pass the gate (loss 0, empty fidelity)
-        }
-        if (needs_maintenance(node, cal, opts)) {
-            due.push_back(id);
-        }
-    }
-    std::sort(due.begin(), due.end());  // deterministic ascending NodeId order
-    return due;
 }
 
 MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &embedder,

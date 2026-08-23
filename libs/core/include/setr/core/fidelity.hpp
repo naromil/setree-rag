@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <stdexcept>
 
 #include "setr/core/tree.hpp"
 
@@ -90,6 +91,30 @@ void compute_subtree_depths(Tree &tree);
 // @return node.loss / (node.subtree_depth + 1)
 inline float per_level_loss(const Node &node) {
     return node.loss / (static_cast<float>(node.subtree_depth) + 1.0F);
+}
+
+// The ADR-0003 §3 centroid of a node: own_embedding + fidelity (leaves have zero
+// fidelity, so a leaf's centroid is its own_embedding). The centroid is derived,
+// never stored — the same convention as the build recipe. Fail fast on a
+// dimension disagreement between own_embedding and fidelity (a corrupt tree).
+//
+// @param node the node whose centroid is derived
+// @return own_embedding + fidelity, component-wise
+//
+// @throws std::logic_error if fidelity is non-empty and disagrees in dimension
+//         with own_embedding
+inline Embedding centroid(const Node &node) {
+    const std::size_t d = node.own_embedding.dim();
+    if (!node.fidelity.empty() && node.fidelity.size() != d) {
+        throw std::logic_error("centroid: fidelity dimension disagrees with own_embedding");
+    }
+    Embedding c{node.own_embedding};
+    if (!node.fidelity.empty()) {
+        for (std::size_t k = 0; k < d; ++k) {
+            c.values[k] += node.fidelity[k];
+        }
+    }
+    return c;
 }
 
 }  // namespace setr::core
