@@ -113,9 +113,9 @@ SQLite, four tables (`nodes`, `edges`, `root`, `calibration`); little-endian blo
 
 ## 8. Testing
 
-18 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke and the benchmark smoke tests skip with exit 77 when the model asset is absent):
+20 ctest targets, zero external network (HTTP tests use an in-process TCP mock server; the ONNX smoke and the benchmark smoke tests skip with exit 77 when the model asset is absent):
 
-core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_maintain_subtree, maintain_maintenance_pass, maintain_leiden, maintain_build_tree, maintain_thread_pool_test, mcp, mcp_tools, mcp_config, setr_inspect_test, setr_host_test, setr_benchmark_smoke.
+core, embed_wordpiece, embed_onnx_smoke, store, maintain_llm, maintain_insert_leaf, maintain_summarize_subtree, maintain_leiden, maintain_build_tree, maintain_thread_pool_test, maintain_component_rebuild, maintain_fidelity_pass, maintain_cluster_hierarchy, maintain_maintenance_pass, mcp, mcp_tools, mcp_config, setr_inspect_test, setr_host_test, setr_benchmark_smoke.
 
 ## 9. Deployment shapes (ADR-0007)
 

@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 18 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 20 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
 

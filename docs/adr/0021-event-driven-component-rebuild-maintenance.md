@@ -14,8 +14,8 @@ The RC4 maintenance state machine (ADR-0004 §3c; ADR-0005 §4) patches the tree
 
 Two findings made the gap concrete:
 
-1. **Maintenance did not restructure in the real case.** The 2026-08-21 real-case test (future-work item 21b; 30 assertions inserted into `build_2.db` via greedy-descent insert, archived at `e2e/v1_2/insert_30_after_build_2_greedy_maintained.db`) found that `trigger_maintain` did NOT restructure absorbed facts: `nodes_processed=1, regrouped=0`, tree byte-identical. One leaf-parent had absorbed 12 of the 30 facts (arity 6→20, loss 0.49→0.77) and buried them — the "room" fact was unretrievable even at budget 1000. "Maintenance is the sole structure authority" (ADR-0018 §4) presupposes maintenance actually reshapes when the metrics say so; the metric-gated machine did not reshape a subtree that demonstrably needed it.
-2. **The full-rebuild policy was explicitly deferred.** ADR-0004's Open Question "Full periodic rebuild policy" was out of scope for v0 ("future ADR"). ADR-0005 §4 amendment ("deep persistent mess is a full-rebuild candidate") named the machinery but no incremental "rebuild this subtree from scratch" entry point existed (future-work item 12).
+1. **Maintenance did not restructure in the real case.** The 2026-08-21 real-case test (future-work item E5; 30 assertions inserted into `build_2.db` via greedy-descent insert, archived at `e2e/v1_2/insert_30_after_build_2_greedy_maintained.db`) found that `trigger_maintain` did NOT restructure absorbed facts: `nodes_processed=1, regrouped=0`, tree byte-identical. One leaf-parent had absorbed 12 of the 30 facts (arity 6→20, loss 0.49→0.77) and buried them — the "room" fact was unretrievable even at budget 1000. "Maintenance is the sole structure authority" (ADR-0018 §4) presupposes maintenance actually reshapes when the metrics say so; the metric-gated machine did not reshape a subtree that demonstrably needed it.
+2. **The full-rebuild policy was explicitly deferred.** ADR-0004's Open Question "Full periodic rebuild policy" was out of scope for v0 ("future ADR"). ADR-0005 §4 amendment ("deep persistent mess is a full-rebuild candidate") named the machinery but no incremental "rebuild this subtree from scratch" entry point existed (future-work item C4).
 
 The goal of this ADR: **after maintenance converges, the tree looks like it was rebuilt using the build recipe — the same leaf multiset re-clustered by the same deterministic Leiden pipeline.** This ADR redesigns the maintenance workflow to that end.
 
@@ -56,6 +56,8 @@ The redesigned workflow, event-driven, with the maintainer as a separate process
        whole-tree fidelity re-summarization (RC2 floor rule)
     4. refresh_baselines (only if the pass mutated)
 ```
+
+> **Amended 2026-08-23 (implementation — Phases 1–5):** step 3's driver changed. The whole-tree fidelity leg is now triggered by the **fidelity-leg-only rule** — re-summarize P iff `‖fidelity(P)‖ > λ_f · fidelity_baseline` (the fidelity leg of the `needs_maintenance` gate, ADR-0006 §3), NOT the RC2 floor rule (see the Decision 7 amendment below). A whole-tree `core::compute_fidelity_loss(tree, d_emb)` runs before the fidelity pass so it gates on fresh fidelity. `MaintainPassResult` is now `{nodes_processed, components_found, components_rebuilt, components_skipped, nodes_re_summarized, errors}`; the RC2/`restructure_pending` machinery is retired.
 
 ### 1. The LLM-facilitated clustering path is removed
 
@@ -107,6 +109,10 @@ Both feed the host's trigger cadence. Safety rails:
 
 **Rationale:** the structural phase can stale arbitrary summaries: P's children changed (a rebuilt component is spliced under P), a converged single node spliced into an ancestor (Decision 11). A whole-tree bottom-up pass catches every stale summary in one pass, including ancestors of spliced nodes. The old RC2 escalation — two attempts, then `restructure_needed` percolation — is obsolete: structure is now repaired by the rebuild (phase 2), so re-summarization no longer needs to escalate into a structural action; it only re-summarizes.
 
+**Amended 2026-08-23 (implementation — Phases 1–5):** the driver of the whole-tree fidelity leg changed from the RC2 floor rule to the **fidelity-leg-only trigger**: a node P is re-summarized iff `‖fidelity(P)‖ > λ_f · fidelity_baseline` — the fidelity leg of the `needs_maintenance` gate (ADR-0006 §3) — so re-summarization and the gate agree on the same predicate. The RC2 floor formula (`1.5 × median(‖fidelity(C_i)‖)`, ADR-0006 §3c) is no longer the driver; it is historical. **No-escalation thrashing is now an accepted cost:** a node whose fidelity cannot be driven below the threshold is re-summarized every pass — there is no RC2-style escalation into a structural action. This is acceptable because structure is owned by the loss leg (the component rebuild, phase 2); the fidelity leg only ever re-summarizes.
+
+The recompute scope also changed: a **whole-tree `core::compute_fidelity_loss(tree, d_emb)` now runs BEFORE the fidelity pass**, so the pass gates on FRESH fidelity — a stale ancestor whose children changed (a rebuilt component spliced under it, a converged node spliced into it, Decision 11) is caught, never skipped because its stored fidelity is stale. Each successful re-summarization recomputes the whole-tree DP, so a parent's gate reads fidelity that already reflects its re-summarized children (bottom-up). Distinction: the whole-tree leg recomputes every ancestor's **fidelity** (the DP), while only the target node's **summary text** is rewritten.
+
 ### 8. Routine 5-minute pass removed — staleness check instead
 
 **Chosen:** the routine 5-minute maintenance LLM pass (ADR-0006 §5, TP4) is removed. A **staleness check** replaces it: on startup and periodically (a cheap, LLM-free check), if `last_mutation_at > last_maintained_at` → run a pass.
@@ -127,7 +133,7 @@ Both feed the host's trigger cadence. Safety rails:
 
 ### 11. Converged single node + childless P → splice P away
 
-**Chosen:** if the rebuild loop converges to a single node and P has no other children, P is spliced away: P's parent adopts the converged node (`child_ids` rewrite; the arena stays append-only — no deletion). If P is the root, the converged node becomes the new root. P's parent's summary goes stale — the whole-tree fidelity leg (Decision 7) catches it.
+**Chosen:** if the rebuild loop converges to a single node and P has no other children, P is spliced away: P's parent adopts the converged node (`child_ids` rewrite; the arena stays append-only — no deletion). If P is the root, the converged node becomes the new root. P's parent's SUMMARY TEXT goes stale (its child set changed) — the whole-tree fidelity leg (Decision 7) recomputes that ancestor's fidelity (the DP) and, if its fidelity leg fires, rewrites its summary text; it is never skipped.
 
 **Rationale:** a P left with no other children after the splice is a redundant single-child internal that is not a wrapper — a shape the build never produces. Splicing P away makes the rebuilt region look like a build region. The arena's append-only constraint (no deletion) means "splice" is exactly a `child_ids` rewrite in P's parent; the dead node stays in the arena, unreferenced. P's parent's summary is now stale (its child set changed), and the whole-tree fidelity pass re-summarizes it — this is precisely the "P changed" case that pass exists for.
 
@@ -145,7 +151,7 @@ After the workflow converges — the queue drained, the last pass finished, the 
 
 1. **RC4 steps 1–2 are replaced by the component rebuild.** Flatten (depth-anomaly promotion) and Regroup (RC3/flagged-child regroup) — the structural moves of the RC4 machine (ADR-0005 §4, slice 4d) — are removed. The rebuild is the only structural action, and it operates at the component (a full lossy subtree), not the depth-2 slice.
 
-2. **RC4 step 3 becomes the whole-tree fidelity leg.** The old N=2 escalation (`restructure_needed` + flagged percolation) is replaced by the whole-tree fidelity re-summarization with the RC2 floor rule (Decision 7). The `restructure_pending` channel in `MaintainPassResult` (`libs/maintain/include/setr/maintain/maintenance_pass.hpp`) is retired.
+2. **RC4 step 3 becomes the whole-tree fidelity leg.** The old N=2 escalation (`restructure_needed` + flagged percolation) is replaced by the whole-tree fidelity re-summarization — triggered by the **fidelity-leg-only rule** (`‖fidelity(P)‖ > λ_f · fidelity_baseline`), not the RC2 floor rule (Decision 7 amendment, 2026-08-23). The `restructure_pending` channel in `MaintainPassResult` (`libs/maintain/include/setr/maintain/maintenance_pass.hpp`) is retired; the result is now `{nodes_processed, components_found, components_rebuilt, components_skipped, nodes_re_summarized, errors}`.
 
 3. **The routine 5-minute cadence is gone.** No `T_period` timer; the staleness check is the only periodic component. `refresh_baselines` after every tree-modifying operation is unchanged (ADR-0006 slice B7).
 
@@ -175,10 +181,10 @@ After the workflow converges — the queue drained, the last pass finished, the 
 - **ADR-0004 slice 4e** — host-owned scheduling: the 5-minute timer (item 1) and the `run_maintenance_pass` cadence (item 4) are superseded; `refresh_baselines` (item 2) is unchanged and remains a drain phase.
 - **ADR-0004 Open Question "Full periodic rebuild policy"** — resolved by this ADR: the rebuild entry point is the component rebuild (Decision 9), not a periodic full-tree rebuild.
 - **ADR-0005 §4 / slice 4d / slice 4f** — RC4 re-cluster authority and the slice-4d amendment (flatten/regroup) are superseded; slice 4f's "deep persistent mess is a full-rebuild candidate" is realized by the component rebuild.
-- **ADR-0006 §3/§5** — k_min (locked at 5) and T_period (the routine 5-minute pass) are superseded; the RC2 floor rule is reused as the whole-tree fidelity driver (Decision 7).
+- **ADR-0006 §3/§5** — k_min (locked at 5) and T_period (the routine 5-minute pass) are superseded; the RC2 floor rule (ADR-0006 §3c) is superseded as the whole-tree fidelity driver by the fidelity-leg-only trigger (Decision 7 amendment, 2026-08-23).
 - **ADR-0018 §1/§2/§6** — the Layer Invariant (endpoint/wrapper rules, Decisions 10/11); the Descent Rule and insert's no-structure authority (unchanged); §6's pre-maintenance duplicate window (the insert-only transient duplicate — unchanged; the wrappers' permanent duplication is ADR-0020, also unchanged).
 - **ADR-0019** — the build recipe (centroid clustering + deferred summarization) is the recipe the rebuild reuses (Decision 9).
 - **ADR-0020** — the carried-singleton wrapper: the 1-child wrapper is transparent to the component traversal (Decision 10).
-- **future-work item 6** (reference host wiring) — the "5-minute maintenance pass" scheduler is updated to the event-driven maintainer + staleness check.
-- **future-work item 12** (full-rebuild repair path) — now designed (this ADR), implementation pending.
-- **future-work item 21** (real-case insert/maintain behavior) — the non-restructuring observation is addressed by the component rebuild; the absorption-vs-fragmentation tradeoff remains open.
+- **future-work item B2** (reference host wiring) — the "5-minute maintenance pass" scheduler is updated to the event-driven maintainer + staleness check.
+- **future-work item C4** (full-rebuild repair path) — now designed and implemented (this ADR + the Phases 1–5 library implementation); the host-side drain-loop maintainer and queue protocol remain (B2).
+- **future-work item E5** (real-case insert/maintain behavior) — the non-restructuring observation is addressed by the component rebuild; the absorption-vs-fragmentation tradeoff remains open.

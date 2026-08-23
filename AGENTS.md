@@ -46,7 +46,7 @@ Remaining findings are deliberate — leave them alone:
 
 ## Tests
 
-18 total: 17 registered in tests/ (core 1, embed 2, store 1, maintain 8, mcp 3, inspect 2) + setr_benchmark_smoke from apps/benchmark.
+20 total: 19 registered in tests/ (core 1, embed 2, store 1, maintain 10, mcp 3, inspect 2) + setr_benchmark_smoke from apps/benchmark.
 
 - Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (SKIP_RETURN_CODE 77): setr_embed_onnx_smoke and the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
 - LLM tests need NO API key: the OpenAiCompatibleLlm test exercises the real libcurl+JSON wire path against an in-process TCP mock server (loopback only, no external network).
