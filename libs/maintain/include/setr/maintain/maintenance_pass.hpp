@@ -24,10 +24,6 @@ struct MaintainOptions {
                               // α₁ · fidelity_baseline; the caller supplies the
                               // concrete baseline-scaled value.
     std::size_t k_anchor{3};  // anchor count per qualifying child (ADR-0006 §2c, locked at 3).
-    float alpha{0.5F};        // own-fidelity gate for internal anchor candidates
-                              // (ADR-0006 §2b, locked at 0.5): an internal
-                              // descendant X is an eligible anchor only while
-                              // ||fidelity(X)|| < alpha · ||fidelity(C)|| (strict).
     float lambda_loss{2.0F};  // maintenance gate multiplier on the loss leg:
                               // per_level_loss(node) > lambda_loss · cal.loss_baseline
                               // (placeholder, ADR-0006 §3).

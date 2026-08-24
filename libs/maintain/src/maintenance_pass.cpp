@@ -71,9 +71,7 @@ void fidelity_pass_from(Tree &tree, const setr::core::Embedder &embedder, const 
     try {
         (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
         ++re_summarized;
-    } catch (const std::runtime_error
-                 &) { /* intentionally swallowed: per-node error isolation — the node is left
-                         untouched and retried next pass; fidelity-pass errors are not counted */
+    } catch (const std::runtime_error &) {
     }
 }
 
@@ -191,8 +189,7 @@ std::size_t re_summarize_fidelity_pass(Tree &tree, const setr::core::Embedder &e
         return 0;  // nothing to re-summarize
     }
     const float threshold = opts.lambda_fid * cal.fidelity_baseline;
-    const SummarizeOptions summarize_opts{
-        .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
+    const SummarizeOptions summarize_opts{.epsilon = opts.epsilon, .k_anchor = opts.k_anchor};
     std::size_t re_summarized = 0;
     fidelity_pass_from(tree, embedder, llm, summarize_opts, threshold, tree.root(), re_summarized);
     return re_summarized;

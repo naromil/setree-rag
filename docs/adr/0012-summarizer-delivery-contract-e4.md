@@ -19,7 +19,7 @@ The summarizer prompt contains the children's summary texts and, for children wh
 
 The constraint is enforced in three steps, bounded at ≤ 2 LLM calls per summarize:
 1. **Soft budget in the prompt**: `Budget: children total ≈ M tokens; your summary must be ≤ M tokens.` (M = sum of the children's estimate_tokens).
-2. **One corrective re-prompt**: if the draft's estimate_tokens exceeds M, re-prompt ONCE with the concrete count (`Your previous response was X tokens; the limit is M. Rewrite the summary so it is at most M tokens, keeping the same coverage.`) and the same child content.
+2. **One corrective re-prompt**: if the draft's estimate_tokens exceeds M, re-prompt ONCE with the concrete count (`Your previous summary was X tokens; the limit is M. Rewrite it to be at most M tokens, keeping the same coverage.`) and the same child content. The re-prompt is prompt-cache friendly: it appends the first draft as an ASSISTANT message and the correction line as a NEW USER message — call2 = `[system, user, assistant(first_draft), user(reminder)]` — so the `[system, user]` prefix is byte-identical to call1 and the endpoint can serve call2 from cache (the user message is never mutated).
 3. **Hard-truncate floor**: if the corrected draft is still over budget, truncate deterministically at the last whitespace / `.` / `!` / `?` boundary before the character limit 4m+3 (the exact bound that guarantees `estimate_tokens ≤ m` under `size()/4`), raw-cut fallback, trailing whitespace trimmed, NO ellipsis.
 
 The summarizer NEVER returns an over-budget summary. Rejected: unbounded re-prompt loops (cost/latency), accepting over-budget output (breaks the budget-monotone collapse guarantee), truncation as the only mechanism (loses the LLM's chance to fix).
@@ -92,3 +92,9 @@ The C1-cap amendment's item 2 keyed the E4 machinery to the output budget min(M,
 Date: 2026-08-14
 
 The client's whole-request transport timeout (`--llm-timeout`, default 600s, `CURLOPT_TIMEOUT_MS` — ADR-0011 amendment) is a wall-clock TIME bound on a single request, entirely outside E4: it bounds how long the endpoint may take, never what it may emit, and it never changes the size chain — soft ask → one corrective re-prompt → hard-truncate floor at 4·M + 3, all keyed to M. The no-wire-cap contract and the identical-request blank retry are unchanged. The algorithm (E4 at M) remains the sole size truncator; the timeout only decides when a too-slow response is retried (transient) and, after retry exhaustion, throws.
+
+## Amendment (E4 re-prompt as assistant + user reminder): prompt-cache friendly
+
+Date: 2026-08-24
+
+The one corrective re-prompt (Decision 2 item 2) no longer mutates the user message. It now appends the first draft as an ASSISTANT message and the correction line as a NEW USER message — call2 = `[system, user, assistant(first_draft), user(reminder)]` — so the `[system, user]` prefix is byte-identical to call1 and the endpoint can serve call2 from cache. The correction line is simplified (the draft is now visible in context): `Your previous summary was X tokens; the limit is M. Rewrite it to be at most M tokens, keeping the same coverage.` The ≤ 2 LLM-call bound, the no-wire-cap contract (ADR-0011), the identical-request blank retry (unchanged — it still sends the SAME messages, distinct from this E4 re-prompt), and both no-fail-loud fallbacks are preserved. The wire client is unchanged: `target_llm.hpp` already documents the system/user/assistant tri-state and `openai_compatible_llm.cpp` serializes roles generically.

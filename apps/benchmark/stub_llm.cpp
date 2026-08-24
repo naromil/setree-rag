@@ -61,9 +61,12 @@ std::optional<std::size_t> budget_m(std::string_view line) {
 maintain::ChatResult StubLlm::complete(const maintain::ChatParams &params) const {
     ++call_count_;
 
-    // Guard: the summarize prompt is exactly system + user (summarize_subtree.cpp);
-    // a missing user message means the prompt shape changed — fail loud instead
-    // of guessing at a draft.
+    // Guard: the summarize prompt's user content is always messages[1] — the first
+    // call is exactly system + user, and the (E4) re-prompt appends an assistant
+    // message + a new user reminder (messages[2], messages[3]) while leaving
+    // messages[1] as the original user content (summarize_subtree.cpp). A missing
+    // user message means the prompt shape changed — fail loud instead of guessing
+    // at a draft.
     if (params.messages.size() < 2) {
         throw std::logic_error(
             "StubLlm: expected a system+user prompt — the summarize prompt shape changed");

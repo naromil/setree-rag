@@ -5,7 +5,6 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -69,62 +68,37 @@ float fidelity_norm(const Node &node, std::size_t d_emb) {
     return std::sqrt(norm_sq);
 }
 
-// One anchor candidate found by the (Fb″) subtree walk: `id` plus its
-// fidelity-corrected position score cos(emb(X) + fidelity(X), fidelity(C)).
+// One anchor candidate for child C: `id` plus its score cos(emb(X), fidelity(C))
+// — the RAW summary embedding of X, the exact artifact whose text is injected as
+// the anchor (ADR-0005 §3).
 struct Anchor {
     NodeId id = 0;
     float score = 0.0F;
 };
 
-// (Fb″) subtree anchor search (ADR-0005 §3; ADR-0006 §2b-§2c): walk every PROPER
-// descendant X of child C — internal nodes AND leaves, C itself excluded — and rank
-// the eligible ones by cos(emb(X) + fidelity(X), fidelity(C)), where emb(X) +
-// fidelity(X) is X's fidelity-corrected position (the approximate centroid of X's
-// own leaves, ADR-0003 §3). An internal X is eligible only while its own drift is
-// STRICTLY below the α-gate, ||fidelity(X)|| < alpha·||fidelity(C)||; leaves always
-// pass (their fidelity is zero). The top `opts.k_anchor` candidates by score are
-// emitted, ties broken by lower arena id (deterministic).
+// (Fb″) anchor search (ADR-0005 §3): for child C, rank C's CHILDREN X — leaves and
+// internal children alike, no eligibility filter — by cos(emb(X), fidelity(C)): the
+// RAW summary embedding of X, the exact artifact whose text is injected as the
+// anchor. Scoring by the injected summary removes the score/inject mismatch of the
+// old corrected-position design (which ranked by emb(X)+fidelity(X) but injected
+// X.text) and makes the α-gate redundant — a lossy node's drift is now ranked
+// directly by the summary that reaches the LLM. The top `opts.k_anchor` candidates
+// by score are emitted, ties broken by lower arena id (deterministic).
 //
-// The walk doubles as the validation pass for the whole subtree: every descendant
-// must carry a set, ambient-dimension own_embedding and a computed fidelity (else
-// std::logic_error), and a cyclic child pointer that would re-enter the walked
-// subtree throws std::logic_error (insert_leaf's cycle-guard style).
+// Validation: every child X must carry a set, ambient-dimension own_embedding (else
+// std::logic_error) — its summary embedding is the score. C's fidelity is validated
+// by the caller (build_user_content's fidelity_norm) before this is reached.
 void collect_anchors(const Tree &tree, NodeId child_id, std::size_t d_emb,
                      const SummarizeOptions &opts, std::vector<Anchor> &out) {
     const Node &child = tree.node(child_id);
-    const float child_fid_norm = fidelity_norm(child, d_emb);
-
-    std::set<NodeId> visited;
-    visited.insert(child_id);  // a child pointer back onto C is a cycle, not a descendant
-    std::vector<NodeId> stack(child.child_ids.begin(), child.child_ids.end());
+    const Embedding child_fid{child.fidelity};
 
     std::vector<Anchor> candidates;
-    while (!stack.empty()) {
-        const NodeId id = stack.back();
-        stack.pop_back();
-        if (!visited.insert(id).second) {
-            malformed("summarize_subtree: cyclic child pointer — anchor walk would "
-                      "re-visit id=" +
-                      std::to_string(id));
-        }
-        const Node &x = tree.node(id);
+    candidates.reserve(child.child_ids.size());
+    for (const NodeId x_id : child.child_ids) {
+        const Node &x = tree.node(x_id);
         require_own_embedding(x, d_emb, "anchor candidate");
-        const float x_fid_norm = fidelity_norm(x, d_emb);
-
-        // α-gate (STRICT): an internal X whose own drift is comparable to the child's
-        // cannot honestly represent that subtree; leaves always pass.
-        const bool eligible = x.is_leaf || (x_fid_norm < opts.alpha * child_fid_norm);
-        if (eligible) {
-            Embedding corrected{x.own_embedding.values};
-            for (std::size_t k = 0; k < d_emb; ++k) {
-                corrected.values[k] += x.fidelity[k];
-            }
-            const Embedding child_fid{child.fidelity};
-            candidates.push_back(Anchor{id, cosine_similarity(corrected, child_fid)});
-        }
-        for (const NodeId grandchild : x.child_ids) {
-            stack.push_back(grandchild);
-        }
+        candidates.push_back(Anchor{x_id, cosine_similarity(x.own_embedding, child_fid)});
     }
 
     // Top-k by score; ties -> lower arena id first (deterministic).
@@ -225,11 +199,12 @@ std::string build_system_prompt(std::size_t output_budget) {
            std::to_string(output_budget) + " tokens.";
 }
 
-// The (E4) correction line appended to the user message on the ONE re-prompt: the
-// previous draft measured X tokens against the sent children total M_sent.
+// The (E4) correction line sent as a NEW user message on the ONE re-prompt (the
+// first draft is already in context as the preceding assistant message): the draft
+// measured X tokens against the sent children total M_sent.
 std::string build_correction_line(std::size_t draft_tokens, std::size_t m) {
-    return "Your previous response was " + std::to_string(draft_tokens) + " tokens; the limit is " +
-           std::to_string(m) + ". Rewrite the summary so it is at most " + std::to_string(m) +
+    return "Your previous summary was " + std::to_string(draft_tokens) + " tokens; the limit is " +
+           std::to_string(m) + ". Rewrite it to be at most " + std::to_string(m) +
            " tokens, keeping the same coverage.";
 }
 
@@ -292,9 +267,6 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
     if (opts.k_anchor == 0) {
         throw std::invalid_argument("summarize_subtree: opts.k_anchor must be >= 1");
     }
-    if (opts.alpha <= 0.0F || opts.alpha >= 1.0F) {
-        throw std::invalid_argument("summarize_subtree: opts.alpha must lie strictly in (0, 1)");
-    }
     if (opts.epsilon < 0.0F) {
         throw std::invalid_argument("summarize_subtree: opts.epsilon must be >= 0");
     }
@@ -347,7 +319,7 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
             for (const NodeId child_id : p.child_ids) {
                 const std::string &text = tree.node(child_id).text;
                 if (remaining == 0) {
-                    truncated_child_texts.push_back(std::string());  // omitted
+                    truncated_child_texts.emplace_back();  // omitted
                     continue;
                 }
                 const std::size_t child_tokens = setr::core::estimate_tokens(text);
@@ -454,10 +426,16 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         // hard-truncating the FIRST draft — never an empty commit that silently
         // erases P's existing over-M_sent-but-truncatable draft, and never a
         // third call.
+        //
+        // Prompt-cache friendly (ADR-0012): the re-prompt appends the first draft
+        // as an ASSISTANT message and the correction line as a NEW USER message —
+        // call2 = [system, user, assistant(first_draft), user(reminder)] — so the
+        // [system, user] prefix is byte-identical to call1 and the endpoint can
+        // serve call2 from cache. The user message is never mutated.
         const std::string first_draft = draft.text;
-        params.messages[1].content =
-            user_content + "\n\n" +
-            build_correction_line(setr::core::estimate_tokens(draft.text), m_sent);
+        params.messages.push_back(ChatMessage{"assistant", first_draft});
+        params.messages.push_back(ChatMessage{
+            "user", build_correction_line(setr::core::estimate_tokens(draft.text), m_sent)});
         draft.text = llm.complete(params).content;
         if (is_blank(draft.text)) {
             draft.text = hard_truncate(first_draft, m_sent);

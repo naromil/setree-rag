@@ -20,14 +20,10 @@ inline constexpr std::size_t kDefaultSummaryTokenCap = 100;
 // `epsilon` is the per-child fidelity floor (ε = α₁ · fidelity_baseline in the
 // calibrated form; the caller supplies the concrete baseline-scaled value); a child
 // whose ||fidelity|| is below it contributes no anchors. `k_anchor` is the anchor
-// count per qualifying child (=3 v0 default). `alpha` is the own-fidelity gate for
-// internal anchor candidates (=0.5 v0 default): an internal descendant X is an
-// eligible anchor only while ||fidelity(X)|| < alpha · ||fidelity(C)|| (strict);
-// leaves always pass.
+// count per qualifying child (=3 v0 default).
 struct SummarizeOptions {
     float epsilon{0.0F};      // α₁ · fidelity_baseline; ||fidelity(C)|| ≥ ε ⇒ C contributes anchors
     std::size_t k_anchor{3};  // top-k anchors per qualifying child
-    float alpha{0.5F};        // own-fidelity gate for internal anchor candidates
     // Soft OUTPUT budget (future-work item 12): when engaged (> 0) and smaller
     // than the children's SENT total M_sent (Σ estimate_tokens of the texts
     // actually sent — the raw M when no input truncation, the truncated total
@@ -58,10 +54,10 @@ struct SummarizeResult {
 // internal node P, it:
 //
 //   1. assembles the prompt from P's children's summaries plus, per child C with
-//      ||fidelity(C)|| ≥ opts.epsilon, the top-k_anchor of C's PROPER descendants
-//      ranked by the fidelity-corrected position score
-//      cos(emb(X) + fidelity(X), fidelity(C)) (internal X gated strictly by
-//      ||fidelity(X)|| < alpha·||fidelity(C)||; leaves always eligible);
+//      ||fidelity(C)|| ≥ opts.epsilon, the top-k_anchor of C's CHILDREN ranked by
+//      cos(emb(X), fidelity(C)) — the RAW summary embedding of X, the exact
+//      artifact whose text is injected as the anchor (no α-gate, no eligibility
+//      filter; leaves and internal children compete alike);
 //   2. calls the Target LLM (temperature 0.0, deterministic rewrite) at most TWICE:
 //      accept the draft iff estimate_tokens(draft) ≤ M_sent, the SENT children
 //      total Σ estimate_tokens of the texts actually sent (the raw M when no
@@ -104,21 +100,20 @@ struct SummarizeResult {
 //   * P must be internal (else std::logic_error) and have ≥ 1 child (else
 //     std::logic_error).
 //   * opts.k_anchor must be ≥ 1 (else std::invalid_argument);
-//     opts.alpha must lie strictly in (0, 1) (else std::invalid_argument);
 //     opts.epsilon must be ≥ 0 (else std::invalid_argument).
 //   * embedder.dim() must be positive (else std::logic_error), and every child of P
-//     plus every descendant reached by an anchor walk must carry a set,
-//     ambient-dimension `own_embedding` and a computed fidelity of exactly
-//     embedder.dim() components (else std::logic_error) — the stored-state design
-//     decision (B) shared with insert_leaf.
+//     must carry a set, ambient-dimension `own_embedding` AND a computed fidelity
+//     (else std::logic_error); every child of an ε-qualifying child reached by an
+//     anchor search must carry a set, ambient-dimension `own_embedding` (else
+//     std::logic_error) — the stored-state design decision (B) shared with
+//     insert_leaf. Deep-descendant validation is no longer performed: only direct
+//     children of P and direct children of ε-qualifying children are validated.
 //   * The SENT children total M_sent = Σ estimate_tokens of the texts actually
 //     sent must be positive (with ≥ 1 child the 1-token estimate floor already
 //     guarantees this for the raw M; a context window too small to fit any
 //     child text throws std::logic_error); any positive opts.summary_token_cap
 //     is a legal output budget — the cap can never invalidate the input side
 //     (only the LLM context window truncates inputs, ADR-0017 §8).
-//   * Cyclic child pointers that would re-enter a walked subtree throw
-//     std::logic_error (insert_leaf's cycle-guard style).
 //   * embedder.embed(final).size() must equal embedder.dim() (else std::logic_error).
 SummarizeResult summarize_subtree(setr::core::Tree &tree, const setr::core::Embedder &embedder,
                                   const TargetLLM &llm, const SummarizeOptions &opts,

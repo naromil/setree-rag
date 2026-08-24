@@ -61,8 +61,8 @@ int g_failures = 0;
 constexpr double kTol = 1e-4;
 
 // The default calibration knobs (v0 defaults, ADR-0005 §3): every child qualifies,
-// up to 3 anchors per child, α-gate 0.5.
-const maintain::SummarizeOptions kDefaultOpts{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F};
+// up to 3 anchors per child.
+const maintain::SummarizeOptions kDefaultOpts{.epsilon = 0.0F, .k_anchor = 3};
 
 // The soft output budget used by the (C1-cap) tests: far below the cap fixture's
 // raw Σ (~78 tokens) so the cap engages. Under the SOFT semantics the child count
@@ -208,14 +208,6 @@ std::size_t parse_children_total(const std::string &user) {
     return static_cast<std::size_t>(std::stoull(user.substr(start, end - start)));
 }
 
-float norm2(const std::vector<float> &v) {
-    float acc = 0.0F;
-    for (const float x : v) {
-        acc += x * x;
-    }
-    return std::sqrt(acc);
-}
-
 // Fail-fast assertions: a call that throws the expected exception type returns true;
 // any OTHER exception type propagates (a wrong-type throw is a loud test failure).
 bool throws_logic_error(const std::function<void()> &fn) {
@@ -342,8 +334,11 @@ core::Tree make_epsilon_tree() {
 
 // P(0) -> C(1) with one internal X1(2, low drift), one internal X2(3, high drift) and
 // two leaves L1(4), L2(5); X1 holds L5(6), X2 holds L6(7). Fidelity is HAND-SET by the
-// test: C's drift {1,0} sets the α-gate at 0.5, X1 {0.1,0} is α-eligible, X2 {0.8,0}
-// is α-ineligible despite owning the STRONGEST corrected-position score.
+// test: C's drift {1,0} is the anchor score reference. Under the children-only,
+// no-α-gate design, X2's RAW summary embedding {0.5,0} scores cos = 1.0 against
+// fid(C) = {1,0} — the STRONGEST score in the set — so X2 (the old α-ineligible
+// node) is now the top anchor, proving the gate is gone and scoring keys to the
+// injected summary.
 core::Tree make_anchor_tree() {
     core::Tree t;
     core::Node p;
@@ -736,8 +731,7 @@ void run_epsilon_gate() {
     FakeLLM llm({maintain::ChatResult{.content = "accepted"}});
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
-        tree, emb, llm, maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F},
-        0);
+        tree, emb, llm, maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3}, 0);
 
     CHECK(llm.call_count() == 1 && !res.truncated, "one in-budget call, no truncation", "epsilon");
 
@@ -752,35 +746,33 @@ void run_epsilon_gate() {
 }
 
 // -----------------------------------------------------------------------------------
-// (3) Anchor walk + α-gate: internal candidates are gated strictly by
-// ||fidelity(X)|| < alpha·||fidelity(C)||; leaves always pass; the top-k are emitted
-// by corrected-position score with ties broken by lower arena id. X2 owns the
-// STRONGEST score in the subtree — without the α-gate the top-3 would be {X2, L1, L2}
-// — so its exclusion proves the gate, not the top-k.
+// (3) Anchor search — children only, no α-gate: candidates are C's CHILDREN (leaves
+// and internal children compete alike), scored by cos(emb(X), fidelity(C)) — the RAW
+// summary embedding of X, the exact artifact injected as the anchor. X2 owns the
+// STRONGEST score (its raw emb {0.5,0} aligns with fid(C) = {1,0}), so — with the
+// α-gate gone — it is now the top anchor; the top-3 are {X2, L1, L2} (tie -> lower
+// arena id), and X1 (lower score) is excluded.
 // -----------------------------------------------------------------------------------
-void run_anchor_walk_alpha_gate() {
+void run_anchor_walk_children_only() {
     core::Tree tree = make_anchor_tree();
     // Hand-set fidelity — NO compute_fidelity_loss before the call.
-    tree.node(1).fidelity = {1.0F, 0.0F};  // C:  ||fidelity|| = 1.0, α-gate = 0.5
-    tree.node(2).fidelity = {0.1F, 0.0F};  // X1: α-eligible (0.1 < 0.5)
-    tree.node(3).fidelity = {0.8F, 0.0F};  // X2: α-INELIGIBLE (0.8 ≥ 0.5)
+    tree.node(1).fidelity = {1.0F, 0.0F};  // C: fid(C) = {1,0}, the score reference
+    tree.node(2).fidelity = {0.1F, 0.0F};  // X1: drift irrelevant now (no α-gate)
+    tree.node(3).fidelity = {0.8F, 0.0F};  // X2: drift irrelevant now (no α-gate)
     tree.node(0).fidelity = {0.0F, 0.0F};
     for (const core::NodeId leaf :
          {core::NodeId(4), core::NodeId(5), core::NodeId(6), core::NodeId(7)}) {
         tree.node(leaf).fidelity = {0.0F, 0.0F};
     }
 
-    // Gate eligibility, computed from the hand-set state.
-    CHECK(norm2(tree.node(2).fidelity) < 0.5F * norm2(tree.node(1).fidelity),
-          "X1's drift must be strictly below the α-gate", "alpha");
-    CHECK(norm2(tree.node(3).fidelity) >= 0.5F * norm2(tree.node(1).fidelity),
-          "X2's drift must sit at or above the α-gate", "alpha");
-
-    // X2's corrected position {1.3, 0} would score cos = 1.0 — above X1's ~0.983.
+    // Scores are cos(emb(X), fid(C)) over the RAW summary embeddings — X2's {0.5,0}
+    // aligns perfectly with fid(C) = {1,0} (cos = 1.0), above X1's ~0.98.
     const core::Embedding c_fid = make_emb({1.0F, 0.0F});
-    CHECK(core::cosine_similarity(make_emb({1.3F, 0.0F}), c_fid) >
-              core::cosine_similarity(make_emb({1.6F, 0.3F}), c_fid),
-          "X2 would be the top-scoring anchor if it were eligible", "alpha");
+    CHECK(core::cosine_similarity(tree.node(3).own_embedding, c_fid) == 1.0F,
+          "X2's raw summary embedding must score cos = 1.0 against fid(C)", "alpha");
+    CHECK(core::cosine_similarity(tree.node(3).own_embedding, c_fid) >
+              core::cosine_similarity(tree.node(2).own_embedding, c_fid),
+          "X2 must out-score X1 by the raw summary embedding (no α-gate)", "alpha");
 
     FakeEmbedder emb(2);
     FakeLLM llm({maintain::ChatResult{.content = "ok draft"}});
@@ -793,12 +785,14 @@ void run_anchor_walk_alpha_gate() {
     const std::string user = llm.requests()[0].messages[1].content;
     CHECK(contains(user, "Child 1: " + tree.node(1).text),
           "C's summary must be the single child line", "alpha");
-    const std::string expected_anchors = "Anchors for child 1: " + tree.node(4).text + "; " +
-                                         tree.node(5).text + "; " + tree.node(2).text;
+    const std::string expected_anchors = "Anchors for child 1: " + tree.node(3).text + "; " +
+                                         tree.node(4).text + "; " + tree.node(5).text;
     CHECK(contains(user, expected_anchors),
-          "top-3 must be L1, L2 (tie -> lower arena id) then X1; X2 gated out", "alpha");
-    CHECK(!contains(user, tree.node(3).text), "the α-ineligible X2 must never be an anchor",
+          "top-3 must be X2, L1, L2 (X2's raw emb scores 1.0; tie -> lower arena id); "
+          "X1 excluded",
           "alpha");
+    CHECK(!contains(user, tree.node(2).text),
+          "the lower-scoring X1 must not be an anchor (top-3 already filled)", "alpha");
     CHECK(!contains(user, tree.node(6).text) && !contains(user, tree.node(7).text),
           "below-top-k candidates must not appear in the prompt", "alpha");
 }
@@ -849,20 +843,25 @@ void run_size_enforcement() {
 
         const std::size_t m =
             core::estimate_tokens(tree.node(1).text) + core::estimate_tokens(tree.node(2).text);
-        const std::string correction = "Your previous response was " +
-                                       std::to_string(core::estimate_tokens(first)) +
-                                       " tokens; the limit is " + std::to_string(m) +
-                                       ". Rewrite the summary so it is at most " +
-                                       std::to_string(m) + " tokens, keeping the same coverage.";
+        const std::string correction =
+            "Your previous summary was " + std::to_string(core::estimate_tokens(first)) +
+            " tokens; the limit is " + std::to_string(m) + ". Rewrite it to be at most " +
+            std::to_string(m) + " tokens, keeping the same coverage.";
         CHECK(llm.requests().size() == 2, "two recorded requests", "size-b");
-        CHECK(contains(llm.requests()[1].messages[1].content, correction),
+        CHECK(contains(llm.requests()[1].messages[3].content, correction),
               "the re-prompt must carry the E4 correction line naming the previous "
               "token count",
               "size-b");
-        CHECK(contains(llm.requests()[1].messages[1].content, "previous response was"),
-              "the correction line must mention the previous response", "size-b");
+        CHECK(contains(llm.requests()[1].messages[3].content, "previous summary was"),
+              "the correction line must mention the previous summary", "size-b");
         CHECK(contains(llm.requests()[1].messages[1].content, "Child 1: " + tree.node(1).text),
               "the re-prompt must keep the same child content", "size-b");
+        CHECK(llm.requests()[1].messages[2].role == "assistant" &&
+                  llm.requests()[1].messages[2].content == first &&
+                  llm.requests()[1].messages[3].role == "user",
+              "the re-prompt must append the first draft as an assistant message and "
+              "the correction line as a new user message",
+              "size-b");
     }
 
     // (c) Both drafts oversized: hard truncation, truncated = true, never a third call.
@@ -939,32 +938,10 @@ void run_fail_fast() {
         FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const bool threw = throws_invalid_argument([&] {
             (void)maintain::summarize_subtree(
-                tree, emb, llm,
-                maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 0, .alpha = 0.5F}, 4);
+                tree, emb, llm, maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 0}, 4);
         });
         CHECK(threw, "k_anchor == 0 must throw std::invalid_argument", "fail-k");
         CHECK(llm.call_count() == 0, "the k_anchor guard must fire before any LLM call", "fail-k");
-    }
-
-    // alpha == 0 and alpha == 1 -> std::invalid_argument.
-    {
-        core::Tree tree = make_summarize_tree();
-        core::compute_fidelity_loss(tree, 2);
-        FakeEmbedder emb(2);
-        FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
-        const bool threw_zero = throws_invalid_argument([&] {
-            (void)maintain::summarize_subtree(
-                tree, emb, llm,
-                maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 0.0F}, 4);
-        });
-        const bool threw_one = throws_invalid_argument([&] {
-            (void)maintain::summarize_subtree(
-                tree, emb, llm,
-                maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .alpha = 1.0F}, 4);
-        });
-        CHECK(threw_zero && threw_one, "alpha outside (0, 1) must throw std::invalid_argument",
-              "fail-alpha");
-        CHECK(llm.call_count() == 0, "the alpha guard must fire before any LLM call", "fail-alpha");
     }
 
     // epsilon < 0 -> std::invalid_argument.
@@ -975,8 +952,7 @@ void run_fail_fast() {
         FakeLLM llm({maintain::ChatResult{.content = "whatever"}});
         const bool threw = throws_invalid_argument([&] {
             (void)maintain::summarize_subtree(
-                tree, emb, llm,
-                maintain::SummarizeOptions{.epsilon = -1.0F, .k_anchor = 3, .alpha = 0.5F}, 4);
+                tree, emb, llm, maintain::SummarizeOptions{.epsilon = -1.0F, .k_anchor = 3}, 4);
         });
         CHECK(threw, "epsilon < 0 must throw std::invalid_argument", "fail-eps");
         CHECK(llm.call_count() == 0, "the epsilon guard must fire before any LLM call", "fail-eps");
@@ -1072,7 +1048,7 @@ void run_token_cap_engaged() {
         const maintain::SummarizeResult res = maintain::summarize_subtree(
             tree, emb, llm,
             maintain::SummarizeOptions{
-                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+                .epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
             0);
 
         CHECK(llm.call_count() == 1, "an in-budget draft needs exactly one call", "cap-a");
@@ -1124,7 +1100,7 @@ void run_token_cap_engaged() {
         (void)maintain::summarize_subtree(
             tree_capped, emb_capped, llm_capped,
             maintain::SummarizeOptions{
-                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+                .epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
             0);
         (void)maintain::summarize_subtree(tree_uncapped, emb_uncapped, llm_uncapped, kDefaultOpts,
                                           0);
@@ -1157,9 +1133,7 @@ void run_token_cap_engaged() {
 
         (void)maintain::summarize_subtree(
             tree, emb, llm,
-            maintain::SummarizeOptions{
-                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = 2},
-            0);
+            maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = 2}, 0);
 
         CHECK(llm.call_count() == 1, "a tiny cap still needs exactly one in-budget call",
               "cap-tiny");
@@ -1192,7 +1166,7 @@ void run_token_cap_engaged() {
         const maintain::SummarizeResult res = maintain::summarize_subtree(
             tree, emb, llm,
             maintain::SummarizeOptions{
-                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+                .epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
             0);
 
         const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
@@ -1211,9 +1185,11 @@ void run_token_cap_engaged() {
               "an over-cap-under-M draft must be committed AS-IS, untruncated", "cap-commit");
         CHECK(!res.truncated, "the cap must never trigger hard truncation", "cap-commit");
         for (const maintain::ChatParams &req : llm.requests()) {
-            CHECK(!contains(req.messages[1].content, "Rewrite the summary so it is at most"),
-                  "no request may carry an (E4) correction line — the cap is soft-only",
-                  "cap-commit");
+            for (const maintain::ChatMessage &msg : req.messages) {
+                CHECK(!contains(msg.content, "Rewrite it to be at most"),
+                      "no request may carry an (E4) correction line — the cap is soft-only",
+                      "cap-commit");
+            }
         }
     }
 }
@@ -1256,9 +1232,7 @@ void run_token_cap_off_byte_identical() {
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{
-            .epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = 0},
-        0);
+        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .summary_token_cap = 0}, 0);
 
     CHECK(llm.call_count() == 1, "cap=0 must keep the pre-cap call count", "cap-off");
     CHECK(!res.truncated, "cap=0 must keep the pre-cap truncation behavior", "cap-off");
@@ -1286,9 +1260,7 @@ void run_token_cap_ceiling() {
 
     (void)maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{
-            .epsilon = 0.4F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = 100},
-        0);
+        maintain::SummarizeOptions{.epsilon = 0.4F, .k_anchor = 3, .summary_token_cap = 100}, 0);
 
     CHECK(llm.requests()[0].messages[1].content == epsilon_expected_prompt(),
           "a cap above the raw Σ must leave the prompt byte-identical (a ceiling, "
@@ -1325,8 +1297,7 @@ void run_draft_over_m_fires_e4_naming_m() {
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{
-            .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
         0);
 
     const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
@@ -1338,7 +1309,7 @@ void run_draft_over_m_fires_e4_naming_m() {
           "cap-m-e4");
     CHECK(tree.node(0).text == second, "the corrected second draft must be committed", "cap-m-e4");
     CHECK(!res.truncated, "the corrected draft fits M: no hard truncation", "cap-m-e4");
-    CHECK(contains(llm.requests()[1].messages[1].content,
+    CHECK(contains(llm.requests()[1].messages[3].content,
                    "at most " + std::to_string(raw_m) + " tokens"),
           "the (E4) correction line must name the raw children total M — never the "
           "cap",
@@ -1361,8 +1332,7 @@ CapOutcome run_token_cap_scenario() {
     FakeLLM llm({maintain::ChatResult{.content = "concise summary"}});
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{
-            .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
         0);
     return {llm.requests()[0].messages[1].content, res.truncated};
 }
@@ -1730,8 +1700,7 @@ void run_blank_retry_truncates_over_budget() {
 
     const maintain::SummarizeResult res = maintain::summarize_subtree(
         tree, emb, llm,
-        maintain::SummarizeOptions{
-            .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+        maintain::SummarizeOptions{.epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
         0);
 
     const std::size_t raw_m = core::estimate_tokens(tree.node(1).text) +
@@ -1785,7 +1754,7 @@ void run_e4_blank_reprompt_truncates_first_draft() {
         res = maintain::summarize_subtree(
             tree, emb, llm,
             maintain::SummarizeOptions{
-                .epsilon = 0.0F, .k_anchor = 3, .alpha = 0.5F, .summary_token_cap = kCapTokens},
+                .epsilon = 0.0F, .k_anchor = 3, .summary_token_cap = kCapTokens},
             0);
     } catch (...) {
         threw = true;
@@ -1803,7 +1772,7 @@ void run_e4_blank_reprompt_truncates_first_draft() {
           "e4-blank-fallback");
     const std::vector<maintain::ChatParams> reqs = llm.requests();
     CHECK(reqs.size() == 2, "two recorded requests", "e4-blank-fallback");
-    CHECK(contains(reqs[1].messages[1].content, "Rewrite the summary so it is at most"),
+    CHECK(contains(reqs[1].messages[3].content, "Rewrite it to be at most"),
           "the second call must be the (E4) corrective re-prompt — it carries the "
           "correction line, which the identical blank-content retry never does",
           "e4-blank-fallback");
@@ -1996,11 +1965,10 @@ void run_input_truncation() {
               "trunc-b");
         CHECK(!res.truncated, "the corrected draft fits M_sent: no hard truncation", "trunc-b");
         const std::string correction =
-            "Your previous response was " + std::to_string(core::estimate_tokens(first)) +
-            " tokens; the limit is " + std::to_string(m_sent) +
-            ". Rewrite the summary so it is at most " + std::to_string(m_sent) +
-            " tokens, keeping the same coverage.";
-        CHECK(contains(llm.requests()[1].messages[1].content, correction),
+            "Your previous summary was " + std::to_string(core::estimate_tokens(first)) +
+            " tokens; the limit is " + std::to_string(m_sent) + ". Rewrite it to be at most " +
+            std::to_string(m_sent) + " tokens, keeping the same coverage.";
+        CHECK(contains(llm.requests()[1].messages[3].content, correction),
               "the (E4) correction line must name M_sent — never M_raw", "trunc-b");
     }
 }
@@ -2062,7 +2030,7 @@ void run_input_truncation_omits_children() {
 int main() {
     run_basic_rewrite_reembed_dp();
     run_epsilon_gate();
-    run_anchor_walk_alpha_gate();
+    run_anchor_walk_children_only();
     run_size_enforcement();
     run_fail_fast();
     run_truncation_determinism();

@@ -28,11 +28,11 @@ A future depth-cap ADR could re-emerge only if depth empirically exceeds ~5 AND 
 
 The offset-aware summarization requirement (ADR-0001 §3 consequence; ADR-0003 reference) is made concrete as follows. The summarizer model is invoked to generate a new parent summary `summary(P)` over children `{C_1 ... C_n}`. The prompt receives, for each child `C_k` whose `||fidelity(C_k)|| ≥ ε`:
 
-1. **Subtree anchor search.** Walk all *proper descendants* of `C_k` — internal nodes AND leaves — and rank them by `cos( emb(X) + fidelity(X), fidelity(C_k) )`. This is the **fidelity-corrected position** of `X`: `emb(X) + fidelity(X)` is the approximate centroid of `X`'s own leaves (by ADR-0003 §3, recursively), so it scores where `X`'s actual content lies — NOT its possibly-lossy summary embedding. Take the top `k_anchor` (=3 placeholder) as anchors for `C_k`.
+1. **Anchor search.** Walk `C_k`'s CHILDREN — leaves and internal children alike, no eligibility filter — and rank them by `cos( emb(X), fidelity(C_k) )`: the RAW summary embedding of `X`, the exact artifact whose text is injected as the anchor. Scoring by the injected summary removes the score/inject mismatch of the old corrected-position design (which ranked by `emb(X)+fidelity(X)` but injected `X.text`). Take the top `k_anchor` (=3 placeholder) as anchors for `C_k`.
 
-   **Leaves participate in the same scoring** with no special handling. Their fidelity is zero by definition (`emb(X) + 0 = emb(X)`), so they serve as the guaranteed-honest fallback when no internal node aligns. This formalises the design intent that "leaves are guaranteed-honest anchors because they have zero fidelity."
+   **Leaves participate in the same scoring** with no special handling — they compete with internal children alike by their raw summary embedding, so they serve as the guaranteed-honest fallback when no internal node aligns.
 
-2. **Own-fidelity gate.** Accept an internal node `X` as an anchor only if `||fidelity(X)|| < α · ||fidelity(C_k)||` (placeholder `α = 0.5`). Otherwise, skip it and fall back to lower-ranked candidates (or to leaves). This gate prevents the anchor selection itself from propagating a lossy node's drift into the new parent summary: an internal node whose own drift is comparable to or exceeds the child's drift cannot be trusted to honestly represent that child's subtree.
+2. **No own-fidelity gate (removed).** The α-gate is removed: scoring by the injected summary (item 1) makes it redundant — a lossy node's drift is now ranked directly by the summary that reaches the LLM, so the score/inject mismatch the gate guarded no longer exists.
 
 3. **Soft bias-counter dedupe instruction (T2).** The prompt includes a brief instruction to the summarizer: "Counter the known biases of each child by ensuring the new parent summary re-covers the directions each child's fidelity vector points away from. Where anchors from multiple siblings overlap, prefer deduplication by presenting the overlapping content once at a higher abstraction level rather than re-stating it per sibling." This is a *soft* instruction in v0 (not a strict must-re-cover directive); the (T1) strict variant is deferred to a future round only if (T2) shows underperformance empirically.
 
@@ -41,9 +41,8 @@ The offset-aware summarization requirement (ADR-0001 §3 consequence; ADR-0003 r
 **New calibration parameters** pooled with `τ`/`β`/`T_period`/`k_min` from prior ADRs:
 - `ε` — fidelity-floor below which a child contributes no anchors.
 - `k_anchor` — anchor count per child (=3 placeholder).
-- `α` — own-fidelity gate threshold for internal-node anchors (=0.5 placeholder).
 
-Anchor search time complexity: `O(|proper descendants of C_k| · d_emb)`. Bounded by subtree size; in the worst case (large flat subtree) the search dominates maintenance wall-clock. A future optimization could limit the walk to top-k nearest neighbours via HNSW (already in place for cluster build per ADR-0004 §2a); left as v1 optimization.
+Anchor search time complexity: `O(|children of C_k| · d_emb)` — a single fanout pass over C_k's children, no subtree walk.
 
 ### 4. AI-Maintainer Re-Cluster Authority — Metric-Gated State-Machine (RC4)
 
@@ -122,7 +121,7 @@ The following bullets were pooled for calibration in earlier drafts. ADR-0006 re
 
 2. **The maintainer prompt is a tool-call template, not an oracle** with `re_summarize_subtree(P)` and `re_cluster_subtree(child_set)` as the two operations. This makes maintenance code uniform, auditable, and testable.
 
-3. **Offset-aware summarization is concretely specified.** ADR-0001 §3 consequence and ADR-0003 reference are now backed by a real prompt template (§3 (Fb″)). The subtree-walk anchor search uses the tree's own structure (descendants + their fidelity-corrected positions) and the α-gate limits anchor-induced drift propagation.
+3. **Offset-aware summarization is concretely specified.** ADR-0001 §3 consequence and ADR-0003 reference are now backed by a real prompt template (§3 (Fb″)). The subtree-walk anchor search uses the tree's own structure (descendants + their fidelity-corrected positions), and the α-gate (since removed) limited anchor-induced drift propagation.
 
 4. **Propagation is uncapped, intentionally.** (PD1) propagates to the root on every synchronous insertion. This is the right trade-off under ADR-0004's separation of cheap arithmetic from expensive LLM.
 
@@ -168,3 +167,9 @@ The step-3 regroup's |S| ≥ k_min = 5 branch (item 4 of the slice-4d amendment 
 Date: 2026-08-17
 
 ADR-0017 removes the hard arity cap. In the slice-4d amendment above, the **Arity anomaly (T4)** trigger (`|children(P)| > 7` → defer to `re_cluster_subtree`) is deleted from the trigger list — `maintain_subtree` no longer regroups on arity (ADR-0017 §7). The remaining three triggers (depth anomaly, RC3 sibling anomaly, RC2 re-summary floor) are unchanged. In the slice-4f amendment, the step-2 arity-repair machinery (count-capping merge, `arity_cap²` packing deferral) is superseded: the deterministic Leiden regroup remains for the RC3/RC2 paths without arity capping.
+
+## Amendment (anchor search — children only, no α-gate)
+
+Date: 2026-08-24
+
+The (Fb″) anchor search is narrowed and simplified. §3 item 1 now walks **C_k's children only** (not all proper descendants) and scores them by `cos(emb(X), fidelity(C_k))` — the RAW summary embedding of X, the exact artifact whose text is injected as the anchor. This removes the score/inject mismatch of the old corrected-position design (which ranked by `emb(X)+fidelity(X)` but injected `X.text`). The **α-gate (item 2) is removed** as redundant under score-by-injected-summary, and the `α` calibration parameter is dropped. Cost drops from `O(|proper descendants|·d_emb)` to `O(|children|·d_emb)`. Validation gap (accepted): restricting to children means malformed deep nodes are only caught by `compute_fidelity_loss` at commit (post-mutation) — the current net was already partial (ε-gated children only), so this widens the existing gap rather than creating one.

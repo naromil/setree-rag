@@ -226,8 +226,7 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
     // Per-node std::runtime_error isolation: a failed node is untouched and
     // retried next pass; std::logic_error / std::out_of_range propagate (a
     // corrupted arena fails loudly).
-    const SummarizeOptions summarize_opts{
-        .epsilon = opts.epsilon, .k_anchor = opts.k_anchor, .alpha = opts.alpha};
+    const SummarizeOptions summarize_opts{.epsilon = opts.epsilon, .k_anchor = opts.k_anchor};
     ComponentRebuildResult out;
     out.rebuilt = true;
     // new_nodes counts every materialized internal node (levels[1..], including

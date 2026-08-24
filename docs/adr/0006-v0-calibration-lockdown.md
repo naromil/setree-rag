@@ -78,7 +78,7 @@ The (Fb″) offset-aware template (ADR-0005 §3) takes three calibration paramet
 
 This means every tree-modifying operation computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep after every mutation. The maintenance machinery doesn't get more expensive.
 
-**2b. α — own-fidelity gate threshold (α1).** Locked **α = 0.5**. Internal node `X` is accepted as an anchor candidate iff `||fidelity(X)|| < α · ||fidelity(C_k)||`; otherwise skipped (fall back to lower-ranked candidates or to leaves). Leaves pass trivially (their fidelity is zero by definition).
+**2b. α — own-fidelity gate threshold (α1).** REMOVED (2026-08-24): the α-gate is removed with the anchor search narrowed to C_k's children scored by the raw summary embedding (ADR-0005 §3 amendment). No calibration value ships; the `α` row is dropped from the pool below.
 
 Alternatives rejected:
 - α = 0.33 (stricter; more fall-to-leaf, loses internal-node-anchor signal).
@@ -149,7 +149,6 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 | `τ` | none (optional) | per-child capability quality floor; default no floor — budget-only stopping (ADR-0017) | global per-deployment config, `std::optional<float>` |
 | `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score (per-child form — re-tuning pending, ADR-0017) | global, static (unit-free via loss normalisation) |
 | `α₁` | placeholder — defer to empirical | per-child fidelity floor ratio: ε = α₁ · fidelity_baseline | global, static (unit-free via fidelity normalisation) |
-| `α` | 0.5 | anchor own-fidelity gate threshold | global, static |
 | `k_anchor` | 3 | anchor count per child in offset-aware prompt | global, static |
 | `anomaly-multiplier` | 3× | RC3 sibling anomaly gate multiplier | global, static (local median per candidate) |
 | `N` | 2 | RC2 re-summary floor retry count | global, static |
@@ -164,7 +163,7 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 ## What stays locked from earlier ADRs
 
 - **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · per_level_loss(P) < τ`). Superseded by the per-child formula (ADR-0017 §3); retained here as the historical structure. This ADR's calibration of β and τ carries over to the per-child form, with β flagged for re-tuning.
-- **ADR-0005 §3** — offset-aware summarizer template structure (Fb″ subtree anchor search + α-gate + T2 soft dedupe + uniform invocation). This ADR specifies the calibration of ε, α, k_anchor; the template itself is unchanged.
+- **ADR-0005 §3** — offset-aware summarizer template structure (Fb″ anchor search + T2 soft dedupe + uniform invocation). This ADR specifies the calibration of ε and k_anchor; the template itself is unchanged (the α-gate was removed by the 2026-08-24 ADR-0005 §3 amendment).
 - **ADR-0005 §4** — RC4 state-machine structure (RC3 sibling anomaly + RC2 post-summary floor). This ADR specifies the calibration of anomaly-multiplier, N, k_min, and locks the RC2 post-summary floor formula (R-α) that ADR-0005 §4.2 left as placeholder.
 - **ADR-0004 §2b** — arity ≤ 7 hard cap. REMOVED by ADR-0017; the small-community merge floor is REMOVED by ADR-0020 (singletons carry forward).
 - **ADR-0002 §6, ADR-0005 §5** — query-time budget and embedder topology. The only tense calibration interaction (τ/β scale with embedder's vector-magnitude distribution) is defused by the (B-β) loss normalisation.
@@ -254,3 +253,9 @@ Date: 2026-08-22
 3. **ε and the capability score always read post-mutation medians.** Because every build/insert/maintain ends with a refresh, the stored calibration is never older than the last mutation; capability and offset-aware decisions share one fresh calibration source.
 
 **Failure window: the baseline refresh is a second store write after `save_tree`.** The end-of-operation refresh runs after `store.save_tree` has already succeeded, so its calibration write is a second store write. If `save_calibration_baselines` throws — rare, same SQLite file, so disk-full/I/O only — the tree is persisted with stale baselines and the caller's in-memory tree state diverges from what the store persisted (the exception propagates). This partial-persistence divergence self-heals on the next tree-modifying operation, which refreshes the baselines again; fail-fast propagation is intentional and unchanged.
+
+## Amendment (α removed — anchor search narrowed)
+
+Date: 2026-08-24
+
+The `α` calibration parameter (§2b, the calibration table row, and the "What stays locked" reference) is removed. The anchor search now walks C_k's children only and scores them by the raw summary embedding `cos(emb(X), fidelity(C_k))` (ADR-0005 §3 amendment), which makes the α-gate redundant. `ε` and `k_anchor` are unchanged; `α₁` (the ε ratio) is untouched — it remains the separate ε = α₁ · fidelity_baseline floor.
