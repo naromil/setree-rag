@@ -14,9 +14,14 @@ namespace setr::maintain {
 
 // A connected lossy region of the tree (ADR-0021 Decision 5): the topmost lossy
 // node P plus the healthy endpoints where the component traversal stopped
-// (ADR-0021 Decision 10). The rebuild re-clusters exactly these endpoints with
-// the shared build primitive, so the rebuilt region equals a fresh build over
-// the same leaf multiset by construction (ADR-0021 acceptance test).
+// (ADR-0021 Decision 10). Endpoints enter as SUBTREE DESCRIPTORS: a leaf is a
+// trivial endpoint, while a healthy ≥2-child internal endpoint is dissolved to
+// its leaves and its subtree is REPRODUCED exactly (via must-link constraints,
+// ADR-0022), inheriting its summary + fidelity — it is NOT re-clustered as a
+// flat leaf. The rebuilt region is NOT guaranteed to equal a fresh build over
+// the same leaf multiset (ADR-0021 acceptance criterion removed in a later
+// phase): endpoints are frozen, so the result mimics a full leaf rebuild but is
+// leaf-mass-aware and balanced above the endpoint roots.
 struct Component {
     setr::core::NodeId topmost = 0;             // P — the topmost lossy node of the region
     std::vector<setr::core::NodeId> endpoints;  // leaves + healthy ≥2-child internals
@@ -27,14 +32,19 @@ struct Component {
 
 // The outcome of one component rebuild (ADR-0021 Decisions 9/11/12).
 struct ComponentRebuildResult {
-    bool rebuilt{false};       // the rebuild ran and P became the rebuilt root
-    bool skipped{false};       // below the min-component-size floor: no mutation
-    std::size_t new_nodes{0};  // internal nodes the rebuild materialized (the
-                               // levels[1..] of the shared primitive; wrappers
-                               // are never counted)
-    std::size_t errors{0};     // summarize_subtree calls that threw
-                               // std::runtime_error (the failed node is untouched
-                               // and retried next pass)
+    bool rebuilt{false};              // the rebuild ran and P became the rebuilt root
+    bool skipped{false};              // below the min-component-size floor: no mutation
+    std::size_t new_nodes{0};         // internal nodes the rebuild materialized (the
+                                      // levels[1..] of the shared primitive; wrappers
+                                      // are never counted)
+    std::size_t reproduced_count{0};  // the number of endpoint-subtree internal
+                                      // nodes the rebuild REPRODUCED (re-created
+                                      // as new arena nodes inheriting their
+                                      // summaries + fidelity, excluded from
+                                      // `levels` so they are never re-summarized)
+    std::size_t errors{0};            // summarize_subtree calls that threw
+                                      // std::runtime_error (the failed node is untouched
+                                      // and retried next pass)
 };
 
 // The structural phase's component scan (ADR-0021 Decision 5/10): top-down,
@@ -62,6 +72,18 @@ std::vector<Component> find_components(const setr::core::Tree &tree,
 // knn_graph clamps k >= n-1 to the complete graph on positive-sim pairs), make P
 // the root of the rebuilt hierarchy, then summarize the new internal nodes
 // bottom-up (levels[1..size-1]) and P via summarize_subtree.
+//
+// Endpoints enter as SUBTREE DESCRIPTORS (ADR-0022): a leaf is a trivial
+// endpoint, while a healthy ≥2-child internal endpoint is dissolved to its
+// leaves and its subtree is REPRODUCED exactly (via Leiden must-link forced
+// groups), inheriting its summary + fidelity — it is NOT re-clustered as a flat
+// leaf. cluster_hierarchy detects internal members internally, so the
+// endpoint-aware path is selected automatically; the caller passes the endpoint
+// roots as `members` unchanged. The rebuilt region is NOT guaranteed to equal a
+// fresh build over the same leaf multiset (the ADR-0021 acceptance criterion is
+// being removed in a later phase): endpoints are frozen, so the result mimics a
+// full leaf rebuild but is leaf-mass-aware and balanced above the endpoint
+// roots.
 //
 // Endpoint centroids are derived per ADR-0003: centroid = own_embedding +
 // fidelity (leaves have zero fidelity, so a leaf's centroid is its own_embedding).
@@ -96,7 +118,12 @@ std::vector<Component> find_components(const setr::core::Tree &tree,
 // untouched and retried next pass; std::logic_error / std::out_of_range
 // propagate (a corrupted arena fails loudly). The new internal nodes are
 // summarized bottom-up over levels[1..size-1] (the last level is the dead root,
-// never summarized), then P (its children changed) is always summarized.
+// never summarized), then P (its children changed) is always summarized. In the
+// endpoint-aware path levels[0] is the DISSOLVED LEAF SET (not the input
+// members) and reproduced endpoint nodes are excluded from `levels`, so they
+// are never re-summarized (no LLM calls for them) — they keep their inherited
+// summaries + fidelity. `levels` may contain EMPTY vectors (a level that
+// produced only reproductions/singletons); iterating them is a no-op.
 //
 // Contracts (fail fast, BEFORE any mutation or LLM call):
 //   * P must exist; Tree::node(P) throws std::out_of_range (a std::logic_error

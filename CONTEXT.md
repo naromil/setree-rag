@@ -96,7 +96,7 @@ The connected region of lossy nodes that the maintenance pass rebuilds together.
 _Avoid_: cluster (reserved for the build recipe's Leiden communities), problem region, hot subtree.
 
 **Endpoint**:
-A node where the component traversal stops and the rebuild's vertex set begins: a **leaf** or a healthy internal node with **≥ 2 children**. One-child internals are transparent to the traversal (Layer-Invariant wrappers only — ADR-0020) and are never endpoints. Endpoints are preserved as-is; only the lossy nodes above them are re-partitioned. See ADR-0021.
+A node where the component traversal stops and the rebuild's vertex set begins: a **leaf** or a healthy internal node with **≥ 2 children**. One-child internals are transparent to the traversal (Layer-Invariant wrappers only — ADR-0020) and are never endpoints. Endpoints enter the rebuild as **subtree descriptors** (ADR-0022): a leaf is a trivial endpoint, while a healthy ≥ 2-child internal endpoint is dissolved to its leaves and its subtree is **reproduced exactly** (via Leiden must-link constraints), inheriting its summary + fidelity — it is NOT re-clustered as a flat leaf. Only the lossy nodes above the endpoints are re-partitioned. See ADR-0021, ADR-0022.
 _Avoid_: boundary point, member vertex.
 
 **Dead Node**:

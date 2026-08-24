@@ -12,9 +12,17 @@ namespace setr::maintain {
 // The outcome of the deterministic multi-level clustering loop: the id of the
 // single root node plus the per-level node lists (levels[0] = the input
 // members) for the caller's deferred summarization pass.
+//
+// In the endpoint-aware path (ADR-0022) levels[0] is the DISSOLVED LEAF SET
+// (not the input members) and reproduced endpoint-subtree nodes are excluded
+// from `levels` (they keep their inherited summaries); `reproduced_count` is
+// the number of endpoint-subtree internal nodes the loop REPRODUCED as new
+// arena nodes. The all-leaf flat path leaves `reproduced_count` at 0.
 struct ClusterHierarchyResult {
     setr::core::NodeId root = 0;
     std::vector<std::vector<setr::core::NodeId>> levels;
+    std::size_t reproduced_count{0};  // endpoint-subtree internal nodes reproduced
+                                      // (endpoint-aware path only; 0 for all-leaf)
 };
 
 // The deterministic multi-level clustering loop of the build recipe (ADR-0004

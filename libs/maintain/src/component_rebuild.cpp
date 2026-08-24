@@ -231,10 +231,13 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
     ComponentRebuildResult out;
     out.rebuilt = true;
     // new_nodes counts every materialized internal node (levels[1..], including
-    // the dead root) — used only by tests.
+    // the dead root) — used only by tests. reproduced_count counts the
+    // endpoint-subtree internal nodes the endpoint-aware path reproduced (they
+    // are excluded from `levels`, so the two counts are disjoint).
     for (std::size_t depth = 1; depth < result.levels.size(); ++depth) {
         out.new_nodes += result.levels[depth].size();
     }
+    out.reproduced_count = result.reproduced_count;
     for (std::size_t depth = 1; depth + 1 < result.levels.size(); ++depth) {
         for (const NodeId node : result.levels[depth]) {
             try {

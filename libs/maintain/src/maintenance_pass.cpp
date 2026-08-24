@@ -144,6 +144,13 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
         result.errors += rebuild.errors;
     }
 
+    // Rebuilt nodes keep stale subtree_depth = 0 (rebuild_component never
+    // refreshes it), and per_level_loss divides raw loss by subtree_depth + 1 —
+    // so refresh depths ONCE here, after all structural mutation and before the
+    // fidelity/loss DP, or per_level_loss degrades to raw loss and the balance
+    // signals go wrong. A single O(tree) call, not O(components x tree).
+    setr::core::compute_subtree_depths(tree);
+
     // Phase 3 — summarization phase (LLM-bound): a whole-tree fidelity DP FIRST
     // so the fidelity leg gates on fresh fidelity (a stale ancestor whose
     // children changed is caught), then the whole-tree re-summarization

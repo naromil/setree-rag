@@ -227,6 +227,23 @@ std::vector<std::string> canonical_shape(const core::Tree &tree, core::NodeId ro
     return descriptors;
 }
 
+// Find the reproduced copy of `original` in the arena: a non-leaf node with the
+// same text as `original` but a different id (the original becomes a dead,
+// unreferenced node). Returns 0 when not found.
+core::NodeId find_reproduced(const core::Tree &tree, core::NodeId original) {
+    const core::Node &orig = tree.node(original);
+    for (core::NodeId id = 0; id < tree.size(); ++id) {
+        if (id == original) {
+            continue;
+        }
+        const core::Node &n = tree.node(id);
+        if (!n.is_leaf && n.text == orig.text) {
+            return id;
+        }
+    }
+    return core::NodeId{0};
+}
+
 // -----------------------------------------------------------------------------------
 // Test fixtures
 // -----------------------------------------------------------------------------------
@@ -511,6 +528,65 @@ core::Tree make_below_floor_tree() {
     return t;
 }
 
+// The endpoint-aware rebuild arena — root(0) -> P(1, lossy) with a healthy
+// ≥2-child internal endpoint E(2) plus four leaves (ids 3..6). E is dissolved to
+// its two leaves (ids 7,8) and reproduced exactly as E2; the four leaves cluster
+// into F; E2 and F are orthogonal, so the rebuilt root (P) adopts two children.
+// Endpoints = {2,3,4,5,6} (5 >= min_component_size 5, so the rebuild runs).
+core::Tree make_endpoint_rebuild_tree() {
+    core::Tree t;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(root));
+
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({0.0F, 0.0F});
+    p.loss = 10.0F;
+    p.subtree_depth = 2;
+    t.add_node(std::move(p));
+
+    core::Node e;
+    e.text = "E summary";
+    e.is_leaf = false;
+    e.own_embedding = make_emb({0.0F, 0.0F});
+    e.fidelity = {0.1F, 0.1F};
+    e.loss = 0.0F;  // healthy — an endpoint, not part of the lossy region
+    e.subtree_depth = 1;
+    t.add_node(std::move(e));
+
+    for (std::size_t i = 0; i < 4; ++i) {
+        core::Node leaf;
+        leaf.text = "L" + std::to_string(i + 1) + " fact";
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({0.0F, 1.0F});
+        leaf.fidelity = {0.0F, 0.0F};
+        t.add_node(std::move(leaf));
+    }
+
+    core::Node e1;
+    e1.text = "e1 fact";
+    e1.is_leaf = true;
+    e1.own_embedding = make_emb({1.0F, 0.0F});
+    e1.fidelity = {0.0F, 0.0F};
+    t.add_node(std::move(e1));
+    core::Node e2;
+    e2.text = "e2 fact";
+    e2.is_leaf = true;
+    e2.own_embedding = make_emb({1.0F, 0.0F});
+    e2.fidelity = {0.0F, 0.0F};
+    t.add_node(std::move(e2));
+
+    t.node(0).child_ids = {1};
+    t.node(1).child_ids = {2, 3, 4, 5, 6};
+    t.node(2).child_ids = {7, 8};
+    t.set_root(0);
+    return t;
+}
+
 // -----------------------------------------------------------------------------------
 // G1 — find_components: the loss-leg traversal
 // -----------------------------------------------------------------------------------
@@ -591,6 +667,75 @@ void run_rebuild_partition_matches_cluster_hierarchy() {
           "the rebuild's partition must equal cluster_hierarchy's over the same "
           "endpoints and centroids (modulo arena ids)",
           "partition");
+}
+
+// -----------------------------------------------------------------------------------
+// G2b — endpoint-aware rebuild (ADR-0022): a component whose endpoints include a
+// healthy ≥2-child internal node is rebuilt through the endpoint-aware path.
+// -----------------------------------------------------------------------------------
+
+void run_endpoint_aware_rebuild() {
+    core::Tree tree = make_endpoint_rebuild_tree();
+    FakeEmbedder emb(2);
+    FakeLLM llm({"sF", "sP"});
+    maintain::MaintainOptions opts;
+
+    const maintain::ComponentRebuildResult res =
+        maintain::rebuild_component(tree, emb, llm, opts, 1, {2, 3, 4, 5, 6});
+
+    CHECK(res.rebuilt && !res.skipped, "the endpoint-aware rebuild must run", "endpoint");
+    CHECK(res.reproduced_count == 1, "the healthy internal endpoint E is reproduced exactly once",
+          "endpoint");
+    CHECK(res.errors == 0, "no summarize failures", "endpoint");
+    CHECK(llm.call_count() == 2,
+          "F + P = 2 summarize calls (E2 keeps its inherited summary, never re-summarized)",
+          "endpoint");
+
+    // (a) E is reproduced atomically as E2, a child of the rebuilt root P.
+    const core::NodeId E2 = find_reproduced(tree, 2);
+    CHECK(E2 != 0, "the internal endpoint E has a reproduced copy E2", "endpoint");
+    const core::Node &p = tree.node(1);
+    CHECK(std::find(p.child_ids.begin(), p.child_ids.end(), E2) != p.child_ids.end(),
+          "E2 is an atomic child of the rebuilt root P (never split)", "endpoint");
+
+    // (b) E's subtree is reproduced exactly: same structure, inherited summary.
+    // The fidelity is inherited at reproduction time, then recomputed by the
+    // WholeTree summarization scope's DP — so it must equal the canonical
+    // whole-tree DP over the post-rebuild arena (fresh, not stale).
+    CHECK(canonical_shape(tree, E2) == canonical_shape(tree, 2),
+          "E2's subtree is isomorphic to E's original subtree", "endpoint");
+    CHECK(tree.node(E2).text == "E summary", "E2 inherits E's summary", "endpoint");
+    {
+        core::Tree copy = tree;
+        core::compute_fidelity_loss(copy, 2);
+        CHECK(floats_approx(tree.node(E2).fidelity, copy.node(E2).fidelity),
+              "E2's fidelity is fresh (whole-tree DP recomputed it)", "endpoint");
+    }
+
+    // (d) P adopts the rebuilt root's children (P-as-root, ADR-0021 Decision 11)
+    // and stays the internal rebuilt root. (P's own_embedding is adopted too, but
+    // is immediately overwritten by P's own summarization, so only the adopted
+    // children are observable.)
+    CHECK(p.child_ids.size() == 2, "P adopts the rebuilt root's two children (E2, F)", "endpoint");
+    CHECK(!p.is_leaf, "P remains the internal rebuilt root", "endpoint");
+
+    // (e) the tree root is preserved for a non-root P.
+    CHECK(tree.root() == 0, "a non-root rebuild preserves the tree root", "endpoint");
+
+    // (c) determinism: identical trees rebuild to identical canonical shape +
+    // reproduced_count.
+    const auto rebuild = []() {
+        core::Tree t = make_endpoint_rebuild_tree();
+        FakeEmbedder e2(2);
+        FakeLLM l2({"sF", "sP"});
+        const maintain::ComponentRebuildResult r =
+            maintain::rebuild_component(t, e2, l2, maintain::MaintainOptions{}, 1, {2, 3, 4, 5, 6});
+        return std::make_pair(canonical_shape(t, 1), r.reproduced_count);
+    };
+    const auto first = rebuild();
+    const auto second = rebuild();
+    CHECK(first.first == second.first, "deterministic rebuilt canonical shape", "endpoint");
+    CHECK(first.second == second.second, "deterministic reproduced_count", "endpoint");
 }
 
 // -----------------------------------------------------------------------------------
@@ -879,6 +1024,7 @@ void run_guards_fail_fast() {
 int main() {
     run_find_components_traversal();
     run_rebuild_partition_matches_cluster_hierarchy();
+    run_endpoint_aware_rebuild();
     run_p_as_rebuilt_root();
     run_p_as_root_rebuild();
     run_below_floor_skip_and_retry();

@@ -3,12 +3,16 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace setr::maintain {
 namespace {
+
+// Sentinel for "not a member of any forced group".
+constexpr std::size_t kNoGroup = std::numeric_limits<std::size_t>::max();
 
 // Renumber a partition to dense ids 0..K-1, ordered by the lowest member id.
 // Deterministic: community order is by its smallest vertex.
@@ -74,9 +78,13 @@ float move_gain(float kvc_target, float kvc_cur, float deg_v, float tot_cur, flo
 // vertex order, ties toward the lowest community id, strictly-positive gains
 // only. self_w[v] is the weight of v's self-loop (contributes 2*self_w[v] to
 // the degree); self-loops are carried by their vertex and cancel in moves.
+// group_of[v] is v's forced group (kNoGroup when free). Each forced group
+// starts as its own community; its members never move, and free vertices never
+// join a forced group's community (a 1-member group is a frozen singleton).
 std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>> &nbrs,
                                       const std::vector<std::vector<float>> &wts,
-                                      const std::vector<float> &self_w, float gamma) {
+                                      const std::vector<float> &self_w, float gamma,
+                                      const std::vector<std::size_t> &group_of) {
     const std::size_t n = nbrs.size();
     std::vector<float> deg(n, 0.0F);
     for (std::size_t v = 0; v < n; ++v) {
@@ -86,20 +94,33 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
         deg[v] += 2.0F * self_w[v];
     }
     const float m = graph_m(nbrs, wts, self_w);
+    std::size_t group_count = 0;
+    for (const std::size_t g : group_of) {
+        if (g != kNoGroup) {
+            group_count = std::max(group_count, g + 1);
+        }
+    }
+    // Forced group g owns community id g; free vertex v owns community id
+    // group_count + v, so forced-group communities are exactly 0..group_count-1.
     std::vector<std::size_t> comm(n);
-    std::vector<float> tot(n, 0.0F);
+    std::vector<float> tot(group_count + n, 0.0F);
     for (std::size_t v = 0; v < n; ++v) {
-        comm[v] = v;
-        tot[v] = deg[v];
+        if (group_of[v] != kNoGroup) {
+            comm[v] = group_of[v];
+            tot[group_of[v]] += deg[v];
+        } else {
+            comm[v] = group_count + v;
+            tot[group_count + v] = deg[v];
+        }
     }
     if (m <= 0.0F) {
-        return comm;  // no positive-weight edges: every vertex its own community
+        return renumber(comm);  // no positive-weight edges: groups + singletons
     }
     for (int pass = 0; pass < 128; ++pass) {
         bool any_move = false;
         for (std::size_t v = 0; v < n; ++v) {
-            if (nbrs[v].empty()) {
-                continue;  // isolated vertices never move
+            if (nbrs[v].empty() || group_of[v] != kNoGroup) {
+                continue;  // isolated or constrained vertices never move
             }
             const std::size_t cur = comm[v];
             std::unordered_map<std::size_t, float> kvc;
@@ -113,8 +134,8 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
             std::sort(cands.begin(), cands.end());
             for (const auto &entry : cands) {
                 const std::size_t c = entry.first;
-                if (c == cur) {
-                    continue;
+                if (c == cur || c < group_count) {
+                    continue;  // skip self and forced-group communities
                 }
                 const float gain =
                     move_gain(entry.second, kvc_cur, deg[v], tot[cur], tot[c], gamma, m);
@@ -183,12 +204,15 @@ bool connected_without(const std::vector<std::vector<std::size_t>> &adj,
 // when that would disconnect the sub-community (Leiden's connectivity rule).
 // Gains use the GLOBAL total weight m (passed in) so the resolution penalty is
 // on the same scale as the level's local moving. Self-loops are carried by
-// their vertex. Returns a partition of the vertices (ids unique per (coarse,
-// sub); gaps ok).
+// their vertex. group_of[v] is v's forced group (kNoGroup when free); all
+// members of a forced group share one sub-community and never move, so the
+// group is preserved through refinement. Returns a partition of the vertices
+// (ids unique per (coarse, sub); gaps ok).
 std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbrs,
                                 const std::vector<std::vector<float>> &wts,
                                 const std::vector<float> &self_w, float gamma, float m,
-                                const std::vector<std::size_t> &coarse) {
+                                const std::vector<std::size_t> &coarse,
+                                const std::vector<std::size_t> &group_of) {
     const std::size_t n = nbrs.size();
     std::size_t K = 0;
     for (const std::size_t c : coarse) {
@@ -242,18 +266,38 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
             }
             deg[i] += 2.0F * self_w[mem[i]];
         }
-        std::vector<std::size_t> sub(sz);
-        std::vector<float> tot(sz, 0.0F);
+        // Distinct forced groups inside this coarse community each get a
+        // dedicated sub-community id sz + g (beyond every free vertex's own
+        // id), so a group's members share one sub-community and free vertices
+        // cannot collide with it.
+        std::unordered_map<std::size_t, std::size_t> group_sub_id;
+        std::size_t group_count = 0;
         for (std::size_t i = 0; i < sz; ++i) {
-            sub[i] = i;
-            tot[i] = deg[i];
+            const std::size_t g = group_of[mem[i]];
+            if (g != kNoGroup && group_sub_id.find(g) == group_sub_id.end()) {
+                group_sub_id[g] = group_count;
+                ++group_count;
+            }
+        }
+        std::vector<std::size_t> sub(sz);
+        std::vector<float> tot(sz + group_count, 0.0F);
+        for (std::size_t i = 0; i < sz; ++i) {
+            const std::size_t g = group_of[mem[i]];
+            if (g != kNoGroup) {
+                const std::size_t s = sz + group_sub_id[g];
+                sub[i] = s;
+                tot[s] += deg[i];
+            } else {
+                sub[i] = i;
+                tot[i] = deg[i];
+            }
         }
         if (m > 0.0F) {
             for (int pass = 0; pass < 128; ++pass) {
                 bool any_move = false;
                 for (std::size_t i = 0; i < sz; ++i) {
-                    if (ln[i].empty()) {
-                        continue;
+                    if (ln[i].empty() || group_of[mem[i]] != kNoGroup) {
+                        continue;  // isolated or constrained vertices never move
                     }
                     const std::size_t cur = sub[i];
                     std::unordered_map<std::size_t, float> kvc;
@@ -267,8 +311,8 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
                     std::sort(cands.begin(), cands.end());
                     for (const auto &entry : cands) {
                         const std::size_t c = entry.first;
-                        if (c == cur) {
-                            continue;
+                        if (c == cur || c >= sz) {
+                            continue;  // skip self and forced-group sub-communities
                         }
                         const float gain =
                             move_gain(entry.second, kvc_cur, deg[i], tot[cur], tot[c], gamma, m);
@@ -313,8 +357,36 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
 
 }  // namespace
 
-std::vector<std::size_t> leiden_communities(const Graph &graph, float resolution) {
+std::vector<std::size_t>
+leiden_communities(const Graph &graph, float resolution,
+                   const std::vector<std::vector<std::size_t>> &forced_groups,
+                   const std::vector<float> &forced_self_weights) {
     const std::size_t n = graph.vertex_count();
+    // Fail fast: whenever forced_self_weights is provided (non-empty) it must be
+    // full-size. The carried cohesion is applied at every level regardless of
+    // forced_groups (ADR-0022), so a wrong-size non-empty fsw would be silently
+    // dropped — reject it up front.
+    if (!forced_self_weights.empty() && forced_self_weights.size() != n) {
+        throw std::invalid_argument(
+            "leiden_communities: forced_self_weights.size() must equal vertex_count "
+            "when forced_self_weights is non-empty");
+    }
+    if (!forced_groups.empty()) {
+        std::vector<bool> seen(n, false);
+        for (const auto &group : forced_groups) {
+            for (const std::size_t v : group) {
+                if (v >= n) {
+                    throw std::invalid_argument(
+                        "leiden_communities: forced group vertex id out of range");
+                }
+                if (seen[v]) {
+                    throw std::invalid_argument(
+                        "leiden_communities: vertex appears in more than one forced group");
+                }
+                seen[v] = true;
+            }
+        }
+    }
     if (n == 0) {
         return {};
     }
@@ -329,7 +401,25 @@ std::vector<std::size_t> leiden_communities(const Graph &graph, float resolution
             wts[v].push_back(e.weight);
         }
     }
+    // forced_self_weights seed the self-loop machinery with cohesion carried
+    // from below; the group's own internal edges at this level are added by
+    // the aggregation below, so nothing is double-counted.
     std::vector<float> self_w(n, 0.0F);
+    // Apply the carried self-weights whenever they are provided (size == n),
+    // whether or not there are forced groups: a reproduced endpoint node's
+    // cohesion must carry into EVERY level, not just the level that reproduces
+    // it (ADR-0022). Gating on forced_groups alone would drop the cohesion at a
+    // later level where the reproduced node competes with free clusters.
+    if (forced_self_weights.size() == n) {
+        self_w = forced_self_weights;
+    }
+    // group_of[v] = forced group of v (kNoGroup when free).
+    std::vector<std::size_t> group_of(n, kNoGroup);
+    for (std::size_t g = 0; g < forced_groups.size(); ++g) {
+        for (const std::size_t v : forced_groups[g]) {
+            group_of[v] = g;
+        }
+    }
     // orig[v] = id of the aggregate vertex currently containing original vertex v.
     std::vector<std::size_t> orig(n);
     for (std::size_t v = 0; v < n; ++v) {
@@ -337,10 +427,11 @@ std::vector<std::size_t> leiden_communities(const Graph &graph, float resolution
     }
     std::vector<std::size_t> prev;
     for (int level = 0; level < 32; ++level) {
-        const std::vector<std::size_t> coarse = local_moving(nbrs, wts, self_w, resolution);
+        const std::vector<std::size_t> coarse =
+            local_moving(nbrs, wts, self_w, resolution, group_of);
         const float m = graph_m(nbrs, wts, self_w);
         std::vector<std::size_t> refined =
-            renumber(refine(nbrs, wts, self_w, resolution, m, coarse));
+            renumber(refine(nbrs, wts, self_w, resolution, m, coarse, group_of));
         std::vector<std::size_t> mapped(n);
         for (std::size_t v = 0; v < n; ++v) {
             mapped[v] = refined[orig[v]];
@@ -401,9 +492,18 @@ std::vector<std::size_t> leiden_communities(const Graph &graph, float resolution
         for (std::size_t v = 0; v < n; ++v) {
             orig[v] = refined[orig[v]];
         }
+        // A forced group's community aggregates into one vertex; carry the
+        // group id onto that aggregate vertex so it stays frozen next level.
+        std::vector<std::size_t> new_group_of(K, kNoGroup);
+        for (std::size_t v = 0; v < nbrs.size(); ++v) {
+            if (group_of[v] != kNoGroup) {
+                new_group_of[refined[v]] = group_of[v];
+            }
+        }
         nbrs = std::move(an2);
         wts = std::move(aw2);
         self_w = std::move(as);
+        group_of = std::move(new_group_of);
     }
     return prev;
 }
