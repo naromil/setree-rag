@@ -188,8 +188,10 @@ std::size_t MaintenanceWorker::drain_once() {
         }
     }
 
-    // Reload the freshly-persisted baselines into calib_ after the mutations so
-    // retrieve serves fresh medians (mirrors the tool handlers' reload).
+    // Reload the baselines from the store into calib_ after the mutations so
+    // retrieve serves the stored calibration (mirrors the tool handlers'
+    // reload). Baselines persist only after builds and component rebuilds, so
+    // an insert-only reload reads back the same value.
     const auto [loss_baseline, fidelity_baseline] = store_.load_calibration_baselines();
     calib_.loss_baseline = loss_baseline;
     calib_.fidelity_baseline = fidelity_baseline;
@@ -204,8 +206,8 @@ std::size_t MaintenanceWorker::drain_once() {
             maintain::MaintainOptions opts;
             opts.epsilon = alpha_1_ * calib_.fidelity_baseline;
             maintain::run_maintenance_pass(tree_, embedder_, *llm_, store_, calib_, opts);
-            // Reload the baselines the pass just persisted so retrieve serves the
-            // refreshed medians.
+            // Reload the baselines the pass persisted (only a component rebuild writes
+            // them) so retrieve serves the stored calibration.
             const auto [pass_loss, pass_fid] = store_.load_calibration_baselines();
             calib_.loss_baseline = pass_loss;
             calib_.fidelity_baseline = pass_fid;

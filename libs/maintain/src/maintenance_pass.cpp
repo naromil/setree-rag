@@ -114,21 +114,19 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     MaintainPassResult result;
     if (tree.empty()) {
         store.save_tree(tree);  // an empty tree persists harmlessly (replace-all)
-        // Mutation-driven calibration: an empty tree has no median, so the
-        // refresh skips its write and returns cal unchanged.
-        (void)refresh_baselines(tree, store, cal);
         return result;
     }
 
-    // Phase 1 — refresh baselines (always): fresh medians drive the pass gates.
-    const Calibration fresh = refresh_baselines(tree, store, cal);
+    // Phase 1 — no refresh: the pass gates on the calibration passed in (the
+    // passed-in/loaded cal). The baseline is the STABLE reference from the last
+    // clean state; only a component rebuild (Phase 4) re-derives it.
 
     // Phase 2 — structural phase (LLM-free up to summarization): find the lossy
     // components and rebuild each one at or above the min-component-size floor
     // (ADR-0021 Decisions 5/9/12). rebuild_component isolates std::runtime_error
     // per node internally and reports the count; std::logic_error /
     // std::out_of_range propagate (a corrupted arena fails loudly).
-    const std::vector<Component> components = find_components(tree, fresh, opts);
+    const std::vector<Component> components = find_components(tree, cal, opts);
     result.components_found = components.size();
     for (const Component &component : components) {
         result.nodes_processed += component.node_count;
@@ -155,19 +153,20 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     // (ADR-0021 Decision 7). re_summarize_fidelity_pass isolates
     // std::runtime_error per node internally and returns the count.
     compute_fidelity_loss(tree, embedder.dim());
-    result.nodes_re_summarized = re_summarize_fidelity_pass(tree, embedder, llm, opts, fresh);
+    result.nodes_re_summarized = re_summarize_fidelity_pass(tree, embedder, llm, opts, cal);
     result.nodes_processed += result.nodes_re_summarized;
 
     // Persist ONCE at the end — partial progress survives; failed nodes were
     // never modified.
     store.save_tree(tree);
 
-    // Phase 4 — refresh baselines ONLY if the pass mutated (a read-only pass
-    // leaves the medians untouched). "Mutated" = components_rebuilt > 0 ||
-    // nodes_re_summarized > 0.
-    const bool mutated = result.components_rebuilt > 0 || result.nodes_re_summarized > 0;
-    if (mutated) {
-        (void)refresh_baselines(tree, store, fresh);
+    // Phase 4 — refresh baselines ONLY after a component rebuild
+    // (components_rebuilt > 0): the baseline is the stable reference from the
+    // last clean state, and a rebuild restores a clean state, so the medians
+    // are re-derived to it. Re-summarization alone does NOT refresh — the
+    // tree's structure is unchanged, so the baseline stays put.
+    if (result.components_rebuilt > 0) {
+        (void)refresh_baselines(tree, store, cal);
     }
     return result;
 }
@@ -175,11 +174,11 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
 MaintainPassResult trigger_maintain(Tree &tree, const setr::core::Embedder &embedder,
                                     const TargetLLM &llm, setr::core::TreeStore &store,
                                     const Calibration &cal, const MaintainOptions &opts) {
-    // Fresh baselines first: they drive the pass gates, so the pass must run
-    // against the calibration the host just wrote (beta/tau preserved). The
-    // pass's own phase-1 refresh is a harmless/idempotent repeat.
-    const Calibration fresh = refresh_baselines(tree, store, cal);
-    return run_maintenance_pass(tree, embedder, llm, store, fresh, opts);
+    // No pre-refresh: the pass gates on the calibration passed in (the
+    // passed-in/loaded cal — beta/tau preserved). The baseline is the stable
+    // reference from the last clean state; only a component rebuild (Phase 4)
+    // re-derives it.
+    return run_maintenance_pass(tree, embedder, llm, store, cal, opts);
 }
 
 std::size_t re_summarize_fidelity_pass(Tree &tree, const setr::core::Embedder &embedder,

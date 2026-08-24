@@ -101,13 +101,13 @@ struct BuildResult {
 //
 // After the pass: compute_subtree_depths(tree), then store.save_tree(tree), then
 // refresh_baselines(tree, store, core::Calibration{}) — the build ends with a
-// mutation-driven baseline refresh (ADR-0006 §1/§2a), so calibration is fresh
-// from the first mutation on (the refresh's return value is discarded; callers
-// reload from the store). Persistence is a two-write sequence: save_tree first,
-// then the refresh's save_calibration_baselines. If the second write throws, the
-// store holds the new tree with stale baselines while the caller's in-memory
-// tree is not adopted — a partial-persistence window that self-heals on the next
-// tree-modifying operation (which refreshes the baselines again); the exception
+// baseline refresh (ADR-0006 §1/§2a), so the calibration is set from the first
+// clean state on (the refresh's return value is discarded; callers reload from
+// the store). Persistence is a two-write sequence: save_tree first, then the
+// refresh's save_calibration_baselines. If the second write throws, the store
+// holds the new tree with stale baselines while the caller's in-memory tree is
+// not adopted — a partial-persistence window that self-heals on the next build
+// or component rebuild (which refreshes the baselines again); the exception
 // propagates uncaught (fail fast).
 //
 // Deterministic: all clustering primitives tie-break toward the lowest id, the

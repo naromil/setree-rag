@@ -403,8 +403,8 @@ void run_stop_terminates_loop() {
 void run_calib_reloaded_after_drain() {
     WorkerFixture fx(/*engage_llm=*/false, {});
     // Seed the store with stale baselines and mirror them into calib, then drain an
-    // insert. The insert ends with a mutation-driven baseline refresh, so the store
-    // holds fresh medians; drain_once must reload them into calib.
+    // insert. The insert no longer refreshes the baselines, so the store keeps
+    // (100, 100); drain_once must reload them into calib unchanged.
     fx.store.save_calibration_baselines(100.0F, 100.0F);
     fx.calib.loss_baseline = 100.0F;
     fx.calib.fidelity_baseline = 100.0F;
@@ -415,11 +415,10 @@ void run_calib_reloaded_after_drain() {
     const auto [loss, fid] = fx.store.load_calibration_baselines();
     CHECK(floats_close(fx.calib.loss_baseline, loss) &&
               floats_close(fx.calib.fidelity_baseline, fid),
-          "calib must be reloaded from the store's refreshed baselines after the drain",
-          "calib reload");
-    CHECK(!floats_close(fx.calib.loss_baseline, 100.0F),
-          "the stale (100, 100) baselines must be replaced by the refreshed medians",
-          "calib reload");
+          "calib must be reloaded from the store after the drain", "calib reload");
+    CHECK(floats_close(fx.calib.loss_baseline, 100.0F) &&
+              floats_close(fx.calib.fidelity_baseline, 100.0F),
+          "the insert must not refresh the baselines — the store keeps (100, 100)", "calib reload");
 }
 
 // -----------------------------------------------------------------------------------

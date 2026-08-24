@@ -107,10 +107,11 @@ setr_configure_target(setr_maintain_cluster_hierarchy_test)
 add_test(NAME setr_maintain_cluster_hierarchy_test COMMAND
     setr_maintain_cluster_hierarchy_test)
 
-# The ADR-0021 maintenance-pass test (host-facing pass layer): the mutation-driven
-# baseline refresh, the 4-phase drain pass
+# The ADR-0021 maintenance-pass test (host-facing pass layer): the clean-state
+# baseline refresh (the pass gates on the stored clean-state baselines), the
+# 4-phase drain pass
 # (run_maintenance_pass) with per-node error isolation and a single end-of-pass
-# save, the trigger_maintain refresh-then-pass convenience, and the ADR-0021
+# save, the trigger_maintain convenience (no pre-refresh), and the ADR-0021
 # acceptance test (greedy-insert drift -> rebuild partition equals
 # cluster_hierarchy). Persistence cases link the REAL SqliteTreeStore (setr_store)
 # against a temp file; the rest are pure arithmetic + fake doubles.

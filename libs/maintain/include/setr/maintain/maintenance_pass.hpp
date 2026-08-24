@@ -59,7 +59,7 @@ struct MaintainPassResult {
     std::size_t errors{0};               // per-node runtime failures isolated
 };
 
-// The mutation-driven baseline refresh (ADR-0006 §1, §2a): a pure, read-only walk
+// The baseline refresh (ADR-0006 §1, §2a): a pure, read-only walk
 // that collects the PER-LEVEL loss (raw loss divided by subtree_depth + 1) and
 // ||fidelity|| of every INTERNAL node (leaves are 0/0 by definition and never
 // counted), takes the lower-middle median of each (even count → index (n-1)/2 —
@@ -71,10 +71,14 @@ struct MaintainPassResult {
 // way — raw loss is monotone in subtree depth (ADR-0003 §4), so a raw-loss
 // baseline would over-weight deep subtrees.
 //
-// The refresh runs at the END of every tree-modifying operation — build_tree,
-// insert_leaf, and run_maintenance_pass (mutation-driven calibration).
-// trigger_maintain additionally refreshes BEFORE the pass so the pass gates run
-// on fresh medians.
+// The refresh runs ONLY at the end of build_tree (a full clean-tree build) and
+// after a component rebuild in run_maintenance_pass Phase 4 (components_rebuilt
+// > 0). It does NOT run after insert_leaf, at pass start, or in
+// trigger_maintain: the baseline is the STABLE reference from the last clean
+// state, so uniform degradation (the whole tree rots evenly) raises the gate
+// numerators against the fixed baseline until the whole tree breaches and the
+// existing component-rebuild mechanism rebuilds it — Phase 4 then re-derives
+// the baseline to the new clean state. Self-correcting, no new mechanism.
 //
 // Edge cases and failure modes:
 //   * An empty tree, or a tree with NO internal nodes, has no median: the store
@@ -92,7 +96,8 @@ core::Calibration refresh_baselines(const core::Tree &tree, core::TreeStore &sto
 // in-memory tree with PER-NODE ERROR ISOLATION, then a single end-of-pass
 // save_tree.
 //
-//   Phase 1 — refresh_baselines (always): fresh medians drive the pass gates.
+//   Phase 1 — no refresh: the pass gates on the calibration passed in / loaded
+//     from the store (the stable reference from the last clean state).
 //   Phase 2 — structural phase (LLM-free up to summarization): find_components
 //     over the lossy regions, then rebuild_component for each component at or
 //     above the min-component-size floor (ADR-0021 Decisions 5/9/12). The
@@ -100,9 +105,10 @@ core::Calibration refresh_baselines(const core::Tree &tree, core::TreeStore &sto
 //   Phase 3 — summarization phase (LLM-bound): a whole-tree
 //     core::compute_fidelity_loss(tree, d_emb) FIRST (so the fidelity leg gates
 //     on fresh fidelity), then re_summarize_fidelity_pass (ADR-0021 Decision 7).
-//   Phase 4 — refresh_baselines ONLY if the pass mutated (a read-only pass leaves
-//     the medians untouched). "Mutated" = components_rebuilt > 0 ||
-//     nodes_re_summarized > 0.
+//   Phase 4 — refresh_baselines ONLY after a component rebuild
+//     (components_rebuilt > 0): the baseline is re-derived to the new clean
+//     state. Re-summarization alone does NOT refresh — the tree's structure is
+//     unchanged, so the baseline stays at the last clean-state reference.
 //
 // The tree is persisted ONCE via store.save_tree(tree) at the end — partial
 // progress survives; failed nodes were never modified. An empty tree is still
@@ -114,22 +120,16 @@ core::Calibration refresh_baselines(const core::Tree &tree, core::TreeStore &sto
 // is untouched and retried next pass — and the pass aggregates those into
 // `errors`. std::logic_error / std::out_of_range are NOT caught: a corrupted
 // arena fails loudly (fail fast).
-//
-// The double refresh_baselines (trigger_maintain's pre-refresh + this pass's
-// phase 1) is kept and is harmless/idempotent: both recompute the same medians
-// over the same pre-pass tree.
 MaintainPassResult run_maintenance_pass(core::Tree &tree, const core::Embedder &embedder,
                                         const TargetLLM &llm, core::TreeStore &store,
                                         const core::Calibration &cal, const MaintainOptions &opts);
 
-// One-shot convenience for the MCP trigger_maintain tool: refreshes the
-// calibration baselines FIRST (fresh baselines drive the pass gates — a pass run
-// against stale baselines would gate at yesterday's medians), then runs
-// run_maintenance_pass with the refreshed Calibration (beta/tau preserved).
-// run_maintenance_pass itself ends with its own post-pass refresh (only when the
-// pass mutated), so the store stays calibrated after the pass. Returns the pass
-// result. Empty tree: refresh_baselines skips its write, run_maintenance_pass
-// persists the empty tree and returns an empty result.
+// One-shot convenience for the MCP trigger_maintain tool: runs
+// run_maintenance_pass with the calibration passed in (the passed-in/loaded cal —
+// beta/tau preserved). No pre-pass refresh: the baseline is the stable reference
+// from the last clean state, and only a component rebuild (Phase 4) re-derives
+// it. Returns the pass result. Empty tree: run_maintenance_pass persists the
+// empty tree and returns an empty result.
 MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embedder,
                                     const TargetLLM &llm, core::TreeStore &store,
                                     const core::Calibration &cal, const MaintainOptions &opts);

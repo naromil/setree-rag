@@ -44,10 +44,11 @@ class MaintenanceWorker;
 //   * trigger_maintain() -> ack / summary
 //     With a worker wired (phase 3), requests one asynchronous maintenance pass
 //     (worker->request_maintain()) and returns the ack "maintenance requested".
-//     Without a worker (test seam), runs maintain::trigger_maintain (baseline
-//     refresh, then one maintenance pass) against `tree`/`embedder`/`store`,
-//     then RELOADS the freshly-persisted baselines from the store into `calib`
-//     so subsequent retrieves use the refreshed medians. Requires the Target
+//     Without a worker (test seam), runs maintain::trigger_maintain (one
+//     maintenance pass gated on the calibration passed in — no pre-refresh)
+//     against `tree`/`embedder`/`store`, then RELOADS the baselines the store
+//     holds (persisted only by builds and component rebuilds) into `calib`.
+//     Requires the Target
 //     LLM: `llm` is the abstract maintain::TargetLLM (never the concrete
 //     OpenAiCompatibleLlm — the seam stays interface-typed); when the optional
 //     is disengaged the tool returns an isError result ("TargetLLM not
@@ -107,9 +108,9 @@ class MaintenanceWorker;
 // The maintenance pass runs under MaintainOptions{.epsilon = alpha_1 ·
 // fidelity_baseline} (ADR-0006 §2a) plus the locked v0 knobs (k_anchor=3, α=0.5,
 // λ_loss=λ_fid=2.0, resolution=1.0, min_component_size=5): the pass gates
-// (the maintenance gate) run on the baselines trigger_maintain refreshes internally
-// FIRST, while ε carries the in-memory calibration at handler entry (≤1 pass lag
-// — see mcp_server_tools.cpp). build wires the same ε into
+// (the maintenance gate) run on the calibration passed in — trigger_maintain no
+// longer refreshes internally — while ε carries the in-memory calibration at
+// handler entry (see mcp_server_tools.cpp). build wires the same ε into
 // SummarizeOptions.epsilon at its handler entry.
 void register_default_tools(
     setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,

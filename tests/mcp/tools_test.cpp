@@ -888,11 +888,12 @@ void run_trigger_maintain_disengaged() {
 }
 
 void run_trigger_maintain_engaged() {
-    // The G6 skewed fixture under the ADR-0021 pass: the lossy component
-    // {P, endpoints {L1, L2, D}} has 3 endpoints < min_component_size 5, so the
-    // structural phase SKIPS it (components_found=1, components_skipped=1,
-    // components_rebuilt=0); the fidelity leg then re-summarizes C1 (norm 5.0 > 0).
+    // The G6 skewed fixture under the new policy: trigger_maintain no longer
+    // refreshes the baselines, so the pass gates on the STALE (100, 100)
+    // calibration — nothing fires (all-zero result, no LLM calls), and the
+    // store keeps its seeded baselines.
     ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true, {"bad1", "bad2"});
+    fx.store.save_calibration_baselines(100.0F, 100.0F);  // mirror the served cal into the store
     CHECK(floats_close(fx.calib.loss_baseline, 100.0F),
           "precondition: the server serves stale baselines", "maintain engaged");
 
@@ -904,37 +905,35 @@ void run_trigger_maintain_engaged() {
           "an engaged trigger_maintain must succeed", "maintain engaged");
 
     const std::string summary = tool_text(response);
-    CHECK(summary.find("nodes_processed=3") != std::string::npos,
-          "2 component nodes + 1 re-summarized under the fresh (0, 0) baselines",
+    CHECK(summary.find("nodes_processed=0") != std::string::npos,
+          "the stale (100, 100) calibration must gate nothing", "maintain engaged");
+    CHECK(summary.find("components_found=0") != std::string::npos,
+          "no lossy component under the stale calibration", "maintain engaged");
+    CHECK(summary.find("components_skipped=0") != std::string::npos, "nothing skipped",
           "maintain engaged");
-    CHECK(summary.find("components_found=1") != std::string::npos,
-          "one lossy component (P's region)", "maintain engaged");
-    CHECK(summary.find("components_skipped=1") != std::string::npos,
-          "3 endpoints < min_component_size 5 -> skipped", "maintain engaged");
     CHECK(summary.find("components_rebuilt=0") != std::string::npos, "nothing rebuilt",
           "maintain engaged");
-    CHECK(summary.find("nodes_re_summarized=1") != std::string::npos, "C1's fidelity leg fires",
+    CHECK(summary.find("nodes_re_summarized=0") != std::string::npos, "nothing re-summarized",
           "maintain engaged");
     CHECK(summary.find("errors=0") != std::string::npos, "the pass must report no isolated errors",
           "maintain engaged");
 
-    CHECK(fx.llm.has_value() && fx.llm->call_count() == 1, "only C1's re-summarize calls the LLM",
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 0, "no gated node -> no LLM call",
           "maintain engaged");
 
-    // The handler reloads the freshly-persisted baselines into calib: the stale
-    // (100, 100) must be replaced by the medians the pass persisted (0, 0 — the
-    // skewed arena's post-pass medians).
-    CHECK(floats_close(fx.calib.loss_baseline, 0.0F),
-          "calib.loss_baseline must be reloaded from the store after the pass", "maintain engaged");
-    CHECK(floats_close(fx.calib.fidelity_baseline, 0.0F),
-          "calib.fidelity_baseline must be reloaded too", "maintain engaged");
+    // The handler reloads the baselines the pass persisted — the pass persisted
+    // nothing (no rebuild), so the store keeps the seeded (100, 100).
+    CHECK(floats_close(fx.calib.loss_baseline, 100.0F),
+          "calib.loss_baseline must stay at the stored (100, 100)", "maintain engaged");
+    CHECK(floats_close(fx.calib.fidelity_baseline, 100.0F),
+          "calib.fidelity_baseline must stay at the stored (100, 100)", "maintain engaged");
 
-    // The pass persisted: reopen the store and verify the arena round-trips with
-    // C1's rewritten summary.
+    // The pass persisted the tree: reopen the store and verify the arena
+    // round-trips unchanged.
     store::SqliteTreeStore reader(fx.db.path);
     const core::Tree loaded = reader.load_tree();
-    CHECK(!loaded.empty() && loaded.node(1).text == "bad1",
-          "the pass's end-of-pass save must round-trip C1's new summary", "maintain engaged");
+    CHECK(!loaded.empty() && loaded.node(1).text == "C1",
+          "the pass's end-of-pass save must round-trip the untouched arena", "maintain engaged");
 }
 
 // The ε-gate discriminator (slice B6) is covered at the summarize_subtree level
@@ -968,15 +967,17 @@ void run_trigger_maintain_epsilon_gate() {
         CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
               "nothing is re-summarized, so the LLM is never called", "maintain epsilon");
 
-        // The handler reloads the freshly-persisted baselines into calib. The
-        // pass's Phase 1 refresh persists the pre-pass medians (loss 0, fid 5);
-        // nothing mutated, so Phase 4 does not refresh again.
-        CHECK(floats_close(fx.calib.loss_baseline, 0.0F) &&
-                  floats_close(fx.calib.fidelity_baseline, 5.0F),
-              "the post-pass reload must expose the Phase-1 medians (0, 5)", "maintain epsilon");
+        // The handler reloads the baselines the pass persisted — the pass
+        // persisted nothing (no rebuild), so the store keeps its (1.0, 1.0)
+        // defaults.
+        CHECK(floats_close(fx.calib.loss_baseline, 1.0F) &&
+                  floats_close(fx.calib.fidelity_baseline, 1.0F),
+              "the post-pass reload must expose the store's (1.0, 1.0) defaults",
+              "maintain epsilon");
     }
 
-    // The stale-ε variant behaves identically (the ε gate is not exercised here).
+    // The stale-ε variant: the pass gates on the stale (100, 100) calibration,
+    // so P's loss leg does not fire — nothing is processed at all.
     {
         EpsilonFixture fx(kStaleCal, /*engage_llm=*/true, {"ok"},
                           /*alpha_1=*/1.0F);
@@ -986,8 +987,8 @@ void run_trigger_maintain_epsilon_gate() {
             "maintain epsilon stale");
         CHECK(!response.contains("error") && !is_tool_error(response),
               "an engaged trigger_maintain must succeed", "maintain epsilon stale");
-        CHECK(tool_text(response).find("nodes_processed=1") != std::string::npos,
-              "the pass still runs on fresh medians", "maintain epsilon stale");
+        CHECK(tool_text(response).find("nodes_processed=0") != std::string::npos,
+              "the stale (100, 100) calibration gates nothing", "maintain epsilon stale");
         CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
               "nothing is re-summarized under the stale ε too", "maintain epsilon stale");
     }
@@ -995,8 +996,8 @@ void run_trigger_maintain_epsilon_gate() {
 
 void run_trigger_maintain_extra_arguments_ignored() {
     // A bogus extra argument passes dispatch (unknown properties are ignored) and
-    // the pass still runs to completion — the same G6 skip + fidelity-leg result
-    // as run_trigger_maintain_engaged.
+    // the pass still runs to completion — the same all-zero result as
+    // run_trigger_maintain_engaged under the stale (100, 100) calibration.
     ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true, {"bad1", "bad2"});
     const nlohmann::json response = send(
         fx.server,
@@ -1004,10 +1005,10 @@ void run_trigger_maintain_extra_arguments_ignored() {
         "maintain extra arg");
     CHECK(!response.contains("error") && !is_tool_error(response),
           "an extra unknown argument must not block the pass", "maintain extra arg");
-    CHECK(tool_text(response).find("nodes_processed=3") != std::string::npos,
-          "the pass must still process the gated nodes", "maintain extra arg");
-    CHECK(tool_text(response).find("components_skipped=1") != std::string::npos,
-          "the lossy component is still skipped below the floor", "maintain extra arg");
+    CHECK(tool_text(response).find("nodes_processed=0") != std::string::npos,
+          "the pass must still run (gated nothing) with the extra argument", "maintain extra arg");
+    CHECK(tool_text(response).find("components_skipped=0") != std::string::npos,
+          "no lossy component under the stale calibration", "maintain extra arg");
 }
 
 // -----------------------------------------------------------------------------------

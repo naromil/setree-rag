@@ -364,14 +364,14 @@ void register_default_tools(
             // here and report its summary, exactly as before phase 3.
             // ε = α₁ · fidelity_baseline (ADR-0006 §2a), computed HERE from the
             // in-memory calib at lambda entry. calib is reloaded from the store
-            // after every mutation (build/insert refresh the baselines and the
-            // handlers reload), so ε carries the calibration from the LAST
-            // MUTATION's refresh. The pass's own gates (the maintenance gate) run
-            // on the medians trigger_maintain refreshes internally FIRST, and
-            // the pass's end-of-pass refresh (inside run_maintenance_pass)
-            // keeps the store calibrated after the pass. The caller supplies
-            // the concrete baseline-scaled ε (maintenance_pass contract —
-            // maintenance_pass.hpp).
+            // after every mutation (the handlers reload), so ε carries the
+            // calibration from the last clean-state refresh (a build or a
+            // component rebuild). The pass's own gates (the maintenance gate)
+            // run on the SAME calib — trigger_maintain no longer refreshes
+            // internally: the baseline is the stable reference from the last
+            // clean state, and only a component rebuild (Phase 4) re-derives
+            // it. The caller supplies the concrete baseline-scaled ε
+            // (maintenance_pass contract — maintenance_pass.hpp).
             const maintain::MaintainOptions opts{.epsilon = alpha_1 * calib.fidelity_baseline};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
@@ -418,9 +418,10 @@ void register_default_tools(
                 return mcp::McpToolResult{"insert queued", /*is_error=*/false};
             }
             // Synchronous fallback (no worker — the test seam): deterministic,
-            // no-LLM insertion; persists inside. The insert ends with a baseline
-            // refresh (mutation-driven calibration), so reload the
-            // freshly-persisted medians into calib for subsequent retrieves.
+            // no-LLM insertion; persists inside. The insert does NOT refresh the
+            // baselines (the baseline stays at the last clean-state reference),
+            // so the reload after is a harmless no-op reading whatever the store
+            // holds — kept so calib mirrors the store.
             std::lock_guard<std::mutex> lock(tree_mutex);
             const maintain::InsertResult result =
                 maintain::insert_leaf(tree, embedder, store, assertion);
@@ -522,13 +523,13 @@ void register_default_tools(
             // baselines. If write (2) throws, the store holds the new tree with
             // stale baselines while the in-memory `tree` is NOT adopted (the
             // exception propagates before the move below) — a partial-persistence
-            // window that self-heals on the next tree-modifying operation (which
-            // refreshes the baselines again). The exception still propagates
-            // uncaught (fail fast). Adopt the arena only on success (plain value
-            // move; ids stay stable, so `result.root` remains valid). The build
-            // ends with a baseline refresh (mutation-driven calibration), so
-            // reload the freshly-persisted medians into calib for subsequent
-            // retrieves.
+            // window that self-heals on the next build or component rebuild
+            // (which refreshes the baselines again). The exception still
+            // propagates uncaught (fail fast). Adopt the arena only on success
+            // (plain value move; ids stay stable, so `result.root` remains
+            // valid). The build ends with a baseline refresh (the last
+            // clean-state reference), so reload the freshly-persisted medians
+            // into calib for subsequent retrieves.
             maintain::BuildResult result =
                 maintain::build_tree(leaves, embedder, llm->get(), store, opts);
             tree = std::move(result.tree);

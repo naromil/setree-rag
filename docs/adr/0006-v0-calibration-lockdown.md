@@ -19,7 +19,7 @@ This ADR locks the full v0 calibration pool. The design is fully specced for v0 
 
 Two cross-cutting disciplines govern the calibration:
 
-1. **Scale-adaptivity via two auto-computed baselines, refreshed after every tree-modifying operation.** No absolute-scale constants hard-coded per embedder; calibrations that would otherwise need embedder-specific tuning instead reference one of two medians computed over internal nodes by the mutation-driven refresh.
+1. **Scale-adaptivity via two auto-computed baselines, refreshed from clean states.** No absolute-scale constants hard-coded per embedder; calibrations that would otherwise need embedder-specific tuning instead reference one of two medians computed over internal nodes by the refresh. *(Refresh cadence amended below: the baselines refresh at the end of full clean-tree builds and after component rebuilds — not after every mutation.)*
 2. **Local sibling-median framing for tree-internal gates.** RC3 sibling anomaly, RC2 post-summary floor: both compute medians over the candidate's own siblings at the same parent, not against global baselines. Apples-to-apples (loss-vs-loss, fidelity-vs-fidelity within the same parent context).
 
 ## Decisions
@@ -52,13 +52,13 @@ Where:
 - `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` is the use-time form of the node's scalar subtree-deviation metric: the DP loss `loss(P)` (ADR-0003 §4) stays the additive sum over levels and is consumed only per-level (see below).
 - `τ` is a **global per-deployment scalar**, tuned empirically. (G2) — not (G1) hard-coded, not (G3) per-node adaptive, not (G4) fully scale-free. (G4) full normalisation is explicitly deferred — optional future calibration ADR, not on the locked v0 roadmap.
 - `β` is a **unit-free scalar placeholder** (deferred to empirical tuning), normalised by `loss_baseline` so it does not need re-tuning when the embedder changes.
-- `loss_baseline = median({ per_level_loss(N) : N is an internal node visited by the last refresh })`, cached and refreshed as the automatic next step of every tree-modifying operation (build, insert, maintain; see §5 below).
+- `loss_baseline = median({ per_level_loss(N) : N is an internal node visited by the last refresh })`, cached and refreshed from the clean state — at the end of full `build_tree` builds and after a component rebuild (see §5 below and the refresh amendment at the end of this ADR).
 
 **Per-level loss at use time (Option B).** The DP loss stays the additive sum over levels — `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)` (ADR-0003 §4) — but every consumer normalizes it by the node's number of levels at use time: `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)`. Raw `loss(P)` is monotone in subtree depth (each level contributes a non-negative term to the sum), so an unnormalized baseline would be biased toward deep subtrees; the per-level form makes the baseline depth-fair — a shallow and a deep subtree with the same per-level deviation compare on equal footing. `subtree_depth` is already a stored field (ADR-0009 §3), so the normalization is pure arithmetic at use time. `fidelity_baseline` needs no such adjustment (‖fidelity‖ is already depth-independent).
 
 **Two corrections to the earlier (B-β) framing** (locked by the user during Q19):
 - `loss_baseline` is computed over **internal nodes ONLY** — not all nodes. Leaves have `fidelity(leaf) = 0` by definition (a leaf is its own representative; no children to drift from) and therefore `loss(leaf) = ||0|| + mean_i 0 = 0`. Including leaves in the median would drag the baseline toward 0 and make β trivially large.
-- `loss_baseline` is refreshed as the **automatic next step of every tree-modifying operation** (per ADR-0004 §3b's M4 model), NOT on a separate "rebuild pass." There is no separate rebuild in v0; build, insert, and maintain already refresh it as part of their flow.
+- `loss_baseline` is refreshed from the **clean state** — at the end of full clean-tree builds and after a component rebuild (amended below) — NOT as the automatic next step of every tree-modifying operation. There is no separate rebuild pass; build and the component rebuild in the maintenance pass are the refresh sites, and the maintenance pass refreshes only when it actually rebuilt a component.
 
 Alternatives rejected:
 - (G1) Hard-coded global τ: not tunable per deployment.
@@ -71,12 +71,12 @@ Alternatives rejected:
 The (Fb″) offset-aware template (ADR-0005 §3) takes three calibration parameters:
 
 **2a. ε — per-child fidelity floor (Eps2-restated).** ε = α₁ · `fidelity_baseline`, where:
-- `fidelity_baseline = median({ ||fidelity(N)|| : N is an internal node visited by the last refresh })`, cached and refreshed as the automatic next step of every tree-modifying operation (build, insert, maintain).
+- `fidelity_baseline = median({ ||fidelity(N)|| : N is an internal node visited by the last refresh })`, cached and refreshed from the clean state — at the end of full `build_tree` builds and after a component rebuild (refresh amendment below).
 - `α₁` is a **unitless scalar placeholder** (deferred to empirical tuning). The ε gate reads: a child `C_k` contributes anchors to the offset-aware prompt iff `||fidelity(C_k)|| ≥ α₁ · fidelity_baseline`.
 
 **Correction over the earlier (Eps2) framing** (locked by the user during Q20): the ε gate tests `||fidelity(C_k)||`, so its baseline should be the pure drift-magnitude distribution (`fidelity_baseline`), not the subtree-aggregated loss distribution (`loss_baseline`). Using `loss_baseline` as the gate reference would compare apples (node-only fidelity magnitude) to oranges (subtree-aggregated loss scaled by children's losses).
 
-This means every tree-modifying operation computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep after every mutation. The maintenance machinery doesn't get more expensive.
+This means the refresh computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep whenever the refresh runs (amended below: full builds and component rebuilds only). The maintenance machinery doesn't get more expensive.
 
 **2b. α — own-fidelity gate threshold (α1).** REMOVED (2026-08-24): the α-gate is removed with the anchor search narrowed to C_k's children scored by the raw summary embedding (ADR-0005 §3 amendment). No calibration value ships; the `α` row is dropped from the pool below.
 
@@ -144,8 +144,8 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 
 | Parameter | v0 value | Role | Refresh / Config |
 |---|---|---|---|
-| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score | auto-computed; refreshed after every tree-modifying operation (build, insert, maintain) |
-| `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | auto-computed; refreshed after every tree-modifying operation (build, insert, maintain) |
+| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score | auto-computed; refreshed at the end of full builds and after component rebuilds (clean-state refresh) |
+| `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | auto-computed; refreshed at the end of full builds and after component rebuilds (clean-state refresh) |
 | `τ` | none (optional) | per-child capability quality floor; default no floor — budget-only stopping (ADR-0017) | global per-deployment config, `std::optional<float>` |
 | `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score (per-child form — re-tuning pending, ADR-0017) | global, static (unit-free via loss normalisation) |
 | `α₁` | placeholder — defer to empirical | per-child fidelity floor ratio: ε = α₁ · fidelity_baseline | global, static (unit-free via fidelity normalisation) |
@@ -158,7 +158,7 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 | HNSW knobs | M=16, ef_construction=200, ef_search=50, k=32 | HNSW graph construction / search depth | lib-internal, not exposed |
 | `T_period_maintenance` | 5min | maintenance LLM pass cadence | per-deployment config |
 
-**Net: only `(α₁, β, τ)` need an empirical tuning step once the system runs on a real KB.** Everything else either ships at a defensible default or auto-adapts via the mutation-driven refresh.
+**Net: only `(α₁, β, τ)` need an empirical tuning step once the system runs on a real KB.** Everything else either ships at a defensible default or auto-adapts via the clean-state refresh.
 
 ## What stays locked from earlier ADRs
 
@@ -183,11 +183,11 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 
 ## Consequences
 
-1. **Only three parameters need empirical tuning (`α₁, β, τ`).** Everything else ships at a defensible default or auto-adapts via the mutation-driven refresh. This is a small calibration surface — a single empirical tuning pass can lock all three concurrently.
+1. **Only three parameters need empirical tuning (`α₁, β, τ`).** Everything else ships at a defensible default or auto-adapts via the clean-state refresh. This is a small calibration surface — a single empirical tuning pass can lock all three concurrently.
 
-2. **Embedder swaps don't trigger recalibration of β or α₁.** Both are normalised by auto-computed baselines (`loss_baseline`, `fidelity_baseline`) that re-derive on the next mutation's refresh after an embedder change. Only `τ` is potentially embedder-sensitive (because the un-normalised fidelity direction can shift scale when the embedder changes); for v0 this is acceptable under (G2)'s per-deployment tuning model.
+2. **Embedder swaps don't trigger recalibration of β or α₁.** Both are normalised by auto-computed baselines (`loss_baseline`, `fidelity_baseline`) that re-derive on the next clean-state refresh after an embedder change (a full build or a component rebuild). Only `τ` is potentially embedder-sensitive (because the un-normalised fidelity direction can shift scale when the embedder changes); for v0 this is acceptable under (G2)'s per-deployment tuning model.
 
-3. **The two mutation-refresh medians are the calibration substrate.** One refresh walk produces both `loss_baseline` and `fidelity_baseline` as side-effects; both cache cleanly between mutations. This means capability and offset-aware decisions share the same calibration source — they don't drift apart from each other.
+3. **The two refresh medians are the calibration substrate.** One refresh walk produces both `loss_baseline` and `fidelity_baseline` as side-effects; both cache cleanly between refresh events. This means capability and offset-aware decisions share the same calibration source — they don't drift apart from each other.
 
 4. **Maintenance is fully metric-gated.** Every maintainer action (re-summarize or re-cluster) is a response to a concrete metric breach. No LLM-judgement in any trigger; the LLM only generates content once a metric has invoked it. (This consequence was already stated in ADR-0005 §6 Consequence 1; this ADR fills in the concrete metric formulas that ADR-0005 left as placeholders.)
 
@@ -203,7 +203,7 @@ None at the ADR level. The three empirical placeholders (`α₁, β, τ`) are de
 - ADR-0003 Open Questions "Threshold τ and β calibration" — resolved by this ADR §1.
 - ADR-0005 §3 — offset-aware summarizer template (this ADR calibrates its ε, α, k_anchor).
 - ADR-0005 §4 — RC4 state-machine (this ADR calibrates its anomaly-multiplier, N, k_min, re-summary floor).
-- ADR-0005 §5 — query-time latency budget (the mutation-driven baseline refresh here is the cheaper tier — arithmetic-only, no LLM; the 5min maintenance cadence is the expensive tier; both consistent with L4).
+- ADR-0005 §5 — query-time latency budget (the clean-state baseline refresh here is the cheaper tier — arithmetic-only, no LLM; the maintenance cadence is the expensive tier; both consistent with L4).
 - ADR-0004 §2b — arity ≤ 7 hard cap (removed by ADR-0017; the merge floor it bounded is removed by ADR-0020).
 - RUMS (Fisher et al., arXiv 2604.14473, 2026) — Pearson ceiling warning; motivates the conservative threshold-model choice (G2 rather than (G4) scale-free).
 
@@ -223,7 +223,7 @@ Date: 2026-08-08
 
 ADR-0006 §2a left α₁ as an empirical placeholder with no shipped value. Slice B6 ships the static-config default **α₁ = 1.0** (`calibration.alpha_1` in the startup JSON, CLI > file > defaults) and wires it into the MCP `trigger_maintain` handler: the summarizer ε is now computed as **ε = α₁ · fidelity_baseline** from the live in-memory calibration at handler entry — previously the handler ran `MaintainOptions{}`, which defaulted ε to 0.0.
 
-1. **Behavior change on pass 1 after boot.** With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last mutation's refresh medians. The ≤1 pass lag is KEPT deliberately: `trigger_maintain` refreshes the baselines internally first — the pass's own gates run on fresh medians, while ε carries the calibration from the last mutation's refresh (the calibration is reloaded after every tree-modifying operation, so ε is never more than one mutation stale).
+1. **Behavior change on pass 1 after boot.** With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last clean-state refresh's medians. *(Amended with the refresh policy below: `trigger_maintain` no longer refreshes the baselines internally — the pass runs against the stored clean-state calibration, so ε and the pass's own gates read the same stable baselines; the "≤1 pass lag" framing is superseded.)*
 2. **α₁ remains an empirical placeholder in value.** 1.0 is the shipped default, overridable per deployment via config; the eventual calibration pass (ADR-0006 Consequence 1) can change it with no code change.
 3. **No maintain-library API change.** ε stays caller-supplied per `maintain_subtree.hpp` (the `MaintainOptions.epsilon` field); only the app-side handler computes the calibrated form.
 
@@ -246,16 +246,31 @@ The E15 benchmark harness (`apps/benchmark`, `setr-benchmark`) now measures the 
 
 Date: 2026-08-22
 
+> **Superseded 2026-08-24 (clean-state refresh below):** the refresh cadence is now clean-state only — `refresh_baselines` runs at the end of full `build_tree` builds and after a component rebuild in `run_maintenance_pass` Phase 4 (only when `components_rebuilt > 0`). It no longer runs after `insert_leaf`, at pass start, or in the `trigger_maintain` pre-pass. This text is retained as the record of the mutation-driven policy.
+
 `loss_baseline` and `fidelity_baseline` are no longer refreshed on a periodic 30s walk. They are now refreshed as the **automatic next step of every tree-modifying operation**: `refresh_baselines` runs at the end of `build_tree`, `insert_leaf`, and `run_maintenance_pass`. `trigger_maintain` keeps its pre-pass refresh so the pass's own gates run on fresh medians.
 
 1. **The 30s periodic walk is removed.** It never existed in code — `refresh_baselines`' only caller was `trigger_maintain`. Baselines now refresh exactly when the tree changes, which is when calibration-relevant medians can shift; a quiet tree needs no refresh.
 2. **The 5-minute maintenance cadence remains host-driven.** `run_maintenance_pass` stays on the host-owned 5min cadence (per-deployment config, ADR-0004 §3b / slice 4e); it is unchanged except that it now ends by refreshing the baselines.
 3. **ε and the capability score always read post-mutation medians.** Because every build/insert/maintain ends with a refresh, the stored calibration is never older than the last mutation; capability and offset-aware decisions share one fresh calibration source.
 
-**Failure window: the baseline refresh is a second store write after `save_tree`.** The end-of-operation refresh runs after `store.save_tree` has already succeeded, so its calibration write is a second store write. If `save_calibration_baselines` throws — rare, same SQLite file, so disk-full/I/O only — the tree is persisted with stale baselines and the caller's in-memory tree state diverges from what the store persisted (the exception propagates). This partial-persistence divergence self-heals on the next tree-modifying operation, which refreshes the baselines again; fail-fast propagation is intentional and unchanged.
+**Failure window: the baseline refresh is a second store write after `save_tree`.** The refresh runs after `store.save_tree` has already succeeded — at the end of a build, and after the end-of-pass save when a pass rebuilt a component — so its calibration write is a second store write. If `save_calibration_baselines` throws — rare, same SQLite file, so disk-full/I/O only — the tree is persisted with stale baselines and the caller's in-memory tree state diverges from what the store persisted (the exception propagates). This partial-persistence divergence self-heals on the next clean-state refresh (a full build or a component rebuild), which refreshes the baselines again; fail-fast propagation is intentional and unchanged.
 
 ## Amendment (α removed — anchor search narrowed)
 
 Date: 2026-08-24
 
 The `α` calibration parameter (§2b, the calibration table row, and the "What stays locked" reference) is removed. The anchor search now walks C_k's children only and scores them by the raw summary embedding `cos(emb(X), fidelity(C_k))` (ADR-0005 §3 amendment), which makes the α-gate redundant. `ε` and `k_anchor` are unchanged; `α₁` (the ε ratio) is untouched — it remains the separate ε = α₁ · fidelity_baseline floor.
+
+## Amendment (clean-state baseline refresh): stable baselines, uniform-degradation gate
+
+Date: 2026-08-24
+
+`refresh_baselines` now runs at exactly **two** sites: (1) the end of a full clean-tree `build_tree` — unchanged; and (2) after a component rebuild in `run_maintenance_pass` Phase 4, and ONLY when `components_rebuilt > 0` (a pass that only re-summarized does not refresh). It NO LONGER runs after `insert_leaf`, at `run_maintenance_pass` Phase 1 (pass start), or in the `trigger_maintain` pre-pass.
+
+1. **The baselines are a stable reference from the last clean state.** The maintenance gate is purely relative — `per_level_loss(P) > λ_l · loss_baseline` (λ_l = 2.0) and `||fidelity(P)|| > λ_f · fidelity_baseline` (λ_f = 2.0) — so the old refresh-after-every-mutation policy let the baseline chase degradation: under uniform degradation ("the whole tree rots evenly"), per-level loss and ‖fidelity‖ rise together, the ratios to the freshly refreshed baselines stay put, and the gate never breaches. A stable baseline closes the hole: as the tree degrades uniformly, `per_level_loss` rises relative to the fixed baseline until eventually every node breaches the gate — the whole tree becomes one component — the existing component-rebuild mechanism (ADR-0021) rebuilds it, and Phase 4 refreshes the baselines to the new clean state. Self-correcting; no new machinery.
+2. **`insert_leaf` no longer refreshes.** An insert is a local single-path change; refreshing the global medians after every insert is what let the baselines creep with the accumulated drift. The calibration now stays frozen between clean states.
+3. **No pass-start refresh and no `trigger_maintain` pre-pass.** The pass gates on the calibration-in — the stored clean-state baselines. A pass that recomputes its own reference before measuring would judge the tree against itself and the uniform-degradation hole returns. `trigger_maintain` is now a thin wrapper: run the pass against the stored calibration.
+4. **Phase 4 refreshes only when `components_rebuilt > 0`.** A pass that only re-summarized (the fidelity leg) changed content, not structure — there is no new clean state — so the baselines stay put. Content work must not move the gate reference.
+
+**A drift-triggered full-tree rebuild mechanism is explicitly deferred** — it remains future work, not a planned v0 path. The self-correction above runs entirely through the existing component-rebuild machinery; no new trigger is being added.

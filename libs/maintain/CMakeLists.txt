@@ -11,9 +11,11 @@
 # deferred, RC2 re-summary floor with restructure escalation) plus the
 # maintenance gate and the post-order maintenance_sweep walk — and the
 # host-facing pass layer (slice 4e, ADR-0004 §3b / ADR-0006 §3): the
-# mutation-driven calibration-baseline refresh (lower-middle medians over
-# internal nodes), and the 5min
-# run_maintenance_pass cadence with per-node runtime-error isolation and a single
+# clean-state calibration-baseline refresh (lower-middle medians over
+# internal nodes, at the end of full clean builds and after a component
+# rebuild), and the event-driven
+# run_maintenance_pass (ADR-0021 — no routine 5-minute cadence) with per-node
+# runtime-error isolation and a single
 # end-of-pass save_tree (plus the trigger_maintain convenience). The maintainers
 # depend only on core's abstract Embedder/TreeStore/TargetLLM interfaces (the
 # concrete store is injected by the caller), so just as setr_store binds

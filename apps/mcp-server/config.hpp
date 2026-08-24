@@ -20,7 +20,8 @@ namespace setr::app {
 //   }
 //
 // The dynamic baselines (loss_baseline, fidelity_baseline) are NOT config — they
-// live in the store's calibration table, refreshed by the maintenance walk
+// live in the store's calibration table, refreshed by maintain's refresh at the
+// end of build_tree and after a component rebuild in run_maintenance_pass
 // (ADR-0007 Decision 6). λ_loss/λ_fid stay locked in MaintainOptions defaults;
 // the B5 addition is exactly one key — `resolution` — still rejected by the
 // strict schema until slice B5 lands.

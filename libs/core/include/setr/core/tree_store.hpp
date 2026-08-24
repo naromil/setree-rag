@@ -27,9 +27,9 @@ class TreeStore {
     virtual Tree load_tree() const = 0;
 
     // Persist the calibration baselines (loss_baseline, fidelity_baseline). Maintain's
-    // mutation-driven refresh writes these — at the end of every tree-modifying
-    // operation (build_tree, insert_leaf, run_maintenance_pass); core reads them per
-    // capability call.
+    // refresh writes these at the end of build_tree (a full clean build) and after a
+    // component rebuild in run_maintenance_pass (components_rebuilt > 0); core reads
+    // them per capability call.
     virtual void save_calibration_baselines(float loss_baseline, float fidelity_baseline) = 0;
 
     // Returns the stored baselines as (loss_baseline, fidelity_baseline). If none are

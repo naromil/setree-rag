@@ -1,18 +1,18 @@
 // maintenance_pass tests (ADR-0021) — the host-facing pass layer: the
-// mutation-driven calibration-baseline refresh (lower-middle medians over
-// internal nodes, persisted via the store) and the 4-phase drain pass
-// (run_maintenance_pass) with per-node runtime-error isolation and a single
-// end-of-pass save, plus the trigger_maintain refresh-then-pass convenience.
+// calibration-baseline refresh (lower-middle medians over internal nodes,
+// persisted via the store) and the 4-phase drain pass (run_maintenance_pass)
+// with per-node runtime-error isolation and a single end-of-pass save, plus the
+// trigger_maintain convenience.
 //
 // The pass (ADR-0021 procedure) is a 4-phase drain:
-//   Phase 1 — refresh_baselines (always).
+//   Phase 1 — no refresh: the pass gates on the calibration passed in.
 //   Phase 2 — structural phase: find_components (top-down, topmost-first,
 //     loss-leg-only membership) then rebuild_component for each component at or
 //     above min_component_size (default 5); below the floor the component is
 //     skipped and retried next event.
 //   Phase 3 — whole-tree compute_fidelity_loss FIRST, then
 //     re_summarize_fidelity_pass (bottom-up, fidelity-leg gated).
-//   Phase 4 — refresh_baselines only if the pass mutated.
+//   Phase 4 — refresh_baselines only if components_rebuilt > 0.
 // MaintainPassResult = {nodes_processed, components_found, components_rebuilt,
 //   components_skipped, nodes_re_summarized, errors}.
 //
@@ -886,9 +886,12 @@ void run_maintenance_pass_rebuild() {
         FakeLLM llm({"s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9"});
         const core::Calibration cal{1.0F, 1.0F, 1.0F, 1.0F};
         const maintain::MaintainOptions opts;
+        // The pass gates on the calibration passed in (no Phase 1 refresh), so
+        // pass the tree's fresh medians — the gate must fire on them.
+        const core::Calibration fresh_cal = maintain::refresh_baselines(tree, store, cal);
 
         const maintain::MaintainPassResult res =
-            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
+            maintain::run_maintenance_pass(tree, emb, llm, store, fresh_cal, opts);
 
         CHECK(res.components_found == 1, "one lossy component (P)", "g3b");
         CHECK(res.components_rebuilt == 1, "P's 8-leaf component is rebuilt", "g3b");
@@ -934,11 +937,11 @@ void run_maintenance_pass_rebuild() {
 }
 
 // -----------------------------------------------------------------------------------
-// G3c — mutation-driven calibration (ADR-0006 §1/§2a): run_maintenance_pass's
-// Phase 1 always refreshes, so after a pass over a REAL store the store holds the
-// tree's fresh medians (not the (1.0, 1.0) defaults).
+// G3c — the pass does NOT refresh the baselines: run_maintenance_pass gates on
+// the calibration passed in, so after a pass over a REAL store with a stale
+// (100, 100) cal the store keeps its (1.0, 1.0) defaults.
 // -----------------------------------------------------------------------------------
-void run_maintenance_pass_refreshes_baselines() {
+void run_maintenance_pass_does_not_refresh_baselines() {
     const TempDb db;
     {
         store::SqliteTreeStore store(db.path);
@@ -968,12 +971,11 @@ void run_maintenance_pass_refreshes_baselines() {
               "the stale calibration must gate nothing", "g3c");
         CHECK(llm.call_count() == 0, "no gated node -> no LLM call", "g3c");
 
-        // Phase 1 always refreshes: the store holds the tree's fresh medians —
-        // per-level losses {1/3, 1.0, 2.0} (depths root=2, A=1, B=1) -> lower-middle
-        // median 1.0; norms {0.5, 1.5, 2.5} -> median 1.5.
+        // The pass no longer refreshes: the store keeps the (1.0, 1.0) defaults —
+        // nothing was ever written.
         const auto stored = store.load_calibration_baselines();
-        CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.5F),
-              "Phase 1 must persist the refreshed medians (1.0, 1.5)", "g3c");
+        CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.0F),
+              "the pass must not refresh the baselines — the store keeps defaults", "g3c");
     }
 }
 
@@ -994,9 +996,12 @@ void run_per_node_error_isolation() {
         FakeLLM llm({"s1", "s2", "!!!THROW!!!"});
         const core::Calibration cal{1.0F, 1.0F, 1.0F, 1.0F};
         const maintain::MaintainOptions opts;
+        // The pass gates on the calibration passed in (no Phase 1 refresh), so
+        // pass the tree's fresh medians — the gate must fire on them.
+        const core::Calibration fresh_cal = maintain::refresh_baselines(tree, store, cal);
 
         const maintain::MaintainPassResult res =
-            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
+            maintain::run_maintenance_pass(tree, emb, llm, store, fresh_cal, opts);
 
         CHECK(res.errors == 1, "P's summarize runtime_error must be isolated and counted", "g4");
         CHECK(res.components_rebuilt == 1, "the rebuild still runs", "g4");
@@ -1053,11 +1058,12 @@ void run_corruption_propagates() {
 }
 
 // -----------------------------------------------------------------------------------
-// G6 — trigger_maintain: refresh the baselines FIRST, then run the pass with the
-// fresh calibration (a stale 100/100 calibration would gate nothing).
+// G6 — trigger_maintain: the pass gates on the calibration passed in — no
+// pre-refresh. A stale (100, 100) calibration gates nothing: all-zero result,
+// no LLM calls, and the store keeps its defaults.
 // -----------------------------------------------------------------------------------
 
-void run_trigger_maintain_refresh_then_pass() {
+void run_trigger_maintain_does_not_refresh_baselines() {
     const TempDb db;
     {
         store::SqliteTreeStore store(db.path);
@@ -1073,33 +1079,27 @@ void run_trigger_maintain_refresh_then_pass() {
         const maintain::MaintainPassResult res =
             maintain::trigger_maintain(tree, emb, llm, store, stale, maintain::MaintainOptions{});
 
-        // The refreshed medians: losses {0, 0, 2.5, 5.0} -> lower-middle 0;
-        // norms {0, 0, 0, 5.0} -> 0. Under the stale 100/100 calibration nothing
-        // would fire; under (0, 0) C1 (loss 5.0) and P (loss 2.5) are gated.
+        // trigger_maintain no longer refreshes: the pass gates on the passed-in
+        // (100, 100) calibration, so nothing fires — all-zero result, no LLM
+        // calls, and the store keeps its (1.0, 1.0) defaults (nothing written).
         const auto stored = store.load_calibration_baselines();
-        CHECK(!(floats_close(stored.first, 100.0F) && floats_close(stored.second, 100.0F)),
-              "the stale baselines must be overwritten by the refresh", "g6");
-        CHECK(floats_close(stored.first, 0.0F) && floats_close(stored.second, 0.0F),
-              "the store must hold the fresh medians (0, 0)", "g6");
+        CHECK(floats_close(stored.first, 1.0F) && floats_close(stored.second, 1.0F),
+              "the store must keep the (1.0, 1.0) defaults — no refresh happened", "g6");
 
-        // The lossy component {P, endpoints {L1, L2, D}} has 3 endpoints < 5, so
-        // the structural phase skips it; the fidelity leg re-summarizes C1.
-        CHECK(res.components_found == 1, "one lossy component (P's region)", "g6");
-        CHECK(res.components_skipped == 1, "3 endpoints < min_component_size 5 -> skipped", "g6");
-        CHECK(res.components_rebuilt == 0, "nothing rebuilt", "g6");
-        CHECK(res.nodes_processed == 3, "2 component nodes + 1 re-summarized", "g6");
-        CHECK(res.nodes_re_summarized == 1, "C1's fidelity leg fires", "g6");
-        CHECK(res.errors == 0, "no isolated errors", "g6");
-        CHECK(llm.call_count() == 1, "only C1's re-summarize calls the LLM", "g6");
-        CHECK(tree.node(1).text == "bad1", "C1's re-summarized draft is stored", "g6");
-        CHECK(tree.node(0).text == "P", "P is untouched", "g6");
+        CHECK(res.components_found == 0 && res.components_skipped == 0 &&
+                  res.components_rebuilt == 0 && res.nodes_processed == 0 &&
+                  res.nodes_re_summarized == 0 && res.errors == 0,
+              "the stale (100, 100) calibration must gate nothing", "g6");
+        CHECK(llm.call_count() == 0, "no gated node -> no LLM call", "g6");
+        CHECK(tree.node(1).text == "C1", "the tree must be untouched", "g6");
     }
 
+    // The end-of-pass save still persists the (untouched) tree.
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
     CHECK(!loaded.empty() && node_count(loaded) == 8,
           "the pass result must be persisted (8-node arena)", "g6");
-    CHECK(loaded.node(1).text == "bad1", "the persisted tree must carry C1's new summary", "g6");
+    CHECK(loaded.node(1).text == "C1", "the untouched tree must round-trip", "g6");
 }
 
 // The healthy-tree control: a genuinely healthy arena (root own_embedding = mean of
@@ -1170,10 +1170,12 @@ void run_acceptance_rebuild_partition_matches_build() {
               "the drifted region A must be the single topmost lossy component", "accept");
         CHECK(comps[0].endpoints.size() == 7, "A must have 7 leaf endpoints", "accept");
 
-        // Run the pass: A's component (7 endpoints >= 5) is rebuilt.
+        // Run the pass: A's component (7 endpoints >= 5) is rebuilt. The pass
+        // gates on the calibration passed in (no Phase 1 refresh), so pass the
+        // `fresh` baselines the test computed — the gate must fire on them.
         FakeLLM llm({"s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10"});
         const maintain::MaintainPassResult res =
-            maintain::run_maintenance_pass(tree, emb, llm, store, cal, opts);
+            maintain::run_maintenance_pass(tree, emb, llm, store, fresh, opts);
         CHECK(res.components_found == 1 && res.components_rebuilt == 1,
               "A's component must be rebuilt", "accept");
 
@@ -1211,10 +1213,10 @@ int main() {
     run_refresh_baselines_empty_and_leaf_only();
     run_maintenance_pass_end_to_end();
     run_maintenance_pass_rebuild();
-    run_maintenance_pass_refreshes_baselines();
+    run_maintenance_pass_does_not_refresh_baselines();
     run_per_node_error_isolation();
     run_corruption_propagates();
-    run_trigger_maintain_refresh_then_pass();
+    run_trigger_maintain_does_not_refresh_baselines();
     run_maintenance_pass_healthy_tree_untouched();
     run_acceptance_rebuild_partition_matches_build();
 

@@ -32,7 +32,8 @@ The redesigned workflow, event-driven, with the maintainer as a separate process
 
 [maintainer] drain loop (runs until the queue is empty):
   pass:
-    1. refresh_baselines                          (always)
+    1. — no refresh at pass start: the pass gates on the stored
+       clean-state baselines (the calibration-in; amended below)
     2. structural phase (top-down, LLM-free):
        for each lossy node P, topmost-first, not yet claimed by a component:
          traverse P's subtree:
@@ -54,8 +55,11 @@ The redesigned workflow, event-driven, with the maintainer as a separate process
     3. summarization phase (bottom-up, LLM-bound):
        summarize the new internal nodes + P (its children changed)
        whole-tree fidelity re-summarization (RC2 floor rule)
-    4. refresh_baselines (only if the pass mutated)
+    4. refresh_baselines (only when a component was rebuilt —
+       components_rebuilt > 0)
 ```
+
+> **Amended 2026-08-24 (clean-state baselines — ADR-0006):** step 1's pass-start refresh is **removed** — the pass gates on the calibration-in (the stored clean-state baselines), so the gate never recomputes its own reference before measuring. Step 4 refreshes **only when `components_rebuilt > 0`** — a pass that only re-summarized changed content, not structure, and leaves the gate reference untouched. The baselines are a stable reference from the last clean state: under uniform degradation, per_level_loss rises relative to the fixed baseline until every node breaches the gate, the whole tree becomes one component, the rebuild's Phase-4 refresh resets the reference, and the system self-corrects. `insert_leaf` no longer refreshes; the `trigger_maintain` pre-pass refresh is removed.
 
 > **Amended 2026-08-23 (implementation — Phases 1–5):** step 3's driver changed. The whole-tree fidelity leg is now triggered by the **fidelity-leg-only rule** — re-summarize P iff `‖fidelity(P)‖ > λ_f · fidelity_baseline` (the fidelity leg of the `needs_maintenance` gate, ADR-0006 §3), NOT the RC2 floor rule (see the Decision 7 amendment below). A whole-tree `core::compute_fidelity_loss(tree, d_emb)` runs before the fidelity pass so it gates on fresh fidelity. `MaintainPassResult` is now `{nodes_processed, components_found, components_rebuilt, components_skipped, nodes_re_summarized, errors}`; the RC2/`restructure_pending` machinery is retired.
 
@@ -175,7 +179,7 @@ After the workflow converges — the queue drained, the last pass finished, the 
 
 2. **RC4 step 3 becomes the whole-tree fidelity leg.** The old N=2 escalation (`restructure_needed` + flagged percolation) is replaced by the whole-tree fidelity re-summarization — triggered by the **fidelity-leg-only rule** (`‖fidelity(P)‖ > λ_f · fidelity_baseline`), not the RC2 floor rule (Decision 7 amendment, 2026-08-23). The `restructure_pending` channel in `MaintainPassResult` (`libs/maintain/include/setr/maintain/maintenance_pass.hpp`) is retired; the result is now `{nodes_processed, components_found, components_rebuilt, components_skipped, nodes_re_summarized, errors}`.
 
-3. **The routine 5-minute cadence is gone.** No `T_period` timer; the staleness check is the only periodic component. `refresh_baselines` after every tree-modifying operation is unchanged (ADR-0006 slice B7).
+3. **The routine 5-minute cadence is gone.** No `T_period` timer; the staleness check is the only periodic component. The baseline refresh is no longer mutation-driven (ADR-0006 clean-state amendment): it runs at the end of full clean-tree builds and, in this pass, only after a component rebuild — Phase 4 refreshes only when `components_rebuilt > 0`.
 
 4. **The maintainer is an in-process worker thread.** *(Amended 2026-08-23 — the original "separate process" consequence is superseded by the in-process queue + drain-loop worker thread, Decision 4 amendment.)* The worker thread owns the drain loop and is the sole writer to the tree; the server thread enqueues mutations and never mutates directly. This changes the deployment topology (architecture.md §4) — a single process, no IPC — and trades crash isolation for simplicity.
 
@@ -204,7 +208,7 @@ After the workflow converges — the queue drained, the last pass finished, the 
 ## Cross-references
 
 - **ADR-0004 §3b/§3c** — the dual re-summary trigger (periodic leg replaced by the queue/staleness, Decision 8; threshold leg replaced by churn + divergence, Decision 2); the RC4 re-cluster authority (superseded by Decisions 1/5/9).
-- **ADR-0004 slice 4e** — host-owned scheduling: the 5-minute timer (item 1) and the `run_maintenance_pass` cadence (item 4) are superseded; `refresh_baselines` (item 2) is unchanged and remains a drain phase.
+- **ADR-0004 slice 4e** — host-owned scheduling: the 5-minute timer (item 1) and the `run_maintenance_pass` cadence (item 4) are superseded; `refresh_baselines` (item 2) is amended — no longer mutation-driven, it runs at the end of full clean builds and after a component rebuild (Phase 4, `components_rebuilt > 0`).
 - **ADR-0004 Open Question "Full periodic rebuild policy"** — resolved by this ADR: the rebuild entry point is the component rebuild (Decision 9), not a periodic full-tree rebuild.
 - **ADR-0005 §4 / slice 4d / slice 4f** — RC4 re-cluster authority and the slice-4d amendment (flatten/regroup) are superseded; slice 4f's "deep persistent mess is a full-rebuild candidate" is realized by the component rebuild.
 - **ADR-0006 §3/§5** — k_min (locked at 5) and T_period (the routine 5-minute pass) are superseded; the RC2 floor rule (ADR-0006 §3c) is superseded as the whole-tree fidelity driver by the fidelity-leg-only trigger (Decision 7 amendment, 2026-08-23).
