@@ -4,6 +4,7 @@
 **Date:** 2026-08-06
 **Source:** V0 implementation session (ses_05a7 continuation) — slice-grilling + implementation records
 **Resolves:** ADR-0006 §4's open implementation question (which Leiden engine ships in v0).
+**Amended by:** ADR-0022 (the contract gains `forced_groups` / `forced_self_weights` for the constrained full-dissolution rebuild)
 
 ## Context
 
@@ -13,7 +14,7 @@ ADR-0006 §4 (HC2) locked Leiden as the clustering engine for the initial build 
 
 ### 1. Interface
 
-`leiden_communities(const Graph&, float resolution) → std::vector<std::size_t>` — partition[v] = community id, dense 0..K-1, communities connected, deterministic (same input → same output), guaranteed termination.
+`leiden_communities(const Graph&, float resolution) → std::vector<std::size_t>` — partition[v] = community id, dense 0..K-1, communities connected, deterministic (same input → same output), guaranteed termination. ADR-0022 extends the contract with two optional channels used by the constrained full-dissolution rebuild: `forced_groups` (must-link — members of a forced group are never split or merged away) and `forced_self_weights` (a per-vertex self-loop weight carrying a reproduced subtree's internal cohesion forward, so a heavy cohesive endpoint resists merging into a light cluster).
 
 ### 2. Modularity-gain math
 

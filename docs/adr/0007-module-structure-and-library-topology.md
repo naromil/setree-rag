@@ -13,9 +13,7 @@ The grilling sessions locked the full design across ADR-0001..0006: fidelity as 
 
 ### 1. Name: Selective Expansion Tree (SETree)
 
-*(History)* This ADR originally recorded the algorithm's rename from its earlier working title. The name encodes the core design: expansion from generic context to specific detail decided at query time by need. It literally contains "Expansion", is composed of common words (RAPTOR-style), and is not a rare-word coinage. It applies to human-readable text (README intro, CONTEXT.md heading + intro, ADR titles).
-
-**Realigned (2026-08-13):** the product name is **Selective Expansion Tree (SETree)** — short "SETree" — and the code identifiers have been realigned to match: code slug `setr` (CMake targets `setr_core`, namespaces `setr::core`, include tree `libs/*/include/setr/`, binaries `setr-*`, env prefix `SETR_`). The earlier note that code identifiers would keep the old slug "for now" is superseded by this realignment; no identifier keeps the old slug, with the documented exceptions in CONTEXT.md (Code mapping).
+The product name is **Selective Expansion Tree (SETree)** — short "SETree" — and the code identifiers are realigned to match: code slug `setr` (CMake targets `setr_core`, namespaces `setr::core`, include tree `libs/*/include/setr/`, binaries `setr-*`, env prefix `SETR_`). The name encodes the core design: expansion from generic context to specific detail decided at query time by need. It literally contains "Expansion", is composed of common words (RAPTOR-style), and is not a rare-word coinage. It applies to human-readable text (README intro, CONTEXT.md heading + intro, ADR titles). No identifier keeps the old slug, with the documented exceptions in CONTEXT.md (Code mapping).
 
 ### 2. Packaging shape — library-first, two deployment shapes
 
@@ -24,7 +22,7 @@ The project is **library-first**, not application-first: the library is the unit
 1. **Host-embedding:** auto-injection of the retrieved context on every user prompt in supported AI chats (a host app links the library and calls the per-prompt retrieval API).
 2. **MCP server:** the library is wrapped as an MCP (Model Context Protocol) server exposing the retrieval as a tool.
 
-Both are thin consumers of the same library. The query API must therefore be callable per-prompt by a host AND exposable as an MCP tool — a clean synchronous `retrieve(prompt, budget) -> tree cut` surface, plus a wrapper layer (host-injection adapter + MCP server) outside the algorithmic core.
+Both are thin consumers of the same library. The query API must therefore be callable per-prompt by a host AND exposable as an MCP tool — a clean synchronous `retrieve(prompt, budget) -> tree cut` surface, plus a wrapper layer (host-injection adapter + MCP server) outside the algorithmic core. The MCP server's tool surface is the seven-tool set described in Decision 11.
 
 Rejected: application-first (daemon/service over IPC) as the primary shape — the extraction path is a callable request→response and the in-process embedder default points to a library boundary.
 
@@ -43,7 +41,7 @@ libs/
   embed/     → setr_embed    (Embedder impls; L1 in-process ONNX Runtime default; L2/L3 behind config)  — links core
   store/     → setr_store    (SQLite TreeStore impl: schema, migrations, prepared statements)  — links core
   maintain/  → setr_maintain (HNSW-Leiden build; insert_leaf; RC4 state-machine; (Fb″) offset-aware summarizer; maintenance pass + baseline refresh; TargetLLM interface + impls)  — links core+embed+store, never reversed
-  mcp/       → setr_mcp      (MCP server: retrieve + trigger_maintain tools)
+  mcp/       → setr_mcp      (MCP server: the seven-tool surface of Decision 11)
 apps/
   playground/                    (the old src/main.cpp demo — moved here)
   mcp-server/                    (future: MCP server app linking libs/mcp)
@@ -57,14 +55,10 @@ Tree persistence is **SQLite** (embedded DB), not snapshot-to-RAM. Chosen for in
 
 ### 6. Calibration config placement
 
-- **Static placeholders** (τ, β, α₁) → **config file** (TOML/JSON) loaded at startup. Tunable without recompile.
+- **Static placeholders** (τ, β, α₁) → **config file** (JSON) loaded at startup. Tunable without recompile.
 - **Dynamic baselines** (loss_baseline = median per-level loss over internal nodes, fidelity_baseline = median ‖fidelity‖ over internal nodes) → **SQLite calibration table**: written by maintain's clean-state refresh (at the end of full builds and after component rebuilds), read by core at each capability eval. Persists and shares correctly across processes.
 
-## Amendment (slice B6): config file loader placement and schema
-
-Date: 2026-08-08
-
-Decision 6's static placeholders are loaded at startup by `apps/mcp-server/config.{hpp,cpp}` — `load_config_file` + `apply_cli_overrides` — along with the retrieve context-budget default:
+**Config file loader placement and schema.** The static placeholders are loaded at startup by `apps/mcp-server/config.{hpp,cpp}` — `load_config_file` + `apply_cli_overrides` — along with the retrieve context-budget default:
 
 1. **JSON via nlohmann-json** (already a pkg-config dependency of libs/mcp + libs/maintain; core stays dep-free).
 2. **App-level placement.** The loader is app source (compiled into the server binary and directly into tests/mcp, the same documented deviation as `mcp_server_tools.cpp`), consistent with Consequence 3 — apps are the only wiring points.
@@ -82,7 +76,7 @@ Decision 6's static placeholders are loaded at startup by `apps/mcp-server/confi
 
 ### 8. TargetLLM interface — abstract, one generic method, local+cloud impls
 
-The `TargetLLM` interface is **abstract, in maintain** (mirrors the Embedder/TreeStore precedent). It exposes **one generic `complete()`/`chat()`** method; the role (summarize vs cluster) is a property of the prompt **template**, not of the model call (M1).
+The `TargetLLM` interface is **abstract, in maintain** (mirrors the Embedder/TreeStore precedent). It exposes **one generic `complete()`/`chat()` method**; the role (summarize vs cluster) is a property of the prompt **template**, not of the model call (M1).
 
 Impls (behind base-URL / endpoint configuration): **local OpenAI-compatible REST client** (v0, model runs out-of-process — llama-server/Ollama/vLLM on the same GPU-capable host), plus cloud adapters (Anthropic/OpenAI). **Zero in-process inference code lives in this repo** — the GPU hosts a separate model server; maintain talks HTTP chat-completions shape. Latency is a non-issue because maintenance runs on a ~5min cadence.
 
@@ -97,13 +91,24 @@ When two bare atomic facts conflict semantically (e.g. "used to hate Python" vs 
 
 The L1 in-process embedder uses **ONNX Runtime** (sentence-embedding ONNX exports: bge/gte/e5). GPU-capable host is assumed (most users run local LLMs for the maintenance-path summarization/re-clustering). The ONNX export step itself lives outside the repo; `setr_embed` is a thin wrapper.
 
+### 11. MCP tool surface — seven registered tools
+
+The MCP tool surface registered by `apps/mcp-server` is **seven tools**, in registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`. The earlier five-tool framing (B4/B6) and the six-tool framing (Phase 4) are superseded by this seven-tool state.
+
+1. **Apps remain the sole wiring points** (Consequence 3, unchanged). Registration happens ONLY in `apps/mcp-server` (`register_default_tools` for the locked five-tool contract, plus the combined `register_dev_tools` seam for `reset` and `setr_switch`), never in the protocol library. The dev seam is called right after `register_default_tools` in `main.cpp`, registering `reset` first and then `setr_switch`, so the locked five-tool contract and the abstract `register_default_tools` signature are untouched. The seam takes the CONCRETE `store::SqliteTreeStore` (not the `core::TreeStore` interface) because both dev tools drive the store's lifecycle (`close()`, file deletion/replacement, `reopen()`).
+2. **`insert(assertion)`** is the deterministic single-assertion intake tool — no Target LLM needed (ADR-0007 §9 intake-α; ADR-0004 §3a).
+3. **`build(assertions[])`** requires the Target LLM: the same `--llm-base-url` gate as `trigger_maintain`, applied unconditionally — retrieve/insert/stats stay LLM-free. Independently of the LLM gate, the handler rejects `assertions.size() < 2` at the boundary with a pinned `isError` (`build: assertions must contain at least 2 assertions`); a single-assertion build would create a leaf root that `insert` cannot grow and `trigger_maintain` never visits (its gate is metric-only — such a root has loss 0 and empty fidelity). Build refuses a non-empty tree; a fresh `kb.db` is populated via `build`/`insert`, with no pre-existing tree required. The `build` handler computes the summarizer ε identically to `trigger_maintain` at the MCP-handler level — ε = α₁ · fidelity_baseline from the live in-memory calibration (ADR-0006 §2a).
+4. **`stats()`** is read-only: structural tallies plus the stored calibration baselines.
+5. **`reset(archive_path?)`** is a dev-facing ADMIN tool: it optionally archives the current db, then clears the store in-session and replaces the in-memory tree with an empty arena (calibration baselines reload as the (1.0, 1.0) defaults). The handler owns every boundary reject as an `isError` result: a read-only store, a blank `archive_path` (usage error, mirroring the `--config ""` strictness), an archive destination that is canonically the db or any of its `-wal`/`-shm`/`-journal` sidecars (no self-clobber), an archive destination that already exists (no clobber), and archiving a WAL-mode db (`reset supports rollback-journal dbs` — archiving is supported for rollback-journal dbs only). Failure atomicity: the archive copy happens BEFORE any destructive step; a copy failure returns an `isError` with nothing destroyed and the store still open. Post-failure recovery is reopen-or-restart: after `close()`, the sidecars are removed FIRST and the db LAST, so a mid-sequence failure leaves the old db intact and reopens it (the tree is NOT cleared); if the reopen itself fails, the store stays closed and the server MUST be restarted. In-session reset removes the restart requirement from the real-case workflow (`e2e`): the db can be cleared mid-session via the tool — with an optional archive snapshot for side-by-side comparison; `reset.sh` was removed — the in-session tool is now the sole clearing mechanism.
+6. **`setr_switch(source_path, archive_path?)`** is a dev-facing ADMIN tool: it hot-switches the TRACKED database — it copies another setr db file's state into the file the server currently tracks (existing tracked data is lost; the server keeps tracking the same file path — it does NOT start tracking a different file). The handler owns every boundary reject as an `isError` result: a read-only store (`setr_switch requires a read-write store`), a blank `source_path` (usage error, mirroring the `--config ""` strictness), a source that is not a regular file (`setr_switch: source_path is not a regular file`), a source that is canonically the tracked db or any of its `-wal`/`-shm`/`-journal` sidecars (no self-clobber), an `archive_path` that is canonically the source db (the switch would clobber the very file it copies from), and a WAL-mode SOURCE (`setr_switch supports rollback-journal source dbs` — the source's `-wal` file would carry uncheckpointed pages). A source whose `load_tree` throws anything but the pinned empty-store message is refused (`setr_switch: source is not a valid setr db: <what>`). The optional `archive_path` reuses the shared `archive_current_db` helper extracted from reset — the same pinned texts as reset, prefixed with `setr_switch` (blank, tracked-db self-clobber, exists, WAL-mode store, copy failure). Pre-flight and empty-source handling: the source is opened read-only and its tree loaded BEFORE any destructive step; an empty source is legal — the switch lands on an empty tree (`setr_switch complete: tree is now empty (source=...)`). Failure atomicity: the archive copy and the source→temp copy both happen BEFORE any destructive step; a copy failure returns an `isError` with nothing destroyed and the store still open (a leftover `.switch-tmp` is intentionally tolerated — `overwrite_existing` makes the next attempt succeed). Atomic swap and reopen-or-restart recovery: the source is copied to a `.switch-tmp` sibling of the tracked db, then renamed over it (atomic on POSIX); after `close()`, the sidecars are removed FIRST and the temp is renamed over the db LAST, so a mid-sequence failure leaves the old db intact and reopens it (the tree is NOT replaced); if the reopen itself fails, the store stays closed and the server MUST be restarted. On success the in-memory `tree` is replaced by the pre-flight-loaded source tree and the calibration baselines are reloaded from the switched db (beta/tau untouched). Like `reset`, `setr_switch` is a trusted/admin surface: it copies an arbitrary client-supplied `source_path` into the tracked db (making its contents queryable via `retrieve`) and writes an optional archive — it must never be exposed to untrusted MCP clients.
+
 ## What is explicitly abandoned
 
 - **Application-first / daemon-service packaging** — rejected as the primary shape for v0.
 - **Snapshot-to-RAM tree persistence** — SQLite chosen instead.
 - **In-process model serving** (llama.cpp/GGUF linked directly into maintain) — heavy dep buying nothing since maintenance isn't latency-critical.
 - **Per-call API caching** in v0.
-- **Earlier product name** — *(history)* superseded by **SETree** (Decision 1); the code slug is `setr`.
+- **Earlier product name** — superseded by **SETree** (Decision 1); the code slug is `setr`.
 
 ## ADR-0004 §1b amendment — conflict-resolution responsibility
 
@@ -129,39 +134,3 @@ ADR-0004 §1b originally placed "synthesize a nuanced assertion / temporal marke
 - ADR-0002 §6: online invariant — structurally enforced here.
 - ADR-0004 §1b: leaf granularity / refuting facts — amended here (conflict resolution).
 - MCP (Model Context Protocol): the wrapper protocol for `setr_mcp`.
-
-## Amendment (B4/B6): MCP tool surface — five registered tools
-
-Date: 2026-08-08
-
-The MCP tool surface registered by `apps/mcp-server` is extended from two names to five, in registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`. This supersedes the two-tool framing in Decision 2 ("exposing the retrieval as a tool") and in Decision 4's topology listing (`mcp/ → setr_mcp (MCP server: retrieve + trigger_maintain tools)`); the original decision text is unchanged.
-
-1. **Apps remain the sole wiring points** (Consequence 3, unchanged). Registration happens ONLY in `apps/mcp-server` (`register_default_tools`), never in the protocol library.
-2. **`insert(assertion)`** is the deterministic single-assertion intake tool — no Target LLM needed (ADR-0007 §9 intake-α; ADR-0004 §3a).
-3. **`build(assertions[])`** requires the Target LLM: the same `--llm-base-url` gate as `trigger_maintain`, applied unconditionally — retrieve/insert/stats stay LLM-free. Independently of the LLM gate, the handler rejects `assertions.size() < 2` at the boundary with a pinned `isError` (`build: assertions must contain at least 2 assertions`); a single-assertion build would create a leaf root that `insert` cannot grow and `trigger_maintain` never visits (its gate is metric-only — such a root has loss 0 and empty fidelity). Build refuses a non-empty tree; a fresh `kb.db` is populated via `build`/`insert`, with no pre-existing tree required.
-4. **`stats()`** is read-only: structural tallies plus the stored calibration baselines.
-5. **ε wiring parity.** The `build` handler computes the summarizer ε identically to `trigger_maintain` at the MCP-handler level — ε = α₁ · fidelity_baseline from the live in-memory calibration (ADR-0006 §2a; slice B6 amendment, ADR-0006:214).
-
-## Amendment (Phase 4): MCP tool surface — sixth tool `reset`
-
-Date: 2026-08-13
-
-The MCP tool surface registered by `apps/mcp-server` gains a sixth tool, `reset`, in registration order `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset` (6 tools). It is registered via the combined `register_dev_tools` seam — called right after `register_default_tools` in `main.cpp`, registering `reset` first and then `setr_switch` — so the locked five-tool contract and the abstract `register_default_tools` signature are untouched. The seam takes the CONCRETE `store::SqliteTreeStore` (not the `core::TreeStore` interface) because reset drives the store's lifecycle: `close()`, file deletion, `reopen()`.
-
-1. **`reset(archive_path?)`** is a dev-facing ADMIN tool: it optionally archives the current db, then clears the store in-session and replaces the in-memory tree with an empty arena (calibration baselines reload as the (1.0, 1.0) defaults). The handler owns every boundary reject as an `isError` result: a read-only store, a blank `archive_path` (usage error, mirroring the `--config ""` strictness), an archive destination that is canonically the db or any of its `-wal`/`-shm`/`-journal` sidecars (no self-clobber), an archive destination that already exists (no clobber), and archiving a WAL-mode db (`reset supports rollback-journal dbs` — archiving is supported for rollback-journal dbs only).
-2. **Failure atomicity.** The archive copy happens BEFORE any destructive step; a copy failure returns an `isError` with nothing destroyed and the store still open.
-3. **Post-failure recovery is reopen-or-restart.** After `close()`, the sidecars are removed FIRST and the db LAST, so a mid-sequence failure leaves the old db intact and reopens it (the tree is NOT cleared); if the reopen itself fails, the store stays closed and the server MUST be restarted.
-4. **In-session reset removes the restart requirement** from the real-case workflow (`e2e`): the db can be cleared mid-session via the tool — with an optional archive snapshot for side-by-side comparison; `reset.sh` was removed on 2026-08-15 — the in-session tool is now the sole clearing mechanism.
-
-## Amendment (Phase 5): MCP tool surface — seventh tool `setr_switch`
-
-Date: 2026-08-18
-
-The MCP tool surface registered by `apps/mcp-server` gains a seventh tool, `setr_switch`, in registration order `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch` (7 tools). It is registered via the combined `register_dev_tools` seam — called right after `register_default_tools` in `main.cpp`, registering `reset` first and then `setr_switch` — so the locked five-tool contract and the abstract `register_default_tools` signature are untouched. The seam takes the CONCRETE `store::SqliteTreeStore` (not the `core::TreeStore` interface) because switch drives the store's lifecycle: `close()`, file replacement, `reopen()`.
-
-1. **`setr_switch(source_path, archive_path?)`** is a dev-facing ADMIN tool: it hot-switches the TRACKED database — it copies another setr db file's state into the file the server currently tracks (existing tracked data is lost; the server keeps tracking the same file path — it does NOT start tracking a different file). The handler owns every boundary reject as an `isError` result: a read-only store (`setr_switch requires a read-write store`), a blank `source_path` (usage error, mirroring the `--config ""` strictness), a source that is not a regular file (`setr_switch: source_path is not a regular file`), a source that is canonically the tracked db or any of its `-wal`/`-shm`/`-journal` sidecars (no self-clobber), an `archive_path` that is canonically the source db (the switch would clobber the very file it copies from), and a WAL-mode SOURCE (`setr_switch supports rollback-journal source dbs` — the source's `-wal` file would carry uncheckpointed pages). A source whose `load_tree` throws anything but the pinned empty-store message is refused (`setr_switch: source is not a valid setr db: <what>`).
-2. **Archive reuse.** The optional `archive_path` reuses the shared `archive_current_db` helper extracted from reset — the same pinned texts as reset, prefixed with `setr_switch` (blank, tracked-db self-clobber, exists, WAL-mode store, copy failure).
-3. **Pre-flight and empty-source handling.** The source is opened read-only and its tree loaded BEFORE any destructive step; an empty source is legal — the switch lands on an empty tree (`setr_switch complete: tree is now empty (source=...)`).
-4. **Failure atomicity.** The archive copy and the source→temp copy both happen BEFORE any destructive step; a copy failure returns an `isError` with nothing destroyed and the store still open (a leftover `.switch-tmp` is intentionally tolerated — `overwrite_existing` makes the next attempt succeed).
-5. **Atomic swap and reopen-or-restart recovery.** The source is copied to a `.switch-tmp` sibling of the tracked db, then renamed over it (atomic on POSIX). After `close()`, the sidecars are removed FIRST and the temp is renamed over the db LAST, so a mid-sequence failure leaves the old db intact and reopens it (the tree is NOT replaced); if the reopen itself fails, the store stays closed and the server MUST be restarted. On success the in-memory `tree` is replaced by the pre-flight-loaded source tree and the calibration baselines are reloaded from the switched db (beta/tau untouched).
-6. **Trusted/admin surface.** Like `reset`, `setr_switch` is a trusted/admin surface: it copies an arbitrary client-supplied `source_path` into the tracked db (making its contents queryable via `retrieve`) and writes an optional archive — it must never be exposed to untrusted MCP clients.

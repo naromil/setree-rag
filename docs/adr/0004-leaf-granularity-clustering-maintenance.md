@@ -3,6 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-07-30
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
+**Amended by:** ADR-0007 (§1b conflict-resolution responsibility), ADR-0017 (§2b arity cap removed), ADR-0019 (§2a build pipeline — centroid clustering, deferred summarization), ADR-0020 (singleton carry-forward in the build), ADR-0021 (maintenance trigger model and RC4 re-cluster authority).
 
 ## Context
 
@@ -36,7 +37,7 @@ When a new fact contradicts an existing leaf (e.g. "loves Python" vs a new "hate
 
 This invariant is required because two contradictory leaves cannot have a meaningful centroid (their embeddings are nearly antiparallel) and would corrupt the parent's fidelity vector.
 
-**Amendment (ADR-0007):** responsibility for conflict resolution moves from insertion time to maintenance time. The insert path (intake-α, ADR-0007 §9) is deterministic and conflict-blind — it places the leaf and DP-propagates fidelity/loss to root, offering NO conflict resolution. When two bare atomic facts conflict semantically, resolution happens during maintenance via re-clustering/re-summarization in the RC4 state-machine. References the two acceptable resolutions above as maintenance-time responsibilities.
+**Conflict resolution happens at maintenance time, not insertion time (ADR-0007).** The insert path (intake-α, ADR-0007 §9) is deterministic and conflict-blind — it places the leaf and DP-propagates fidelity/loss to root, offering NO conflict resolution. When two bare atomic facts conflict semantically, resolution happens during maintenance via re-clustering/re-summarization in the RC4 state-machine. The two acceptable resolutions above are maintenance-time responsibilities.
 
 ### 2. Tree Construction — Hybrid: HNSW-Leiden Build + AI-Maintainer Re-Cluster (TC7 with TC4)
 
@@ -61,7 +62,7 @@ Rejected alternatives:
 
 #### 2b. Branching factor cap — REMOVED by ADR-0017 (was: arity ≤ 7, hard cap, no minimum)
 
-**Amendment (ADR-0017):** the hard cap is removed. No build-time or maintenance-time re-partition is forced by arity — hierarchy is encouraged only by Leiden resolution and the loss-driven regroup (ADR-0017 §7-§8). The rationale below was tied to all-children-descent retrieval, which the global heap model replaces with selective per-child popping (ADR-0017 §2): a parent whose summary is judged insufficient no longer forces descent into ALL of its children, so wide arity no longer compounds context-budget cost. A community of 500 that Leiden genuinely does not split is one node with 500 children — flat, but genuinely one category. Original text retained as the historical record:
+The hard cap is removed. No build-time or maintenance-time re-partition is forced by arity — hierarchy is encouraged only by Leiden resolution and the loss-driven regroup (ADR-0017 §7-§8). The rationale below was tied to all-children-descent retrieval, which the global heap model replaces with selective per-child popping (ADR-0017 §2): a parent whose summary is judged insufficient no longer forces descent into ALL of its children, so wide arity no longer compounds context-budget cost. A community of 500 that Leiden genuinely does not split is one node with 500 children — flat, but genuinely one category. Original text retained as the historical record:
 
 When Leiden produces a community with more than 7 leaves or children, the build phase must re-partition that community (by increasing the Leiden resolution parameter or falling back to HAC average-linkage on that subgraph) until arity ≤ 7. There is no minimum arity (a parent with 1 child is permitted, though it indicates over-decomposition and is a maintenance signal).
 
@@ -94,6 +95,14 @@ Re-summarization of a subtree is triggered automatically by either of:
 The design is demand-driven: the tree's own error metric (`fidelity`, `loss`) tells the maintenance system which subtrees need rewriting. Quiet trees don't trigger maintenance; busy trees do.
 
 **Monotone correctness:** under ADR-0003 §3-§4, `||fidelity(P)||` and `loss(P)` are monotone non-decreasing in the number of inserted leaves (as long as the parent summary is unchanged). The threshold trigger is monotone-correct. Edge case: if a leaf is *removed* (temporal refutation per §1b), `||fidelity||` may decrease — but the trigger is "≥ threshold triggers," never "< threshold triggers," so a decrease merely delays the next maintenance without producing a false trigger.
+
+**Host-owned scheduling (library surface).** The maintenance cadence of §3b is concretized in the library as pure, deterministic functions; the scheduling loop itself lives in the host (or the MCP server), not inside the library. The library's surface is `refresh_baselines`, `due_for_maintenance`, `run_maintenance_pass`, and the `trigger_maintain` convenience.
+
+1. **Host-owned scheduling.** The library exposes pure functions; the host owns only the maintenance-pass cadence (one-loop glue) — baselines are not timer-driven, they refresh from the clean state, at the end of full builds and after component rebuilds (ADR-0006). This keeps the library free of background threads and keeps query-path concurrency an explicit host concern.
+2. **`refresh_baselines` (clean-state, no LLM).** Runs at the end of full clean-tree builds and after a component rebuild in the maintenance pass (ADR-0006): a read-only walk collecting per-level loss and `‖fidelity‖` over internal nodes only (leaves are 0/0 by definition); lower-middle medians (index `(n-1)/2`, the same lower-middle-median convention as the flatten repair) are written to the SQLite calibration table via `TreeStore::save_calibration_baselines`. An empty tree or a tree with no internal nodes skips the write entirely (store defaults stay in effect; quiet trees never touch the calibration table). Store-write failure propagates.
+3. **`due_for_maintenance` (threshold-triggered early sweep probe).** A read-only probe returning every internal node passing the `needs_maintenance` gate (per-level loss > λ_l·loss_baseline OR `‖fidelity‖ > λ_f·fidelity_baseline`), in ascending NodeId order. The host polls it after insert bursts and fires an early maintenance pass when it is non-empty — this is the demand-driven front line of §3b.
+4. **`run_maintenance_pass` (5min cadence, also fired early).** Runs the RC4 maintenance over the in-memory tree with per-node error isolation: a `std::runtime_error` from one node (e.g. an LLM transport failure after the client's bounded retries) is counted into `errors` and the sweep continues — the failed node is never modified and is retried on the next pass. `std::logic_error` / `std::out_of_range` (corrupted arena) still propagate. The tree is persisted exactly once at the end (`TreeStore::save_tree`), so partial progress survives. Returns a `MaintainPassResult` with aggregate counts (nodes processed, flattened, regrouped, deferred, truncated, errors, restructure pending).
+5. **`trigger_maintain` (MCP tool surface).** The convenience entry for the MCP server's `trigger_maintain` tool: runs the maintenance pass against the stored clean-state calibration (no pre-pass refresh — the pass gates on the stable baselines, not on medians recomputed from the tree it is about to judge). The MCP tool surface also includes `insert`, `build`, `stats`, `reset`, and `setr_switch` — see ADR-0007 Decision 11 for the full seven-tool registration order.
 
 #### 3c. AI-maintainer re-cluster authority — metric-gated state-machine (RC4)
 
@@ -163,56 +172,9 @@ The re-cluster authority is scoped to the re-summarized subtree only; large-scal
 - adRAP / EraRAG: incremental tree maintenance with bounded propagation (≤5 levels).
 - Ψ-RAG (ICML 2026): uniform-cluster-shape critique of k-means/GMM on skewed corpora.
 
-## Note (slice 4d): arity breach is a maintenance-time trigger
+## Removed sections (superseded, mentioned by name)
 
-The hard branching-factor cap of 7 (ADR-0004 §2b) is enforced at build time (Leiden resolution) and, at incremental maintenance time, by the arity-anomaly trigger in the RC4 state machine (ADR-0005 §4 amendment): any parent observed with more than 7 children is a candidate for re-clustering. Rationale: a capability failure multiplies context by arity in the tree cut, so an unchecked fanout breach compounds query-time budget cost.
-
-## Amendment (slice 4e): periodic maintenance passes — host-owned scheduling
-
-Date: 2026-08-06
-
-The maintenance cadence of ADR-0004 §3b is concretized in the library as pure, deterministic functions; the scheduling loop itself lives in the host (or the MCP server), not inside the library. The library's surface is `refresh_baselines`, `due_for_maintenance`, `run_maintenance_pass`, and the `trigger_maintain` convenience.
-
-1. **Host-owned scheduling.** The library exposes pure functions; the host owns only the maintenance-pass cadence (one-loop glue) — baselines are not timer-driven, they refresh from the clean state, at the end of full builds and after component rebuilds (ADR-0006). This keeps the library free of background threads and keeps query-path concurrency an explicit host concern.
-2. **`refresh_baselines` (clean-state, no LLM).** Runs at the end of full clean-tree builds and after a component rebuild in the maintenance pass (ADR-0006): a read-only walk collecting per-level loss and `‖fidelity‖` over internal nodes only (leaves are 0/0 by definition); lower-middle medians (index `(n-1)/2`, the same convention as the 4d flatten median) are written to the SQLite calibration table via `TreeStore::save_calibration_baselines`. An empty tree or a tree with no internal nodes skips the write entirely (store defaults stay in effect; quiet trees never touch the calibration table). Store-write failure propagates.
-3. **`due_for_maintenance` (threshold-triggered early sweep probe).** A read-only probe returning every internal node passing the `needs_maintenance` gate (per-level loss > λ_l·loss_baseline OR `‖fidelity‖ > λ_f·fidelity_baseline`), in ascending NodeId order. The host polls it after insert bursts and fires an early maintenance pass when it is non-empty — this is the demand-driven front line of ADR-0004 §3b.
-4. **`run_maintenance_pass` (5min cadence, also fired early).** Runs the RC4 maintenance over the in-memory tree with per-node error isolation: a `std::runtime_error` from one node (e.g. an LLM transport failure after the client's bounded retries) is counted into `errors` and the sweep continues — the failed node is never modified and is retried on the next pass. `std::logic_error` / `std::out_of_range` (corrupted arena) still propagate. The tree is persisted exactly once at the end (`TreeStore::save_tree`), so partial progress survives. Returns a `MaintainPassResult` with aggregate counts (nodes processed, flattened, regrouped, deferred, truncated, errors, restructure pending).
-5. **`trigger_maintain` (MCP tool surface).** The convenience entry for the MCP server's `trigger_maintain` tool: runs the maintenance pass against the stored clean-state calibration (no pre-pass refresh — the pass gates on the stable baselines, not on medians recomputed from the tree it is about to judge).
-
-**Amendment (2026-08-08, unconditional):** the MCP tool surface now also includes `insert`, `build`, and `stats` (full registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`). The "convenience entry" wording in item 5 covers `trigger_maintain` only and is unchanged.
-
-## Note (slice 4f): initial build pipeline — exact kNN + Leiden, build_tree
-
-The deterministic initial build (ADR-0004 §2) is implemented as `setr::maintain::build_tree(leaves, embedder, llm, store, opts)`:
-- Leaves are embedded once each; each level's kNN graph (exact brute-force cosine, similarity clamped at 0, top-k by similarity with lowest-id tie-break) feeds hand-rolled Leiden community detection at the configured resolution.
-- Communities of size ≥ 2 (pairs and trios included) each become one internal node; singleton communities carry forward to the next level's Leiden, and a carried singleton leaf is wrapped (1-child internal, leaf's text+embedding, zero fidelity, no LLM call) only when it becomes a child of a branch-parent (ADR-0020). Communities larger than `arity_cap` (7) were recursively re-partitioned (Leiden on the induced subgraph, with similarity-greedy bisection as the guaranteed-termination fallback) — the arity cap itself was removed (ADR-0017 §7).
-- Each community becomes one internal node with a mean-of-members birth embedding, then is summarized bottom-up with the offset-aware summarizer (`summarize_subtree`): level-1 children are leaves (fidelity 0 → no anchors, children-only rewrite); higher levels exercise the (Fb″) anchor walk on real-fidelity children. The Parent-Summary Size Constraint is enforced by the summarizer (ADR-0005 §3 / E4).
-- Small inputs: 0 leaves → empty tree persisted; 1 leaf → that leaf as root; the final level yields the root (1 node) or a summarizing root over 2–7 nodes.
-
-**Amendment (ADR-0019):** this slice-4f build-pipeline note is superseded in the deployable `build_tree`. The level loop now clusters over **leaf-centroids** (LLM-free), building the whole hierarchy before any summarization; there is no per-level `summarize_subtree` and no summarizing root during the loop. All summarization is deferred to a single global bottom-up pass after convergence (ADR-0014 amendment, ADR-0019), and `fidelity`/`loss` are produced by the canonical whole-tree DP via the root's Subtree-scope commit. LLM call count is unchanged (one per internal node); tree shape may differ at level ≥ 2 (centroid clustering vs summary re-embeddings).
-
-## Amendment (arity-cap enforcement landed): every mutation enforces the cap
-
-Date: 2026-08-09
-
-The arity cap (ADR-0004 §2b) is now enforced by EVERY tree mutation — the build, the RC4 maintenance repairs, and leaf insertion:
-
-1. **Step-2 arity-anomaly repair materializes (no deferral).** The slice-4d note's maintenance-time trigger now repairs directly: a parent with more than `arity_cap` children is re-partitioned by the deterministic, LLM-free `cluster_children_into_groups` pipeline — Leiden over the complete kNN graph of P's children at `resolution`, a count-capping merge (only pairs whose combined size ≤ cap, max mean-cosine, deterministic ties), an oversized-group split via `enforce_arity_cap`, and a terminal sequential repack (≤ cap groups of ≤ cap members whenever m ≤ cap²) — and materialized uniformly under P: singletons stay direct children, every ≥2-member group becomes a new group node with a mean birth embedding (text "" until summarized). P's arity becomes the group count ≤ cap by construction. Deferred only for an infeasible packing (m > arity_cap² — ADR-0014-degenerate territory), retried the next pass. Deterministic end-to-end; no LLM needed.
-
-2. **Step-3 regroup |S| ≥ k_min no longer defers.** The regroup of a loss-anomalous or flagged child's children serves |S| ≥ 5 with the SAME deterministic helper, materialized uniformly under C_k — no re-purpose shape, no P-insertion — so P's capacity is never at risk on this path. The LLM-facilitated clustering path (ADR-0006 §3d) remains for |S| < k_min, unchanged, including its deferral cases (LLM-cluster failure after retry, the LLM-path P-capacity gate, and the infeasible m > arity_cap² packing).
-
-3. **insert enforces the cap.** `insert_leaf` is capacity-aware: a frame already holding `arity_cap` children never accepts — the descent is forced into its best internal child, and an all-leaf-children full frame is SPLIT by the insertion itself: the new leaf is folded with the frame's `min(2, arity_cap − 1)` nearest children under a new internal node (m + 1 ≤ arity_cap for every legal cap ≥ 2). Inserts never breach the cap.
-
-4. **Knobs.** `MaintainOptions` gained `resolution` (Leiden modularity for the deterministic regroup) and `arity_cap`; `InsertOptions` gained `arity_cap`. All ship-locked at the defaults (1.0 / `kDefaultArityCap` = 7 — the single shared constant with `BuildOptions`); `resolution` remains the future B5 config key.
-
-## Amendment (ADR-0017): arity-cap machinery removed — four sites
-
-Date: 2026-08-17
-
-ADR-0017 removes the hard arity cap and with it the enforcement machinery recorded in this ADR's later notes:
-
-1. **Build (`enforce_arity_cap`).** The similarity-greedy bisection fallback and the cap check are removed; oversized communities are "naturally sub-clustered" — recursive Leiden while it makes progress, regardless of size. The slice-4f note's "communities larger than `arity_cap` are recursively re-partitioned" is superseded.
-2. **Insert (`insert_leaf`).** The `is_full` check and the split mechanism are removed — a frame always accepts if no better internal child; insert never creates internal nodes (only build does). `InsertOptions.arity_cap` is gone; `DescentResult.split_needed` and `SplitCandidate` become dead.
-3. **Build convergence (`build_tree`).** The `<= 7` early-exit and the literal `7` in the degenerate guard are removed: `1 community → root; > 1 → recurse`, with the existing 16-level cap (`kMaxLevels`) as the degenerate guard. `BuildOptions.arity_cap` and its zero-guard are gone.
-4. **Maintenance (`maintain_subtree`).** The arity leg of the `needs_maintenance` gate, step 2 (arity anomaly regroup), and the cap guards in steps 1 and 3 are removed. `MaintainOptions.arity_cap` is gone.
-5. **Shared constant.** `kDefaultArityCap = 7` in `libs/maintain/include/setr/maintain/arity.hpp` is deleted.
+- **Note (slice 4d) — arity breach as a maintenance-time trigger:** superseded by ADR-0017, which removed the hard arity cap and with it the maintenance-time arity-anomaly trigger.
+- **Note (slice 4f) — initial build pipeline (exact kNN + Leiden, `build_tree`):** superseded by ADR-0019, which clusters each level over leaf-centroids and defers all summarization to a single global bottom-up pass.
+- **Amendment (arity-cap enforcement landed):** superseded by ADR-0017, which removed the arity-cap enforcement machinery (build `enforce_arity_cap`, insert split, build convergence cap, maintenance arity leg, and the shared `kDefaultArityCap` constant).
+- **Amendment (ADR-0017, arity-cap machinery removed):** folded into §2b — the hard cap is removed and the historical rationale is retained there.

@@ -5,6 +5,7 @@
 **Source:** `build_tree` refactor — cluster by leaf-centroid, defer all summarization to one global pass
 **Amends:** ADR-0014 §2–§5; ADR-0015 Decision 2 / Decision 3
 **Supersedes (in part):** ADR-0004 §2 steps 4–5; ADR-0006 slice-4f ("leaf/summary embeddings"); the build-pipeline descriptions in README.md and docs/benchmarks.md
+**Amended by:** ADR-0020 (singleton carry-forward — per-level loop recipe); ADR-0021 (the per-level build recipe becomes a shared primitive reused by the rebuild); ADR-0022 (the per-level loop gains an endpoint-aware path)
 
 ## Context
 

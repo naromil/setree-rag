@@ -4,6 +4,7 @@
 **Date:** 2026-08-11
 **Source:** Phase 3 concurrency slice (thread_pool.hpp: "Phase 2 concurrency slice; Phase 3 runs per-community LLM summarization jobs through it") — benchmark evidence (docs/benchmarks.md full-ladder run) + implementation records
 **Resolves:** ADR-0014 Consequence 3's open build-cost question (build time dominated by one LLM summarize per internal node) — the benchmark's build-budget trip at rungs 25000/50000.
+**Amended by:** ADR-0019 (Decision 2 / Decision 3 — the parallel batch is a global post-build pass over pre-created parents)
 
 ## Context
 

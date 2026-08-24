@@ -92,7 +92,7 @@ _Avoid_: bias-corrected summary, fid-guided summary.
 ### Maintenance
 
 **Component**:
-The connected region of lossy nodes that the maintenance pass rebuilds together. A node joins the component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the `needs_maintenance` gate; the fidelity leg never drives a rebuild. *(2026-08-23: the `needs_maintenance`/`due_for_maintenance` functions are removed — this gate predicate is now evaluated inline by the component scan; see ADR-0021 Consequence 7.)* The component traversal stops at endpoints; a component with fewer than the configurable floor (5 endpoints) is skipped this pass and retried on the next event. See ADR-0021.
+The connected region of lossy nodes that the maintenance pass rebuilds together. A node joins the component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the maintenance gate; the fidelity leg never drives a rebuild. The gate predicate is evaluated inline by the component scan (the `needs_maintenance`/`due_for_maintenance` functions are removed; ADR-0021 Consequence 7). The component traversal stops at endpoints; a component with fewer than the configurable floor (5 endpoints) is skipped this pass and retried on the next event. See ADR-0021.
 _Avoid_: cluster (reserved for the build recipe's Leiden communities), problem region, hot subtree.
 
 **Endpoint**:
@@ -104,11 +104,11 @@ A node left **unreferenced** in the append-only arena after a rebuild — reacha
 _Avoid_: orphan, garbage node, leaked node (the arena keeps it deliberately — no deletion).
 
 **Drain Loop**:
-The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one maintenance pass, repeating until empty. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (the worker is the sole writer; the server thread only enqueues). See ADR-0021 Decision 4 (amended 2026-08-23 — in-process worker).
+The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one maintenance pass, repeating until empty. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (the worker is the sole writer; the server thread only enqueues). See ADR-0021 Decision 4.
 _Avoid_: debouncer (a role description, not the term).
 
 **Staleness Check**:
-The cheap, LLM-free recovery guarantee of the event-driven workflow: on startup and periodically, a pass runs whenever `last_mutation_at > last_maintained_at`. Replaces the routine 5-minute maintenance pass as the only periodic component of maintenance. See ADR-0021 Decision 8. *As of the async-worker implementation (2026-08-23), the staleness check is **specified but not yet wired** — the per-mutation trigger is implemented; the startup/periodic check requires the store to track timestamps and is deferred (ADR-0021 Open items).*
+The cheap, LLM-free recovery guarantee of the event-driven workflow: on startup and periodically, a pass runs whenever `last_mutation_at > last_maintained_at`. Replaces the routine 5-minute maintenance pass as the only periodic component of maintenance. Specified but not yet wired: the per-mutation trigger is implemented, while the startup/periodic check requires the store to track timestamps and is deferred (ADR-0021 Decision 8, Open items).
 _Avoid_: periodic pass, 5-minute timer.
 
 ### Embedding model

@@ -22,7 +22,7 @@ Leaves hold atomic facts from the knowledge base. Internal nodes hold LLM-genera
 
 ### 2. Retrieval: tree cover with every-leaf-covered-at-least-once invariant
 
-**Amendment (ADR-0017):** this section's original formulation — the antichain tree cut, the per-node binary "capable" decision, and the budget-collapse machinery — is superseded. Retrieval is now per-child greedy selection from a single global best-first heap, with a carry model for budget handling. The text below reflects the amended design; ADR-0017 is the consolidated record.
+This section reflects the amended design (ADR-0017): the original formulation — the antichain tree cut, the per-node binary "capable" decision, and the budget-collapse machinery — is superseded. Retrieval is now per-child greedy selection from a single global best-first heap, with a carry model for budget handling. The text below reflects the amended design; ADR-0017 is the consolidated record.
 
 The retrieval is a single global best-first heap over the tree, seeded by the root:
 

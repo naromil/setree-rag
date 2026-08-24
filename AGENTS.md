@@ -63,17 +63,19 @@ Remaining findings are deliberate — leave them alone:
 - `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
 - `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
 - `generated/setr/embed/` is BUILD-TIME ONLY (embed_config.h configured into the build tree via SETR_EMBED_CONFIG_DIR) — never create it in the source tree.
-- Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0016 (living docs — update the relevant ADR when a decision changes).
+- Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0022 (living docs — update the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
 
 ## Documentation literacy
 
-- Before designing or adding anything, search for and read the local `/docs` folders — especially the ADRs — plus CONTEXT.md and architecture.md. Base future decisions on the existing architecture and recorded decisions; do not reinvent or contradict them.
-- If the docs seem stale or conflicting, do not guess — actively ask for clarification before proceeding.
+- Before adding or designing anything that is not explicit in the instruction, search for and read the local `/docs` folders — especially the ADRs — plus CONTEXT.md and architecture.md. Base future decisions on the existing architecture and recorded decisions; do not contradict them without permission.
+- If the docs seem stale or conflicting with the instruction, do not guess or think overly — actively ask the user for clarification before proceeding.
+- Docs should be rewritten when the conflict or update is significant, and conflicting sections can be removed and then mentioned in name in the amendment.
 
-## Code maintainability
+## Maintainability
 
-- Before writing code, the coder subagent must output a 2-sentence summary proving it read the relevant documentation (what was read, and how the design follows it) and explaining how the design preserves code maintainability.
+- Before writing code, the agent must output a 2-sentence summary proving it read the relevant existing code and/or documentation and explaining how the modification will be implemented in order to preserve long-term maintainability (e.g. how to achieve loose coupling and/or how to avoid DRY issues).
+- Before writing docs or code comments, the agent must focus on language clarity and effectiveness. They should be focused on the whole subject, not just the new recent modification, and only include necessary info. They should only refer to other texts by their names and don't try to explain them again.
 
 ## Git hygiene
 

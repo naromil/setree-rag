@@ -4,6 +4,7 @@
 **Date:** 2026-08-06
 **Source:** V0 implementation session (ses_05a7 continuation) — slice-grilling + implementation records
 **Resolves:** ADR-0003 §3's open data-model question (what exactly each node stores so the additive DP is embedder-free).
+**Amended by:** ADR-0018 §2 (whole-tree fidelity/loss recompute → incremental along the affected path).
 
 ## Context
 
