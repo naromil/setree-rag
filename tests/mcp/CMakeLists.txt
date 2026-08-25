@@ -59,7 +59,7 @@ add_test(NAME setr_mcp_maintenance_worker_test COMMAND setr_mcp_maintenance_work
 add_executable(setr_mcp_config_test config_test.cpp ../../apps/mcp-server/config.cpp)
 target_include_directories(setr_mcp_config_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/mcp-server)
-target_link_libraries(setr_mcp_config_test PRIVATE setr_mcp)
+target_link_libraries(setr_mcp_config_test PRIVATE setr_mcp setr_core)
 set_target_properties(setr_mcp_config_test PROPERTIES OUTPUT_NAME "setr-mcp-config-test")
 setr_configure_target(setr_mcp_config_test)
 add_test(NAME setr_mcp_config_test COMMAND setr_mcp_config_test)

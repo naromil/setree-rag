@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <string>
 
+#include "setr/core/faithfulness.hpp"
 #include "setr/core/tree_cover.hpp"
 
 namespace setr::core {
@@ -12,21 +13,20 @@ namespace setr::core {
 // §5a — ancestor first, descendant below, skipping carried nodes). Thin, deterministic
 // serialization — it does not re-embed or re-tokenize the nodes (core has no tokenizer).
 //
-// Each line is prefixed, after the depth indent, with a confidence tag
-//   [setr_id=N, confidence=XX%] <text>
-// where N is the node's arena id and XX is an integer percentage from the self-normalizing
-// complement ratio of the node's stored own-embedding and fidelity norms:
-//   confidence = round(100 · ‖emb‖ / (‖emb‖ + ‖fid‖))
-// ‖emb‖ is the L2 norm of the node's own_embedding and ‖fid‖ the L2 norm of its stored
-// fidelity (empty fidelity — a leaf, or a node whose fidelity was never computed — has
-// norm 0). Fidelity is the drift of a node's summary from its children (ADR-0003 §3), so
-// high drift lowers confidence: a leaf with zero fidelity reports 100%, and a node whose
-// drift norm equals its embedding norm reports 50%. When both norms are ~0 the ratio is
-// undefined, so the node reports 100% (a zero-fidelity, zero-embedding node is trivially
-// self-representative — and the division is guarded). A node with an EMPTY own_embedding
-// has no embedding norm at all, so its confidence cannot be computed and the tag instead
-// reads
-//   [setr_id=N, confidence: unknown] <text>
+// Each line is prefixed, after the depth indent, with a faithfulness tag
+//   [setr_id=N, faithfulness=XX%] <text>
+// where N is the node's arena id and XX is an integer percentage from the forgiving
+// cosine between the node's summary embedding and its leaf centroid (ADR-0003):
+//   centroid(P) = emb(P) + fid(P)              // derived, not stored
+//   r   = ‖centroid‖
+//   cos = dot(emb, centroid) / (‖emb‖ · r), clamped to [−1, 1], r<eps → unknown
+//   faithfulness = round(100 · pow((1 + cos) / 2, gamma)), gamma = kDefaultFaithfulnessGamma
+// fidelity is the drift of a node's summary from its leaves (ADR-0003 §3); leaf
+// fidelity is empty/zero → 100%.  r < 1e-6 (diverse root whose children cancel)
+// → faithfulness: unknown (faithfulness cannot be defined without direction).
+// A node with an EMPTY own_embedding has no embedding direction, so its
+// faithfulness cannot be computed and the tag instead reads
+//   [setr_id=N, faithfulness: unknown] <text>
 // (a colon instead of `=`, and no `%`).
 //
 // `max_tokens` is the per-call Context Budget this cover was selected under (ADR-0007
@@ -37,9 +37,14 @@ namespace setr::core {
 // exception is the degenerate last-resort cover — exactly one forced representative whose
 // own text exceeds the budget (see tree_cover.hpp) — so a one-node cover is never excess.
 //
+// Gamma: the exponent shaping forgivingness.  0.10 is the default (93% at cos=0,
+// 99.6% at cos=0.95, >80% for normal nodes); larger gamma is harsher.  The caller
+// may override it per call (the MCP server threads ServerConfig::faithfulness_gamma).
+//
 // @throws std::logic_error if `cover` holds more than one node yet its `token_count`
 //                          exceeds `max_tokens` (an over-budget cover assembled against a
 //                          mismatched budget, or a hand-built corrupt cover)
-std::string assemble_context(const TreeCover &cover, std::size_t max_tokens);
+std::string assemble_context(const TreeCover &cover, std::size_t max_tokens,
+                             double faithfulness_gamma = kDefaultFaithfulnessGamma);
 
 }  // namespace setr::core

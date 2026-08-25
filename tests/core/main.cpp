@@ -31,6 +31,7 @@
 #include "setr/core/context.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/embedding.hpp"
+#include "setr/core/faithfulness.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/core/query.hpp"
 #include "setr/core/tree.hpp"
@@ -779,85 +780,109 @@ void run_assemble_context_budget_guard() {
 }
 
 // -----------------------------------------------------------------------------------
-// (o2) assemble_context's confidence prefix: each line is tagged [setr_id=N,
-//      confidence=XX%] after the depth indent. Formula B — the self-normalizing
-//      complement ratio confidence = round(100 · ‖emb‖ / (‖emb‖ + ‖fid‖)): a leaf
-//      (empty fidelity, norm 0) with a unit embedding reports 100%; a node whose drift
-//      norm equals its embedding norm reports 50%; a node with drift norm 0.96 reports
-//      51%; a node with drift norm 0.55 reports 65%. A node with an EMPTY own_embedding
-//      has no embedding norm, so its confidence cannot be computed and the tag reads
-//      [setr_id=N, confidence: unknown] instead (colon, no %).
+// (o2) assemble_context's faithfulness prefix: each line is tagged [setr_id=N,
+//      faithfulness=XX%] after the depth indent. Forgiving cosine faithfulness
+//      (ADR-0003): centroid = emb + fid, cos = dot(emb,centroid)/(‖emb‖·‖centroid‖),
+//      faithfulness = round(100·pow((1+cos)/2, gamma)), gamma=0.10.  Leaves (empty
+//      fidelity) report 100%; r<1e-6 (diverse root) → faithfulness: unknown (no
+//      direction to score); an EMPTY own_embedding has no direction, so the tag
+//      reads [setr_id=N, faithfulness: unknown] instead.  cos=0 → 93%,
+//      cos≈0.95 → 100% at gamma 0.10.
 // -----------------------------------------------------------------------------------
-void run_assemble_context_confidence_prefix() {
+void run_assemble_context_faithfulness_prefix() {
     core::Node leaf;
     leaf.text = "hello";
-    leaf.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
-    leaf.fidelity = {};  // empty fidelity -> norm 0 -> 100%
+    leaf.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
+    leaf.fidelity = {};  // empty fidelity → 100%
 
-    core::Node median;
-    median.text = "world";
-    median.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
-    median.fidelity = {1.0F, 0.0F, 0.0F, 0.0F};  // norm 1.0 == emb norm -> 50%
+    core::Node colinear;
+    colinear.text = "world";
+    colinear.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
+    colinear.fidelity = {1.0F, 0.0F, 0.0F, 0.0F};  // centroid {2,0,0,0} → cos=1 → 100%
 
-    core::Node drifted;
-    drifted.text = "drifted";
-    drifted.own_embedding =
-        core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
-    drifted.fidelity = {0.96F, 0.0F, 0.0F, 0.0F};                     // norm 0.96 -> 51%
+    core::Node orthogonal;
+    orthogonal.text = "orthogonal";
+    orthogonal.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
+    orthogonal.fidelity = {-1.0F, 1.0F, 0.0F, 0.0F};  // centroid {0,1,0,0} → cos=0 →93%
 
-    core::Node typical;
-    typical.text = "typical";
-    typical.own_embedding =
-        core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
-    typical.fidelity = {0.55F, 0.0F, 0.0F, 0.0F};  // norm 0.55 -> 100/1.55 = 64.52 -> 65%
+    core::Node diverse;
+    diverse.text = "diverse";
+    diverse.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
+    diverse.fidelity = {-1.0F, 0.0F, 0.0F, 0.0F};  // centroid {0,0,0,0} → r<eps → unknown
 
     core::Node empty;
     empty.text = "empty";
-    empty.own_embedding = {};  // empty own_embedding -> confidence cannot be computed
-    empty.fidelity = {};       // (fidelity irrelevant here)
+    empty.own_embedding = {};  // empty own_embedding → faithfulness cannot be computed
+    empty.fidelity = {};
 
     {
         core::TreeCover cover;
         cover.nodes = {{7, &leaf, 0}};
         cover.token_count = 1;
         const std::string ctx = core::assemble_context(cover, 100);
-        CHECK(ctx.find("[setr_id=7, confidence=100%] hello") != std::string::npos,
-              "leaf (empty fidelity) must report 100% confidence", "assemble confidence");
+        CHECK(ctx.find("[setr_id=7, faithfulness=100%] hello") != std::string::npos,
+              "leaf (empty fidelity) must report 100% faithfulness", "assemble faithfulness");
     }
     {
         core::TreeCover cover;
-        cover.nodes = {{3, &median, 0}};
+        cover.nodes = {{3, &colinear, 0}};
         cover.token_count = 1;
         const std::string ctx = core::assemble_context(cover, 100);
-        CHECK(ctx.find("[setr_id=3, confidence=50%] world") != std::string::npos,
-              "node whose drift norm equals its embedding norm must report 50% confidence",
-              "assemble confidence");
+        CHECK(ctx.find("[setr_id=3, faithfulness=100%] world") != std::string::npos,
+              "colinear drift (cos=1) must report 100% faithfulness", "assemble faithfulness");
     }
     {
         core::TreeCover cover;
-        cover.nodes = {{5, &drifted, 0}};
+        cover.nodes = {{5, &orthogonal, 0}};
         cover.token_count = 1;
         const std::string ctx = core::assemble_context(cover, 100);
-        CHECK(ctx.find("[setr_id=5, confidence=51%] drifted") != std::string::npos,
-              "node with drift norm 0.96 must report 51% confidence", "assemble confidence");
+        CHECK(ctx.find("[setr_id=5, faithfulness=93%] orthogonal") != std::string::npos,
+              "orthogonal drift (cos=0) must report 93% faithfulness at gamma 0.10",
+              "assemble faithfulness");
     }
     {
         core::TreeCover cover;
-        cover.nodes = {{9, &typical, 0}};
+        cover.nodes = {{9, &diverse, 0}};
         cover.token_count = 1;
         const std::string ctx = core::assemble_context(cover, 100);
-        CHECK(ctx.find("[setr_id=9, confidence=65%] typical") != std::string::npos,
-              "node with drift norm 0.55 must report 65% confidence (100/1.55 rounds up)",
-              "assemble confidence");
+        CHECK(ctx.find("[setr_id=9, faithfulness: unknown] diverse") != std::string::npos,
+              "diverse root (r<eps) must report faithfulness: unknown", "assemble faithfulness");
     }
     {
         core::TreeCover cover;
-        cover.nodes = {{7, &empty, 2}};  // depth 2 -> two-space indent before the tag
+        cover.nodes = {{7, &empty, 2}};  // depth 2 → two-space indent before the tag
         cover.token_count = 1;
         const std::string ctx = core::assemble_context(cover, 100);
-        CHECK(ctx.find("  [setr_id=7, confidence: unknown] empty") != std::string::npos,
-              "empty own_embedding must report 'confidence: unknown' and indent before the tag",
-              "assemble confidence");
+        CHECK(ctx.find("  [setr_id=7, faithfulness: unknown] empty") != std::string::npos,
+              "empty own_embedding must report 'faithfulness: unknown' and indent before the tag",
+              "assemble faithfulness");
+    }
+    // Direct helper checks: gamma shaping and edge guards.
+    {
+        const core::Embedding emb{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
+        const std::vector<float> fid_orth{-1.0F, 1.0F, 0.0F, 0.0F};   // cos=0
+        const std::vector<float> fid_high{0.0F, 0.328F, 0.0F, 0.0F};  // cos≈0.95 → 100%
+        CHECK(core::compute_faithfulness(emb, fid_orth, 0.10) == 93,
+              "cos=0 at gamma 0.10 must be 93%", "faithfulness helper");
+        CHECK(core::compute_faithfulness(emb, fid_high, 0.10) == 100,
+              "cos≈0.95 at gamma 0.10 must round to 100%", "faithfulness helper");
+        CHECK(core::compute_faithfulness(emb, std::vector<float>{}, 0.10) == 100,
+              "empty fidelity (leaf) must be 100%", "faithfulness helper");
+        const std::vector<float> fid_zero{-1.0F, 0.0F, 0.0F, 0.0F};  // r<eps
+        CHECK(!core::compute_faithfulness(emb, fid_zero, 0.10).has_value(),
+              "r<eps diverse root must be faithfulness: unknown (nullopt)", "faithfulness helper");
+        // Explicit nullopt propagation for diverse root
+        const auto diverse_faith = core::compute_faithfulness(emb, fid_zero, 0.10);
+        CHECK(!diverse_faith.has_value(), "compute_faithfulness must return nullopt on r<eps",
+              "faithfulness helper nullopt");
+        bool threw = false;
+        try {
+            const core::Embedding bad_fid{std::vector<float>{1.0F, 0.0F}};
+            (void)core::compute_faithfulness(emb, bad_fid, 0.10);
+        } catch (const std::logic_error &) {
+            threw = true;
+        }
+        CHECK(threw, "dimension mismatch must throw std::logic_error", "faithfulness helper");
     }
 }
 
@@ -1327,7 +1352,7 @@ int main() {
     run_retrieve_dimension_mismatch_throws();
     run_retrieve_zero_budget();
     run_assemble_context_budget_guard();
-    run_assemble_context_confidence_prefix();
+    run_assemble_context_faithfulness_prefix();
     run_carry_model();
     run_tie_break();
     run_overlap();

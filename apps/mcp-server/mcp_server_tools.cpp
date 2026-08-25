@@ -290,7 +290,7 @@ void register_default_tools(
     core::TreeStore &store,
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
     core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex, float alpha_1,
-    std::size_t max_concurrency, MaintenanceWorker *worker) {
+    std::size_t max_concurrency, MaintenanceWorker *worker, double faithfulness_gamma) {
     server.register_tool(
         "retrieve",
         "Retrieves context for a prompt from the knowledge tree. The `budget` (in "
@@ -298,8 +298,8 @@ void register_default_tools(
         "selected within the budget, so a smaller budget yields a more selective "
         "(smaller) context.",
         kRetrieveInputSchema,
-        [&tree, &embedder, &calib, &tree_mutex,
-         default_budget](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &calib, &tree_mutex, default_budget,
+         faithfulness_gamma](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Semantic checks ONLY (the dispatch layer already validated shape,
             // types, and required fields against the schema).
             const std::string prompt = arguments.at("prompt").get<std::string>();
@@ -338,7 +338,7 @@ void register_default_tools(
                 std::lock_guard<std::mutex> lock(tree_mutex);
                 return core::retrieve(tree, embedder, calib, prompt, budget);
             }();
-            const std::string context = core::assemble_context(cut, budget);
+            const std::string context = core::assemble_context(cut, budget, faithfulness_gamma);
             return mcp::McpToolResult{context, /*is_error=*/false};
         });
 

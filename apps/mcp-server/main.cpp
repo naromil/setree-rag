@@ -75,6 +75,9 @@ void print_usage(std::ostream &out) {
            "summarizer\n"
         << "                       hard-truncates the children texts to fit, ADR-0017 "
            "§8)\n"
+        << "  --faithfulness-gamma <f>\n"
+        << "                       forgiving cosine exponent gamma in (0,5] "
+           "(default: 0.10 via kDefaultFaithfulnessGamma)\n"
         << "  --config <path>      startup config JSON (default: env "
            "SETR_CONFIG; built-in defaults when neither is given)\n"
         << "  --help               show this usage text\n";
@@ -84,6 +87,17 @@ bool parse_float(std::string_view text, float &out) {
     std::string owned(text);
     char *end = nullptr;
     const float value = std::strtof(owned.c_str(), &end);
+    if (end == owned.c_str() || *end != '\0' || !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parse_double(std::string_view text, double &out) {
+    std::string owned(text);
+    char *end = nullptr;
+    const double value = std::strtod(owned.c_str(), &end);
     if (end == owned.c_str() || *end != '\0' || !std::isfinite(value)) {
         return false;
     }
@@ -253,6 +267,15 @@ CliParse parse_cli(int argc, char *argv[]) {
                 return parsed;
             }
             parsed.options.context_window = parsed_window;
+        } else if (arg == "--faithfulness-gamma") {
+            const std::optional<std::string_view> value = value_of();
+            double parsed_gamma = 0.0;
+            if (!value.has_value() || !parse_double(*value, parsed_gamma) ||
+                !(parsed_gamma > 0.0) || parsed_gamma > setr::core::kFaithfulnessGammaMax) {
+                parsed.valid = false;
+                return parsed;
+            }
+            parsed.options.faithfulness_gamma = parsed_gamma;
         } else if (arg == "--config") {
             // --config <path> requires a NON-EMPTY value: `--config ""` is a parse
             // error (mirrors --db "" strictness).
@@ -384,7 +407,7 @@ int main(int argc, char *argv[]) {
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
                                           cfg.default_budget, tree_mutex, cfg.alpha_1,
-                                          cfg.max_concurrency, &worker);
+                                          cfg.max_concurrency, &worker, cfg.faithfulness_gamma);
         setr::app::register_dev_tools(server, tree, tree_store, calib, tree_mutex, &worker);
         mcp::serve_stdio(server, std::cin, std::cout);
         worker.stop();  // EOF on stdin: stop and join the worker before exiting

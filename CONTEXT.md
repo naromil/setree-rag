@@ -85,6 +85,10 @@ _Avoid_: summary embedding (the post-summarize re-embed is a different, LLM-deri
 A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). Because the DP form is a sum over levels it is monotone in subtree depth; consumers therefore use it normalized per level at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` (ADR-0006 §1, Option B). See ADR-0003 §4.
 _Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity).
 
+**Faithfulness**:
+`faithfulness(P) = 100·pow((1+cos)/2, gamma)` — percentage of P's summary not wrong / grounded in its leaves (centroid); 100% nothing wrong; faithfulness: unknown when centroid cancels (r<eps); leaf 100%; does NOT mean world-truth. Gamma 0.10 by default (93% at cos=0, >80% for normal nodes); larger gamma is harsher. Computed forgivingly from cosine between emb(P) and centroid(P)=emb(P)+fid(P) (ADR-0003).
+_Avoid_: confidence (superseded), accuracy, correctness.
+
 **Offset-Aware Summarization**:
 A maintenance-pipeline requirement: when an AI maintainer generates a parent summary from children's summaries, the prompt to the summarizer takes each child's fidelity vector as input and the resulting summary counters the known biases/loss-directions of each child. See ADR-0001 §3 consequence; clarified in ADR-0003; concrete template specified in ADR-0005 §3.
 _Avoid_: bias-corrected summary, fid-guided summary.
