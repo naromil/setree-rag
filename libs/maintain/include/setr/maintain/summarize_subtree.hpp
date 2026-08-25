@@ -16,6 +16,13 @@ namespace setr::maintain {
 // shared-constant pattern the removed arity.hpp used).
 inline constexpr std::size_t kDefaultSummaryTokenCap = 100;
 
+// The ship-default cap on the INPUT context size: the combined count of children
+// lines + anchor entries sent to the LLM. Distinct from the OUTPUT
+// `summary_token_cap` (which bounds the summary the model is ASKED to write): this
+// bounds how much of the tree the model is GIVEN. ONE constant shared by
+// SummarizeOptions and any caller that wants the default.
+inline constexpr std::size_t kDefaultMaxContextNodes = 100;
+
 // Calibration knobs of the offset-aware summarizer (ADR-0005 §3, ADR-0006 §2).
 // `epsilon` is the per-child fidelity floor (ε = α₁ · fidelity_baseline in the
 // calibrated form; the caller supplies the concrete baseline-scaled value); a child
@@ -39,6 +46,11 @@ struct SummarizeOptions {
     // and behavior is byte-identical to the uncapped path.
     // Ship default: kDefaultSummaryTokenCap (100).
     std::size_t summary_token_cap{kDefaultSummaryTokenCap};
+    // Caps the combined count of children lines + anchor entries sent to the LLM —
+    // the INPUT context, distinct from the OUTPUT `summary_token_cap`. Assembly
+    // keeps children first and drops anchor entries from the end, then children
+    // from the end, to fit. Ship default: kDefaultMaxContextNodes (100).
+    std::size_t max_context_nodes{kDefaultMaxContextNodes};
 };
 
 // The outcome of one subtree summarization. `truncated` is true iff the final
@@ -100,7 +112,8 @@ struct SummarizeResult {
 //   * P must be internal (else std::logic_error) and have ≥ 1 child (else
 //     std::logic_error).
 //   * opts.k_anchor must be ≥ 1 (else std::invalid_argument);
-//     opts.epsilon must be ≥ 0 (else std::invalid_argument).
+//     opts.epsilon must be ≥ 0 (else std::invalid_argument);
+//     opts.max_context_nodes must be ≥ 1 (else std::invalid_argument).
 //   * embedder.dim() must be positive (else std::logic_error), and every child of P
 //     must carry a set, ambient-dimension `own_embedding` AND a computed fidelity
 //     (else std::logic_error); every child of an ε-qualifying child reached by an

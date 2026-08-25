@@ -112,6 +112,24 @@ void collect_anchors(const Tree &tree, NodeId child_id, std::size_t d_emb,
     out.assign(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(keep));
 }
 
+// The effective OUTPUT budget: the soft ask B = min(M_sent, cap) when the cap is
+// engaged (> 0) and smaller than M_sent, else M_sent (future-work item 12). Shared
+// by build_user_content (the budget line's requirement clause) and summarize_draft
+// (system rule 5) so the two always agree on the ask.
+std::size_t effective_output_budget(std::size_t m_sent, const SummarizeOptions &opts) {
+    return opts.summary_token_cap > 0 && opts.summary_token_cap < m_sent ? opts.summary_token_cap
+                                                                         : m_sent;
+}
+
+// The assembled user message plus the SENT children total M_sent AFTER the node cap
+// (opts.max_context_nodes) has dropped children from the end — the value the budget
+// line and the (E4) machinery must key to, so the caller uses `m_sent`, never the
+// pre-cap total.
+struct UserContent {
+    std::string text;
+    std::size_t m_sent{0};
+};
+
 // (C1) Assembles the user message: one labeled summary line per child of P —
 //   Child <n>: <C.text>                     (n = 1-based index)
 // — plus, per child whose ||fidelity(C)|| ≥ opts.epsilon, the anchor block
@@ -135,46 +153,81 @@ void collect_anchors(const Tree &tree, NodeId child_id, std::size_t d_emb,
 // truncated text is EMPTY was omitted by the truncation and its line (and
 // anchors) are skipped entirely — the summary only needs to cover what was
 // sent. When null, every child's stored text is sent in full.
-std::string build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
-                               const SummarizeOptions &opts, std::size_t m_sent,
-                               std::size_t output_budget,
+//
+// The node cap (opts.max_context_nodes) bounds the combined count of children
+// lines + anchor entries. Children take priority: each child line is one entry,
+// each anchor entry one entry; anchor entries are dropped from the end first,
+// then children from the end, to fit. The returned `m_sent` is recomputed over
+// the children actually kept, so the budget line and the (E4) machinery key to
+// the true sent total.
+UserContent build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
+                               const SummarizeOptions &opts,
                                const std::vector<std::string> *truncated_child_texts) {
     const Node &p = tree.node(P);
+
+    // First pass: count the non-empty children (the ones that would be sent) so the
+    // node cap can keep children first and size the anchor budget from the remainder.
+    // Children take priority over anchors: keep min(C, cap) children, then fill the
+    // leftover entries with the earliest anchors (dropping anchors from the end).
+    std::size_t non_empty = 0;
+    {
+        std::size_t i = 0;
+        for (const NodeId child_id : p.child_ids) {
+            const std::string &text = (truncated_child_texts != nullptr)
+                                          ? (*truncated_child_texts)[i]
+                                          : tree.node(child_id).text;
+            ++i;
+            if (!text.empty()) {
+                ++non_empty;
+            }
+        }
+    }
+    const std::size_t keep_children = std::min(non_empty, opts.max_context_nodes);
+    std::size_t anchor_budget = opts.max_context_nodes - keep_children;
+
     std::string content;
-    std::size_t n = 1;
+    std::size_t n = 1;  // 1-based index of the next child line
     std::size_t i = 0;  // index into truncated_child_texts (parallel to child_ids)
+    std::size_t m_sent = 0;
     for (const NodeId child_id : p.child_ids) {
         const Node &child = tree.node(child_id);
         const std::string &child_text =
             (truncated_child_texts != nullptr) ? (*truncated_child_texts)[i] : child.text;
         ++i;
         if (child_text.empty()) {
-            continue;  // omitted by input truncation (ADR-0017 §8)
+            continue;  // omitted by input truncation (ADR-0017 §8) — not a context entry
+        }
+        if (n > keep_children) {
+            break;  // node cap: drop this and all remaining children from the end
         }
         require_own_embedding(child, d_emb, "child");
         const float child_fid_norm = fidelity_norm(child, d_emb);
+        m_sent += setr::core::estimate_tokens(child_text);
 
         content += "Child " + std::to_string(n) + ": " + child_text + "\n";
-        if (child_fid_norm >= opts.epsilon) {
+        if (child_fid_norm >= opts.epsilon && anchor_budget > 0) {
             std::vector<Anchor> anchors;
             collect_anchors(tree, child_id, d_emb, opts, anchors);
             if (!anchors.empty()) {
+                const std::size_t take = std::min(anchor_budget, anchors.size());
                 content += "Anchors for child " + std::to_string(n) + ": ";
-                for (std::size_t k = 0; k < anchors.size(); ++k) {
+                for (std::size_t k = 0; k < take; ++k) {
                     if (k > 0) {
                         content += "; ";
                     }
                     content += tree.node(anchors[k].id).text;
                 }
                 content += "\n";
+                anchor_budget -= take;
             }
         }
         ++n;
     }
+    const std::size_t output_budget = effective_output_budget(m_sent, opts);
     content += "Budget: children total \u2248 " + std::to_string(m_sent) +
                " tokens; your summary must be \u2264 " + std::to_string(output_budget) +
                " tokens.\n";
-    return content;
+    return UserContent{std::move(content), m_sent};
 }
 
 // The system message: the 5 locked summarization rules. Structure locked by the
@@ -270,6 +323,9 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
     if (opts.epsilon < 0.0F) {
         throw std::invalid_argument("summarize_subtree: opts.epsilon must be >= 0");
     }
+    if (opts.max_context_nodes == 0) {
+        throw std::invalid_argument("summarize_subtree: opts.max_context_nodes must be >= 1");
+    }
     const std::size_t d_emb = embedder.dim();
     if (d_emb == 0) {
         throw std::logic_error("summarize_subtree: embedder.dim() must be positive");
@@ -345,29 +401,31 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         }
     }
 
+    // Context assembly (C1) — children summaries + ε-gated anchors ONLY, bounded by
+    // the node cap (opts.max_context_nodes). The anchor walks validate every
+    // descendant they touch; all of this happens before any LLM call, so a malformed
+    // tree throws with the tree unmutated. The node cap may drop children from the
+    // end, so the returned M_sent (the sent children total after the cap) replaces
+    // the pre-cap total at every site that keys to it — the budget line (built
+    // inside build_user_content) and the (E4) machinery below.
+    const UserContent user = build_user_content(
+        tree, P, d_emb, opts, truncated_child_texts.empty() ? nullptr : &truncated_child_texts);
+    m_sent = user.m_sent;
+
     // (C1-cap) Soft OUTPUT budget (future-work item 12): opts.summary_token_cap
     // is an ASK, not an input truncation. Children are sent full (or truncated
-    // only by the context window, ADR-0017 §8) and the budget line's context
-    // clause keeps the SENT children total M_sent while its REQUIREMENT clause
-    // states the EFFECTIVE output budget (see build_user_content). The cap is
-    // SOFT-ONLY: it shapes system rule 5 and the budget line's requirement
-    // clause, but the (E4) enforcement — the draft-vs-M_sent comparison, the
-    // correction line, and the hard-truncate floor 4·M_sent + 3 — keys to the
-    // sent children total M_sent, never to the cap, so the cap can never fire a
-    // re-prompt or a truncation. When engaged (cap > 0) and smaller than M_sent,
-    // the cap replaces M_sent as the output budget the model is ASKED for. With
-    // cap = 0 or cap ≥ M_sent the output budget IS M_sent: byte-identical to the
-    // uncapped behavior.
-    const std::size_t output_budget = opts.summary_token_cap > 0 && opts.summary_token_cap < m_sent
-                                          ? opts.summary_token_cap
-                                          : m_sent;
-
-    // Context assembly (C1) — children summaries + ε-gated anchors ONLY. The anchor
-    // walks validate every descendant they touch; all of this happens before any
-    // LLM call, so a malformed tree throws with the tree unmutated.
-    const std::string user_content =
-        build_user_content(tree, P, d_emb, opts, m_sent, output_budget,
-                           truncated_child_texts.empty() ? nullptr : &truncated_child_texts);
+    // only by the context window, ADR-0017 §8, or dropped by the node cap) and
+    // the budget line's context clause keeps the SENT children total M_sent while
+    // its REQUIREMENT clause states the EFFECTIVE output budget (see
+    // build_user_content). The cap is SOFT-ONLY: it shapes system rule 5 and the
+    // budget line's requirement clause, but the (E4) enforcement — the
+    // draft-vs-M_sent comparison, the correction line, and the hard-truncate
+    // floor 4·M_sent + 3 — keys to the sent children total M_sent, never to the
+    // cap, so the cap can never fire a re-prompt or a truncation. When engaged
+    // (cap > 0) and smaller than M_sent, the cap replaces M_sent as the output
+    // budget the model is ASKED for. With cap = 0 or cap ≥ M_sent the output
+    // budget IS M_sent: byte-identical to the uncapped behavior.
+    const std::size_t output_budget = effective_output_budget(m_sent, opts);
 
     // (E4)/(14) Draft production with at most TWO LLM calls, keyed to the SENT
     // children total M_sent (Σ estimate_tokens of the texts actually sent —
@@ -400,7 +458,7 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
     ChatParams params;
     params.temperature = 0.0F;
     params.messages = {ChatMessage{"system", build_system_prompt(output_budget)},
-                       ChatMessage{"user", user_content}};
+                       ChatMessage{"user", user.text}};
 
     SummarizeDraft draft;
     draft.text = llm.complete(params).content;

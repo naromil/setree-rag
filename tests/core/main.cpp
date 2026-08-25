@@ -779,6 +779,89 @@ void run_assemble_context_budget_guard() {
 }
 
 // -----------------------------------------------------------------------------------
+// (o2) assemble_context's confidence prefix: each line is tagged [setr_id=N,
+//      confidence=XX%] after the depth indent. Formula B — the self-normalizing
+//      complement ratio confidence = round(100 · ‖emb‖ / (‖emb‖ + ‖fid‖)): a leaf
+//      (empty fidelity, norm 0) with a unit embedding reports 100%; a node whose drift
+//      norm equals its embedding norm reports 50%; a node with drift norm 0.96 reports
+//      51%; a node with drift norm 0.55 reports 65%. A node with an EMPTY own_embedding
+//      has no embedding norm, so its confidence cannot be computed and the tag reads
+//      [setr_id=N, confidence: unknown] instead (colon, no %).
+// -----------------------------------------------------------------------------------
+void run_assemble_context_confidence_prefix() {
+    core::Node leaf;
+    leaf.text = "hello";
+    leaf.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
+    leaf.fidelity = {};  // empty fidelity -> norm 0 -> 100%
+
+    core::Node median;
+    median.text = "world";
+    median.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
+    median.fidelity = {1.0F, 0.0F, 0.0F, 0.0F};  // norm 1.0 == emb norm -> 50%
+
+    core::Node drifted;
+    drifted.text = "drifted";
+    drifted.own_embedding =
+        core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
+    drifted.fidelity = {0.96F, 0.0F, 0.0F, 0.0F};                     // norm 0.96 -> 51%
+
+    core::Node typical;
+    typical.text = "typical";
+    typical.own_embedding =
+        core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};  // norm 1.0
+    typical.fidelity = {0.55F, 0.0F, 0.0F, 0.0F};  // norm 0.55 -> 100/1.55 = 64.52 -> 65%
+
+    core::Node empty;
+    empty.text = "empty";
+    empty.own_embedding = {};  // empty own_embedding -> confidence cannot be computed
+    empty.fidelity = {};       // (fidelity irrelevant here)
+
+    {
+        core::TreeCover cover;
+        cover.nodes = {{7, &leaf, 0}};
+        cover.token_count = 1;
+        const std::string ctx = core::assemble_context(cover, 100);
+        CHECK(ctx.find("[setr_id=7, confidence=100%] hello") != std::string::npos,
+              "leaf (empty fidelity) must report 100% confidence", "assemble confidence");
+    }
+    {
+        core::TreeCover cover;
+        cover.nodes = {{3, &median, 0}};
+        cover.token_count = 1;
+        const std::string ctx = core::assemble_context(cover, 100);
+        CHECK(ctx.find("[setr_id=3, confidence=50%] world") != std::string::npos,
+              "node whose drift norm equals its embedding norm must report 50% confidence",
+              "assemble confidence");
+    }
+    {
+        core::TreeCover cover;
+        cover.nodes = {{5, &drifted, 0}};
+        cover.token_count = 1;
+        const std::string ctx = core::assemble_context(cover, 100);
+        CHECK(ctx.find("[setr_id=5, confidence=51%] drifted") != std::string::npos,
+              "node with drift norm 0.96 must report 51% confidence", "assemble confidence");
+    }
+    {
+        core::TreeCover cover;
+        cover.nodes = {{9, &typical, 0}};
+        cover.token_count = 1;
+        const std::string ctx = core::assemble_context(cover, 100);
+        CHECK(ctx.find("[setr_id=9, confidence=65%] typical") != std::string::npos,
+              "node with drift norm 0.55 must report 65% confidence (100/1.55 rounds up)",
+              "assemble confidence");
+    }
+    {
+        core::TreeCover cover;
+        cover.nodes = {{7, &empty, 2}};  // depth 2 -> two-space indent before the tag
+        cover.token_count = 1;
+        const std::string ctx = core::assemble_context(cover, 100);
+        CHECK(ctx.find("  [setr_id=7, confidence: unknown] empty") != std::string::npos,
+              "empty own_embedding must report 'confidence: unknown' and indent before the tag",
+              "assemble confidence");
+    }
+}
+
+// -----------------------------------------------------------------------------------
 // (p) Carry model: a parent whose children are ALL selected is carried (hidden from
 //     output) while its children appear. root->P->c1,c2, all 1 token, max=10.
 //     Heap trace (all scores 1.0): select root (1). Pop P (carries root, delta=0, 1).
@@ -1244,6 +1327,7 @@ int main() {
     run_retrieve_dimension_mismatch_throws();
     run_retrieve_zero_budget();
     run_assemble_context_budget_guard();
+    run_assemble_context_confidence_prefix();
     run_carry_model();
     run_tie_break();
     run_overlap();

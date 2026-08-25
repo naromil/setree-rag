@@ -12,6 +12,23 @@ namespace setr::core {
 // §5a — ancestor first, descendant below, skipping carried nodes). Thin, deterministic
 // serialization — it does not re-embed or re-tokenize the nodes (core has no tokenizer).
 //
+// Each line is prefixed, after the depth indent, with a confidence tag
+//   [setr_id=N, confidence=XX%] <text>
+// where N is the node's arena id and XX is an integer percentage from the self-normalizing
+// complement ratio of the node's stored own-embedding and fidelity norms:
+//   confidence = round(100 · ‖emb‖ / (‖emb‖ + ‖fid‖))
+// ‖emb‖ is the L2 norm of the node's own_embedding and ‖fid‖ the L2 norm of its stored
+// fidelity (empty fidelity — a leaf, or a node whose fidelity was never computed — has
+// norm 0). Fidelity is the drift of a node's summary from its children (ADR-0003 §3), so
+// high drift lowers confidence: a leaf with zero fidelity reports 100%, and a node whose
+// drift norm equals its embedding norm reports 50%. When both norms are ~0 the ratio is
+// undefined, so the node reports 100% (a zero-fidelity, zero-embedding node is trivially
+// self-representative — and the division is guarded). A node with an EMPTY own_embedding
+// has no embedding norm at all, so its confidence cannot be computed and the tag instead
+// reads
+//   [setr_id=N, confidence: unknown] <text>
+// (a colon instead of `=`, and no `%`).
+//
 // `max_tokens` is the per-call Context Budget this cover was selected under (ADR-0007
 // Decision 7); a host passes the same budget it gave `retrieve`. Assembly uses it as a
 // fail-fast consistency check: a multi-node cover whose `token_count` exceeds `max_tokens`
