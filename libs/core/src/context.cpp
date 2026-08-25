@@ -13,9 +13,8 @@ namespace setr::core {
 // Concatenate each selected node's text on its own line, indented by its depth, in tree
 // order, prefixed with a [setr_id=N, faithfulness=XX%] tag. The cover was budget-bounded at
 // selection time, so this is pure serialization — no re-embedding. Faithfulness is the
-// forgiving cosine between emb and its leaf centroid (ADR-0003), via compute_faithfulness.
-std::string assemble_context(const TreeCover &cover, std::size_t max_tokens,
-                             double faithfulness_gamma) {
+// pure cosine between emb and its leaf centroid (ADR-0003), via compute_faithfulness.
+std::string assemble_context(const TreeCover &cover, std::size_t max_tokens) {
     // Fail fast (Law 4): a multi-node cover that would exceed the budget is corrupt. Every
     // non-degenerate cover from select_tree_cover satisfies token_count <= max_tokens; the
     // sole documented exception is the degenerate last resort, which is always exactly ONE
@@ -35,8 +34,8 @@ std::string assemble_context(const TreeCover &cover, std::size_t max_tokens,
             // rather than a misleading percentage.
             out += ", faithfulness: unknown] ";
         } else {
-            const std::optional<int> faithfulness = compute_faithfulness(
-                selected.node->own_embedding, selected.node->fidelity, faithfulness_gamma);
+            const std::optional<int> faithfulness =
+                compute_faithfulness(selected.node->own_embedding, selected.node->fidelity);
             if (!faithfulness.has_value()) {
                 out += ", faithfulness: unknown] ";
             } else {

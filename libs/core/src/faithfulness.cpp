@@ -11,21 +11,7 @@
 
 namespace setr::core {
 
-namespace {
-
-void validate_gamma(double gamma) {
-    if (!std::isfinite(gamma) || !(gamma > 0.0) || gamma > kFaithfulnessGammaMax) {
-        throw std::invalid_argument("compute_faithfulness: gamma must be finite and in (0, " +
-                                    std::to_string(kFaithfulnessGammaMax) + "]");
-    }
-}
-
-}  // namespace
-
-std::optional<int> compute_faithfulness(const Embedding &emb, const std::vector<float> &fidelity,
-                                        double gamma) {
-    validate_gamma(gamma);
-
+std::optional<int> compute_faithfulness(const Embedding &emb, const std::vector<float> &fidelity) {
     if (emb.values.empty()) {
         throw std::logic_error("compute_faithfulness: empty own_embedding (use unknown tag)");
     }
@@ -50,7 +36,8 @@ std::optional<int> compute_faithfulness(const Embedding &emb, const std::vector<
 
     const double emb_norm = std::sqrt(static_cast<double>(emb.norm_squared()));
     if (emb_norm < kFaithfulnessEpsilon) {
-        return 100;
+        return std::nullopt;  // unknown — zero-norm own_embedding has no direction (r<eps
+                              // rationale)
     }
 
     const std::size_t dim = emb.values.size();
@@ -70,21 +57,19 @@ std::optional<int> compute_faithfulness(const Embedding &emb, const std::vector<
     double cos_val = dot / (emb_norm * r);
     cos_val = std::clamp(cos_val, -1.0, 1.0);
 
-    const double faithfulness = 100.0 * std::pow((1.0 + cos_val) / 2.0, gamma);
-    int rounded = static_cast<int>(std::lround(faithfulness));
-    rounded = std::clamp(rounded, 0, 100);
+    int rounded = static_cast<int>(std::lround(100.0 * cos_val));
+    rounded = std::clamp(rounded, -100, 100);
     return rounded;
 }
 
-std::optional<int> compute_faithfulness(const Embedding &emb, const Embedding &fidelity,
-                                        double gamma) {
+std::optional<int> compute_faithfulness(const Embedding &emb, const Embedding &fidelity) {
     if (emb.values.empty()) {
         throw std::logic_error("compute_faithfulness: empty own_embedding (use unknown tag)");
     }
     if (fidelity.values.empty()) {
         return 100;
     }
-    return compute_faithfulness(emb, fidelity.values, gamma);
+    return compute_faithfulness(emb, fidelity.values);
 }
 
 }  // namespace setr::core

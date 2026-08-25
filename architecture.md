@@ -63,7 +63,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 ### 3.2 Query surface (online)
 
 - `retrieve(tree, embedder, cal, prompt, max_tokens, tau) → TreeCover` — embeds the prompt exactly once, walks a single global best-first heap greedily, selects the cover (every leaf covered at least once), carrying nodes whose children are all selected (hidden from output); stops on budget exhaustion or when the best remaining heap child scores below the optional τ; root-as-sole-representative last resort (ADR-0002 §2 note, ADR-0017 §2/§4).
-- `assemble_context(cover, max_tokens, faithfulness_gamma) → string` — depth-indented tree-order lines, skipping carried nodes, each prefixed with a `[setr_id=N, faithfulness=XX%]` tag (faithfulness = round(100·pow((1+cos)/2, gamma)), gamma 0.10, cos between emb and centroid = emb+fid; forgiving, faithfulness: unknown when centroid near-zero); fail-fast guard on corrupt over-budget multi-node covers.
+- `assemble_context(cover, max_tokens) → string` — depth-indented tree-order lines, skipping carried nodes, each prefixed with a `[setr_id=N, faithfulness=XX%]` tag (faithfulness = round(100·cos(emb, centroid)) ∈ [-100,100], unknown when r<1e-6; leaf 100%); fail-fast guard on corrupt over-budget multi-node covers.
 - `estimate_tokens(text) = size()/4 min 1` — the shared token measure for budget and size constraint.
 
 ### 3.3 Intake (online-ish, deterministic, no LLM)

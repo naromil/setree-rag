@@ -781,13 +781,13 @@ void run_assemble_context_budget_guard() {
 
 // -----------------------------------------------------------------------------------
 // (o2) assemble_context's faithfulness prefix: each line is tagged [setr_id=N,
-//      faithfulness=XX%] after the depth indent. Forgiving cosine faithfulness
+//      faithfulness=XX%] after the depth indent. Pure cosine faithfulness
 //      (ADR-0003): centroid = emb + fid, cos = dot(emb,centroid)/(‖emb‖·‖centroid‖),
-//      faithfulness = round(100·pow((1+cos)/2, gamma)), gamma=0.10.  Leaves (empty
-//      fidelity) report 100%; r<1e-6 (diverse root) → faithfulness: unknown (no
-//      direction to score); an EMPTY own_embedding has no direction, so the tag
-//      reads [setr_id=N, faithfulness: unknown] instead.  cos=0 → 93%,
-//      cos≈0.95 → 100% at gamma 0.10.
+//      faithfulness = round(100·cos) ∈ [−100,100], unknown when r<1e-6.
+//      Leaves (empty fidelity) report 100%; r<1e-6 (diverse root) → faithfulness:
+//      unknown (no direction to score); an EMPTY own_embedding has no direction,
+//      so the tag reads [setr_id=N, faithfulness: unknown] instead.  cos=0 → 0%,
+//      cos≈0.95 → 95%, cos=−1 → −100%.
 // -----------------------------------------------------------------------------------
 void run_assemble_context_faithfulness_prefix() {
     core::Node leaf;
@@ -803,7 +803,7 @@ void run_assemble_context_faithfulness_prefix() {
     core::Node orthogonal;
     orthogonal.text = "orthogonal";
     orthogonal.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
-    orthogonal.fidelity = {-1.0F, 1.0F, 0.0F, 0.0F};  // centroid {0,1,0,0} → cos=0 →93%
+    orthogonal.fidelity = {-1.0F, 1.0F, 0.0F, 0.0F};  // centroid {0,1,0,0} → cos=0 →0%
 
     core::Node diverse;
     diverse.text = "diverse";
@@ -836,9 +836,8 @@ void run_assemble_context_faithfulness_prefix() {
         cover.nodes = {{5, &orthogonal, 0}};
         cover.token_count = 1;
         const std::string ctx = core::assemble_context(cover, 100);
-        CHECK(ctx.find("[setr_id=5, faithfulness=93%] orthogonal") != std::string::npos,
-              "orthogonal drift (cos=0) must report 93% faithfulness at gamma 0.10",
-              "assemble faithfulness");
+        CHECK(ctx.find("[setr_id=5, faithfulness=0%] orthogonal") != std::string::npos,
+              "orthogonal drift (cos=0) must report 0% faithfulness", "assemble faithfulness");
     }
     {
         core::TreeCover cover;
@@ -857,32 +856,47 @@ void run_assemble_context_faithfulness_prefix() {
               "empty own_embedding must report 'faithfulness: unknown' and indent before the tag",
               "assemble faithfulness");
     }
-    // Direct helper checks: gamma shaping and edge guards.
+    // Direct helper checks: pure cosine and edge guards.
     {
         const core::Embedding emb{std::vector<float>{1.0F, 0.0F, 0.0F, 0.0F}};
-        const std::vector<float> fid_orth{-1.0F, 1.0F, 0.0F, 0.0F};   // cos=0
-        const std::vector<float> fid_high{0.0F, 0.328F, 0.0F, 0.0F};  // cos≈0.95 → 100%
-        CHECK(core::compute_faithfulness(emb, fid_orth, 0.10) == 93,
-              "cos=0 at gamma 0.10 must be 93%", "faithfulness helper");
-        CHECK(core::compute_faithfulness(emb, fid_high, 0.10) == 100,
-              "cos≈0.95 at gamma 0.10 must round to 100%", "faithfulness helper");
-        CHECK(core::compute_faithfulness(emb, std::vector<float>{}, 0.10) == 100,
+        const std::vector<float> fid_orth{-1.0F, 1.0F, 0.0F, 0.0F};   // cos=0 → 0%
+        const std::vector<float> fid_high{0.0F, 0.328F, 0.0F, 0.0F};  // cos≈0.95 → 95%
+        CHECK(core::compute_faithfulness(emb, fid_orth) == 0, "cos=0 must be 0% with pure cosine",
+              "faithfulness helper");
+        CHECK(core::compute_faithfulness(emb, fid_high) == 95,
+              "cos≈0.95 must round to 95% with pure cosine", "faithfulness helper");
+        CHECK(core::compute_faithfulness(emb, std::vector<float>{}) == 100,
               "empty fidelity (leaf) must be 100%", "faithfulness helper");
         const std::vector<float> fid_zero{-1.0F, 0.0F, 0.0F, 0.0F};  // r<eps
-        CHECK(!core::compute_faithfulness(emb, fid_zero, 0.10).has_value(),
+        CHECK(!core::compute_faithfulness(emb, fid_zero).has_value(),
               "r<eps diverse root must be faithfulness: unknown (nullopt)", "faithfulness helper");
         // Explicit nullopt propagation for diverse root
-        const auto diverse_faith = core::compute_faithfulness(emb, fid_zero, 0.10);
+        const auto diverse_faith = core::compute_faithfulness(emb, fid_zero);
         CHECK(!diverse_faith.has_value(), "compute_faithfulness must return nullopt on r<eps",
               "faithfulness helper nullopt");
+        // cos 0.95 high and cos -1 negative checks
+        const std::vector<float> fid_neg{-2.0F, 0.0F, 0.0F,
+                                         0.0F};  // centroid {-1,0,0,0} cos=-1 → -100%
+        CHECK(core::compute_faithfulness(emb, fid_neg) == -100,
+              "cos=-1 anti-correlated must be -100%", "faithfulness helper negative");
         bool threw = false;
         try {
             const core::Embedding bad_fid{std::vector<float>{1.0F, 0.0F}};
-            (void)core::compute_faithfulness(emb, bad_fid, 0.10);
+            (void)core::compute_faithfulness(emb, bad_fid);
         } catch (const std::logic_error &) {
             threw = true;
         }
         CHECK(threw, "dimension mismatch must throw std::logic_error", "faithfulness helper");
+        // empty emb must throw logic_error ("use unknown tag")
+        bool threw_empty = false;
+        try {
+            const core::Embedding empty_emb{std::vector<float>{}};
+            (void)core::compute_faithfulness(empty_emb, fid_orth);
+        } catch (const std::logic_error &) {
+            threw_empty = true;
+        }
+        CHECK(threw_empty, "empty own_embedding must throw std::logic_error",
+              "faithfulness helper empty emb");
     }
 }
 

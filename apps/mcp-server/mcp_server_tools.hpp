@@ -7,7 +7,6 @@
 
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
-#include "setr/core/faithfulness.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_store.hpp"
 #include "setr/maintain/maintenance_pass.hpp"
@@ -118,8 +117,7 @@ void register_default_tools(
     setr::core::TreeStore &store,
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
     setr::core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex,
-    float alpha_1 = 1.0F, std::size_t max_concurrency = 0, MaintenanceWorker *worker = nullptr,
-    double faithfulness_gamma = setr::core::kDefaultFaithfulnessGamma);
+    float alpha_1 = 1.0F, std::size_t max_concurrency = 0, MaintenanceWorker *worker = nullptr);
 
 // Registers the two dev-facing ADMIN tools — the SIXTH and SEVENTH tools,
 // complementing the locked v0 five. Registration order is retrieve,

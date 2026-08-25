@@ -86,7 +86,7 @@ A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidel
 _Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity).
 
 **Faithfulness**:
-`faithfulness(P) = 100·pow((1+cos)/2, gamma)` — percentage of P's summary not wrong / grounded in its leaves (centroid); 100% nothing wrong; faithfulness: unknown when centroid cancels (r<eps); leaf 100%; does NOT mean world-truth. Gamma 0.10 by default (93% at cos=0, >80% for normal nodes); larger gamma is harsher. Computed forgivingly from cosine between emb(P) and centroid(P)=emb(P)+fid(P) (ADR-0003).
+`faithfulness(P)=100·cos(emb(P),centroid(P))` — percentage of P's summary not wrong / grounded in its leaves (centroid); -100% anti-correlated .. 100% nothing wrong; 0% orthogonal; unknown when centroid cancels; leaf 100%; does NOT mean world-truth; median healthy ~84%. Pure cosine between emb(P) and centroid(P)=emb(P)+fid(P) (ADR-0003).
 _Avoid_: confidence (superseded), accuracy, correctness.
 
 **Offset-Aware Summarization**:

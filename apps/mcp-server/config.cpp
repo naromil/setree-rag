@@ -9,8 +9,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include "setr/core/faithfulness.hpp"
-
 namespace setr::app {
 
 namespace {
@@ -29,17 +27,6 @@ float read_float(const json &value, const char *key, const std::filesystem::path
         config_error(path, std::string(key) + " must be a number");
     }
     const float parsed = value.get<float>();
-    if (!std::isfinite(parsed)) {
-        config_error(path, std::string(key) + " must be finite");
-    }
-    return parsed;
-}
-
-double read_double(const json &value, const char *key, const std::filesystem::path &path) {
-    if (!value.is_number()) {
-        config_error(path, std::string(key) + " must be a number");
-    }
-    const double parsed = value.get<double>();
     if (!std::isfinite(parsed)) {
         config_error(path, std::string(key) + " must be finite");
     }
@@ -69,12 +56,11 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
     }
 
     // Strict top level: only "calibration", "default_budget",
-    // "max_concurrency", "context_window", and "faithfulness_gamma" are known; a typo
+    // "max_concurrency", and "context_window" are known; a typo
     // must fail the boot, not silently degrade every request.
     for (auto it = doc.begin(); it != doc.end(); ++it) {
         if (it.key() != "calibration" && it.key() != "default_budget" &&
-            it.key() != "max_concurrency" && it.key() != "context_window" &&
-            it.key() != "faithfulness_gamma") {
+            it.key() != "max_concurrency" && it.key() != "context_window") {
             config_error(path, "unknown key \"" + it.key() + "\"");
         }
     }
@@ -183,15 +169,6 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
         }
     }
 
-    if (const auto gamma_it = doc.find("faithfulness_gamma"); gamma_it != doc.end()) {
-        const double value = read_double(*gamma_it, "faithfulness_gamma", path);
-        if (!(value > 0.0) || value > setr::core::kFaithfulnessGammaMax) {
-            config_error(path, "faithfulness_gamma must be in (0, " +
-                                   std::to_string(setr::core::kFaithfulnessGammaMax) + "]");
-        }
-        cfg.faithfulness_gamma = value;
-    }
-
     return cfg;
 }
 
@@ -210,9 +187,6 @@ void apply_cli_overrides(ServerConfig &cfg, const CliOptions &cli) {
     }
     if (cli.context_window.has_value()) {
         cfg.context_window = *cli.context_window;
-    }
-    if (cli.faithfulness_gamma.has_value()) {
-        cfg.faithfulness_gamma = *cli.faithfulness_gamma;
     }
 }
 
