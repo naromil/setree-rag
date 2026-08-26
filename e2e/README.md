@@ -20,10 +20,20 @@ The shared resources should not contain any information regarding these user-spe
 - **Build agent** — the orchestrator: communicates with the user, organizes the overall testing and fixes, writes the task prompts, and dispatches the `setr-tester` subagent. It does NOT run the setr tools itself.
 - **setr-tester** — executes the steps: extract (reads `test_doc.txt` per the extract prompt), store (`setr_insert`), build (`setr_build`), retrieve (`setr_retrieve`), maintain (`setr_trigger_maintain`), snapshot (`setr-inspect`), and reset (`setr_reset`).
 
+## Harness configuration
+
+An omp format project-level config is present in this directory for reference. Other harness such as OpenCode can be configured manually.
+
+| Example Harness | MCP server                                        | Tester agent                 | Test skill                                    |
+| --------------- | ------------------------------------------------- | ---------------------------- | --------------------------------------------- |
+| **omp**         | `.omp/mcp.json` (`mcpServers.setr`, priority 100) | `.omp/agents/setr-tester.md` | `.omp/skills/setr-real-case-testing/SKILL.md` |
+
+OMP discovers its config automatically when you copy `.omp` to the repo root and start `omp` in the repo root (`.omp/mcp.json` + `.omp/agents/` + `.omp/skills/`). Keep the two definitions in sync when you change the MCP flags, tool allowlist, or workflow.
+
 ## Components
 
-- **`setr-tester`** — subagent defined in agent file `agents/setr-tester.md` + harness configuration. It is a blank "random end-user agent": no skills, no web, no repo knowledge; it only executes the task prompt it is given. Its permission block is an allow-list (`"*": "deny"` catch-all + explicit allows), so every tool not explicitly allowed — including plugin tools and the other MCP servers — is denied.
-- **MCP server `setr`** — local stdio server `setr-mcp-server`, spawned by your harness at session start, pointing at `e2e/setr.db`. Tools, in registration order: `setr_retrieve`, `setr_trigger_maintain`, `setr_insert`, `setr_build`, `setr_stats`, `setr_reset`, `setr_switch` (hot-switches the tracked database from another setr db — e.g. restoring a snapshot or loading an archived tree). LLM endpoint: any OpenAI-compatible endpoint of your choice (hosted or local), selected via `--llm-base-url` / `--llm-model` / `--max-concurrency` (see Prerequisites).
+- **`setr-tester`** — simulated end-user subagent. omp: defined in `.omp/agents/setr-tester.md` with `tools: [read, glob, grep, bash, mcp__setr_*]` (deny-by-allowlist); opencode: defined in its `agents/setr-tester.md` with `*: deny` + explicit `setr_*` / `bash` allow. In both harnesses it is a blank "random end-user agent": no skills, no web, no repo knowledge; it only executes the task prompt it is given.
+- **MCP server `setr`** — local stdio server `setr-mcp-server`, spawned by your harness at session start, pointing at `e2e/setr.db`. Tools, in registration order: `setr_retrieve`, `setr_trigger_maintain`, `setr_insert`, `setr_build`, `setr_stats`, `setr_reset`, `setr_switch` (hot-switches the tracked database from another setr db — e.g. restoring a snapshot or loading an archived tree). LLM endpoint: any OpenAI-compatible endpoint of your choice (hosted or local), selected via `--llm-base-url` / `--llm-model` / `--max-concurrency` (see Prerequisites). omp entry: `.omp/mcp.json` (`command` string + `args` array, `timeout: 300000`); opencode entry: `opencode.jsonc` `command` array, `type: local`.
 
 ## Prerequisites
 
@@ -33,9 +43,9 @@ The shared resources should not contain any information regarding these user-spe
 
 ## Running a real-case test
 
-1. Start your harness with the configuration that registers the `setr` MCP server and the `setr-tester` agent. If the subagent doesn't exist yet, the build agent should suggest creating one for the user.
+1. Start your harness with the configuration that registers the `setr` MCP server and the `setr-tester` agent. omp: `omp` in the repo root (auto-loads `.omp/mcp.json` etc.; run `/mcp` to verify `setr` is connected); If the subagent doesn't exist yet, the build agent should suggest creating one for the user.
 2. The build agent organizes the test and dispatches `setr-tester` with a task prompt; the tester executes every step below — the build agent does not call the setr tools itself.
-3. **Reset — tester-invoked, at the start of each test round**: like `setr-inspect` (a read-only probe), `setr_reset` is called BY the tester to guarantee a clean store — no restart required, even though the MCP server holds the db open for the whole session. Pass `archive_path` (e.g. `build-1.db`, `build-2.db`) to snapshot the previous round's db for side-by-side comparison. The handler owns the boundary rejects as isError results: a read-only store ("reset requires a read-write store"), a blank `archive_path`, an archive destination that canonically equals the db or its `-wal`/`-shm`/`-journal` sidecars, an already-existing destination (no clobber), and archiving a WAL-mode db ("reset supports rollback-journal dbs"). The archive copy happens before any destructive step, so a copy failure returns an isError with nothing destroyed. Success texts: `reset complete: tree cleared (was nodes=N leaves=L root=R) archived=<dest> store is empty (0 nodes, loss_baseline=1.000000, fidelity_baseline=1.000000)` (the `archived=<dest>` part only when `archive_path` was passed), or `reset complete: tree was already empty` (idempotent).
+3. **Reset — tester-invoked, at the start of each test round**: like `setr-inspect` (a read-only probe), `setr_reset` is called BY the tester to guarantee a clean store — no restart required, even though the MCP server holds the db open for the whole session. Pass `archive_path` (e.g. `build-1.db`, `build-2.db`) to snapshot the previous round's db for side-by-side comparison. The handler owns the boundary rejects as isError results: a read-only store ("reset requires a read-write store"), a blank `archive_path`, an archive destination that canonically equals the db or its `-wal`/`-shm`/`-journal` sidecars, an already-existing destination (no clobber), and archiving a WAL-mode db ("reset supports rollback-journal dbs"). The archive copy happens before any destructive step, so a copy failure destroys nothing.
 4. **Suggested per-round loop** (all steps executed by the tester):
    1. `setr_reset` (pass `archive_path` when comparing rounds)
    2. `setr_stats` — confirm the store is empty
@@ -56,6 +66,6 @@ The shared resources should not contain any information regarding these user-spe
 
 ## Pitfalls
 
-- The `setr-tester` agent is deliberately isolated: `skill`, `webfetch`, `websearch`, `task`, `edit`, `write` denied; only read tools, `setr_*` MCP tools and `setr-inspect` allowed.
-- Config changes require the harness to restart to take effect.
+- The `setr-tester` agent is deliberately isolated. omp: `tools:` allowlist `read`/`glob`/`grep`/`bash` (for `setr-inspect`) + `mcp__setr_*` only; opencode: `skill`/`webfetch`/`websearch`/`task`/`edit`/`write` denied and `*`: `deny` with `setr_*` allow. Only read tools, `setr_*` MCP tools and `setr-inspect` are allowed — the agent must not learn the repo via other tools.
+- Config changes require the harness to restart to take effect (omp: MCP changes via `/mcp reload` or restart, agent/skill changes via restart; opencode: restart required).
 - Don't benchmark or stress-test through the tester — it's an end-user simulation, not a load harness.

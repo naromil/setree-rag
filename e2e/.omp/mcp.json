@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json",
+  "mcpServers": {
+    "setr": {
+      "command": "/home/naromil/Projects/tree-rag/build/apps/mcp-server/setr-mcp-server",
+      "args": [
+        "--db",
+        "/home/naromil/Projects/tree-rag/e2e/setr.db",
+        "--llm-base-url",
+        "https://opencode.ai/zen/go/v1",
+        "--llm-model",
+        "deepseek-v4-flash",
+        "--max-concurrency",
+        "500"
+      ],
+      "timeout": 300000
+    }
+  }
+}
