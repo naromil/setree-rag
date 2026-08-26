@@ -3,15 +3,16 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include "setr/core/faithfulness.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree_walk.hpp"
 #include "setr/maintain/component_rebuild.hpp"
 #include "setr/maintain/summarize_subtree.hpp"
-
 namespace setr::maintain {
 
 namespace {
@@ -30,27 +31,14 @@ float median(std::vector<float> values) {
     return values[(values.size() - 1) / 2];
 }
 
-// The L2 norm of a node's stored fidelity. An EMPTY fidelity contributes 0 — the
-// same convention as the maintenance gate (leaves, and nodes whose DP has not
-// run, are never gated) — so the baseline walk is a pure read of stored state
-// that never throws.
-float fidelity_norm(const Node &node) {
-    float norm_sq = 0.0F;
-    for (const float v : node.fidelity) {
-        norm_sq += v * v;
-    }
-    return std::sqrt(norm_sq);
-}
-
-// Post-order (children-before-parent) whole-tree fidelity re-summarization
-// recursion (ADR-0021 Decision 7): re-summarize P iff the fidelity leg fires on
-// P's stored fidelity — ||fidelity(P)|| > opts.lambda_fid · cal.fidelity_baseline.
-// Children are processed first so a parent's gate reads fidelity that already
-// reflects its re-summarized children (each summarize_subtree recomputes the
-// whole-tree DP). Leaves are skipped entirely (empty fidelity -> norm 0).
-void fidelity_pass_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
-                        const SummarizeOptions &summarize_opts, float threshold, NodeId P,
-                        std::size_t &re_summarized) {
+// Post-order (children-before-parent) whole-tree faithfulness re-summarization
+// recursion: re-summarize P iff faithfulness(P) < threshold or unknown.
+// Children are processed first so a parent's gate reads faithfulness that
+// already reflects its re-summarized children (each summarize_subtree recomputes
+// the whole-tree DP). Leaves are skipped entirely (faithfulness 100).
+void faithfulness_pass_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
+                            const SummarizeOptions &summarize_opts, int threshold, NodeId P,
+                            std::size_t &re_summarized) {
     const Node &p = tree.node(P);
     if (p.is_leaf) {
         return;  // leaves are never re-summarized
@@ -59,10 +47,29 @@ void fidelity_pass_from(Tree &tree, const setr::core::Embedder &embedder, const 
     // appends children, but the snapshot keeps the walk stable).
     const std::vector<NodeId> children = tree.children(P);
     for (const NodeId child : children) {
-        fidelity_pass_from(tree, embedder, llm, summarize_opts, threshold, child, re_summarized);
+        faithfulness_pass_from(tree, embedder, llm, summarize_opts, threshold, child,
+                               re_summarized);
     }
-    // Re-summarize P iff the fidelity leg fires on its (now fresh) stored fidelity.
-    if (fidelity_norm(tree.node(P)) <= threshold) {
+    // Gate on faithfulness: empty embedding or r<eps → unknown → triggers.
+    const Node &cur = tree.node(P);
+    bool should_resummarize = false;
+    if (cur.own_embedding.values.empty()) {
+        should_resummarize = true;  // unknown → below threshold
+    } else {
+        try {
+            const std::optional<int> faith =
+                setr::core::compute_faithfulness(cur.own_embedding, cur.fidelity);
+            if (!faith.has_value()) {
+                should_resummarize = true;  // unknown diverse root
+            } else if (*faith < threshold) {
+                should_resummarize = true;
+            }
+        } catch (const std::logic_error &) {
+            // Dimension mismatch → treat as unknown → resummarize.
+            should_resummarize = true;
+        }
+    }
+    if (!should_resummarize) {
         return;
     }
     // Per-node error isolation: a std::runtime_error (an LLM failure) is isolated
@@ -85,27 +92,24 @@ Calibration refresh_baselines(const Tree &tree, setr::core::TreeStore &store,
 
     // One read-only walk collecting the internal nodes' PER-LEVEL loss (raw loss
     // divided by subtree_depth + 1 — the same convention the capability score
-    // and maintenance gates use) and ||fidelity||.
+    // and maintenance gates use).
     std::vector<float> losses;
-    std::vector<float> norms;
     for (const NodeId id : collect_all_ids(tree)) {
         const Node &node = tree.node(id);
         if (node.is_leaf) {
             continue;  // leaves are 0/0 by definition; only internal nodes count
         }
         losses.push_back(per_level_loss(node));
-        norms.push_back(fidelity_norm(node));
     }
     if (losses.empty()) {
         return cal;  // no internal nodes — no median exists: skip the write
     }
 
-    // Lower-middle medians, then persist and return the refreshed calibration
-    // with beta/tau preserved (field order mirrors capability.hpp's aggregate).
+    // Lower-middle median, then persist and return the refreshed calibration
+    // with beta/tau preserved.
     const float median_loss = median(std::move(losses));
-    const float median_fid = median(std::move(norms));
-    store.save_calibration_baselines(median_loss, median_fid);  // failure propagates
-    return Calibration{cal.beta, cal.tau, median_loss, median_fid};
+    store.save_calibration_baselines(median_loss);  // failure propagates
+    return Calibration{cal.beta, cal.tau, median_loss};
 }
 
 MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &embedder,
@@ -148,12 +152,12 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     setr::core::compute_subtree_depths(tree);
 
     // Phase 3 — summarization phase (LLM-bound): a whole-tree fidelity DP FIRST
-    // so the fidelity leg gates on fresh fidelity (a stale ancestor whose
-    // children changed is caught), then the whole-tree re-summarization
-    // (ADR-0021 Decision 7). re_summarize_fidelity_pass isolates
-    // std::runtime_error per node internally and returns the count.
+    // so the faithfulness gate reads fresh centroid direction (a stale ancestor
+    // whose children changed is caught), then the whole-tree re-summarization
+    // (faithfulness < threshold or unknown). re_summarize_faithfulness_pass
+    // isolates std::runtime_error per node internally and returns the count.
     compute_fidelity_loss(tree, embedder.dim());
-    result.nodes_re_summarized = re_summarize_fidelity_pass(tree, embedder, llm, opts, cal);
+    result.nodes_re_summarized = re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal);
     result.nodes_processed += result.nodes_re_summarized;
 
     // Persist ONCE at the end — partial progress survives; failed nodes were
@@ -162,8 +166,8 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
 
     // Phase 4 — refresh baselines ONLY after a component rebuild
     // (components_rebuilt > 0): the baseline is the stable reference from the
-    // last clean state, and a rebuild restores a clean state, so the medians
-    // are re-derived to it. Re-summarization alone does NOT refresh — the
+    // last clean state, and a rebuild restores a clean state, so the median
+    // is re-derived to it. Re-summarization alone does NOT refresh — the
     // tree's structure is unchanged, so the baseline stays put.
     if (result.components_rebuilt > 0) {
         (void)refresh_baselines(tree, store, cal);
@@ -181,17 +185,24 @@ MaintainPassResult trigger_maintain(Tree &tree, const setr::core::Embedder &embe
     return run_maintenance_pass(tree, embedder, llm, store, cal, opts);
 }
 
-std::size_t re_summarize_fidelity_pass(Tree &tree, const setr::core::Embedder &embedder,
-                                       const TargetLLM &llm, const MaintainOptions &opts,
-                                       const Calibration &cal) {
+std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedder &embedder,
+                                           const TargetLLM &llm, const MaintainOptions &opts,
+                                           const Calibration &cal) {
+    (void)cal;  // faithfulness is baseline-free; cal preserved for API compat
     if (tree.empty()) {
         return 0;  // nothing to re-summarize
     }
-    const float threshold = opts.lambda_fid * cal.fidelity_baseline;
     const SummarizeOptions summarize_opts{.epsilon = opts.epsilon, .k_anchor = opts.k_anchor};
     std::size_t re_summarized = 0;
-    fidelity_pass_from(tree, embedder, llm, summarize_opts, threshold, tree.root(), re_summarized);
+    faithfulness_pass_from(tree, embedder, llm, summarize_opts, opts.faithfulness_threshold,
+                           tree.root(), re_summarized);
     return re_summarized;
+}
+
+std::size_t re_summarize_fidelity_pass(Tree &tree, const setr::core::Embedder &embedder,
+                                       const TargetLLM &llm, const MaintainOptions &opts,
+                                       const Calibration &cal) {
+    return re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal);
 }
 
 }  // namespace setr::maintain

@@ -9,29 +9,30 @@
 namespace setr::app {
 
 // The MCP server's startup configuration (slice B6; ADR-0007 Decision 6, ADR-0006
-// §1 + §2a). Scope is deliberately MINIMAL — the static v0 placeholders plus the
+// §1). Scope is deliberately MINIMAL — the static v0 placeholders plus the
 // retrieve context-budget default and the build-tree concurrency knob:
 //
 //   {
-//     "calibration": { "beta": 1.0, "tau": 0.5, "alpha_1": 1.0 },  // all optional
-//     "default_budget": 4096,                                      // optional
-//     "max_concurrency": 0,                                        // optional
-//     "context_window": 8192                                       // optional
+//     "calibration": { "beta": 1.0, "tau": 0.5, "epsilon": 1.0, "faithfulness_threshold": 60 },
+//     "default_budget": 4096,
+//     "max_concurrency": 0,
+//     "context_window": 8192
 //   }
 //
-// The dynamic baselines (loss_baseline, fidelity_baseline) are NOT config — they
-// live in the store's calibration table, refreshed by maintain's refresh at the
-// end of build_tree and after a component rebuild in run_maintenance_pass
-// (ADR-0007 Decision 6). λ_loss/λ_fid stay locked in MaintainOptions defaults;
-// the B5 addition is exactly one key — `resolution` — still rejected by the
-// strict schema until slice B5 lands.
+// The dynamic baseline loss_baseline is NOT config — it lives in the store's
+// calibration table, refreshed by maintain's refresh at the end of build_tree
+// and after a component rebuild in run_maintenance_pass (ADR-0007 Decision 6).
+// λ_loss stays locked in MaintainOptions defaults; faithfulness_threshold is
+// the configurable bottom-up re-summarization gate (faithfulness < threshold
+// or unknown, int ∈ [-100,100], default 60); epsilon is the absolute per-child
+// fidelity floor for the offset-aware summarizer (no baseline scaling).
 //
 // Faithfulness is pure cosine (faithfulness.hpp): round(100·cos) ∈ [−100,100],
-// unknown when r<1e-6; leaf 100%.  No gamma, no configuration.
+// unknown when r<1e-6; leaf 100%.
 //
 // Precedence: CLI flag > config file > built-in default (apply_cli_overrides).
 // Strictness: unknown keys fail the boot (top level AND inside calibration — a
-// typo must not silently degrade every request); non-finite floats, alpha_1 < 0,
+// typo must not silently degrade every request); non-finite floats, epsilon < 0,
 // and out-of-range budgets are rejected.
 // Flag-vs-env empty semantics: `--config ""` is a parse error (mirrors --db),
 // while an EMPTY SETR_CONFIG env value means "not given".
@@ -40,7 +41,8 @@ struct ServerConfig {
     // Optional per-child capability threshold (ADR-0017 §4, §9). Default nullopt: no
     // quality floor — budget-only stopping.
     std::optional<float> tau{std::nullopt};
-    float alpha_1{1.0F};               // ε = α₁ · fidelity_baseline (ADR-0006 §2a)
+    float epsilon{1.0F};               // absolute per-child fidelity floor (no scaling)
+    int faithfulness_threshold{60};    // re-summarize iff faithfulness < threshold or unknown
     std::size_t default_budget{4096};  // retrieve budget when the tool omits it
     // In-flight LLM summarization calls per build level (ADR-0015 §1). 0 = auto =
     // up to 256; 1 = serial (the determinism oracle); >= 2 = an explicit cap.
@@ -50,7 +52,6 @@ struct ServerConfig {
     // exceeds it. SIZE_MAX (the default) = unknown/unbounded — no truncation.
     std::size_t context_window{std::numeric_limits<std::size_t>::max()};
 };
-
 // The app's full CLI surface (parse_cli lives in main.cpp; declared here so
 // apply_cli_overrides is testable from tests/mcp). beta/tau/default_budget/
 // max_concurrency are std::optional: an absent flag must be distinguishable from
@@ -84,12 +85,12 @@ struct CliOptions {
 // parse failure, non-object top level, non-object "calibration", unknown key (top
 // level or inside calibration — the error names the key), wrong-typed value,
 // non-finite float (1e999 parses to +inf and must not reach the gates),
-// alpha_1 < 0, default_budget < 1 or beyond size_t
-// (mirrors the CLI cap), max_concurrency < 0, non-integer, or beyond size_t (0 = auto
-// is valid), context_window < 0, non-integer, or beyond size_t (0 is technically
-// accepted; a window too small to fit any child fails fast at summarize time).
-// Everything is validated BEFORE returning: a partially-valid file never yields a
-// partial config.
+// epsilon < 0, faithfulness_threshold not an integer in [-100,100],
+// default_budget < 1 or beyond size_t (mirrors the CLI cap), max_concurrency < 0,
+// non-integer, or beyond size_t (0 = auto is valid), context_window < 0,
+// non-integer, or beyond size_t (0 is technically accepted; a window too small
+// to fit any child fails fast at summarize time). Everything is validated BEFORE
+// returning: a partially-valid file never yields a partial config.
 ServerConfig load_config_file(const std::filesystem::path &path);
 
 // CLI-present fields win over the file/defaults; absent fields are left untouched.

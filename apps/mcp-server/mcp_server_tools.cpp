@@ -266,9 +266,7 @@ std::optional<std::string> remove_sidecars(store::SqliteTreeStore &store, std::s
 // be restarted.
 void reopen_and_reload_baselines(store::SqliteTreeStore &store, core::Calibration &calib) {
     store.reopen();
-    const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
-    calib.loss_baseline = loss_baseline;
-    calib.fidelity_baseline = fidelity_baseline;
+    calib.loss_baseline = store.load_calibration_baselines();
 }
 
 // The pre-mutation arena snapshot both reset and switch report in their result
@@ -289,8 +287,8 @@ void register_default_tools(
     mcp::McpServer &server, core::Tree &tree, const core::Embedder &embedder,
     core::TreeStore &store,
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
-    core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex, float alpha_1,
-    std::size_t max_concurrency, MaintenanceWorker *worker) {
+    core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex, float epsilon,
+    int faithfulness_threshold, std::size_t max_concurrency, MaintenanceWorker *worker) {
     server.register_tool(
         "retrieve",
         "Retrieves context for a prompt from the knowledge tree. The `budget` (in "
@@ -345,7 +343,7 @@ void register_default_tools(
     server.register_tool(
         "trigger_maintain", "Runs one maintenance pass over the knowledge tree.",
         kTriggerMaintainInputSchema,
-        [&tree, &embedder, &store, &calib, &llm, alpha_1,
+        [&tree, &embedder, &store, &calib, &llm, epsilon, faithfulness_threshold,
          worker](const nlohmann::json &) -> mcp::McpToolResult {
             // Guard — the LLM gate, UNCONDITIONAL: every pass requires the Target
             // LLM for summarization. The server deliberately boots without LLM
@@ -362,24 +360,15 @@ void register_default_tools(
             }
             // Synchronous fallback (no worker — the test seam): run the pass
             // here and report its summary, exactly as before phase 3.
-            // ε = α₁ · fidelity_baseline (ADR-0006 §2a), computed HERE from the
-            // in-memory calib at lambda entry. calib is reloaded from the store
-            // after every mutation (the handlers reload), so ε carries the
-            // calibration from the last clean-state refresh (a build or a
-            // component rebuild). The pass's own gates (the maintenance gate)
-            // run on the SAME calib — trigger_maintain no longer refreshes
-            // internally: the baseline is the stable reference from the last
-            // clean state, and only a component rebuild (Phase 4) re-derives
-            // it. The caller supplies the concrete baseline-scaled ε
-            // (maintenance_pass contract — maintenance_pass.hpp).
-            const maintain::MaintainOptions opts{.epsilon = alpha_1 * calib.fidelity_baseline};
+            // ε and faithfulness_threshold are captured HERE from the in-memory
+            // config at lambda entry (epsilon is absolute, no baseline scaling).
+            const maintain::MaintainOptions opts{.epsilon = epsilon,
+                                                 .faithfulness_threshold = faithfulness_threshold};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
             // Reload the baselines the pass just persisted so subsequent retrieves
             // run against the refreshed medians.
-            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
-            calib.loss_baseline = loss_baseline;
-            calib.fidelity_baseline = fidelity_baseline;
+            calib.loss_baseline = store.load_calibration_baselines();
             return mcp::McpToolResult{describe_pass(pass), /*is_error=*/false};
         });
 
@@ -425,9 +414,7 @@ void register_default_tools(
             std::lock_guard<std::mutex> lock(tree_mutex);
             const maintain::InsertResult result =
                 maintain::insert_leaf(tree, embedder, store, assertion);
-            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
-            calib.loss_baseline = loss_baseline;
-            calib.fidelity_baseline = fidelity_baseline;
+            calib.loss_baseline = store.load_calibration_baselines();
             return mcp::McpToolResult{"inserted: id=" + std::to_string(result.new_node) +
                                           " affected_path=[" + join_ids(result.affected_path) + "]",
                                       /*is_error=*/false};
@@ -436,7 +423,7 @@ void register_default_tools(
     server.register_tool(
         "build", "Builds a fresh knowledge tree from atomic assertions (only into an empty store).",
         kBuildInputSchema,
-        [&tree, &embedder, &store, &llm, &calib, &tree_mutex, alpha_1, max_concurrency,
+        [&tree, &embedder, &store, &llm, &calib, &tree_mutex, epsilon, max_concurrency,
          worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
             // Target LLM for summarization (the 1-assertion shape build_tree could
@@ -509,12 +496,11 @@ void register_default_tools(
             }
 
             maintain::BuildOptions opts;
-            // ε = α₁ · fidelity_baseline (ADR-0006 §2a) — the same calibration wiring
-            // as trigger_maintain; max_concurrency (ADR-0015 §1) comes from the
-            // server config (0 = auto = up to 256 in-flight calls per level, 1 =
-            // serial, >= 2 = explicit cap). The rest of BuildOptions stays at the
-            // ship defaults.
-            opts.summarize.epsilon = alpha_1 * calib.fidelity_baseline;
+            // ε is absolute (no baseline scaling); max_concurrency comes from
+            // the server config (0 = auto = up to 256 in-flight calls per level,
+            // 1 = serial, >= 2 = explicit cap). The rest of BuildOptions stays
+            // at the ship defaults.
+            opts.summarize.epsilon = epsilon;
             opts.max_concurrency = max_concurrency;
 
             // build_tree clusters a LOCAL arena and persists it inside via a
@@ -534,9 +520,7 @@ void register_default_tools(
                 maintain::build_tree(leaves, embedder, llm->get(), store, opts);
             tree = std::move(result.tree);
 
-            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
-            calib.loss_baseline = loss_baseline;
-            calib.fidelity_baseline = fidelity_baseline;
+            calib.loss_baseline = store.load_calibration_baselines();
 
             const core::Node &root_node = tree.node(result.root);
             const ArenaTallies tallies = tally_arena(tree);
@@ -548,20 +532,19 @@ void register_default_tools(
         });
 
     server.register_tool(
-        "stats", "Reports structural statistics and calibration baselines for the knowledge tree.",
+        "stats", "Reports structural statistics and calibration baseline for the knowledge tree.",
         kStatsInputSchema,
         [&tree, &store, &tree_mutex](const nlohmann::json &) -> mcp::McpToolResult {
             // The worker may be mid-drain (mutating tree); lock the shared tree
             // mutex around the read so stats reports a consistent tree.
             std::lock_guard<std::mutex> lock(tree_mutex);
             // load_calibration_baselines never throws: with nothing ever saved it
-            // returns the (1.0, 1.0) defaults — report those gracefully.
-            const auto [loss_baseline, fidelity_baseline] = store.load_calibration_baselines();
+            // returns the 1.0 default — report gracefully.
+            const float loss_baseline = store.load_calibration_baselines();
             if (tree.empty()) {
-                return mcp::McpToolResult{
-                    "empty tree: 0 nodes, loss_baseline=" + std::to_string(loss_baseline) +
-                        ", fidelity_baseline=" + std::to_string(fidelity_baseline),
-                    /*is_error=*/false};
+                return mcp::McpToolResult{"empty tree: 0 nodes, loss_baseline=" +
+                                              std::to_string(loss_baseline),
+                                          /*is_error=*/false};
             }
             const core::Node &root_node = tree.node(tree.root());
             const ArenaTallies tallies = tally_arena(tree);
@@ -572,8 +555,7 @@ void register_default_tools(
                     " root=" + std::to_string(root_node.id) + " depth=" +
                     std::to_string(root_node.subtree_depth) + " root_text=" + root_node.text +
                     " max_arity=" + std::to_string(tallies.max_arity) +
-                    " loss_baseline=" + std::to_string(loss_baseline) +
-                    " fidelity_baseline=" + std::to_string(fidelity_baseline),
+                    " loss_baseline=" + std::to_string(loss_baseline),
                 /*is_error=*/false};
         });
 }
@@ -670,7 +652,7 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
             }
             result +=
                 " store is empty (0 nodes, loss_baseline=" + std::to_string(calib.loss_baseline) +
-                ", fidelity_baseline=" + std::to_string(calib.fidelity_baseline) + ")";
+                ")";
             return mcp::McpToolResult{result, /*is_error=*/false};
         });
 
@@ -864,8 +846,7 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                                  " now nodes=" + std::to_string(source_tallies.nodes) +
                                  " leaves=" + std::to_string(source_tallies.leaves) +
                                  " root=" + std::to_string(tree.root()) +
-                                 " loss_baseline=" + std::to_string(calib.loss_baseline) +
-                                 " fidelity_baseline=" + std::to_string(calib.fidelity_baseline);
+                                 " loss_baseline=" + std::to_string(calib.loss_baseline);
             if (archive.has_value()) {
                 result += " archived=" + *archive;
             }

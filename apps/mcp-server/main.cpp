@@ -340,8 +340,8 @@ int main(int argc, char *argv[]) {
                          ex.what());
         }
 
-        const auto [loss_baseline, fidelity_baseline] = tree_store.load_calibration_baselines();
-        core::Calibration calib{cfg.beta, cfg.tau, loss_baseline, fidelity_baseline};
+        const float loss_baseline = tree_store.load_calibration_baselines();
+        core::Calibration calib{cfg.beta, cfg.tau, loss_baseline};
 
         // The Target LLM is OPTIONAL: built only when --llm-base-url is present.
         // The API key is env-first (SETR_LLM_API_KEY); --llm-api-key is an
@@ -372,19 +372,20 @@ int main(int argc, char *argv[]) {
         // asynchronously. The worker and the tool handlers share `tree_mutex`
         // guarding `tree` + `calib` (phase 2): the worker holds it for the whole
         // drain, the handlers lock it briefly around their reads/writes. The
-        // worker takes α₁ (not a frozen MaintainOptions) and rebuilds ε = α₁ ·
-        // fidelity_baseline per drain from the current calib (ADR-0006 §2a). The
-        // LLM pointer is null when none is configured; in that case the worker
-        // applies mutations but never runs a pass.
+        // worker takes epsilon and faithfulness_threshold and rebuilds
+        // MaintainOptions per drain from the current values. The LLM pointer is
+        // null when none is configured; in that case the worker applies mutations
+        // but never runs a pass.
         std::mutex tree_mutex;
         app::MaintenanceWorker worker(tree, onnx_embedder, llm ? &*llm : nullptr, tree_store, calib,
-                                      cfg.alpha_1, cfg.max_concurrency, tree_mutex);
+                                      cfg.epsilon, cfg.faithfulness_threshold, cfg.max_concurrency,
+                                      tree_mutex);
         worker.start();
 
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
-                                          cfg.default_budget, tree_mutex, cfg.alpha_1,
-                                          cfg.max_concurrency, &worker);
+                                          cfg.default_budget, tree_mutex, cfg.epsilon,
+                                          cfg.faithfulness_threshold, cfg.max_concurrency, &worker);
         setr::app::register_dev_tools(server, tree, tree_store, calib, tree_mutex, &worker);
         mcp::serve_stdio(server, std::cin, std::cout);
         worker.stop();  // EOF on stdin: stop and join the worker before exiting

@@ -84,19 +84,20 @@ class MaintenanceWorker;
 //     metric-only), so it is rejected regardless of the LLM; (5) any non-string
 //     element (nlohmann's type_error is not in the dispatch allowlist and would
 //     escape as -32603); (6) any blank element. The synchronous path wires
-//     BuildOptions ship defaults with summarize.epsilon = alpha_1 *
-//     fidelity_baseline (ADR-0006 §2a) and max_concurrency from the server
-//     config (0 = auto = up to 256 in-flight calls per level, 1 = serial, >= 2 =
-//     explicit cap; ADR-0015 §1); on success the built arena replaces `tree` via
-//     a plain value move (ids stable, so result.root stays valid; build_tree
-//     builds a local arena, so on throw neither `tree` nor `store` is touched).
+//     BuildOptions with summarize.epsilon = epsilon (absolute) and
+//     faithfulness_threshold from the server config (default 60) plus
+//     max_concurrency from the server config (0 = auto = up to 256 in-flight
+//     calls per level, 1 = serial, >= 2 = explicit cap; ADR-0015 §1); on success
+//     the built arena replaces `tree` via a plain value move (ids stable, so
+//     result.root stays valid; build_tree builds a local arena, so on throw
+//     neither `tree` nor `store` is touched).
 //
 //   * stats() -> structural + calibration summary
 //     Read-only. Reports the arena's node/leaf/internal counts, root id, root
 //     subtree_depth, root text (the birth root from insert_leaf carries an EMPTY
-//     text — tolerated), max arity, and the store's calibration baselines
+//     text — tolerated), max arity, and the store's calibration baseline
 //     (load_calibration_baselines never throws: unsaved baselines read as the
-//     (1.0, 1.0) defaults, reported gracefully).
+//     1.0 default, reported gracefully).
 //
 // The handlers capture `tree`, `embedder`, `store`, `calib`, and `llm` by
 // reference — all must outlive `server`. `worker` is an optional pointer to the
@@ -105,20 +106,20 @@ class MaintenanceWorker;
 // synchronously; when null (the test seam), they fall back to the synchronous
 // path so existing tests keep working. `worker` must outlive `server` when given.
 //
-// The maintenance pass runs under MaintainOptions{.epsilon = alpha_1 ·
-// fidelity_baseline} (ADR-0006 §2a) plus the locked v0 knobs (k_anchor=3, α=0.5,
-// λ_loss=λ_fid=2.0, resolution=1.0, min_component_size=5): the pass gates
+// The maintenance pass runs under MaintainOptions{.epsilon = epsilon,
+// faithfulness_threshold} plus the locked v0 knobs (k_anchor=3,
+// λ_loss=2.0, resolution=1.0, min_component_size=5): the pass gates
 // (the maintenance gate) run on the calibration passed in — trigger_maintain no
-// longer refreshes internally — while ε carries the in-memory calibration at
-// handler entry (see mcp_server_tools.cpp). build wires the same ε into
-// SummarizeOptions.epsilon at its handler entry.
+// longer refreshes internally — while ε and threshold carry the in-memory
+// config at handler entry (see mcp_server_tools.cpp). build wires the same ε
+// into SummarizeOptions.epsilon at its handler entry.
 void register_default_tools(
     setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,
     setr::core::TreeStore &store,
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
     setr::core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex,
-    float alpha_1 = 1.0F, std::size_t max_concurrency = 0, MaintenanceWorker *worker = nullptr);
-
+    float epsilon = 1.0F, int faithfulness_threshold = 60, std::size_t max_concurrency = 0,
+    MaintenanceWorker *worker = nullptr);
 // Registers the two dev-facing ADMIN tools — the SIXTH and SEVENTH tools,
 // complementing the locked v0 five. Registration order is retrieve,
 // trigger_maintain, insert, build, stats, reset, setr_switch (main.cpp calls

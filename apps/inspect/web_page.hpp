@@ -810,7 +810,6 @@ function parseStats(raw) {
     max_arity: num(s.max_arity),
     root_id: num(s.root_id),
     loss_baseline: num(s.loss_baseline),
-    fidelity_baseline: num(s.fidelity_baseline),
     defaults_in_effect: !!s.defaults_in_effect,
     warnings: Array.isArray(s.warnings) ? s.warnings.filter((w) => typeof w === "string") : [],
   };
@@ -981,7 +980,6 @@ function renderOverview(stats) {
   grid.appendChild(statCard("max arity", stats.max_arity));
   grid.appendChild(statCard("root id", stats.root_id));
   grid.appendChild(statCard("loss baseline", fmtValue(stats.loss_baseline)));
-  grid.appendChild(statCard("fidelity baseline", fmtValue(stats.fidelity_baseline)));
   body.appendChild(grid);
 
   const badgeRow = el("div", "badge-row");

@@ -461,13 +461,12 @@ void walk_preorder(const core::Tree &tree, core::NodeId id, WalkState &state, In
 
 }  // namespace
 
-Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fidelity_baseline,
+Inspection load_inspection(const core::Tree &tree, float loss_baseline,
                            std::optional<std::uint64_t> wanted, bool root_row_present) {
     Inspection inspection;
     inspection.root_id = tree.root();
     inspection.loss_baseline = loss_baseline;
-    inspection.fidelity_baseline = fidelity_baseline;
-    inspection.defaults_in_effect = loss_baseline == 1.0F && fidelity_baseline == 1.0F;
+    inspection.defaults_in_effect = loss_baseline == 1.0F;
 
     // A missing root table row still leaves the arena walkable, so we walk the
     // stored root id (node 0) and say so.
@@ -490,17 +489,13 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fi
             inspection.warnings.push_back("node " + std::to_string(node_id) +
                                           " per-level loss exceeds 2.0x loss baseline");
         }
-        if (fidelity_baseline > 0.0F && info.fidelity_norm > 2.0F * fidelity_baseline) {
-            inspection.warnings.push_back("node " + std::to_string(node_id) +
-                                          " fidelity exceeds 2.0x fidelity baseline");
-        }
         // Faithfulness warnings: dim mismatch (embedding/fidelity dim differ while both
         // non-empty) is distinct from generic unknown (r<eps) and gets its own
         // "faithfulness unknown (embedding/fidelity dim mismatch)" warning; the
         // generic r<eps/zero-norm unknown stays silent. Low faithfulness (<50%)
         // suggests drift (ADR-0003 pure cosine; healthy median ~84%). Unknown
         // faithfulness other than dim mismatch cannot be assessed, so no warning.
-        // Ordering stays per-node id: loss → fidelity → faithfulness (map iteration).
+        // Ordering stays per-node id: loss → faithfulness (map iteration).
         const core::Node &orig = tree.node(node_id);
         const bool dim_mismatch = !orig.own_embedding.values.empty() && !orig.fidelity.empty() &&
                                   orig.fidelity.size() != orig.own_embedding.values.size();
@@ -726,7 +721,6 @@ std::string format_dump(const Inspection &ins, std::size_t truncate) {
     out += " max_arity=" + std::to_string(ins.max_arity);
     out += "\n";
     out += "loss_baseline=" + fmt_float(ins.loss_baseline);
-    out += " fidelity_baseline=" + fmt_float(ins.fidelity_baseline);
     if (ins.defaults_in_effect) {
         out += " (defaults in effect)";
     }
@@ -906,7 +900,6 @@ std::string format_json(const Inspection &ins, bool full_vectors,
     meta["max_arity"] = ins.max_arity;
     meta["root_id"] = ins.root_id;
     meta["loss_baseline"] = ins.loss_baseline;
-    meta["fidelity_baseline"] = ins.fidelity_baseline;
     meta["defaults_in_effect"] = ins.defaults_in_effect;
     meta["warnings"] = ins.warnings;
 

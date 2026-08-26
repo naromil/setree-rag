@@ -53,7 +53,6 @@ struct Inspection {
     std::size_t max_depth = 0;
     std::size_t max_arity = 0;
     float loss_baseline = 0.0F;
-    float fidelity_baseline = 0.0F;
     bool defaults_in_effect = false;
     std::vector<std::string> warnings;
 };
@@ -66,7 +65,7 @@ struct ProbeResult {
     bool root_row_present = false;
 };
 ProbeResult probe_readonly_db(const std::string &path);
-Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fidelity_baseline,
+Inspection load_inspection(const core::Tree &tree, float loss_baseline,
                            std::optional<std::uint64_t> wanted, bool root_row_present);
 std::string format_dump(const Inspection &in, std::size_t truncate);
 std::string format_node_text(const Inspection &in, std::uint64_t id);

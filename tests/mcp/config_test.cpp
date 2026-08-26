@@ -11,7 +11,7 @@
 // Contract under test (config.hpp): `config file <path>: <detail>` error prefix on
 // any violation; unknown keys rejected at the top level AND inside calibration
 // (the error names the key); non-object calibration explicitly rejected (never
-// silently defaulted); wrong types, non-finite floats, alpha_1 < 0, and
+// silently defaulted); wrong types, non-finite floats, epsilon < 0, and
 // default_budget outside [1, size_t max] all fail; everything validates before a
 // config is returned.
 
@@ -116,7 +116,7 @@ void run_top_level_not_object() {
 void run_defaults_from_empty_object() {
     TempConfigFile file("{}");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F) &&
+    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.epsilon, 1.0F) &&
               cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
               cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "{} must yield the built-in defaults", "empty object");
@@ -127,7 +127,7 @@ void run_partial_calibration() {
     const app::ServerConfig cfg = app::load_config_file(file.path);
     CHECK(cfg.tau.has_value() && floats_close(*cfg.tau, 0.7F), "the present tau must be applied",
           "partial calibration");
-    CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.alpha_1, 1.0F) &&
+    CHECK(floats_close(cfg.beta, 1.0F) && floats_close(cfg.epsilon, 1.0F) &&
               cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
               cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "absent siblings must keep the built-in defaults", "partial calibration");
@@ -136,7 +136,7 @@ void run_partial_calibration() {
 void run_empty_calibration_object() {
     TempConfigFile file(R"({"calibration": {}})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
-    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F) &&
+    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.epsilon, 1.0F) &&
               cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
               cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "an empty calibration object must behave exactly like an absent one",
@@ -145,10 +145,10 @@ void run_empty_calibration_object() {
 
 void run_full_file() {
     TempConfigFile file(
-        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 8, "context_window": 8192})");
+        R"({"calibration": {"beta": 2.5, "tau": 0.25, "epsilon": 0.75}, "default_budget": 2048, "max_concurrency": 8, "context_window": 8192})");
     const app::ServerConfig cfg = app::load_config_file(file.path);
     CHECK(floats_close(cfg.beta, 2.5F) && cfg.tau.has_value() && floats_close(*cfg.tau, 0.25F) &&
-              floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048 &&
+              floats_close(cfg.epsilon, 0.75F) && cfg.default_budget == 2048 &&
               cfg.max_concurrency == 8 && cfg.context_window == 8192,
           "a full file must set all six fields", "full file");
 }
@@ -233,9 +233,9 @@ void run_nonfinite_float() {
 }
 
 void run_negative_alpha1() {
-    TempConfigFile file(R"({"calibration": {"alpha_1": -1.0}})");
-    CHECK(throws_with([&] { (void)app::load_config_file(file.path); }, "alpha_1"),
-          "a negative alpha_1 (ε ratio) must be rejected", "negative alpha_1");
+    TempConfigFile file(R"({"calibration": {"epsilon": -1.0}})");
+    CHECK(throws_with([&] { (void)app::load_config_file(file.path); }, "epsilon"),
+          "a negative epsilon (ε ratio) must be rejected", "negative epsilon");
 }
 
 void run_budget_violations() {
@@ -365,7 +365,7 @@ void run_cli_wins_over_file() {
           "an absent CLI tau must leave the file value", "merge cli wins");
     CHECK(cfg.default_budget == 512, "an absent CLI budget must leave the file value",
           "merge cli wins");
-    CHECK(floats_close(cfg.alpha_1, 1.0F) && cfg.max_concurrency == 0 &&
+    CHECK(floats_close(cfg.epsilon, 1.0F) && cfg.max_concurrency == 0 &&
               cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "untouched defaults must survive the merge", "merge cli wins");
 }
@@ -380,18 +380,18 @@ void run_cli_budget_wins_over_file() {
           "merge cli budget");
     CHECK(floats_close(cfg.beta, 2.5F), "an absent CLI beta must leave the file value",
           "merge cli budget");
-    CHECK(!cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F),
+    CHECK(!cfg.tau.has_value() && floats_close(cfg.epsilon, 1.0F),
           "untouched defaults must survive the merge", "merge cli budget");
 }
 
 void run_file_only() {
     TempConfigFile file(
-        R"({"calibration": {"beta": 2.5, "tau": 0.25, "alpha_1": 0.75}, "default_budget": 2048, "max_concurrency": 6, "context_window": 4096})");
+        R"({"calibration": {"beta": 2.5, "tau": 0.25, "epsilon": 0.75}, "default_budget": 2048, "max_concurrency": 6, "context_window": 4096})");
     app::ServerConfig cfg = app::load_config_file(file.path);
     app::CliOptions cli;  // no config fields present
     app::apply_cli_overrides(cfg, cli);
     CHECK(floats_close(cfg.beta, 2.5F) && cfg.tau.has_value() && floats_close(*cfg.tau, 0.25F) &&
-              floats_close(cfg.alpha_1, 0.75F) && cfg.default_budget == 2048 &&
+              floats_close(cfg.epsilon, 0.75F) && cfg.default_budget == 2048 &&
               cfg.max_concurrency == 6 && cfg.context_window == 4096,
           "with no CLI fields the file values must stand", "merge file only");
 }
@@ -400,7 +400,7 @@ void run_defaults_only() {
     app::ServerConfig cfg;  // built-in defaults
     app::CliOptions cli;    // no file, no CLI fields
     app::apply_cli_overrides(cfg, cli);
-    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.alpha_1, 1.0F) &&
+    CHECK(floats_close(cfg.beta, 1.0F) && !cfg.tau.has_value() && floats_close(cfg.epsilon, 1.0F) &&
               cfg.default_budget == 4096 && cfg.max_concurrency == 0 &&
               cfg.context_window == std::numeric_limits<std::size_t>::max(),
           "no file and no CLI must yield the built-in defaults", "merge defaults");

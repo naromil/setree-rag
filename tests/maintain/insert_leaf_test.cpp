@@ -115,8 +115,8 @@ class NoopTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
+    void save_calibration_baselines(float) override {}
+    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // A unique temp DB path under the system temp dir; removed on destruction (mirrors
@@ -1111,8 +1111,8 @@ void run_insert_does_not_refresh_baselines() {
 
         // Precondition: nothing saved yet -> the store serves the defaults.
         const auto before = store.load_calibration_baselines();
-        CHECK(std::fabs(static_cast<double>(before.first) - 1.0) <= kTol &&
-                  std::fabs(static_cast<double>(before.second) - 1.0) <= kTol,
+        CHECK(std::fabs(static_cast<double>(before) - 1.0) <= kTol &&
+                  std::fabs(static_cast<double>(before) - 1.0) <= kTol,
               "precondition: the store must start at the (1.0, 1.0) defaults", "calib-insert");
 
         (void)maintain::insert_leaf(tree, emb, store, "cluster-b fact");
@@ -1120,8 +1120,8 @@ void run_insert_does_not_refresh_baselines() {
         // Insert no longer refreshes: the baseline stays at the last clean-state
         // reference, so the store keeps the (1.0, 1.0) defaults.
         const auto stored = store.load_calibration_baselines();
-        CHECK(std::fabs(static_cast<double>(stored.first) - 1.0) <= kTol &&
-                  std::fabs(static_cast<double>(stored.second) - 1.0) <= kTol,
+        CHECK(std::fabs(static_cast<double>(stored) - 1.0) <= kTol &&
+                  std::fabs(static_cast<double>(stored) - 1.0) <= kTol,
               "the insert must not refresh the baselines — the store keeps defaults",
               "calib-insert");
     }

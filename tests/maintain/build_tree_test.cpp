@@ -233,8 +233,8 @@ class NoopTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
+    void save_calibration_baselines(float) override {}
+    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // A TreeStore that FAILS LOUDLY on save — the Phase 3 failure-atomicity spy: a
@@ -249,8 +249,8 @@ class SaveFailTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("SaveFailTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float, float) override {}
-    std::pair<float, float> load_calibration_baselines() const override { return {1.0F, 1.0F}; }
+    void save_calibration_baselines(float) override {}
+    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // The number of "Child N: " summary lines in a summarizer user message — the
@@ -1362,8 +1362,8 @@ void run_build_refreshes_baselines() {
         // leaves): its fidelity/loss are 0, so the refreshed medians are (0, 0) —
         // the tree's medians, NOT the (1.0, 1.0) defaults.
         const auto stored = store.load_calibration_baselines();
-        CHECK(std::fabs(static_cast<double>(stored.first)) <= kTol &&
-                  std::fabs(static_cast<double>(stored.second)) <= kTol,
+        CHECK(std::fabs(static_cast<double>(stored)) <= kTol &&
+                  std::fabs(static_cast<double>(stored)) <= kTol,
               "the build's end-of-pass refresh must persist the tree's medians (0, 0)",
               "calib-build");
     }

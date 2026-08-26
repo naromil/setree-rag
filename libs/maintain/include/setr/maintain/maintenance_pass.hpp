@@ -12,28 +12,26 @@
 
 namespace setr::maintain {
 
-// Options of one maintenance pass (ADR-0021): the metric gates are parameterized
-// so the pass can be exercised at any sensitivity; the v0 defaults mirror the
-// locked calibration pool. The two legs of the maintenance gate route to
-// different actions (ADR-0021 Decision 5): the loss leg drives the component
-// rebuild (structural phase), the fidelity leg drives the whole-tree
-// re-summarization (summarization phase).
+// Options of one maintenance pass (ADR-0021, Faithfulness amendment): the loss
+// leg drives the component rebuild (structural phase); the faithfulness leg
+// drives the whole-tree re-summarization (summarization phase) bottom-up.
+// Faithfulness gate is configurable: a node is re-summarized iff
+// faithfulness(P) < threshold or faithfulness is unknown (r<1e-6 or empty
+// embedding). The threshold is an int ∈ [-100,100], default 60 (healthy median
+// ~84%). Epsilon is the direct absolute per-child fidelity floor
+// (summarizer ε), no baseline scaling.
 struct MaintainOptions {
-    float epsilon{0.0F};      // summarizer ε — the offset-aware per-child fidelity
-                              // floor (ADR-0005 §3). The calibrated form is
-                              // α₁ · fidelity_baseline; the caller supplies the
-                              // concrete baseline-scaled value.
+    float epsilon{0.0F};      // summarizer ε — absolute per-child fidelity floor
+                              // (||fidelity(C)|| ≥ ε ⇒ C contributes anchors).
     std::size_t k_anchor{3};  // anchor count per qualifying child (ADR-0006 §2c, locked at 3).
     float lambda_loss{2.0F};  // maintenance gate multiplier on the loss leg:
                               // per_level_loss(node) > lambda_loss · cal.loss_baseline
                               // (placeholder, ADR-0006 §3).
-    float lambda_fid{2.0F};   // maintenance gate multiplier on the
-                              // fidelity-magnitude leg:
-                              // ||node.fidelity|| > lambda_fid · cal.fidelity_baseline
-                              // (placeholder, ADR-0006 §3).
-    float resolution{1.0F};   // Leiden modularity resolution for the shared build
-                              // primitive's clustering (ADR-0021 Decision 9):
-                              // higher → more, smaller groups.
+    int faithfulness_threshold{60};     // re-summarize iff faithfulness < threshold
+                                        // or unknown (int ∈ [-100,100], default 60).
+    float resolution{1.0F};             // Leiden modularity resolution for the shared build
+                                        // primitive's clustering (ADR-0021 Decision 9):
+                                        // higher → more, smaller groups.
     std::size_t min_component_size{5};  // the component-rebuild floor (ADR-0021
                                         // Decision 12): a component must have at
                                         // least this many endpoints for the rebuild
@@ -59,15 +57,14 @@ struct MaintainPassResult {
     std::size_t errors{0};               // per-node runtime failures isolated
 };
 
-// The baseline refresh (ADR-0006 §1, §2a): a pure, read-only walk
-// that collects the PER-LEVEL loss (raw loss divided by subtree_depth + 1) and
-// ||fidelity|| of every INTERNAL node (leaves are 0/0 by definition and never
-// counted), takes the lower-middle median of each (even count → index (n-1)/2 —
-// the same convention as the flatten median), persists both via
-// store.save_calibration_baselines, and returns a Calibration whose
-// loss_baseline/fidelity_baseline are refreshed while beta/tau are preserved.
+// The baseline refresh (ADR-0006 §1): a pure, read-only walk that collects the
+// PER-LEVEL loss (raw loss divided by subtree_depth + 1) of every INTERNAL node
+// (leaves are 0/0 by definition and never counted), takes the lower-middle
+// median (even count → index (n-1)/2 — the same convention as the flatten median),
+// persists via store.save_calibration_baselines, and returns a Calibration whose
+// loss_baseline is refreshed while beta/tau are preserved.
 // The per-level convention keeps the baseline on the same scale as the
-// capability score and the maintenance gates, which normalize raw loss the same
+// capability score and the maintenance gate, which normalize raw loss the same
 // way — raw loss is monotone in subtree depth (ADR-0003 §4), so a raw-loss
 // baseline would over-weight deep subtrees.
 //
@@ -86,9 +83,7 @@ struct MaintainPassResult {
 //   * The store write is NOT caught: a persistence failure propagates (fail
 //     fast — a pass must never run against baselines that silently failed to
 //     persist).
-//   * No embedder is involved: the norm is taken over the stored fidelity vector
-//     as-is; an EMPTY fidelity (a node the DP has not touched) contributes 0,
-//     mirroring the maintenance gate's empty-fidelity convention.
+//   * No embedder is involved: the walk reads stored loss only.
 core::Calibration refresh_baselines(const core::Tree &tree, core::TreeStore &store,
                                     const core::Calibration &cal);
 
@@ -103,8 +98,9 @@ core::Calibration refresh_baselines(const core::Tree &tree, core::TreeStore &sto
 //     above the min-component-size floor (ADR-0021 Decisions 5/9/12). The
 //     rebuild's only LLM calls are its summarize_subtree calls.
 //   Phase 3 — summarization phase (LLM-bound): a whole-tree
-//     core::compute_fidelity_loss(tree, d_emb) FIRST (so the fidelity leg gates
-//     on fresh fidelity), then re_summarize_fidelity_pass (ADR-0021 Decision 7).
+//     core::compute_fidelity_loss(tree, d_emb) FIRST (so the faithfulness gate
+//     reads fresh centroid direction), then re_summarize_faithfulness_pass
+//     (bottom-up, faithfulness < threshold or unknown).
 //   Phase 4 — refresh_baselines ONLY after a component rebuild
 //     (components_rebuilt > 0): the baseline is re-derived to the new clean
 //     state. Re-summarization alone does NOT refresh — the tree's structure is
@@ -115,7 +111,7 @@ core::Calibration refresh_baselines(const core::Tree &tree, core::TreeStore &sto
 // persisted (harmlessly — TreeStore's replace-all semantics) and returns an
 // empty result.
 //
-// Per-node error isolation: rebuild_component and re_summarize_fidelity_pass
+// Per-node error isolation: rebuild_component and re_summarize_faithfulness_pass
 // each isolate std::runtime_error (an LLM failure) to its node — the failed node
 // is untouched and retried next pass — and the pass aggregates those into
 // `errors`. std::logic_error / std::out_of_range are NOT caught: a corrupted
@@ -134,21 +130,19 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
                                     const TargetLLM &llm, core::TreeStore &store,
                                     const core::Calibration &cal, const MaintainOptions &opts);
 
-// The whole-tree fidelity re-summarization leg (ADR-0021 Decision 7): a
-// bottom-up pass over every INTERNAL node that re-summarizes P iff the fidelity
-// leg of the maintenance gate fires on P's STORED fidelity —
-//   ||fidelity(P)|| > opts.lambda_fid · cal.fidelity_baseline
-// — and returns the count of nodes re-summarized. Leaves are skipped entirely
-// (their fidelity is empty -> norm 0, never above a positive threshold); an
-// empty tree returns 0.
+// The whole-tree faithfulness re-summarization leg: a bottom-up pass over every
+// INTERNAL node that re-summarizes P iff faithfulness(P) < threshold or unknown
+// (faithfulness = round(100·cos(emb, centroid)), unknown when r<1e-6 or empty
+// embedding). Leaves are skipped entirely (faithfulness 100, never below
+// threshold); an empty tree returns 0.
 //
 // The pass MUST run AFTER a whole-tree core::compute_fidelity_loss(tree, d_emb)
 // (the caller — the summarization phase of the ADR-0021 procedure — does this):
-// it gates on FRESH fidelity, so a stale ancestor whose children changed (P
-// adopted the rebuilt hierarchy's root children and own_embedding) is
-// caught, never skipped because its stored fidelity is stale. Each successful
-// summarize_subtree recomputes the whole-tree DP, so a parent's gate reads
-// fidelity that already reflects its re-summarized children (bottom-up).
+// it gates on FRESH fidelity (so centroid = emb+fid is fresh), so a stale
+// ancestor whose children changed is caught, never skipped because its stored
+// fidelity is stale. Each successful summarize_subtree recomputes the whole-tree
+// DP, so a parent's gate reads fidelity that already reflects its re-summarized
+// children (bottom-up).
 //
 // Per-node error isolation, mirroring run_maintenance_pass: each
 // summarize_subtree call is wrapped in `try { ... } catch (const
@@ -161,11 +155,10 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
 // leg only re-summarizes — structure is owned by the loss leg (the component
 // rebuild).
 //
-// NOTE (no-escalation thrashing): a node whose fidelity cannot be driven below
-// the threshold is re-summarized EVERY pass — there is no RC2-style escalation
-// into a structural action (ADR-0021 Decision 7 retires it). This is
-// acceptable: structure is owned by the loss leg, and the fidelity leg only
-// re-summarizes.
+// NOTE (no-escalation thrashing): a node whose faithfulness cannot be driven
+// above the threshold is re-summarized EVERY pass — there is no escalation
+// into a structural action. This is acceptable: structure is owned by the loss
+// leg, and the faithfulness leg only re-summarizes.
 //
 // Contracts (fail fast, BEFORE any LLM call):
 //   * The tree must be DP-consistent: core::compute_fidelity_loss must have run
@@ -174,6 +167,12 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
 //   * summarize_subtree's own contracts (options validation, embedding/fidelity
 //     presence, re-embed dimension) apply to every internal call and propagate
 //     as-is.
+std::size_t re_summarize_faithfulness_pass(core::Tree &tree, const core::Embedder &embedder,
+                                           const TargetLLM &llm, const MaintainOptions &opts,
+                                           const core::Calibration &cal);
+
+// Backward compatibility alias: the old fidelity-gated name now forwards to the
+// faithfulness gate. New code should use re_summarize_faithfulness_pass.
 std::size_t re_summarize_fidelity_pass(core::Tree &tree, const core::Embedder &embedder,
                                        const TargetLLM &llm, const MaintainOptions &opts,
                                        const core::Calibration &cal);

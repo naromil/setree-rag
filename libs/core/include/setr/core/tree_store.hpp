@@ -26,15 +26,15 @@ class TreeStore {
     // store holds no nodes (never saved, or saved empty).
     virtual Tree load_tree() const = 0;
 
-    // Persist the calibration baselines (loss_baseline, fidelity_baseline). Maintain's
-    // refresh writes these at the end of build_tree (a full clean build) and after a
-    // component rebuild in run_maintenance_pass (components_rebuilt > 0); core reads
-    // them per capability call.
-    virtual void save_calibration_baselines(float loss_baseline, float fidelity_baseline) = 0;
+    // Persist the calibration baseline (loss_baseline). Maintain's refresh writes
+    // this at the end of build_tree (a full clean build) and after a component
+    // rebuild in run_maintenance_pass (components_rebuilt > 0); core reads it
+    // per capability call.
+    virtual void save_calibration_baselines(float loss_baseline) = 0;
 
-    // Returns the stored baselines as (loss_baseline, fidelity_baseline). If none are
-    // stored, returns the defaults (1.0f, 1.0f) WITHOUT throwing.
-    virtual std::pair<float, float> load_calibration_baselines() const = 0;
+    // Returns the stored loss_baseline. If none is stored, returns the default
+    // (1.0f) WITHOUT throwing.
+    virtual float load_calibration_baselines() const = 0;
 };
 
 }  // namespace setr::core

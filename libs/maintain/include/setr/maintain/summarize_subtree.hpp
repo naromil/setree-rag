@@ -23,13 +23,13 @@ inline constexpr std::size_t kDefaultSummaryTokenCap = 100;
 // SummarizeOptions and any caller that wants the default.
 inline constexpr std::size_t kDefaultMaxContextNodes = 100;
 
-// Calibration knobs of the offset-aware summarizer (ADR-0005 §3, ADR-0006 §2).
-// `epsilon` is the per-child fidelity floor (ε = α₁ · fidelity_baseline in the
-// calibrated form; the caller supplies the concrete baseline-scaled value); a child
-// whose ||fidelity|| is below it contributes no anchors. `k_anchor` is the anchor
-// count per qualifying child (=3 v0 default).
+// Calibration knobs of the offset-aware summarizer (ADR-0005 §3). `epsilon` is
+// the absolute per-child fidelity floor; a child whose ||fidelity|| is below it
+// contributes no anchors. `k_anchor` is the anchor count per qualifying child
+// (=3 v0 default). Epsilon is now a direct config value (calibration.epsilon),
+// no baseline scaling.
 struct SummarizeOptions {
-    float epsilon{0.0F};      // α₁ · fidelity_baseline; ||fidelity(C)|| ≥ ε ⇒ C contributes anchors
+    float epsilon{0.0F};      // absolute floor; ||fidelity(C)|| ≥ ε ⇒ C contributes anchors
     std::size_t k_anchor{3};  // top-k anchors per qualifying child
     // Soft OUTPUT budget (future-work item 12): when engaged (> 0) and smaller
     // than the children's SENT total M_sent (Σ estimate_tokens of the texts

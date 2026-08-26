@@ -208,23 +208,22 @@ void run_calibration_round_trip() {
 
     // Defaults before any save.
     {
-        const auto [loss, fidelity] = store.load_calibration_baselines();
-        CHECK(loss == 1.0F && fidelity == 1.0F,
-              "no baselines stored -> defaults (1.0, 1.0) without throwing", "calibration");
+        const float loss = store.load_calibration_baselines();
+        CHECK(loss == 1.0F, "no baselines stored -> defaults (1.0, 1.0) without throwing",
+              "calibration");
     }
 
-    store.save_calibration_baselines(0.75F, 0.25F);
+    store.save_calibration_baselines(0.75F);
     {
-        const auto [loss, fidelity] = store.load_calibration_baselines();
-        CHECK(loss == 0.75F && fidelity == 0.25F, "saved baselines must load back", "calibration");
+        const float loss = store.load_calibration_baselines();
+        CHECK(loss == 0.75F, "saved baselines must load back", "calibration");
     }
 
     // Overwrite (UPSERT) semantics.
-    store.save_calibration_baselines(0.50F, 0.50F);
+    store.save_calibration_baselines(0.50F);
     {
-        const auto [loss, fidelity] = store.load_calibration_baselines();
-        CHECK(loss == 0.50F && fidelity == 0.50F, "UPSERT must overwrite prior baselines",
-              "calibration");
+        const float loss = store.load_calibration_baselines();
+        CHECK(loss == 0.50F, "UPSERT must overwrite prior baselines", "calibration");
     }
 }
 
@@ -235,7 +234,7 @@ void run_durability_across_connection() {
     {
         store::SqliteTreeStore writer(db.path);
         writer.save_tree(make_tree());
-        writer.save_calibration_baselines(0.60F, 0.40F);
+        writer.save_calibration_baselines(0.60F);
     }
 
     // Reopen the same file with a fresh connection and read it back.
@@ -243,9 +242,8 @@ void run_durability_across_connection() {
     const core::Tree loaded = reader.load_tree();
     CHECK(nodes_equal(make_tree(), loaded), "durable tree must survive a fresh connection",
           "durability");
-    const auto [loss, fidelity] = reader.load_calibration_baselines();
-    CHECK(loss == 0.60F && fidelity == 0.40F, "baselines must survive a fresh connection",
-          "durability");
+    const float loss = reader.load_calibration_baselines();
+    CHECK(loss == 0.60F, "baselines must survive a fresh connection", "durability");
 }
 
 void run_empty_throws() {
@@ -326,15 +324,14 @@ void run_read_only_open() {
         const TempDb db;
         store::SqliteTreeStore writer(db.path);
         writer.save_tree(make_tree());
-        writer.save_calibration_baselines(0.60F, 0.40F);
+        writer.save_calibration_baselines(0.60F);
 
         store::SqliteTreeStore reader(db.path, /*read_only=*/true);
         const core::Tree loaded = reader.load_tree();
         CHECK(nodes_equal(make_tree(), loaded),
               "read-only store must load the saved tree identically", "read-only open");
-        const auto [loss, fidelity] = reader.load_calibration_baselines();
-        CHECK(loss == 0.60F && fidelity == 0.40F, "read-only store must load baselines identically",
-              "read-only open");
+        const float loss = reader.load_calibration_baselines();
+        CHECK(loss == 0.60F, "read-only store must load baselines identically", "read-only open");
     }
 
     // (c) save_tree on a read-only store throws runtime_error.
@@ -360,7 +357,7 @@ void run_close_reopen_round_trip() {
     const TempDb db;
     store::SqliteTreeStore store(db.path);
     store.save_tree(make_tree());
-    store.save_calibration_baselines(0.30F, 0.70F);
+    store.save_calibration_baselines(0.30F);
 
     store.close();
     CHECK(store.db_path() == db.path && !store.read_only(),
@@ -369,9 +366,8 @@ void run_close_reopen_round_trip() {
     store.reopen();
     CHECK(nodes_equal(make_tree(), store.load_tree()),
           "the saved tree must round-trip across close()/reopen()", "close/reopen");
-    const auto [loss, fidelity] = store.load_calibration_baselines();
-    CHECK(loss == 0.30F && fidelity == 0.70F, "calibration baselines must survive close()/reopen()",
-          "close/reopen");
+    const float loss = store.load_calibration_baselines();
+    CHECK(loss == 0.30F, "calibration baselines must survive close()/reopen()", "close/reopen");
 }
 
 void run_reopen_after_delete() {

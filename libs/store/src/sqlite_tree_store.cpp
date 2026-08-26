@@ -455,7 +455,7 @@ Tree SqliteTreeStore::load_tree() const {
     return tree;
 }
 
-void SqliteTreeStore::save_calibration_baselines(float loss_baseline, float fidelity_baseline) {
+void SqliteTreeStore::save_calibration_baselines(float loss_baseline) {
     exec("BEGIN", "begin save baselines transaction");
     try {
         const char *upsert = "INSERT INTO calibration(key, value) VALUES(?1, ?2) "
@@ -467,10 +467,9 @@ void SqliteTreeStore::save_calibration_baselines(float loss_baseline, float fide
                     db_);
         step_to_done(st_upsert.get(), "upsert loss baseline", db_);
 
-        bind_text(st_upsert.get(), 1, "fidelity_baseline", "bind baseline key", db_);
-        bind_double(st_upsert.get(), 2, static_cast<double>(fidelity_baseline),
-                    "bind baseline value", db_);
-        step_to_done(st_upsert.get(), "upsert fidelity baseline", db_);
+        // Backward-compatible cleanup: remove any legacy fidelity_baseline row.
+        const char *del = "DELETE FROM calibration WHERE key = 'fidelity_baseline'";
+        exec(del, "delete legacy fidelity baseline");
 
         exec("COMMIT", "commit save baselines transaction");
     } catch (...) {
@@ -479,15 +478,13 @@ void SqliteTreeStore::save_calibration_baselines(float loss_baseline, float fide
     }
 }
 
-std::pair<float, float> SqliteTreeStore::load_calibration_baselines() const {
+float SqliteTreeStore::load_calibration_baselines() const {
     constexpr float kDefaultBaseline = 1.0F;
 
     const char *select = "SELECT value FROM calibration WHERE key = ?1";
     Prepared st_select(db_, select, "select baseline");
 
     auto read_baseline = [&](const char *key) -> float {
-        // Reset first so the statement is clean regardless of the prior step's outcome
-        // (a stepped-but-unreset statement rejects a subsequent bind with SQLITE_MISUSE).
         if (sqlite3_reset(st_select.get()) != SQLITE_OK) {
             throw_sqlite("reset baseline statement", db_);
         }
@@ -502,9 +499,7 @@ std::pair<float, float> SqliteTreeStore::load_calibration_baselines() const {
         return result;
     };
 
-    const float loss_baseline = read_baseline("loss_baseline");
-    const float fidelity_baseline = read_baseline("fidelity_baseline");
-    return {loss_baseline, fidelity_baseline};
+    return read_baseline("loss_baseline");
 }
 
 }  // namespace setr::store

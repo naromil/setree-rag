@@ -74,7 +74,8 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
             config_error(path, "calibration must be an object");
         }
         for (auto it = calibration_it->begin(); it != calibration_it->end(); ++it) {
-            if (it.key() != "beta" && it.key() != "tau" && it.key() != "alpha_1") {
+            if (it.key() != "beta" && it.key() != "tau" && it.key() != "epsilon" &&
+                it.key() != "faithfulness_threshold") {
                 config_error(path, "unknown key \"calibration." + it.key() + "\"");
             }
         }
@@ -84,12 +85,32 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
         if (const auto tau_it = calibration_it->find("tau"); tau_it != calibration_it->end()) {
             cfg.tau = read_float(*tau_it, "calibration.tau", path);
         }
-        if (const auto alpha_it = calibration_it->find("alpha_1");
-            alpha_it != calibration_it->end()) {
-            cfg.alpha_1 = read_float(*alpha_it, "calibration.alpha_1", path);
-            if (cfg.alpha_1 < 0.0F) {
-                config_error(path, "calibration.alpha_1 must be >= 0");
+        if (const auto epsilon_it = calibration_it->find("epsilon");
+            epsilon_it != calibration_it->end()) {
+            cfg.epsilon = read_float(*epsilon_it, "calibration.epsilon", path);
+            if (!std::isfinite(cfg.epsilon) || cfg.epsilon < 0.0F) {
+                config_error(path, "calibration.epsilon must be >= 0");
             }
+        }
+        if (const auto thresh_it = calibration_it->find("faithfulness_threshold");
+            thresh_it != calibration_it->end()) {
+            if (!thresh_it->is_number_integer() && !thresh_it->is_number_unsigned()) {
+                config_error(path, "calibration.faithfulness_threshold must be an integer");
+            }
+            long long raw = 0;
+            if (thresh_it->is_number_unsigned()) {
+                const auto u = thresh_it->get<std::uint64_t>();
+                if (u > 100) {
+                    config_error(path, "calibration.faithfulness_threshold must be in [-100,100]");
+                }
+                raw = static_cast<long long>(u);
+            } else {
+                raw = thresh_it->get<long long>();
+                if (raw < -100 || raw > 100) {
+                    config_error(path, "calibration.faithfulness_threshold must be in [-100,100]");
+                }
+            }
+            cfg.faithfulness_threshold = static_cast<int>(raw);
         }
     }
 

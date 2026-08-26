@@ -13,10 +13,12 @@ namespace setr::app {
 
 MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &embedder,
                                      const maintain::TargetLLM *llm, store::SqliteTreeStore &store,
-                                     core::Calibration &calib, float alpha_1,
-                                     std::size_t max_concurrency, std::mutex &tree_mutex)
-    : tree_(tree), embedder_(embedder), llm_(llm), store_(store), calib_(calib), alpha_1_(alpha_1),
-      max_concurrency_(max_concurrency), tree_mutex_(tree_mutex) {
+                                     core::Calibration &calib, float epsilon,
+                                     int faithfulness_threshold, std::size_t max_concurrency,
+                                     std::mutex &tree_mutex)
+    : tree_(tree), embedder_(embedder), llm_(llm), store_(store), calib_(calib), epsilon_(epsilon),
+      faithfulness_threshold_(faithfulness_threshold), max_concurrency_(max_concurrency),
+      tree_mutex_(tree_mutex) {
 }
 
 MaintenanceWorker::~MaintenanceWorker() {
@@ -172,11 +174,10 @@ std::size_t MaintenanceWorker::drain_once() {
                 leaves.push_back(maintain::LeafInput{std::move(text)});
             }
             maintain::BuildOptions opts;
-            // Wire the maintenance epsilon (α₁ · fidelity_baseline) into the build's
-            // summarizer, matching the build tool's calibration wiring, and plumb
+            // Wire the absolute epsilon into the build's summarizer and plumb
             // max_concurrency (0 = auto, 1 = serial determinism oracle / rate-limit
             // cap) into the build's concurrency, matching the build tool handler.
-            opts.summarize.epsilon = alpha_1_ * calib_.fidelity_baseline;
+            opts.summarize.epsilon = epsilon_;
             opts.max_concurrency = max_concurrency_;
             maintain::BuildResult result =
                 maintain::build_tree(leaves, embedder_, *llm_, store_, opts);
@@ -188,29 +189,25 @@ std::size_t MaintenanceWorker::drain_once() {
         }
     }
 
-    // Reload the baselines from the store into calib_ after the mutations so
+    // Reload the baseline from the store into calib_ after the mutations so
     // retrieve serves the stored calibration (mirrors the tool handlers'
     // reload). Baselines persist only after builds and component rebuilds, so
     // an insert-only reload reads back the same value.
-    const auto [loss_baseline, fidelity_baseline] = store_.load_calibration_baselines();
-    calib_.loss_baseline = loss_baseline;
-    calib_.fidelity_baseline = fidelity_baseline;
+    calib_.loss_baseline = store_.load_calibration_baselines();
 
     // One maintenance pass after the drain iff an LLM is configured AND there
     // was something to do (an INSERT applied or a pass explicitly requested). A
     // build alone never triggers a pass. The MaintainOptions are rebuilt per
-    // drain from the CURRENT calib_ (ε = α₁ · fidelity_baseline), not frozen at
-    // construction.
+    // drain from the current epsilon / threshold.
     if (llm_ != nullptr && (insert_applied > 0 || maintain_was_requested)) {
         try {
             maintain::MaintainOptions opts;
-            opts.epsilon = alpha_1_ * calib_.fidelity_baseline;
+            opts.epsilon = epsilon_;
+            opts.faithfulness_threshold = faithfulness_threshold_;
             maintain::run_maintenance_pass(tree_, embedder_, *llm_, store_, calib_, opts);
-            // Reload the baselines the pass persisted (only a component rebuild writes
-            // them) so retrieve serves the stored calibration.
-            const auto [pass_loss, pass_fid] = store_.load_calibration_baselines();
-            calib_.loss_baseline = pass_loss;
-            calib_.fidelity_baseline = pass_fid;
+            // Reload the baseline the pass persisted (only a component rebuild writes
+            // it) so retrieve serves the stored calibration.
+            calib_.loss_baseline = store_.load_calibration_baselines();
         } catch (const std::exception &e) {
             std::fprintf(stderr, "maintenance worker: maintenance pass failed: %s\n", e.what());
         }

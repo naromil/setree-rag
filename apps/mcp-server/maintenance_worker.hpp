@@ -72,8 +72,8 @@ class MaintenanceWorker {
   public:
     MaintenanceWorker(core::Tree &tree, const core::Embedder &embedder,
                       const maintain::TargetLLM *llm, store::SqliteTreeStore &store,
-                      core::Calibration &calib, float alpha_1, std::size_t max_concurrency,
-                      std::mutex &tree_mutex);
+                      core::Calibration &calib, float epsilon, int faithfulness_threshold,
+                      std::size_t max_concurrency, std::mutex &tree_mutex);
     ~MaintenanceWorker();  // calls stop() + join() if running
 
     // Enqueue a mutation (thread-safe, non-blocking). Returns immediately.
@@ -109,10 +109,10 @@ class MaintenanceWorker {
     const maintain::TargetLLM *llm_;
     store::SqliteTreeStore &store_;
     core::Calibration &calib_;
-    float alpha_1_;
+    float epsilon_;
+    int faithfulness_threshold_;
     std::size_t max_concurrency_;
     std::mutex &tree_mutex_;
-
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Mutation> queue_;

@@ -26,7 +26,7 @@ inline constexpr const char *kEmptyStoreMessage =
 //       sqlite_tree_store.cpp's serialization notes.
 //   * edges(parent_id, child_id, child_order)   — sibling order preserved.
 //   * root(node_id)                             — single row, or empty when no tree.
-//   * calibration(key, value)                   — 'loss_baseline' / 'fidelity_baseline'.
+//   * calibration(key, value)                   — 'loss_baseline'.
 class SqliteTreeStore final : public setr::core::TreeStore {
   public:
     // Opens the SQLite database at `db_path`. In read-write mode (the default)
@@ -65,8 +65,8 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     void save_tree(const setr::core::Tree &tree) override;
     setr::core::Tree load_tree() const override;
 
-    void save_calibration_baselines(float loss_baseline, float fidelity_baseline) override;
-    std::pair<float, float> load_calibration_baselines() const override;
+    void save_calibration_baselines(float loss_baseline) override;
+    float load_calibration_baselines() const override;
 
   private:
     void create_schema();

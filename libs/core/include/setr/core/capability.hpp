@@ -8,19 +8,17 @@
 namespace setr::core {
 
 // v0 calibration pool (ADR-0006 §1). Static placeholders β/τ live in config and are
-// loaded at startup; `loss_baseline` and `fidelity_baseline` are the medians over
-// internal nodes (ADR-0006 §1, §2a), written by maintain's refresh at the end of
-// build_tree and after a component rebuild in run_maintenance_pass, and read here
-// at each capability evaluation (`fidelity_baseline` also anchors the offset-aware
-// ε floor and the maintenance gate).
+// loaded at startup; `loss_baseline` is the median per-level loss over internal nodes
+// (ADR-0006 §1), written by maintain's refresh at the end of build_tree and after a
+// component rebuild in run_maintenance_pass, and read here at each capability
+// evaluation.
 struct Calibration {
     float beta{1.0f};  // loss-vs-direction weight (placeholder, unit-free via normalization)
     // Optional per-child capability threshold (ADR-0017 §4, §9). Default nullopt: no
     // quality floor — budget-only stopping. When present, popping stops when the best
     // remaining heap child scores below it.
     std::optional<float> tau{std::nullopt};
-    float loss_baseline{1.0f};      // median PER-LEVEL loss over internal nodes (default 1.0)
-    float fidelity_baseline{1.0f};  // median ||fidelity|| over internal nodes (default 1.0)
+    float loss_baseline{1.0f};  // median PER-LEVEL loss over internal nodes (default 1.0)
 };
 
 // Per-child capability score (ADR-0017 §3, §9):
