@@ -1,12 +1,13 @@
-# ADR-0018: Layer Invariant and Absolute-Space Descent for Insert
+# ADR-0018: Layer Invariant and Absolute-Space Descent for Insert — SUPERSEDED
 
-**Status:** Accepted
+> **Superseded (2026-08-26): §2 Descent Rule is replaced by global sibling-of-most-similar-leaf** — insertion now scans all leaves for `argmax_L cos(new_emb, emb(L))` (leaf `own_embedding`, tie → lowest leaf id) and attaches as a sibling under `parent(L_best)`. The level-by-level greedy `C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))` descent is retired. Layer Invariant (§1), "insert never creates internal nodes" (§3), two actors (§4), transitional guard (§5), duplicate-text window (§6), path-local DP (§7), and affected_path (§8) remain in force. See `insert_leaf.cpp` and `algorithm.md §4`.
+
+**Status:** Superseded (Layer Invariant and §3/§7 remain; §2 descent retired)
 **Date:** 2026-08-18
+**Superseded:** 2026-08-26 (global sibling placement; insertion no longer level-by-level)
 **Source:** Grilling session — Insertion Improvement (Q1–Q15)
 **Amends:** ADR-0017 §7 (descent formula replaced by absolute-space cosine; insert never creates internal nodes); ADR-0004 §3a (insert remains LLM-free and deterministic; structural action reverted to leaf-attach-only); ADR-0009 §2 (whole-tree fidelity/loss recompute → incremental along affected path)
 **Amended by:** ADR-0020 (carried-singleton wrapper — Layer Invariant mechanism); ADR-0021 (1-child internals transparent to the component traversal; endpoint rule)
-
-## Context
 
 ADR-0017 §7 established that "insert never creates internal nodes (only build does)" and removed the split mechanism. The descent formula (`delta_attach` / `delta_descend` via `marginal_attach_norm`) compared predicted fidelity norms — a directionless metric that suffered a dilution pathology: `delta_attach(P)` is O(1/n), so a leaf perfectly fitting a small niche cluster under a large root stopped at the root (strict `0 < 0` fails when both deltas ≈ 0). The formula was also inconsistent with the retrieval model, which uses `emb + fid` (directional, centroid-aware).
 
@@ -14,30 +15,30 @@ This ADR introduces a strict tree-model invariant (homogeneous children) and rep
 
 ## Decisions
 
-### 1. Layer Invariant — strict tree model
+### 1. Layer Invariant — strict tree model (REMAINS)
 
 Every internal node is either a **leaf-parent** (all children are leaves) or a **branch-parent** (all children are internal nodes). Mixed children are forbidden. Build satisfies this naturally (Leiden produces homogeneous levels). Insert and maintenance must preserve it.
 
 New glossary terms: Leaf-Parent, Branch-Parent, Layer Invariant (CONTEXT.md).
 
-### 2. Descent Rule — absolute-space cosine, pure greedy
+### 2. Placement Rule — global sibling of the most similar leaf (SUPERSEDED §2, 2026-08-26)
 
-At each internal frame P, descend into the internal child whose leaf-centroid is most aligned with the new fact:
+> **Retired:** the level-by-level greedy descent `C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))` per branch-parent is retired.
 
-- `C_best = argmax_i cos(new_emb, emb(C_i) + fid(C_i))` over P's internal children (tie → lowest child_id).
+Insertion now places **globally, not level-by-level**: scan every leaf `L` for most cosine-similar `own_embedding` to the new fact, attach as a sibling of that leaf:
 
-Repeat until P is a leaf-parent (all children are leaves), then attach the new leaf directly under P. No cohesion computation, no threshold, no stop rule, and NO creation of internal nodes at insert time — a genuinely new topic attaches to the nearest leaf-parent and is re-clustered into its own branch by maintenance when the loss/fidelity signals fire.
+- `L_best = argmax_L cos(new_emb, emb(L))` over all leaves (tie → lowest `NodeId`, deterministic).
+- `P = parent(L_best)`; attach the new leaf under `P`.
 
-*Historical (retained for the record):* the original text compared `s_best` against `cohesion(P) = median_i cos(emb(C_i) + fid(C_i), emb(P) + fid(P))` and created a new internal node N under P when `s_best < cohesion(P)` (γ-fail). It was removed after real-data verification showed γ-fail firing constantly (a single-child branch-parent has cohesion 1.0, so γ-fail fired for almost every fact) and fragmenting the tree into singleton branches. The old marginal-drift rule's dilution pathology is still fixed — the absolute-space cosine formula is retained — but the stop rule is gone.
+`P` is necessarily a leaf-parent (Layer Invariant); the new leaf is a sibling of the best leaf. `O(N_leaves·d_emb)` brute-force scan; `cosine_similarity` zero-vector guard (denominator ≤ ε → 0.0) applies. No cohesion, no threshold, no stop rule, and no internal node creation — same authority model: maintenance (Leiden) is the sole structure authority.
 
-The formula uses `emb(C_i) + fid(C_i) ≈ centroid(leaves(C_i))` — the same quantity as the retrieval capability score's directional term, but without the `−emb(P)` framing. This is intentional: descent is a "where does this new point belong" decision (absolute space), retrieval is a "which child is most informative given where I am" decision (relative to parent).
+*Historical (retained for the record):* the pre-supersession rule read: at each internal frame P, descend into the internal child whose leaf-centroid `emb(C_i)+fid(C_i)` was most cosine-similar (`C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))`, tie → lowest child_id), repeating until a leaf-parent was reached. The same Layer Invariant and no-internal-creation constraints applied; the original γ-fail birth and cohesion median, and the marginal-drift `delta_attach/delta_descend` rule before that, were already retired and remain historical (see below).
 
-Tie-break: lowest `child_id` wins (deterministic, matches ADR-0017 §10 and ADR-0013).
+The formula uses leaf `own_embedding` directly; for leaves `emb+fid` is identical (`fid==0`). The global scan replaces absolute-space per-level descent while keeping the scale-adaptivity discipline (algorithm.md §8) — no embedder-specific threshold.
 
-### 3. Insert never creates internal nodes
+Tie-break: lowest `NodeId` wins (deterministic, matches ADR-0017 §10 and ADR-0013).
 
-The γ-fail birth (a new internal node N under P carrying the triggering assertion's text and embedding) is REMOVED. Insert adds exactly one node — the new leaf — always under a leaf-parent. The Layer Invariant is trivially preserved: insert only ever attaches leaves to leaf-parents.
-
+### 3. Insert never creates internal nodes (REMAINS)
 *Historical (retained for the record):* the original text read "When γ fails at branch-parent P, create internal node N: text = triggering assertion's text, own_embedding = new_emb, fidelity = zero_vec, loss = 0, and attach the new leaf as N's only child. This mirrors the empty-root birth behavior. No LLM call — the real summary is deferred to maintenance." This was removed with the γ-fail rule.
 
 ### 4. Two actors create internal nodes
@@ -78,12 +79,12 @@ After attach, recompute fidelity and loss incrementally along the affected path 
 
 ## Consequences
 
-1. **ADR-0017 §7 restored (with the maintenance correction).** Insert never creates internal nodes; maintenance (Regroup) does. `DescentResult.split_needed` and `SplitCandidate` (already dead per ADR-0017) are confirmed removed. The descent function is rewritten: `marginal_attach_norm` and the `delta_attach` / `delta_descend` comparison were replaced by the absolute-space cosine rule (original), and the cohesion/γ machinery (`cohesion` median, γ-fail birth) is now removed (amendment) — the descent is `descend_to_leaf_parent`, a pure greedy argmax.
+1. **ADR-0017 §7 restored (with the maintenance correction).** Insert never creates internal nodes; maintenance (Regroup) does. `DescentResult.split_needed` and `SplitCandidate` (already dead per ADR-0017) are confirmed removed. The descent function `descend_to_leaf_parent` (level-by-level greedy `C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))`) is now retired and replaced by the global leaf scan `L_best = argmax_L cos(new_emb, emb(L))` as sibling placement; the cohesion/γ machinery and `marginal_attach_norm` remain historical.
 2. **New whole-tree invariant.** The Layer Invariant must be preserved by all mutating code (insert, build, maintenance). A transitional maintenance guard (S1b) is required until the full maintenance update lands.
-3. **Insert-only workflow stays flat until maintenance.** Without build, the root is a leaf-parent and stays one — insert always attaches leaves directly. The descent formula is dead code for insert-only workflows until maintenance promotes the root to a branch-parent.
-4. **Single-child branch-parents always descend.** The original γ rule created a new internal sibling at a single-child branch-parent for almost any fact (cohesion = 1.0); the current rule descends through the single child like any other branch-parent. Siblings at single-child branch-parents are now purely a maintenance concern.
-5. **Transient misplacement.** Insert is conflict-blind (ADR-0004 §3a). A genuinely new topic is placed under the nearest existing leaf-parent with incidental similarity; maintenance re-clustering is the safety net. Accepted as the cost of LLM-free deterministic insert — and now the tree never fragments at insert time.
-6. **Incremental recompute.** `compute_fidelity_loss` changes from whole-tree to path-local. Implementation must ensure the path-local recompute is equivalent to the whole-tree result for the affected nodes.
+3. **Insert-only workflow stays flat until maintenance.** Without build, the root is a leaf-parent and stays one — insert always attaches leaves directly. The per-level descent was dead code for insert-only workflows until maintenance promoted the root; the global scan likewise attaches under the root in the flat case.
+4. **Single-child branch-parents are irrelevant to insertion.** The original γ rule created a new internal sibling at a single-child branch-parent for almost any fact (cohesion = 1.0); the greedy descent descended through the single child; the global scan attaches as sibling of the most similar leaf regardless of branch shape. Siblings at single-child branch-parents remain purely a maintenance concern.
+5. **Transient misplacement.** Insert is conflict-blind (ADR-0004 §3a). A genuinely new topic is placed under the leaf-parent of the globally closest leaf with incidental similarity; maintenance re-clustering is the safety net. Accepted as the cost of LLM-free deterministic insert — and the tree never fragments at insert time.
+6. **Incremental recompute unchanged.** `compute_fidelity_loss` remains path-local along `[accepting_parent..root]` (now found via `parent(L_best)` ancestor walk). Implementation must ensure the path-local recompute stays equivalent to the whole-tree result for the affected nodes.
 
 ## References
 

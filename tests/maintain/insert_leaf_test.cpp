@@ -4,13 +4,13 @@
 // tests/store/sqlite_tree_store_test.cpp): CHECK macro + main returning failure.
 // A FakeEmbedder (map overrides + deterministic hash-seeded fallback, mirroring the
 // tests/core embedder test-double pattern) supplies controlled embedding coordinates
-// so the cosine Descent Rule (ADR-0018 §2) is deterministic; a NoopTreeStore stands
+// so the global sibling placement rule is deterministic; a NoopTreeStore stands
 // in wherever persistence is not under test, and the persistence case drives the
 // REAL SqliteTreeStore on a temp file (save happens inside insert_leaf, R2-a).
-// Insert places by absolute-space cosine over leaf-centroids (emb + fid): from the
-// root it greedily descends into the best-aligned internal child (tie → lowest
-// child_id) until it reaches a leaf-parent, then attaches directly — insert never
-// creates internal nodes (branch creation is maintenance's sole authority).
+// Insert places globally: scan every leaf for max cosine(new_emb, leaf.own_embedding)
+// (tie → lowest leaf NodeId), find P = parent(best_leaf), attach as sibling under P
+// — NOT level-by-level descent — insert never creates internal nodes (branch creation
+// is maintenance's sole authority).
 
 #include <unistd.h>
 
@@ -266,10 +266,10 @@ core::Tree make_three_branch_tree() {
 // A canonical 5-node cohesive tree (run compute_fidelity_loss to fill fidelity/loss):
 //   root(0, emb {1, 0.05}) -> C1(1, {1,0}) -> l1(2, {1,0})
 //                              C2(3, {1,0.1}) -> l2(4, {1,0.1})
-// The two children's leaf-centroids are nearly identical ({1,0} and {1,0.1}), so a
-// fact far from the cluster (e.g. {-1,0}) is anti-aligned with both (s_best ≈
-// -0.995) — under the old cohesion rule this γ-failed at the root; under the
-// amended rule it descends into the best-aligned child C2 (a leaf-parent).
+// The two children's leaf embeddings are nearly identical ({1,0} and {1,0.1}), so a
+// fact far from the cluster (e.g. {-1,0}) is anti-aligned with both — the global
+// scan picks the least-bad leaf (max cosine -0.995 for {1,0.1}) → parent C2, a
+// leaf-parent, and attaches as its sibling.
 core::Tree make_cohesive_branch_tree() {
     core::Tree t;
     core::Node root;
@@ -1017,12 +1017,15 @@ void run_fail_fast() {
 }
 
 // -----------------------------------------------------------------------------------
-// (6b) Corrupted leaf-child fail-fast (N1): a leaf child of the accepting
-// leaf-parent with an unset own_embedding or a wrong-dim fidelity is caught by the
-// accept branch's stored-state validation BEFORE any mutation.
+// (6b) Corrupted leaf-child fail-fast (N1): a leaf child with an unset
+// own_embedding is caught BEFORE any mutation. Leaf fidelity is NOT validated
+// for placement — global sibling scan uses leaf.own_embedding only (leaf fidelity
+// is always zero and DP overwrites it), so a wrong-dim leaf fidelity does not
+// block insertion.
 // -----------------------------------------------------------------------------------
 void run_corrupted_leaf_child_fail_fast() {
-    // (i) A leaf child of A with an unset own_embedding.
+    // (i) A leaf child of A with an unset own_embedding — placement needs
+    // own_embedding for cosine, so this must fail fast.
     {
         core::Tree tree = make_three_branch_tree();
         core::compute_fidelity_loss(tree, 2);
@@ -1041,7 +1044,8 @@ void run_corrupted_leaf_child_fail_fast() {
         CHECK(node_count(tree) == 8, "rejected insert must not add a node", "corrupt-leaf");
     }
 
-    // (ii) A leaf child of A with a wrong-dim fidelity.
+    // (ii) A leaf child with a wrong-dim fidelity does NOT block insertion —
+    // placement uses own_embedding only and DP overwrites leaf fidelity.
     {
         core::Tree tree = make_three_branch_tree();
         core::compute_fidelity_loss(tree, 2);
@@ -1050,14 +1054,23 @@ void run_corrupted_leaf_child_fail_fast() {
         emb.overrides["a-cluster fact"] = {-9.0F, 0.0F};
         NoopTreeStore store;
         bool threw = false;
+        maintain::InsertResult res{};
         try {
-            (void)maintain::insert_leaf(tree, emb, store, "a-cluster fact");
+            res = maintain::insert_leaf(tree, emb, store, "a-cluster fact");
         } catch (const std::logic_error &) {
             threw = true;
         }
-        CHECK(threw, "a leaf child with a wrong-dim fidelity must throw std::logic_error",
+        CHECK(!threw,
+              "a leaf child with a wrong-dim fidelity must NOT throw — placement uses "
+              "own_embedding only",
               "corrupt-leaf-fid");
-        CHECK(node_count(tree) == 8, "rejected insert must not add a node", "corrupt-leaf-fid");
+        CHECK(node_count(tree) == 9, "insert must add exactly one node despite bad leaf fid",
+              "corrupt-leaf-fid");
+        CHECK(contains_id(tree.node(1).child_ids, res.new_node),
+              "the fact must still attach under A", "corrupt-leaf-fid");
+        // DP must have repaired the corrupted leaf's fidelity.
+        CHECK(floats_approx(tree.node(2).fidelity, {0.0F, 0.0F}),
+              "DP must overwrite corrupted leaf fidelity to zero", "corrupt-leaf-fid");
     }
 }
 

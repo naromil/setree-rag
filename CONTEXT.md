@@ -33,7 +33,7 @@ An internal node whose children are all leaves. Insert always attaches a new lea
 _Avoid_: leaf-node, terminal parent.
 
 **Branch-Parent**:
-An internal node whose children are all internal nodes. Insert descends into a branch-parent's children by the Descent Rule until it reaches a leaf-parent; branch creation is maintenance's sole authority.
+An internal node whose children are all internal nodes. Branch creation is maintenance's sole authority; insertion is globally sibling-placed (not level-by-level descent).
 _Avoid_: branch node, internal parent.
 
 **Layer Invariant**:
@@ -46,10 +46,9 @@ _Avoid_: shim node, proxy node.
 
 ### Insertion
 
-**Descent Rule**:
-The top-down placement rule for a new leaf in a non-empty tree. From the root, at each branch-parent descend into the internal child whose leaf-centroid (`emb(C_i) + fid(C_i)`) is most cosine-similar to the new fact's embedding (tie → lowest child_id), repeating until a leaf-parent is reached; a leaf-parent always attaches directly. Insert never creates internal nodes — branch creation is maintenance's sole authority (Leiden re-clustering). LLM-free and deterministic. See ADR-0018.
+**Placement Rule** (supersedes Descent Rule):
+The global placement rule for a new leaf in a non-empty tree. Scan every leaf `L` for `argmax_L cos(new_emb, emb(L))` over `leaf.own_embedding` (tie → lowest leaf `NodeId`), find `P = parent(L_best)`, and attach the new leaf as a sibling under `P`. This is a whole-tree leaf scan, NOT level-by-level descent; `O(N_leaves·d_emb)`. Insert never creates internal nodes — branch creation is maintenance's sole authority (Leiden re-clustering). LLM-free and deterministic. The former level-by-level greedy descent (`C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))` per branch-parent, ADR-0018 §2) is retired; the historical term **Descent Rule** refers to that retired rule. See ADR-0018 (superseded).
 _Avoid_: insertion walk, anchor walk (the maintenance-time summarizer anchor search — a different mechanism).
-
 ### Retrieval
 
 **Tree Cover**:
@@ -78,8 +77,7 @@ A single ambient embedding-vector-valued property of a tree node, of dimension `
 _Avoid_: drift vector (drift is a colloquial synonym for the geometric concept; fidelity is the canonical name in the ADRs), loss vector (loss is the separate scalar — see below), PCA-fidelity (PCA was abandoned).
 
 **Centroid**:
-A node's leaf-centroid — `emb(P) + fid(P)` — a DERIVED quantity, NOT stored on the Node (ADR-0003). From the fidelity recurrence `fidelity(P) = (mean_i emb(C_i) + fid(C_i)) − emb(P)`, `emb(P) + fid(P) = mean_i (emb(C_i) + fid(C_i))` exactly, so a centroid equals the (size-unweighted) mean of its children's centroids, computed on the fly bottom-up; this equals the mean of all leaf own_embeddings in the node's subtree only when the node's children have equal sizes (leaves: centroid = own_embedding, since fidelity = 0). Used to cluster at build time (ADR-0019: each level's Leiden graph runs over centroids, LLM-free) and as the `leaf_centroid` selection quantity in the Descent Rule (ADR-0018: `emb(C_i) + fid(C_i)`) and the per-child capability score (ADR-0017 §3).
-_Avoid_: summary embedding (the post-summarize re-embed is a different, LLM-derived quantity the build no longer clusters by).
+A node's leaf-centroid — `emb(P) + fid(P)` — a DERIVED quantity, NOT stored on the Node (ADR-0003). From the fidelity recurrence `fidelity(P) = (mean_i emb(C_i) + fid(C_i)) − emb(P)`, `emb(P) + fid(P) = mean_i (emb(C_i) + fid(C_i))` exactly, so a centroid equals the (size-unweighted) mean of its children's centroids, computed on the fly bottom-up; this equals the mean of all leaf own_embeddings in the node's subtree only when the node's children have equal sizes (leaves: centroid = own_embedding, since fidelity = 0). Used to cluster at build time (ADR-0019: each level's Leiden graph runs over centroids, LLM-free) and historically as the `leaf_centroid` selection quantity in the retired Descent Rule (ADR-0018: `emb(C_i) + fid(C_i)`) — insertion now scans leaf `own_embedding` directly; the per-child capability score (ADR-0017 §3…
 
 **Loss**:
 A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). Because the DP form is a sum over levels it is monotone in subtree depth; consumers therefore use it normalized per level at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` (ADR-0006 §1, Option B). See ADR-0003 §4.

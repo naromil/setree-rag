@@ -68,8 +68,7 @@ All libraries are static; the namespace convention is `setr::<lib>` (core uses `
 
 ### 3.3 Intake (online-ish, deterministic, no LLM)
 
-- `insert_leaf(tree, embedder, store, assertion_text) → InsertResult` — conflict-blind; greedy max-cos descent to a leaf-parent (no branch creation at insert — maintenance is the sole structure authority); auto-root on empty tree; DP + depths + save (ADR-0004 §3a, ADR-0018 §2 amended).
-
+- `insert_leaf(tree, embedder, store, assertion_text) → InsertResult` — conflict-blind; globally attaches as sibling of the most similar leaf (`argmax_L cos(new_emb, emb(L))` over leaf `own_embedding`, tie → lowest leaf id, `P=parent(L_best)`; NOT level-by-level descent) — no branch creation at insert (maintenance is the sole structure authority); auto-root on empty tree; DP + depths + save (ADR-0004 §3a, ADR-0018 §2 superseded).
 ### 3.4 Maintenance (offline, AI maintainer)
 
 Maintenance is the **event-driven component rebuild** (ADR-0021, ADR-0022): the drain loop runs the structural phase (component rebuild over lossy regions via the shared build-tree loop) → whole-tree fidelity re-summarization → `refresh_baselines` (after a component rebuild). The retired RC4 local-repair machinery (`maintain_subtree`, `maintenance_sweep`, the depth-2 flatten/regroup actions) is superseded — structure is now rebuilt at component scope, not depth-2 patched. The drain loop runs **in-process** as a queue + drain-loop worker thread (`apps/mcp-server/maintenance_worker.{hpp,cpp}`) — the worker is the **sole writer** to the tree; the server thread only enqueues mutations, and reads are serialized with writes by a shared `tree_mutex_`. Modifications are async and return acks, not results.
