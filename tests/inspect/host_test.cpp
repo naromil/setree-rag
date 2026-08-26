@@ -471,6 +471,10 @@ void run_host_parse() {
                   .find("option --top-fidelity cannot be combined with host mode") !=
               std::string::npos,
           "host + --top-fidelity must name --top-fidelity", "host parse");
+    CHECK(parse_error({"--db", "x.db", "host", "--top-faithfulness", "2"})
+                  .find("option --top-faithfulness cannot be combined with host mode") !=
+              std::string::npos,
+          "host + --top-faithfulness must name --top-faithfulness", "host parse");
     CHECK(parse_error({"--db", "x.db", "host", "--full-vectors"})
                   .find("option --full-vectors cannot be combined with host mode") !=
               std::string::npos,
@@ -488,6 +492,19 @@ void run_host_parse() {
     CHECK(parse_error({"--db", "x.db", "--no-open"}).find("option --no-open requires host mode") !=
               std::string::npos,
           "--no-open without host must fail loud", "host parse");
+    // Non-host mutual exclusions for --top-faithfulness (mirrors inspect_test)
+    CHECK(!parse_error({"--db", "x.db", "--top-loss", "2", "--top-faithfulness", "3"}).empty(),
+          "--top-loss + --top-faithfulness must throw", "host parse");
+    CHECK(!parse_error({"--db", "x.db", "--top-fidelity", "2", "--top-faithfulness", "3"}).empty(),
+          "--top-fidelity + --top-faithfulness must throw", "host parse");
+    CHECK(!parse_error({"--db", "x.db", "--json", "--top-faithfulness", "2"}).empty(),
+          "--json + --top-faithfulness must throw", "host parse");
+    CHECK(!parse_error({"--db", "x.db", "--flat", "--top-faithfulness", "2"}).empty(),
+          "--flat + --top-faithfulness must throw", "host parse");
+    CHECK(!parse_error({"--db", "x.db", "--node", "3", "--top-faithfulness", "2"}).empty(),
+          "--node + --top-faithfulness must throw", "host parse");
+    CHECK(!parse_error({"--db", "x.db", "--top-faithfulness", "0"}).empty(),
+          "--top-faithfulness 0 must throw (min 1)", "host parse");
     {
         Argv argv({"--db", "x.db", "host", "--port", "65535"});
         const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
@@ -878,6 +895,164 @@ void run_server_busy() {
           "the 503 body must carry {\"error\":\"server busy\"}", "server busy");
 }
 
+// Helper — a small inspection with controlled faithfulness values for host
+// faithfulness route tests. Faithfulness is set directly on NodeInfo (no Tree
+// needed); the server serves rows from the Inspection snapshot.
+inspect::Inspection make_faithfulness_inspection() {
+    inspect::Inspection ins;
+    auto make_info = [](std::uint64_t id, std::optional<int> faith, const std::string &text) {
+        inspect::NodeInfo info;
+        info.id = id;
+        info.text = text;
+        info.is_leaf = (id % 2 == 0);
+        info.loss = 0.1F * static_cast<float>(id);
+        info.fidelity_norm = 0.2F * static_cast<float>(id);
+        info.faithfulness = faith;
+        info.depth = 0;
+        info.arity = 0;
+        info.subtree_depth = 0;
+        info.embedding_dim = 2;
+        return info;
+    };
+    // Values: id10=90, id11=10 (lowest), id12=null (unknown), id13=30.
+    // Ordering by faithfulness lowest-first, unknown last, id tie-break:
+    // 10(id11),30(id13),90(id10),null(id12)
+    ins.nodes.push_back(make_info(10, 90, "node ten"));
+    ins.nodes.push_back(make_info(11, 10, "node eleven"));
+    ins.nodes.push_back(make_info(12, std::nullopt, "node twelve unknown"));
+    ins.nodes.push_back(make_info(13, 30, "node thirteen"));
+    // A tie on 10: add id14 also 10, should order 11 before 14 by id
+    ins.nodes.push_back(make_info(14, 10, "node fourteen tie"));
+    ins.node_count = 5;
+    ins.leaf_count = 3;
+    ins.internal_count = 2;
+    ins.max_depth = 1;
+    ins.max_arity = 1;
+    ins.root_id = 10;
+    ins.loss_baseline = 0.5F;
+    ins.fidelity_baseline = 0.5F;
+    ins.defaults_in_effect = false;
+    return ins;
+}
+
+// Group — /api/top?by=faithfulness ordering, row faithfulness null/int,
+// /api/node faithfulness field, /api/flat faithfulness column, invalid by
+// value 400. CLI/host asymmetry: CLI/host top faithfulness is always
+// lowest-first (most unfaithful top, unknown last); web Flat table allows
+// asc/desc toggle (null last either way) — intentional.
+void run_top_faithfulness() {
+    const inspect::Inspection ins = make_faithfulness_inspection();
+    ServerGuard guard = start_default_server(ins);
+    const std::uint16_t port = guard.server->bound_port();
+
+    const nlohmann::json by_faith =
+        nlohmann::json::parse(http_request(port, "GET", "/api/top?by=faithfulness&n=2").body);
+    CHECK(by_faith["rows"].size() == 2, "top faithfulness n=2 must return 2 rows",
+          "top faithfulness");
+    // Lowest first: 10(id11) then 10(id14) tie-break id ascending => 11 before 14
+    CHECK(by_faith["rows"][0]["id"].get<std::uint64_t>() == 11 &&
+              by_faith["rows"][1]["id"].get<std::uint64_t>() == 14,
+          "top-2 by faithfulness must be ids 11,14 (lowest 10 tie by id)", "top faithfulness");
+
+    const nlohmann::json by_faith_all =
+        nlohmann::json::parse(http_request(port, "GET", "/api/top?by=faithfulness&n=5").body);
+    CHECK(by_faith_all["rows"].size() == 5, "top faithfulness n=5 must return all rows",
+          "top faithfulness");
+    CHECK(by_faith_all["rows"][0]["id"].get<std::uint64_t>() == 11 &&
+              by_faith_all["rows"][1]["id"].get<std::uint64_t>() == 14 &&
+              by_faith_all["rows"][2]["id"].get<std::uint64_t>() == 13 &&
+              by_faith_all["rows"][3]["id"].get<std::uint64_t>() == 10,
+          "top faithfulness ordering must be 11,14,13,10", "top faithfulness");
+    CHECK(by_faith_all["rows"][4]["faithfulness"].is_null(), "unknown faithfulness must be last",
+          "top faithfulness");
+    // Row faithfulness types: int vs null
+    CHECK(by_faith_all["rows"][0]["faithfulness"].get<int>() == 10,
+          "row faithfulness must be int when known", "top faithfulness row");
+    CHECK(by_faith_all["rows"][4]["id"].get<std::uint64_t>() == 12 &&
+              by_faith_all["rows"][4]["faithfulness"].is_null(),
+          "row faithfulness must be null when unknown", "top faithfulness row");
+
+    // Invalid by value 400
+    const HttpResponse invalid_by = http_request(port, "GET", "/api/top?by=faithfull&n=1");
+    CHECK(invalid_by.status == 400 &&
+              invalid_by.body.find("\"invalid by value\"") != std::string::npos,
+          "by=faithfull typo must return 400 naming invalid by value", "top faithfulness invalid");
+    CHECK(http_request(port, "GET", "/api/top?by=Faithfulness&n=1").status == 400,
+          "case-sensitive by must return 400", "top faithfulness invalid");
+    CHECK(http_request(port, "GET", "/api/top?by=faithfulness&n=0").status == 400,
+          "n=0 for faithfulness must return 400", "top faithfulness invalid");
+    CHECK(http_request(port, "GET", "/api/top?by=faithfulness").status == 400,
+          "missing n for faithfulness must return 400", "top faithfulness invalid");
+    CHECK(http_request(port, "GET", "/api/top?by=").status == 400, "empty by must return 400",
+          "top faithfulness invalid");
+}
+
+void run_flat_faithfulness() {
+    const inspect::Inspection ins = make_faithfulness_inspection();
+    ServerGuard guard = start_default_server(ins);
+    const std::uint16_t port = guard.server->bound_port();
+
+    const nlohmann::json flat = nlohmann::json::parse(http_request(port, "GET", "/api/flat").body);
+    CHECK(flat["rows"].size() == 5, "flat must list all 5 nodes", "flat faithfulness");
+    // Flat rows must carry faithfulness int|null column
+    bool found_known = false;
+    bool found_null = false;
+    for (const auto &row : flat["rows"]) {
+        if (row["id"].get<std::uint64_t>() == 11 && row["faithfulness"].get<int>() == 10) {
+            found_known = true;
+        }
+        if (row["id"].get<std::uint64_t>() == 12 && row["faithfulness"].is_null()) {
+            found_null = true;
+        }
+    }
+    CHECK(found_known, "flat row 11 must carry faithfulness 10", "flat faithfulness");
+    CHECK(found_null, "flat row 12 must carry faithfulness null", "flat faithfulness");
+}
+
+void run_node_faithfulness() {
+    const inspect::Inspection ins = make_faithfulness_inspection();
+    ServerGuard guard = start_default_server(ins);
+    const std::uint16_t port = guard.server->bound_port();
+
+    const nlohmann::json known =
+        nlohmann::json::parse(http_request(port, "GET", "/api/node/11").body);
+    CHECK(known["node"]["faithfulness"].get<int>() == 10, "node 11 faithfulness must be 10",
+          "node faithfulness");
+
+    const nlohmann::json unknown =
+        nlohmann::json::parse(http_request(port, "GET", "/api/node/12").body);
+    CHECK(unknown["node"]["faithfulness"].is_null(), "node 12 faithfulness must be null",
+          "node faithfulness");
+
+    // children route also carries faithfulness per child
+    const nlohmann::json children =
+        nlohmann::json::parse(http_request(port, "GET", "/api/node/10/children").body);
+    // node 10 has no children in this manual inspection (child_ids empty), but
+    // the route itself must still succeed and children array be empty — already
+    // tested in run_children. Here we just verify faithfulness field exists on
+    // a child when present. Use the fixture's flat check instead: flat rows
+    // already verify the column, and /api/json below verifies the store.
+
+    // /api/json faithfulness int|null
+    const nlohmann::json json_body =
+        nlohmann::json::parse(http_request(port, "GET", "/api/json").body);
+    // Find nodes by id in the json output
+    bool json_known_ok = false;
+    bool json_null_ok = false;
+    for (const auto &node : json_body["nodes"]) {
+        if (node["id"].get<std::uint64_t>() == 11 && node["faithfulness"].get<int>() == 10) {
+            json_known_ok = true;
+        }
+        if (node["id"].get<std::uint64_t>() == 12 && node["faithfulness"].is_null()) {
+            json_null_ok = true;
+        }
+    }
+    CHECK(json_known_ok, "/api/json must carry faithfulness int for known nodes",
+          "node faithfulness json");
+    CHECK(json_null_ok, "/api/json must carry null for unknown faithfulness",
+          "node faithfulness json");
+}
+
 }  // namespace
 
 // cppcheck-suppress throwInEntryPoint -- failing CHECK throws; terminate is the fail-fast signal
@@ -891,6 +1066,9 @@ int main() {  // NOLINT(bugprone-exception-escape)
     run_children();
     run_flat();
     run_top();
+    run_top_faithfulness();
+    run_flat_faithfulness();
+    run_node_faithfulness();
     run_json();
     run_reload();
     run_not_found();

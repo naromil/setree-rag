@@ -111,14 +111,135 @@ bool parse_uint(std::string_view text, std::size_t min_value, std::size_t &out) 
     return true;
 }
 
-// Truncates `s` to `n` characters with a trailing ellipsis — the exact
-// truncate_text semantics of the CLI formatters (inspect.cpp). n == 0 disables
-// truncation and short strings pass through untouched.
-std::string truncate_text(const std::string &s, std::size_t n) {
-    if (n == 0 || s.size() <= n) {
-        return s;
+// Replaces every invalid UTF-8 sequence in `s` with U+FFFD (EF BF BD) so the
+// result is always valid UTF-8. This is the boundary Parse step for
+// arbitrary DB bytes before they ever reach nlohmann::json::dump(), which
+// rejects invalid UTF-8 with type_error.316.
+std::string sanitize_utf8(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c <= 0x7Fu) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        if (c >= 0xC2u && c <= 0xDFu) {
+            if (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
+                out.push_back(s[i]);
+                out.push_back(s[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xE0u) {
+            if (i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0xA0u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0xBFu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c >= 0xE1u && c <= 0xECu) {
+            if (i + 2 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xEDu) {
+            if (i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0x9Fu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c >= 0xEEu && c <= 0xEFu) {
+            if (i + 2 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xF0u) {
+            if (i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x90u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0xBFu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 4));
+                i += 4;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c >= 0xF1u && c <= 0xF3u) {
+            if (i + 3 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 4));
+                i += 4;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xF4u) {
+            if (i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0x8Fu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 4));
+                i += 4;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        out.append("\xEF\xBF\xBD");
+        ++i;
     }
-    return s.substr(0, n) + "...";
+    return out;
+}
+
+// Truncates `s` to `n` bytes (n==0 disables) with a trailing ellipsis, but
+// never splits a UTF-8 codepoint: the sanitized prefix is cut back to the
+// previous character boundary when n lands inside a multi-byte sequence.
+std::string truncate_text(const std::string &s, std::size_t n) {
+    const std::string clean = sanitize_utf8(s);
+    if (n == 0 || clean.size() <= n) {
+        return clean;
+    }
+    std::size_t cut = n;
+    while (cut > 0 && cut < clean.size() &&
+           (static_cast<unsigned char>(clean[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return clean.substr(0, cut) + "...";
 }
 
 // First occurrence of `name` in the parsed query; absent when never sent.
@@ -138,6 +259,11 @@ nlohmann::json row_json(const NodeInfo &info, std::size_t truncate) {
     row["type"] = info.is_leaf ? "leaf" : "internal";
     row["loss"] = info.loss;
     row["fidelity_norm"] = info.fidelity_norm;
+    if (info.faithfulness.has_value()) {
+        row["faithfulness"] = *info.faithfulness;
+    } else {
+        row["faithfulness"] = nullptr;
+    }
     row["depth"] = info.depth;
     row["arity"] = info.arity;
     row["text"] = truncate_text(info.text, truncate);
@@ -607,7 +733,8 @@ std::string HostServer::route_flat(const HttpRequest &req) {
 
 std::string HostServer::route_top(const HttpRequest &req) {
     const std::optional<std::string_view> by_value = query_value(req, "by");
-    if (!by_value.has_value() || (*by_value != "loss" && *by_value != "fidelity")) {
+    if (!by_value.has_value() ||
+        (*by_value != "loss" && *by_value != "fidelity" && *by_value != "faithfulness")) {
         return error_response(400, "invalid by value");
     }
     const std::optional<std::string_view> n_value = query_value(req, "n");
@@ -617,11 +744,17 @@ std::string HostServer::route_top(const HttpRequest &req) {
     }
 
     const std::shared_ptr<const Inspection> ins = snapshot();
+    TopBy by = TopBy::Loss;
+    if (*by_value == "fidelity") {
+        by = TopBy::Fidelity;
+    } else if (*by_value == "faithfulness") {
+        by = TopBy::Faithfulness;
+    }
     nlohmann::json body;
     body["by"] = *by_value;
     body["n"] = n;
     body["rows"] = nlohmann::json::array();
-    for (const std::size_t index : top_indices(*ins, *by_value == "loss", n)) {
+    for (const std::size_t index : top_indices(*ins, by, n)) {
         body["rows"].push_back(row_json(ins->nodes[index], /*truncate=*/60));
     }
     return json_response(body);

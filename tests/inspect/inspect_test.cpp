@@ -236,7 +236,21 @@ void run_summary_counts() {
     CHECK(ins.root_id == 0, "root_id must be 0", "summary counts");
     CHECK(ins.defaults_in_effect, "1.0/1.0 baselines must mark defaults in effect",
           "summary counts");
-    CHECK(ins.warnings.empty(), "no warnings expected on this tree", "summary counts");
+    // The canonical 8-node fixture has four dim-mismatched nodes (2,4,5,6):
+    // embedding dim != fidelity dim — treated as faithfulness unknown, not a throw.
+    // Each emits a distinct "faithfulness unknown (embedding/fidelity dim mismatch)"
+    // warning, kept per-node id order. No loss/fidelity warnings expected on this
+    // tree (all per-level losses and fidelity norms < 2*baseline).
+    CHECK(ins.warnings.size() == 4, "fixture must warn for the 4 dim-mismatched nodes",
+          "summary counts");
+    CHECK(ins.warnings[0] == "node 2 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node 2 dim mismatch must be first (id order)", "summary counts");
+    CHECK(ins.warnings[1] == "node 4 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node 4 dim mismatch must be second", "summary counts");
+    CHECK(ins.warnings[2] == "node 5 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node 5 dim mismatch must be third", "summary counts");
+    CHECK(ins.warnings[3] == "node 6 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node 6 dim mismatch must be fourth", "summary counts");
 }
 
 void run_dump_format() {
@@ -248,9 +262,12 @@ void run_dump_format() {
     CHECK(dump.find("tree root=0 nodes=8 leaves=5 internal=3 max_depth=3 "
                     "max_arity=4") != std::string::npos,
           "header line must carry the summary tallies", "dump format");
-    CHECK(dump.find("[0] INTERNAL loss=1.5 fid=0.905538 depth=0 arity=2 "
-                    "\"root\"") != std::string::npos,
-          "root row must render %.6g loss/fid and quoted text", "dump format");
+    CHECK(dump.find("[0] INTERNAL loss=1.5 fid=0.905538") != std::string::npos,
+          "root row must render %.6g loss/fid", "dump format");
+    CHECK(dump.find("depth=0 arity=2 \"root\"") != std::string::npos,
+          "root row must render depth/arity and quoted text", "dump format");
+    CHECK(dump.find("faith=") != std::string::npos, "dump rows must include faithfulness",
+          "dump format");
     CHECK(row_count(dump) == 8, "dump must contain one row per node (8 rows)", "dump format");
     CHECK(indent_of_row(dump, "[2] ") == 2, "depth-1 row indents 2 spaces", "dump format");
     CHECK(indent_of_row(dump, "[7] ") == 6, "depth-3 row indents 6 spaces", "dump format");
@@ -813,14 +830,31 @@ void run_parse_args() {
           "--flat + --top-loss must throw", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--top-loss", "2", "--top-fidelity", "3"}),
           "--top-loss + --top-fidelity must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--top-loss", "2", "--top-faithfulness", "3"}),
+          "--top-loss + --top-faithfulness must throw", "parse args");
+    CHECK(
+        throws_invalid_argument({"--db", "x.db", "--top-fidelity", "2", "--top-faithfulness", "3"}),
+        "--top-fidelity + --top-faithfulness must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--json", "--top-faithfulness", "2"}),
+          "--json + --top-faithfulness must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--flat", "--top-faithfulness", "2"}),
+          "--flat + --top-faithfulness must throw", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--full-vectors"}),
           "--full-vectors without --json must throw", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--node", "3", "--full-vectors"}),
           "--node + --full-vectors must throw", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--node", "3", "--top-loss", "2"}),
           "--node + --top-loss must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--node", "3", "--top-fidelity", "2"}),
+          "--node + --top-fidelity must throw", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--node", "3", "--top-faithfulness", "2"}),
+          "--node + --top-faithfulness must throw", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--top-loss", "0"}),
           "--top-loss 0 must throw (min 1)", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--top-fidelity", "0"}),
+          "--top-fidelity 0 must throw (min 1)", "parse args");
+    CHECK(throws_invalid_argument({"--db", "x.db", "--top-faithfulness", "0"}),
+          "--top-faithfulness 0 must throw (min 1)", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--truncate", "99999999999999999999"}),
           "--truncate overflow must throw (ERANGE)", "parse args");
     CHECK(throws_invalid_argument({"--db", "x.db", "--bogus"}), "unknown flag must throw",
@@ -848,6 +882,25 @@ void run_parse_args() {
         Argv argv({"--help"});
         const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
         CHECK(opts.help, "--help must parse with help=true", "parse args");
+    }
+    {
+        Argv argv({"--db", "x.db", "--top-faithfulness", "5"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.top_faithfulness.has_value() && *opts.top_faithfulness == 5,
+              "--top-faithfulness 5 must parse", "parse args");
+    }
+    {
+        Argv argv({"--db", "x.db", "--top-fidelity", "7"});
+        const inspect::Options opts = inspect::parse_args(argv.argc(), argv.ptr());
+        CHECK(opts.top_fidelity.has_value() && *opts.top_fidelity == 7,
+              "--top-fidelity 7 must parse", "parse args");
+    }
+    {
+        // The three top flags are pairwise mutually exclusive — already pinned above,
+        // but also ensure the triple combination throws.
+        CHECK(throws_invalid_argument({"--db", "x.db", "--top-loss", "1", "--top-fidelity", "1",
+                                       "--top-faithfulness", "1"}),
+              "all three top flags together must throw", "parse args");
     }
 }
 
@@ -886,6 +939,10 @@ void run_parse_args_host() {
           "host + --node must throw", "parse args host");
     CHECK(throws_invalid_argument({"--db", "x.db", "host", "--top-loss", "2"}),
           "host + --top-loss must throw", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--top-fidelity", "2"}),
+          "host + --top-fidelity must throw", "parse args host");
+    CHECK(throws_invalid_argument({"--db", "x.db", "host", "--top-faithfulness", "2"}),
+          "host + --top-faithfulness must throw", "parse args host");
     CHECK(throws_invalid_argument({"--db", "x.db", "host", "--truncate", "10"}),
           "host + --truncate must throw", "parse args host");
     CHECK(throws_invalid_argument({"--db", "x.db", "host", "--port", "70000"}),
@@ -935,6 +992,21 @@ void run_parse_args_host() {
         CHECK(threw && message.find("option --top-fidelity cannot be combined with host mode") !=
                            std::string::npos,
               "host + --top-fidelity message must name the offending flag", "parse args host");
+    }
+    {
+        Argv argv({"--db", "x.db", "host", "--top-faithfulness", "2"});
+        bool threw = false;
+        std::string message;
+        try {
+            (void)inspect::parse_args(argv.argc(), argv.ptr());
+        } catch (const std::invalid_argument &e) {
+            threw = true;
+            message = e.what();
+        }
+        CHECK(threw &&
+                  message.find("option --top-faithfulness cannot be combined with host mode") !=
+                      std::string::npos,
+              "host + --top-faithfulness message must name the offending flag", "parse args host");
     }
     {
         Argv argv({"--db", "x.db", "host", "--full-vectors"});
@@ -1016,6 +1088,286 @@ void run_format_warnings() {
           "each warning must be indented by two spaces", "format warnings");
 }
 
+// Group — faithfulness semantics: leaf 100, fid empty =>100, zero-norm =>100,
+// r<eps unknown, dim mismatch => unknown + warning, low <50 warning.
+void run_faithfulness_semantics() {
+    // leaf with empty fidelity => 100
+    {
+        core::Tree t;
+        core::Node n;
+        n.text = "leaf";
+        n.is_leaf = true;
+        n.fidelity = {};
+        n.own_embedding = make_emb({1.0F, 0.0F});
+        t.add_node(std::move(n));
+        t.set_root(0);
+        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+        CHECK(ins.nodes.size() == 1, "single leaf must have one node", "faith leaf 100");
+        CHECK(ins.nodes[0].faithfulness.has_value() && *ins.nodes[0].faithfulness == 100,
+              "empty fidelity must be 100% faithfulness", "faith leaf 100");
+        CHECK(!has_warning(ins, "faithfulness"), "empty fidelity leaf must not warn",
+              "faith leaf 100");
+    }
+    // fid empty =>100 even for internal
+    {
+        core::Tree t;
+        core::Node n;
+        n.text = "internal empty fid";
+        n.is_leaf = false;
+        n.fidelity = {};
+        n.own_embedding = make_emb({0.5F, 0.25F});
+        t.add_node(std::move(n));
+        t.set_root(0);
+        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+        CHECK(ins.nodes[0].faithfulness.has_value() && *ins.nodes[0].faithfulness == 100,
+              "empty fidelity internal must be 100%", "faith empty fid");
+    }
+    // zero-norm fidelity =>100
+    {
+        core::Tree t;
+        core::Node n;
+        n.text = "zero fid";
+        n.is_leaf = false;
+        n.fidelity = {0.0F, 0.0F};
+        n.own_embedding = make_emb({1.0F, 0.0F});
+        t.add_node(std::move(n));
+        t.set_root(0);
+        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+        CHECK(ins.nodes[0].faithfulness.has_value() && *ins.nodes[0].faithfulness == 100,
+              "zero-norm fidelity must be 100%", "faith zero fid");
+    }
+    // r<eps unknown (centroid near zero) — distinct from dim mismatch
+    {
+        core::Tree t;
+        core::Node n;
+        n.text = "diverse";
+        n.is_leaf = false;
+        n.fidelity = {-1.0F, 0.0F};
+        n.own_embedding = make_emb({1.0F, 0.0F});
+        t.add_node(std::move(n));
+        t.set_root(0);
+        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+        CHECK(!ins.nodes[0].faithfulness.has_value(),
+              "r<eps diverse root must be unknown (nullopt)", "faith r<eps");
+        CHECK(!has_warning(ins, "low faithfulness"),
+              "unknown faithfulness must not trigger low warning", "faith r<eps");
+        CHECK(!has_warning(ins, "dim mismatch"), "r<eps unknown must not be dim mismatch warning",
+              "faith r<eps");
+    }
+    // dim mismatch => unknown + distinct warning
+    {
+        core::Tree t;
+        core::Node n;
+        n.text = "mismatch";
+        n.is_leaf = false;
+        n.fidelity = {0.5F};
+        n.own_embedding = make_emb({1.0F, 0.0F});
+        t.add_node(std::move(n));
+        t.set_root(0);
+        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+        CHECK(!ins.nodes[0].faithfulness.has_value(), "dim mismatch must be unknown",
+              "faith dim mismatch");
+        CHECK(has_warning(ins, "faithfulness unknown (embedding/fidelity dim mismatch)"),
+              "dim mismatch must emit distinct warning", "faith dim mismatch");
+        CHECK(ins.warnings.size() == 1 && ins.warnings[0].find("node 0") != std::string::npos,
+              "dim mismatch warning must name node 0", "faith dim mismatch");
+    }
+    // low faithfulness <50 warning emitted
+    {
+        core::Tree t;
+        core::Node root;
+        root.text = "root";
+        root.is_leaf = false;
+        root.fidelity = {0.1F, 0.1F};
+        root.own_embedding = make_emb({0.5F, 0.25F});
+        root.subtree_depth = 1;
+        t.add_node(std::move(root));  // id 0
+        core::Node low;
+        low.text = "low";
+        low.is_leaf = true;
+        low.fidelity = {-1.0F, 1.0F};
+        low.own_embedding = make_emb({1.0F, 0.0F});
+        low.subtree_depth = 0;
+        t.add_node(std::move(low));  // id 1
+        t.node(0).child_ids = {1};
+        t.set_root(0);
+        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+        const inspect::NodeInfo *info = nullptr;
+        for (const auto &ni : ins.nodes) {
+            if (ni.id == 1) {
+                info = &ni;
+            }
+        }
+        CHECK(info != nullptr && info->faithfulness.has_value() && *info->faithfulness == 0,
+              "orthogonal drift must be 0% faithfulness", "faith low");
+        CHECK(has_warning(ins, "node 1 low faithfulness 0%"), "low faithfulness must warn",
+              "faith low");
+    }
+}
+
+// Group — warning ordering pin: per-node id order loss→fidelity→faithfulness.
+void run_warning_ordering() {
+    core::Tree t;
+    core::Node n0;
+    n0.text = "root";
+    n0.is_leaf = false;
+    n0.loss = 5.0F;
+    n0.subtree_depth = 1;
+    n0.fidelity = {0.1F, 0.1F};
+    n0.own_embedding = make_emb({0.5F, 0.25F});
+    t.add_node(std::move(n0));  // 0
+    core::Node n1;
+    n1.text = "fidelity warn";
+    n1.is_leaf = true;
+    n1.loss = 0.1F;
+    n1.subtree_depth = 0;
+    n1.fidelity = {2.1F, 0.0F};
+    n1.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(n1));  // 1
+    core::Node n2;
+    n2.text = "low faith";
+    n2.is_leaf = true;
+    n2.loss = 0.1F;
+    n2.subtree_depth = 0;
+    n2.fidelity = {-1.0F, 1.0F};
+    n2.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(n2));  // 2
+    core::Node n3;
+    n3.text = "mismatch";
+    n3.is_leaf = true;
+    n3.loss = 0.1F;
+    n3.subtree_depth = 0;
+    n3.fidelity = {0.5F};
+    n3.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(n3));  // 3
+    core::Node n4;
+    n4.text = "both fidelity and low";
+    n4.is_leaf = true;
+    n4.loss = 0.1F;
+    n4.subtree_depth = 0;
+    n4.fidelity = {0.0F, 3.0F};
+    n4.own_embedding = make_emb({1.0F, 0.0F});
+    t.add_node(std::move(n4));  // 4
+    t.node(0).child_ids = {1, 2, 3, 4};
+    t.set_root(0);
+    const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, 1.0F, std::nullopt, true);
+    CHECK(ins.warnings.size() == 6, "warning ordering tree must have 6 warnings",
+          "warning ordering");
+    CHECK(ins.warnings[0] == "node 0 per-level loss exceeds 2.0x loss baseline",
+          "node0 loss must be first", "warning ordering");
+    CHECK(ins.warnings[1] == "node 1 fidelity exceeds 2.0x fidelity baseline",
+          "node1 fidelity must be second", "warning ordering");
+    CHECK(ins.warnings[2] == "node 2 low faithfulness 0%",
+          "node2 low must be third (after fidelity warnings)", "warning ordering");
+    CHECK(ins.warnings[3] == "node 3 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node3 mismatch must be fourth", "warning ordering");
+    CHECK(ins.warnings[4] == "node 4 fidelity exceeds 2.0x fidelity baseline",
+          "node4 fidelity must be fifth", "warning ordering");
+    CHECK(ins.warnings[5] == "node 4 low faithfulness 32%",
+          "node4 low must be sixth, after its fidelity", "warning ordering");
+}
+
+// Group — top faithfulness ordering: lowest first, unknown last, id tie-break.
+void run_top_faithfulness() {
+    inspect::Inspection ins;
+    auto make_info = [](std::uint64_t id, std::optional<int> faith) {
+        inspect::NodeInfo info;
+        info.id = id;
+        info.faithfulness = faith;
+        info.loss = 0.0F;
+        info.fidelity_norm = 0.0F;
+        return info;
+    };
+    ins.nodes.push_back(make_info(5, 10));
+    ins.nodes.push_back(make_info(2, 90));
+    ins.nodes.push_back(make_info(7, std::nullopt));
+    ins.nodes.push_back(make_info(3, 10));
+    const std::vector<std::size_t> order =
+        inspect::top_indices(ins, inspect::TopBy::Faithfulness, 4);
+    CHECK(order.size() == 4, "top faithfulness must return 4", "top faithfulness");
+    CHECK(ins.nodes[order[0]].id == 3 && ins.nodes[order[0]].faithfulness == 10,
+          "lowest faithfulness tie must order by id ascending (3 before 5)", "top faithfulness");
+    CHECK(ins.nodes[order[1]].id == 5, "second lowest must be id5", "top faithfulness");
+    CHECK(ins.nodes[order[2]].id == 2, "third must be id2 (90)", "top faithfulness");
+    CHECK(ins.nodes[order[3]].id == 7 && !ins.nodes[order[3]].faithfulness.has_value(),
+          "unknown must be last", "top faithfulness");
+    const std::vector<std::size_t> top2 =
+        inspect::top_indices(ins, inspect::TopBy::Faithfulness, 2);
+    CHECK(top2.size() == 2 && ins.nodes[top2[0]].id == 3 && ins.nodes[top2[1]].id == 5,
+          "top2 must be the two lowest", "top faithfulness n=2");
+    const std::string top_text = inspect::format_top(ins, inspect::TopBy::Faithfulness, 2, 0);
+    CHECK(top_text.find("top 2 by faithfulness:") != std::string::npos,
+          "format_top header must name faithfulness", "top faithfulness");
+    CHECK(top_text.find("[3]") != std::string::npos && top_text.find("[5]") != std::string::npos,
+          "format_top must list lowest faithfulness nodes", "top faithfulness");
+    // format_top via old bool overload must still work for loss/fidelity, but faithfulness
+    // via TopBy is the new seam — the CLI/host asymmetry (always lowest-first) is
+    // intentional; the web Flat table allows asc/desc toggle (null last either way).
+}
+
+// Group — format faithfulness: format_row, format_node_text, format_json int|null.
+void run_format_faithfulness() {
+    inspect::Inspection ins;
+    inspect::NodeInfo known;
+    known.id = 42;
+    known.is_leaf = false;
+    known.loss = 0.5F;
+    known.fidelity_norm = 0.3F;
+    known.faithfulness = 84;
+    known.depth = 1;
+    known.arity = 2;
+    known.text = "hello world";
+    known.embedding_dim = 2;
+    known.embedding_head = {0.1F, 0.2F};
+    known.fidelity = {0.1F, 0.2F};
+    known.child_ids = {1, 2};
+    known.subtree_depth = 1;
+    known.parent = 0;
+    ins.nodes.push_back(known);
+    inspect::NodeInfo unknown;
+    unknown.id = 99;
+    unknown.is_leaf = true;
+    unknown.loss = 0.1F;
+    unknown.fidelity_norm = 0.1F;
+    unknown.faithfulness = std::nullopt;
+    unknown.depth = 0;
+    unknown.arity = 0;
+    unknown.text = "unknown node";
+    ins.nodes.push_back(unknown);
+    ins.node_count = 2;
+    ins.root_id = 42;
+    const std::string flat = inspect::format_flat(ins, 0);
+    CHECK(flat.find("faith=84%") != std::string::npos,
+          "format_row must contain faith=XX% when known", "format faithfulness");
+    CHECK(flat.find("faith=unknown") != std::string::npos,
+          "format_row must contain faith=unknown when nullopt", "format faithfulness");
+    const std::string dump = inspect::format_dump(ins, 0);
+    CHECK(dump.find("faith=84%") != std::string::npos, "format_dump must contain faith=XX%",
+          "format faithfulness");
+    CHECK(dump.find("faith=unknown") != std::string::npos, "format_dump must contain faith=unknown",
+          "format faithfulness");
+    const std::string node_known = inspect::format_node_text(ins, 42);
+    CHECK(node_known.find("faithfulness: 84%") != std::string::npos,
+          "format_node_text must contain faithfulness: XX% when known", "format faithfulness");
+    const std::string node_unknown = inspect::format_node_text(ins, 99);
+    CHECK(node_unknown.find("faithfulness: unknown") != std::string::npos,
+          "format_node_text must contain faithfulness: unknown when nullopt",
+          "format faithfulness");
+    const nlohmann::json j = nlohmann::json::parse(inspect::format_json(ins, false, std::nullopt));
+    CHECK(j["nodes"].size() == 2, "json nodes size must be 2", "format faithfulness json");
+    CHECK(j["nodes"][0]["faithfulness"].get<int>() == 84,
+          "json faithfulness must be int when known", "format faithfulness json");
+    CHECK(j["nodes"][1]["faithfulness"].is_null(), "json faithfulness must be null when unknown",
+          "format faithfulness json");
+    const nlohmann::json j_node = nlohmann::json::parse(inspect::format_json(ins, false, 42));
+    CHECK(j_node["node"]["faithfulness"].get<int>() == 84,
+          "node-only json faithfulness must be int", "format faithfulness json");
+    const nlohmann::json j_node_unknown =
+        nlohmann::json::parse(inspect::format_json(ins, false, 99));
+    CHECK(j_node_unknown["node"]["faithfulness"].is_null(), "node-only json unknown must be null",
+          "format faithfulness json");
+}
+
 }  // namespace
 
 // cppcheck-suppress throwInEntryPoint -- failing CHECK throws; terminate is the fail-fast signal
@@ -1041,6 +1393,10 @@ int main() {  // NOLINT(bugprone-exception-escape)
     run_parse_args();
     run_parse_args_host();
     run_format_warnings();
+    run_faithfulness_semantics();
+    run_warning_ordering();
+    run_top_faithfulness();
+    run_format_faithfulness();
 
     if (g_failures == 0) {
         std::printf("setr-inspect-test: ALL CHECKS PASSED\n");

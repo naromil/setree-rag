@@ -255,7 +255,7 @@ body::after {
   color: var(--ink);
   text-shadow: 0 0 26px rgba(124, 199, 255, 0.2);
 }
-.badge-row { margin: 18px 0 0 12.5%; display: flex; gap: 12px; }
+.badge-row { margin: 18px 0 0 0; display: flex; gap: 12px; }
 .badge {
   padding: 4px 12px;
   border: 1px solid var(--line-strong);
@@ -263,13 +263,13 @@ body::after {
 }
 .badge.ok { color: var(--accent); }
 .badge.warn { color: var(--amber); border-color: rgba(255, 176, 58, 0.5); }
-.ratio-card { margin: 22px 0 0 12.5%; border: 1px solid var(--line); padding: 16px 18px; }
+.ratio-card { margin: 22px 0 0 0; border: 1px solid var(--line); padding: 16px 18px; }
 .ratio-bar { display: flex; height: 10px; border: 1px solid var(--line-strong); margin-top: 10px; }
 .seg.leaf { background: var(--accent); }
 .seg.internal { background: rgba(255, 176, 58, 0.65); }
 .ratio-caption { margin-top: 8px; font-size: 10px; letter-spacing: 1.5px; color: var(--faint); }
 .warnings {
-  margin: 26px 0 0 -32px;
+  margin: 26px 0 0 0;
   border: 1px solid rgba(255, 176, 58, 0.4);
   background: rgba(255, 176, 58, 0.05);
   padding: 14px 18px;
@@ -324,6 +324,16 @@ body::after {
   border: 1px solid var(--line);
   font-size: 10px; color: var(--dim);
 }
+.faith-chip {
+  flex: none;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  font-size: 10px; letter-spacing: 0.5px;
+}
+.faith-high { color: var(--accent); border-color: var(--line-strong); }
+.faith-mid { color: var(--amber); border-color: rgba(255, 176, 58, 0.45); }
+.faith-low { color: var(--red); border-color: rgba(255, 106, 90, 0.5); }
+.faith-unknown { color: var(--faint); border-color: var(--line); }
 .tree-text {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   min-width: 0;
@@ -488,6 +498,7 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
 .c-id { width: 64px; }
 .c-type { width: 100px; }
 .c-num { width: 92px; }
+.c-faith { width: 96px; }
 .c-depth { width: 66px; }
 .c-arity { width: 62px; }
 .c-view { width: 56px; }
@@ -679,6 +690,7 @@ select.field { text-transform: uppercase; letter-spacing: 0.5px; }
         <select class="field" id="top-by">
           <option value="loss">loss</option>
           <option value="fidelity">fidelity</option>
+          <option value="faithfulness">faithfulness</option>
         </select>
         <label class="controls-label" for="top-n">N</label>
         <input class="field" id="top-n" type="number" min="1" max="1000" step="1" value="10">
@@ -771,6 +783,17 @@ function fmtValue(value) {
   return value.toFixed(4);
 }
 
+function fmtFaith(value) {
+  return value === null || value === undefined ? "unknown" : value + "%";
+}
+
+function faithClass(value) {
+  if (value === null || value === undefined) return "faith-unknown";
+  if (value >= 75) return "faith-high";
+  if (value >= 50) return "faith-mid";
+  return "faith-low";
+}
+
 // --- parse boundary: untrusted JSON in, trusted shapes out -------------------
 function num(value, fallback) {
   if (typeof value === "number" && Number.isFinite(value)) return value;
@@ -797,6 +820,7 @@ function parseNode(raw) {
   const n = raw || {};
   const intArr = (v) => (Array.isArray(v) ? v.map((x) => num(x, -1)) : []);
   const floatArr = (v) => (Array.isArray(v) ? v.map((x) => num(x)) : []);
+  const faith = typeof n.faithfulness === "number" && Number.isFinite(n.faithfulness) ? n.faithfulness : null;
   return {
     id: num(n.id, -1),
     parent: typeof n.parent === "number" ? n.parent : null,
@@ -804,6 +828,7 @@ function parseNode(raw) {
     type: n.type === "leaf" ? "leaf" : "internal",
     loss: num(n.loss),
     fidelity_norm: num(n.fidelity_norm),
+    faithfulness: faith,
     subtree_depth: num(n.subtree_depth),
     arity: num(n.arity),
     text: typeof n.text === "string" ? n.text : "",
@@ -817,11 +842,13 @@ function parseNode(raw) {
 
 function parseRow(raw) {
   const r = raw || {};
+  const faith = typeof r.faithfulness === "number" && Number.isFinite(r.faithfulness) ? r.faithfulness : null;
   return {
     id: num(r.id, -1),
     type: r.type === "leaf" ? "leaf" : "internal",
     loss: num(r.loss),
     fidelity_norm: num(r.fidelity_norm),
+    faithfulness: faith,
     depth: num(r.depth),
     arity: num(r.arity),
     text: typeof r.text === "string" ? r.text : "",
@@ -1043,6 +1070,7 @@ function makeTreeRow(node) {
   row.appendChild(el("span", "tree-id", String(node.id)));
   row.appendChild(el("span", "glyph " + node.type, node.type === "internal" ? "◆" : "○"));
   row.appendChild(el("span", "arity-chip", "a" + node.arity));
+  row.appendChild(el("span", "faith-chip " + faithClass(node.faithfulness), fmtFaith(node.faithfulness)));
 
   const text = el("span", "tree-text", truncateText(node.text, state.tree.truncate) || "—");
   if (state.tree.truncate === 0) text.classList.add("full");
@@ -1164,6 +1192,11 @@ function makeSpecList(node, body) {
   addRow("parent", node.parent === null ? "none" : chipBtn(node.parent, "→ "));
   addRow("loss", fmtValue(node.loss));
   addRow("fidelity_norm", fmtValue(node.fidelity_norm));
+  {
+    const faithText = fmtFaith(node.faithfulness);
+    const span = el("span", "faith-chip " + faithClass(node.faithfulness), faithText);
+    addRow("faithfulness", span);
+  }
   addRow("subtree_depth", node.subtree_depth);
   addRow("arity", node.arity);
   addRow("embedding_dim", node.embedding_dim);
@@ -1380,6 +1413,11 @@ function renderPreviewNode(node) {
   addRow("type", node.type);
   addRow("loss", fmtValue(node.loss));
   addRow("fidelity_norm", fmtValue(node.fidelity_norm));
+  {
+    const faithText = fmtFaith(node.faithfulness);
+    const span = el("span", "faith-chip " + faithClass(node.faithfulness), faithText);
+    addRow("faithfulness", span);
+  }
   addRow("depth", node.depth);
   addRow("subtree depth", node.subtree_depth);
   addRow("arity", node.arity);
@@ -1406,6 +1444,7 @@ const FLAT_COLUMNS = [
   { key: "type", label: "type", cls: "c-type" },
   { key: "loss", label: "loss", cls: "c-num" },
   { key: "fidelity_norm", label: "fidelity", cls: "c-num" },
+  { key: "faithfulness", label: "faith", cls: "c-faith" },
   { key: "depth", label: "depth", cls: "c-depth" },
   { key: "arity", label: "arity", cls: "c-arity" },
   { key: "text", label: "text", cls: "c-text" },
@@ -1433,9 +1472,20 @@ function renderFlat() {
 }
 
 function sortRows(rows, key, asc) {
+  // Faithfulness sort asymmetry (intentional): CLI/host top faithfulness is always lowest-first
+  // (most unfaithful top, unknown last); the Flat table allows asc/desc toggle (null last either way).
   rows.sort((a, b) => {
     const av = a[key];
     const bv = b[key];
+    if (key === "faithfulness") {
+      const aNull = av === null || av === undefined;
+      const bNull = bv === null || bv === undefined;
+      if (aNull !== bNull) return aNull ? 1 : -1;
+      if (aNull) return a.id - b.id;
+      const cmp = av - bv;
+      if (cmp !== 0) return asc ? cmp : -cmp;
+      return a.id - b.id;
+    }
     const cmp = typeof av === "number" && typeof bv === "number"
       ? av - bv
       : String(av).localeCompare(String(bv));
@@ -1478,6 +1528,10 @@ function makeDataTable(rows, sortable) {
     tr.appendChild(el("td", "c-type", row.type));
     tr.appendChild(el("td", "c-num", fmtValue(row.loss)));
     tr.appendChild(el("td", "c-num", fmtValue(row.fidelity_norm)));
+    const faithTd = el("td", "c-faith");
+    const faithSpan = el("span", "faith-chip " + faithClass(row.faithfulness), fmtFaith(row.faithfulness));
+    faithTd.appendChild(faithSpan);
+    tr.appendChild(faithTd);
     tr.appendChild(el("td", "c-depth", String(row.depth)));
     tr.appendChild(el("td", "c-arity", String(row.arity)));
     tr.appendChild(el("td", "c-text", row.text || "—"));
@@ -1506,7 +1560,8 @@ function makeDataTable(rows, sortable) {
 async function loadTop() {
   const bySelect = $("top-by");
   const nInput = $("top-n");
-  state.top.by = bySelect.value === "fidelity" ? "fidelity" : "loss";
+  const allowed = bySelect.value === "fidelity" ? "fidelity" : bySelect.value === "faithfulness" ? "faithfulness" : "loss";
+  state.top.by = allowed;
   const parsed = parseInt(nInput.value, 10);
   if (!Number.isFinite(parsed) || parsed < 1) nInput.value = String(state.top.n);
   else state.top.n = parsed;

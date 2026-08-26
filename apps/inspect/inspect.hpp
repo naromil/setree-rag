@@ -18,6 +18,7 @@ struct Options {
     bool full_vectors = false;
     std::optional<std::size_t> top_loss;
     std::optional<std::size_t> top_fidelity;
+    std::optional<std::size_t> top_faithfulness;
     std::size_t truncate = 60;
     bool help = false;
     bool host = false;
@@ -31,6 +32,7 @@ struct NodeInfo {
     bool is_leaf = false;
     float loss = 0.0F;
     float fidelity_norm = 0.0F;
+    std::optional<int> faithfulness;
     std::uint32_t subtree_depth = 0;
     std::size_t arity = 0;
     std::size_t depth = 0;
@@ -71,8 +73,14 @@ std::string format_node_text(const Inspection &in, std::uint64_t id);
 std::string format_flat(const Inspection &in, std::size_t truncate);
 std::string format_json(const Inspection &in, bool full_vectors,
                         std::optional<std::uint64_t> node_only);
+// TopBy selects the ranking for top_indices/format_top. CLI/host top faithfulness is always
+// lowest-first (most unfaithful top, unknown last); the web Flat table allows asc/desc toggle
+// (null last either way) — intentional asymmetry.
+enum class TopBy : std::uint8_t { Loss, Fidelity, Faithfulness };
 std::string format_top(const Inspection &in, bool by_loss, std::size_t n, std::size_t truncate);
+std::string format_top(const Inspection &in, TopBy by, std::size_t n, std::size_t truncate);
 std::vector<std::size_t> top_indices(const Inspection &inspection, bool by_loss, std::size_t n);
+std::vector<std::size_t> top_indices(const Inspection &inspection, TopBy by, std::size_t n);
 std::string format_warnings(const Inspection &in);
 
 }  // namespace setr::inspect

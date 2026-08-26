@@ -25,6 +25,7 @@
 
 #include "sqlite3.h"
 
+#include "setr/core/faithfulness.hpp"
 #include "setr/core/fidelity.hpp"
 
 #include "inspect.hpp"
@@ -141,6 +142,17 @@ Options parse_args(int argc, char **argv) {
                                             std::string(*value));
             }
             opts.top_fidelity = count;
+        } else if (arg == "--top-faithfulness") {
+            const std::optional<std::string_view> value = value_of();
+            std::size_t count = 0;
+            if (!value.has_value()) {
+                throw std::invalid_argument("missing value for --top-faithfulness");
+            }
+            if (!parse_size(*value, /*min_value=*/1, count)) {
+                throw std::invalid_argument("invalid value for --top-faithfulness: " +
+                                            std::string(*value));
+            }
+            opts.top_faithfulness = count;
         } else if (arg == "--truncate") {
             const std::optional<std::string_view> value = value_of();
             std::size_t count = 0;
@@ -201,6 +213,8 @@ Options parse_args(int argc, char **argv) {
             offending_flag = "--top-loss";
         } else if (opts.top_fidelity.has_value()) {
             offending_flag = "--top-fidelity";
+        } else if (opts.top_faithfulness.has_value()) {
+            offending_flag = "--top-faithfulness";
         } else if (truncate_explicit) {
             offending_flag = "--truncate";
         }
@@ -223,17 +237,22 @@ Options parse_args(int argc, char **argv) {
     if (opts.json && opts.flat) {
         throw std::invalid_argument("--json and --flat cannot be combined");
     }
-    const bool wants_top = opts.top_loss.has_value() || opts.top_fidelity.has_value();
+    const bool wants_top = opts.top_loss.has_value() || opts.top_fidelity.has_value() ||
+                           opts.top_faithfulness.has_value();
     if (wants_top && (opts.json || opts.flat)) {
-        throw std::invalid_argument(
-            "--top-loss/--top-fidelity cannot be combined with --json or --flat");
+        throw std::invalid_argument("--top-loss/--top-fidelity/--top-faithfulness cannot be "
+                                    "combined with --json or --flat");
     }
-    if (opts.top_loss.has_value() && opts.top_fidelity.has_value()) {
-        throw std::invalid_argument("--top-loss and --top-fidelity cannot be combined");
+    const int top_count = static_cast<int>(opts.top_loss.has_value()) +
+                          static_cast<int>(opts.top_fidelity.has_value()) +
+                          static_cast<int>(opts.top_faithfulness.has_value());
+    if (top_count > 1) {
+        throw std::invalid_argument(
+            "--top-loss, --top-fidelity and --top-faithfulness are mutually exclusive");
     }
     if (opts.node_id.has_value() && (opts.flat || wants_top)) {
-        throw std::invalid_argument(
-            "--node cannot be combined with --flat or --top-loss/--top-fidelity");
+        throw std::invalid_argument("--node cannot be combined with --flat or "
+                                    "--top-loss/--top-fidelity/--top-faithfulness");
     }
     if (opts.full_vectors && !opts.json) {
         throw std::invalid_argument("--full-vectors requires --json");
@@ -263,17 +282,19 @@ std::string usage_text() {
                        "  --full-vectors       include full embedding vectors (requires --json)\n"
                        "  --top-loss <n>       top-n nodes by loss, n >= 1\n"
                        "  --top-fidelity <n>   top-n nodes by fidelity, n >= 1\n"
+                       "  --top-faithfulness <n> top-n nodes by lowest faithfulness, n >= 1\n"
                        "  --truncate <n>       truncate node text to n characters (default: 60)\n"
                        "  --help               show this usage text\n"
                        "\n"
                        "Rules:\n"
                        "  --json and --flat are mutually exclusive; both are exclusive with\n"
-                       "  --top-loss/--top-fidelity, and --top-loss is exclusive with "
-                       "--top-fidelity.\n"
-                       "  --node is exclusive with --flat and --top-loss/--top-fidelity.\n"
+                       "  --top-loss/--top-fidelity/--top-faithfulness, and the three top\n"
+                       "  flags are mutually exclusive.\n"
+                       "  --node is exclusive with --flat and --top-loss/--top-fidelity/\n"
+                       "  --top-faithfulness.\n"
                        "  --full-vectors requires --json and is exclusive with --node.\n"
                        "  host mode is exclusive with --node/--flat/--json/--full-vectors/\n"
-                       "  --top-loss/--top-fidelity/--truncate.\n");
+                       "  --top-loss/--top-fidelity/--top-faithfulness/--truncate.\n");
 }
 
 ProbeResult probe_readonly_db(const std::string &path) {
@@ -354,6 +375,22 @@ NodeInfo make_node_info(const core::Node &node, std::size_t depth,
     info.embedding_head.reserve(head_size);
     for (std::size_t i = 0; i < head_size; ++i) {
         info.embedding_head.push_back(node.own_embedding.values[i]);
+    }
+    // Faithfulness: pure cosine between own_embedding and centroid = emb + fid.
+    // Empty own_embedding has no direction => unknown (nullopt, not a throw).
+    // Leaves (empty fidelity or zero-norm) => 100; zero-norm embedding or
+    // centroid near zero => nullopt (unknown). Dimension mismatch on a valid
+    // tree should not happen (embedding_dim == fidelity_dim for all nodes —
+    // ADR-0003); for robustness on synthetic fixtures the mismatch is treated
+    // as unknown rather than a hard throw, keeping inspection usable.
+    if (node.own_embedding.values.empty()) {
+        info.faithfulness = std::nullopt;
+    } else {
+        try {
+            info.faithfulness = core::compute_faithfulness(node.own_embedding, node.fidelity);
+        } catch (const std::logic_error &) {
+            info.faithfulness = std::nullopt;
+        }
     }
     return info;
 }
@@ -457,6 +494,24 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fi
             inspection.warnings.push_back("node " + std::to_string(node_id) +
                                           " fidelity exceeds 2.0x fidelity baseline");
         }
+        // Faithfulness warnings: dim mismatch (embedding/fidelity dim differ while both
+        // non-empty) is distinct from generic unknown (r<eps) and gets its own
+        // "faithfulness unknown (embedding/fidelity dim mismatch)" warning; the
+        // generic r<eps/zero-norm unknown stays silent. Low faithfulness (<50%)
+        // suggests drift (ADR-0003 pure cosine; healthy median ~84%). Unknown
+        // faithfulness other than dim mismatch cannot be assessed, so no warning.
+        // Ordering stays per-node id: loss → fidelity → faithfulness (map iteration).
+        const core::Node &orig = tree.node(node_id);
+        const bool dim_mismatch = !orig.own_embedding.values.empty() && !orig.fidelity.empty() &&
+                                  orig.fidelity.size() != orig.own_embedding.values.size();
+        if (dim_mismatch) {
+            inspection.warnings.push_back(
+                "node " + std::to_string(node_id) +
+                " faithfulness unknown (embedding/fidelity dim mismatch)");
+        } else if (info.faithfulness.has_value() && *info.faithfulness < 50) {
+            inspection.warnings.push_back("node " + std::to_string(node_id) + " low faithfulness " +
+                                          std::to_string(*info.faithfulness) + "%");
+        }
     }
 
     if (wanted.has_value()) {
@@ -478,13 +533,135 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline, float fi
 
 namespace {
 
-// Truncates `s` to `n` characters with a trailing ellipsis. n == 0 disables
-// truncation and short strings pass through untouched.
-std::string truncate_text(const std::string &s, std::size_t n) {
-    if (n == 0 || s.size() <= n) {
-        return s;
+// Replaces every invalid UTF-8 sequence with U+FFFD (EF BF BD); the result
+// is always valid UTF-8 for safe JSON dumping (nlohmann::json::dump rejects
+// invalid UTF-8 with type_error.316). Mirrors the helper in host.cpp — each
+// TU owns its copy to keep the CLI and host decoupled.
+std::string sanitize_utf8(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c <= 0x7Fu) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        if (c >= 0xC2u && c <= 0xDFu) {
+            if (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
+                out.push_back(s[i]);
+                out.push_back(s[i + 1]);
+                i += 2;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xE0u) {
+            if (i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0xA0u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0xBFu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c >= 0xE1u && c <= 0xECu) {
+            if (i + 2 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xEDu) {
+            if (i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0x9Fu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c >= 0xEEu && c <= 0xEFu) {
+            if (i + 2 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 3));
+                i += 3;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xF0u) {
+            if (i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x90u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0xBFu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 4));
+                i += 4;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c >= 0xF1u && c <= 0xF3u) {
+            if (i + 3 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 4));
+                i += 4;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (c == 0xF4u) {
+            if (i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80u &&
+                static_cast<unsigned char>(s[i + 1]) <= 0x8Fu &&
+                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
+                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
+                out.append(s.substr(i, 4));
+                i += 4;
+                continue;
+            }
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        out.append("\xEF\xBF\xBD");
+        ++i;
     }
-    return s.substr(0, n) + "...";
+    return out;
+}
+
+// Truncates `s` to `n` bytes (n==0 disables) with a trailing ellipsis, but
+// never splits a UTF-8 codepoint: the sanitized prefix is cut back to the
+// previous character boundary when n lands inside a multi-byte sequence.
+std::string truncate_text(const std::string &s, std::size_t n) {
+    const std::string clean = sanitize_utf8(s);
+    if (n == 0 || clean.size() <= n) {
+        return clean;
+    }
+    std::size_t cut = n;
+    while (cut > 0 && cut < clean.size() &&
+           (static_cast<unsigned char>(clean[cut]) & 0xC0u) == 0x80u) {
+        --cut;
+    }
+    return clean.substr(0, cut) + "...";
 }
 
 // Formats a float with %.6g, matching the number rendering used for JSON.
@@ -495,12 +672,18 @@ std::string fmt_float(float v) {
 }
 
 // One flat row, shared by format_dump and format_flat; the dump adds the
-// depth indent around it.
+// depth indent around it. Faithfulness mirrors context.cpp tag style:
+// faith=XX% when known, faith=unknown otherwise.
 std::string format_row(const NodeInfo &info, std::size_t truncate) {
     std::string row = "[" + std::to_string(info.id) + "] ";
     row += info.is_leaf ? "LEAF" : "INTERNAL";
     row += " loss=" + fmt_float(info.loss);
     row += " fid=" + fmt_float(info.fidelity_norm);
+    if (info.faithfulness.has_value()) {
+        row += " faith=" + std::to_string(*info.faithfulness) + "%";
+    } else {
+        row += " faith=unknown";
+    }
     row += " depth=" + std::to_string(info.depth);
     row += " arity=" + std::to_string(info.arity);
     row += " \"" + truncate_text(info.text, truncate) + "\"\n";
@@ -569,6 +752,11 @@ std::string format_node_text(const Inspection &ins, std::uint64_t id) {
             out += "\n";
             out += "loss: " + fmt_float(info.loss) + "\n";
             out += "fidelity: " + fmt_float(info.fidelity_norm) + "\n";
+            if (info.faithfulness.has_value()) {
+                out += "faithfulness: " + std::to_string(*info.faithfulness) + "%\n";
+            } else {
+                out += "faithfulness: unknown\n";
+            }
             out += "subtree_depth: " + std::to_string(info.subtree_depth) + "\n";
             out += "arity: " + std::to_string(info.arity) + "\n";
             out += "child_ids: ";
@@ -597,27 +785,52 @@ std::string format_flat(const Inspection &ins, std::size_t truncate) {
 }
 
 std::vector<std::size_t> top_indices(const Inspection &inspection, bool by_loss, std::size_t n) {
-    // Index sort keeps the inspection read-only; the score comparison uses
-    // only < so NaNs stay a strict weak ordering and fall through to the
-    // ascending-id tie break.
+    return top_indices(inspection, by_loss ? TopBy::Loss : TopBy::Fidelity, n);
+}
+
+std::vector<std::size_t> top_indices(const Inspection &inspection, TopBy by, std::size_t n) {
+    // Index sort keeps the inspection read-only. Loss/fidelity use only < so
+    // NaNs stay a strict weak ordering and fall through to the ascending-id tie
+    // break. Faithfulness is lowest-first (most unfaithful top); unknown
+    // (nullopt) sorts last and never outranks a known value. CLI/host top
+    // faithfulness is always lowest-first; the web Flat table allows asc/desc
+    // toggle (null last either way) — intentional asymmetry.
     std::vector<std::size_t> order;
     order.reserve(inspection.nodes.size());
     for (std::size_t i = 0; i < inspection.nodes.size(); ++i) {
         order.push_back(i);
     }
-    std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
-        const float lhs_score =
-            by_loss ? inspection.nodes[lhs].loss : inspection.nodes[lhs].fidelity_norm;
-        const float rhs_score =
-            by_loss ? inspection.nodes[rhs].loss : inspection.nodes[rhs].fidelity_norm;
-        if (lhs_score > rhs_score) {
-            return true;
-        }
-        if (rhs_score > lhs_score) {
-            return false;
-        }
-        return inspection.nodes[lhs].id < inspection.nodes[rhs].id;
-    });
+    if (by == TopBy::Faithfulness) {
+        std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
+            const std::optional<int> lhs_faith = inspection.nodes[lhs].faithfulness;
+            const std::optional<int> rhs_faith = inspection.nodes[rhs].faithfulness;
+            if (lhs_faith.has_value() != rhs_faith.has_value()) {
+                return lhs_faith.has_value() && !rhs_faith.has_value();
+            }
+            if (!lhs_faith.has_value()) {
+                return inspection.nodes[lhs].id < inspection.nodes[rhs].id;
+            }
+            if (*lhs_faith != *rhs_faith) {
+                return *lhs_faith < *rhs_faith;
+            }
+            return inspection.nodes[lhs].id < inspection.nodes[rhs].id;
+        });
+    } else {
+        const bool by_loss = by == TopBy::Loss;
+        std::sort(order.begin(), order.end(), [&](std::size_t lhs, std::size_t rhs) {
+            const float lhs_score =
+                by_loss ? inspection.nodes[lhs].loss : inspection.nodes[lhs].fidelity_norm;
+            const float rhs_score =
+                by_loss ? inspection.nodes[rhs].loss : inspection.nodes[rhs].fidelity_norm;
+            if (lhs_score > rhs_score) {
+                return true;
+            }
+            if (rhs_score > lhs_score) {
+                return false;
+            }
+            return inspection.nodes[lhs].id < inspection.nodes[rhs].id;
+        });
+    }
     if (order.size() > n) {
         order.resize(n);
     }
@@ -625,10 +838,20 @@ std::vector<std::size_t> top_indices(const Inspection &inspection, bool by_loss,
 }
 
 std::string format_top(const Inspection &ins, bool by_loss, std::size_t n, std::size_t truncate) {
+    return format_top(ins, by_loss ? TopBy::Loss : TopBy::Fidelity, n, truncate);
+}
+
+std::string format_top(const Inspection &ins, TopBy by, std::size_t n, std::size_t truncate) {
     std::string out = "top " + std::to_string(n) + " by ";
-    out += by_loss ? "loss" : "fidelity";
+    if (by == TopBy::Loss) {
+        out += "loss";
+    } else if (by == TopBy::Fidelity) {
+        out += "fidelity";
+    } else {
+        out += "faithfulness";
+    }
     out += ":\n";
-    for (const std::size_t index : top_indices(ins, by_loss, n)) {
+    for (const std::size_t index : top_indices(ins, by, n)) {
         out += format_row(ins.nodes[index], truncate);
     }
     return out;
@@ -649,7 +872,8 @@ namespace {
 
 // Node keys shared by both JSON modes; the mode-specific vector keys
 // (child_ids/fidelity/embedding_head vs fidelity/own_embedding) are added by
-// format_json after the shared body is built.
+// format_json after the shared body is built. Text is sanitized to valid
+// UTF-8 so dump() never throws type_error.316 on arbitrary DB bytes.
 nlohmann::json node_json_base(const NodeInfo &info) {
     nlohmann::json node;
     node["id"] = info.id;
@@ -658,9 +882,14 @@ nlohmann::json node_json_base(const NodeInfo &info) {
     node["type"] = info.is_leaf ? "leaf" : "internal";
     node["loss"] = info.loss;
     node["fidelity_norm"] = info.fidelity_norm;
+    if (info.faithfulness.has_value()) {
+        node["faithfulness"] = *info.faithfulness;
+    } else {
+        node["faithfulness"] = nullptr;
+    }
     node["subtree_depth"] = info.subtree_depth;
     node["arity"] = info.arity;
-    node["text"] = info.text;
+    node["text"] = sanitize_utf8(info.text);
     node["embedding_dim"] = info.embedding_dim;
     return node;
 }

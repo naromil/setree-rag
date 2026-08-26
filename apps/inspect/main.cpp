@@ -180,10 +180,16 @@ int run(int argc, char **argv) {
             fputs(format_flat(ins, opts.truncate).c_str(), stdout);
             fputs(format_warnings(ins).c_str(), stdout);
         } else if (opts.top_loss.has_value()) {
-            fputs(format_top(ins, true, *opts.top_loss, opts.truncate).c_str(), stdout);
+            fputs(format_top(ins, TopBy::Loss, *opts.top_loss, opts.truncate).c_str(), stdout);
             fputs(format_warnings(ins).c_str(), stdout);
         } else if (opts.top_fidelity.has_value()) {
-            fputs(format_top(ins, false, *opts.top_fidelity, opts.truncate).c_str(), stdout);
+            fputs(format_top(ins, TopBy::Fidelity, *opts.top_fidelity, opts.truncate).c_str(),
+                  stdout);
+            fputs(format_warnings(ins).c_str(), stdout);
+        } else if (opts.top_faithfulness.has_value()) {
+            fputs(
+                format_top(ins, TopBy::Faithfulness, *opts.top_faithfulness, opts.truncate).c_str(),
+                stdout);
             fputs(format_warnings(ins).c_str(), stdout);
         } else {
             fputs(format_dump(ins, opts.truncate).c_str(), stdout);
