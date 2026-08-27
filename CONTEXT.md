@@ -41,7 +41,7 @@ Every internal node is either a leaf-parent or a branch-parent — its children 
 _Avoid_: homogeneous children rule, type constraint.
 
 **Carried-Singleton Wrapper**:
-A 1-child internal node created by build over a carried-forward singleton leaf, so a branch-parent's children stay homogeneous (Layer Invariant). Carries the leaf's text and embedding (coverage preserved; the duplicate-text window is permanent by design — ADR-0020), zero fidelity, and is never summarized (no LLM call). Created when the singleton leaf becomes a child of a branch-parent — in practice only at the degenerate/cap root, since a carried singleton does not rejoin a community (Leiden merge gains for an isolated vertex tend to be ≤ 0), though this is not a proven guarantee.
+A 1-child internal node created over a carried-forward singleton leaf so a branch-parent's children stay homogeneous (Layer Invariant). Carries the leaf's text and embedding (coverage preserved; the duplicate-text window is permanent by design — ADR-0020), zero fidelity, and is never summarized (no LLM call). Created when the singleton leaf becomes a child of a branch-parent — in practice only at the degenerate/cap root, since a carried singleton does not rejoin a community (Leiden merge gains for an isolated vertex tend to be ≤ 0), though this is not a proven guarantee. In the incremental rebuild, wrappers are **not distinguished** from other internal nodes during community detection, but are still created normally to preserve the Layer Invariant.
 _Avoid_: shim node, proxy node.
 
 ### Insertion
@@ -67,7 +67,7 @@ An optional per-child capability threshold τ. When the best remaining heap chil
 _Avoid_: capable (superseded as standalone term), sufficient, good-enough.
 
 **Capability Score**:
-A scalar computed at query time for a (parent, child) pair: `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) / loss_baseline`. The per-parent directional signal `dot(q_unit, fidelity(P))` is the mean of the per-child directional terms; the per-child formula picks the specific child whose direction the prompt cares about.
+A scalar computed at query time for a (parent, child) pair: `capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P)`. The per-parent directional signal `dot(q_unit, fidelity(P))` is the mean of the per-child directional terms; the per-child formula picks the specific child whose direction the prompt cares about. `β` is a placeholder (default 1.0) until re-tuned for the raw per-level loss scale (no `loss_baseline` normalization).
 _Avoid_: utility, relevance score.
 
 ### Fidelity (build-time per-node signal)
@@ -80,7 +80,7 @@ _Avoid_: drift vector (drift is a colloquial synonym for the geometric concept; 
 A node's leaf-centroid — `emb(P) + fid(P)` — a DERIVED quantity, NOT stored on the Node (ADR-0003). From the fidelity recurrence `fidelity(P) = (mean_i emb(C_i) + fid(C_i)) − emb(P)`, `emb(P) + fid(P) = mean_i (emb(C_i) + fid(C_i))` exactly, so a centroid equals the (size-unweighted) mean of its children's centroids, computed on the fly bottom-up; this equals the mean of all leaf own_embeddings in the node's subtree only when the node's children have equal sizes (leaves: centroid = own_embedding, since fidelity = 0). Used to cluster at build time (ADR-0019: each level's Leiden graph runs over centroids, LLM-free) and historically as the `leaf_centroid` selection quantity in the retired Descent Rule (ADR-0018: `emb(C_i) + fid(C_i)`) — insertion now scans leaf `own_embedding` directly; the per-child capability score (ADR-0017 §3…
 
 **Loss**:
-A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). Because the DP form is a sum over levels it is monotone in subtree depth; consumers therefore use it normalized per level at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` (ADR-0006 §1, Option B). See ADR-0003 §4.
+A non-negative scalar carried alongside each node's fidelity. `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`. Monotone in subtree deviation; additive through the DP. Catches the pathological symmetric-centroid failure mode that the fidelity vector alone cannot (when leaf drifts cancel out but total information loss is large). Because the DP form is a sum over levels it is monotone in subtree depth; consumers therefore use it normalized per level at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` (ADR-0006 §1, Option B). No baseline normalization — `loss_baseline` is removed. See ADR-0003 §4.
 _Avoid_: error, spread, magnitude (the magnitude of fidelity is its own quantity).
 
 **Faithfulness**:
@@ -91,22 +91,50 @@ _Avoid_: confidence (superseded), accuracy, correctness.
 A maintenance-pipeline requirement: when an AI maintainer generates a parent summary from children's summaries, the prompt to the summarizer takes each child's fidelity vector as input and the resulting summary counters the known biases/loss-directions of each child. See ADR-0001 §3 consequence; clarified in ADR-0003; concrete template specified in ADR-0005 §3.
 _Avoid_: bias-corrected summary, fid-guided summary.
 
-### Maintenance
+### Maintenance (incremental, HIT-oracle)
 
-**Component**:
-The connected region of lossy nodes that the maintenance pass rebuilds together. A node joins the component iff `per_level_loss(P) > λ_l·loss_baseline` — the loss leg of the maintenance gate; the fidelity leg never drives a rebuild. The gate predicate is evaluated inline by the component scan (the `needs_maintenance`/`due_for_maintenance` functions are removed; ADR-0021 Consequence 7). The component traversal stops at endpoints; a component with fewer than the configurable floor (5 endpoints) is skipped this pass and retried on the next event. See ADR-0021.
-_Avoid_: cluster (reserved for the build recipe's Leiden communities), problem region, hot subtree.
+**Affected Area**:
+The set of vertices whose structural result may change due to an insertion. Determined by a per-Clustering-Level dirty check — if the input member set or any input centroid at level `L` changed, level `L` is dirty and all ancestors up to the root are dirty (always-upward). Only dirty levels are reclustered. Graph patching is `O(level_size · d_emb)` per dirty level.
+_Avoid_: relevant part (vague), impacted region.
 
-**Endpoint**:
-A node where the component traversal stops and the rebuild's vertex set begins: a **leaf** or a healthy internal node with **≥ 2 children**. One-child internals are transparent to the traversal (Layer-Invariant wrappers only — ADR-0020) and are never endpoints. Endpoints enter the rebuild as **subtree descriptors** (ADR-0022): a leaf is a trivial endpoint, while a healthy ≥ 2-child internal endpoint is dissolved to its leaves and its subtree is **reproduced exactly** (via Leiden must-link constraints), inheriting its summary + fidelity — it is NOT re-clustered as a flat leaf. Only the lossy nodes above the endpoints are re-partitioned. See ADR-0021, ADR-0022.
-_Avoid_: boundary point, member vertex.
+**Dirty Level**:
+A Clustering Level whose input member set changed or whose input centroid moved beyond equality (any floating-point change counts; centroids are means, so any sibling addition dirties). Once level `L` is dirty, every level `>L` up to the root is dirty.
+_Avoid_: dirty community, changed level.
 
-**Dead Node**:
-A node left **unreferenced** in the append-only arena after a rebuild — reachable by no `child_ids` from the root. In the P-as-root rebuild (ADR-0021 Decision 11), the primitive's `new_root` becomes the dead node: P adopts its `child_ids` and `own_embedding`, so the primitive root is no longer referenced (the arena stays append-only — nothing is deleted). The old lossy region's nodes are likewise unreferenced. A dead node is never a query/cover vertex.
-_Avoid_: orphan, garbage node, leaked node (the arena keeps it deliberately — no deletion).
+**Clustering Level**:
+One iteration of the incremental rebuild loop (level 0 = leaf members, level 1 = parents + carried singletons, …). Distinct from **Height** (`Node::subtree_depth` = longest edge distance to a leaf). A node with `height(C_i) < height(P)-1` has interval presence on every Clustering Level in `[height(C_i), height(P)-1)` as a single id; if it joins a plural community at `L_mid`, its presence above `L_mid` is deleted (represented by its parent).
+_Avoid_: level (ambiguous), tree depth when you mean clustering iteration.
+
+**Height**:
+`Node::subtree_depth` — longest edge distance from this node to any leaf in its subtree. Used to define interval participation and to cap the rebuild (`max_height + 16`). Updated dynamically when a new parent is created and via the whole-tree depth pass.
+_Avoid_: depth alone, level.
+
+**Hierarchy State**:
+Per-Clustering-Level HIT oracle state (`CommunityState` + per-level kNN adjacency for G1 patching) persisted in SQLite alongside `nodes/edges/root`. Used only to compute which communities are dirty at each Clustering Level; Leiden native aggregation hierarchy never defines `Tree` parent `child_ids`. Stored atomically with `save_tree`; reconstructed on load. Ephemeral alternative (rebuilt from `Tree` on startup) is rejected.
+_Avoid_: graph (use per-level kNN graph), community cache.
+
+**Natural Subcluster**:
+Recursive Leiden post-step after the first Leiden per Clustering Level, run on the induced complete graph (`k=m-1`) of each community's members while Leiden makes progress (`≥2 pieces` and largest `< original`). Provides the final community partition for that Clustering Level. In the incremental path it is rerun fully for each dirty community (graph small; kNN for this substep fully rebuilt, no incremental patch).
+_Avoid_: sub-community split, forced split.
+
+**Empty Node**:
+A newly created internal node whose summary could not be reused. Has `text=""`, `own_embedding = mean(child own_embeddings)`, `subtree_depth` set, fidelity pending. Reuse is faithfulness-gated: a candidate (former parents of its children, or the shared string when all children have identical summaries) is reusable iff `faithfulness(candidate_emb, centroid(new)) ≥ faithfulness_threshold` (default 60, same as resummarization); among satisfying candidates pick `argmax faithfulness` (tie → smallest former parent `NodeId`). No satisfying candidate ⇒ Empty. Every Empty node is summarized fresh in the faithfulness phase.
+_Avoid_: unsummarized node, placeholder.
+
+**Component** (superseded):
+Historical maintenance term for the connected region of lossy nodes rebuilt together under the loss-gated component rebuild (ADR-0021). Superseded by Affected Area / Dirty Level — there is no loss gate, no component floor, no forced grouping.
+_Avoid_: use Affected Area.
+
+**Endpoint** (superseded):
+Historical term for leaf or healthy ≥2-child internal where the component traversal stopped (ADR-0021/0022). Superseded; endpoints are no longer a concept — the rebuild works over the dirty community's member set directly.
+_Avoid_: use Dirty Level members.
+
+**Dead Node** (superseded):
+Historical term for an unreferenced node in the append-only arena after a P-as-root rebuild (ADR-0021). The incremental rebuild still leaves old lossy-region nodes unreferenced, but they are simply unreferenced nodes, not a maintained glossary concept.
+_Avoid_: orphan, garbage node.
 
 **Drain Loop**:
-The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one maintenance pass, repeating until empty. It is the debouncer — a burst of mutations coalesces into one drain cycle, and every mutation is applied exactly once (the worker is the sole writer; the server thread only enqueues). See ADR-0021 Decision 4.
+The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one incremental maintenance pass (structural dirty-level rebuild → `compute_fidelity_loss` → faithfulness-gated resummarization → single `save_tree` with Hierarchy State), repeating until empty. It coalesces bursts; the worker is the sole writer; the server thread only enqueues.
 _Avoid_: debouncer (a role description, not the term).
 
 **Staleness Check**:
