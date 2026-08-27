@@ -2,7 +2,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project. Everyth
 
 ## Naming
 
-- Slug `setr` everywhere: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server,inspect,store-test}`, env vars `SETR_*`, include path `libs/*/include/setr/`.
+- Slug `setr` everywhere: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server,inspect}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME, env vars `SETR_*`, include path `libs/*/include/setr/`.
 - Identifier style (enforced by .clang-tidy, deliberate — do not "fix"): functions/variables `lower_case`, classes/structs `CamelCase`, namespace/class constants `k` + `CamelCase` (e.g. `kPadId`). Local and enum constants are `aNy_CasE`.
 
 ## Build & verify
@@ -62,7 +62,7 @@ Remaining findings are deliberate — leave them alone:
 
 - `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
 - `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
-- `generated/setr/embed/` is BUILD-TIME ONLY (embed_config.h configured into the build tree via SETR_EMBED_CONFIG_DIR) — never create it in the source tree.
+- `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0022 (living docs — update the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
 

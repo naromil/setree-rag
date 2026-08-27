@@ -1,7 +1,7 @@
 # ADR-0006: v0 Calibration Lockdown — Capability Score, Offset-Aware Floor, Maintenance Gates
 
-**Status:** Accepted
-**Date:** 2026-07-31
+**Status:** Accepted *(Amended — see below)*
+**Amended by:** ADR-0021 (removes T_period 5 min, k_min 5) — see also commit 9bc6a23 (drops fidelity_baseline/alpha_1/lambda_fid → absolute epsilon + faithfulness_threshold, faithfulness.hpp; single float persistence via `libs/core/include/setr/core/tree_store.hpp:33`, `libs/store/src/sqlite_tree_store.cpp:500-571`, `apps/mcp-server/config.hpp:44`)
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
 **Resolves:** ADR-0003 Open Questions "Threshold τ and β calibration" and "1000ms latency budget breakdown under (Ca)"; ADR-0005 Open Questions (all pooled calibration placeholders).
 
@@ -70,17 +70,14 @@ Alternatives rejected:
 
 The (Fb″) offset-aware template (ADR-0005 §3) takes three calibration parameters:
 
-**2a. ε — per-child fidelity floor (Eps2-restated).** ε = α₁ · `fidelity_baseline`, where:
-- `fidelity_baseline = median({ ||fidelity(N)|| : N is an internal node visited by the last refresh })`, cached and refreshed from the clean state — at the end of full `build_tree` builds and after a component rebuild (clean-state refresh policy below).
-- `α₁` is a **unitless scalar** with a shipped v0 default of **1.0** (`calibration.alpha_1` in the startup JSON, CLI > file > defaults), overridable per deployment via config; the eventual calibration pass (Consequence 1) can change it with no code change. The ε gate reads: a child `C_k` contributes anchors to the offset-aware prompt iff `||fidelity(C_k)|| ≥ α₁ · fidelity_baseline`.
+**2a. ε — per-child fidelity floor (Eps2-restated, AMENDED by 9bc6a23).** ε is now an **absolute per-child fidelity floor** (config `calibration.epsilon`, default 1.0 — see `apps/mcp-server/config.hpp:44`, `libs/maintain/include/setr/maintain/maintenance_pass.hpp:24`). The historical `ε = α₁·fidelity_baseline` formulation is **REMOVED**: `fidelity_baseline` and `alpha_1` are deleted (commit 9bc6a23), the refresh computes only the per-level loss median, single float persistence (`libs/core/include/setr/core/tree_store.hpp:33`, `libs/store/src/sqlite_tree_store.cpp:500-514` deletes legacy `fidelity_baseline` row on save), and the ε gate reads `||fidelity(C_k)|| ≥ epsilon` directly with no baseline scaling. Strict loader rejects `alpha_1` as unknown key.
 
-**Correction over the earlier (Eps2) framing** (locked by the user during Q20): the ε gate tests `||fidelity(C_k)||`, so its baseline should be the pure drift-magnitude distribution (`fidelity_baseline`), not the subtree-aggregated loss distribution (`loss_baseline`). Using `loss_baseline` as the gate reference would compare apples (node-only fidelity magnitude) to oranges (subtree-aggregated loss scaled by children's losses).
+*Historical (retained for the record, superseded by 9bc6a23):* ε = α₁ · `fidelity_baseline`, where `fidelity_baseline = median({ ||fidelity(N)|| : N is internal node visited by last refresh })` and `α₁` was unitless default 1.0 (`calibration.alpha_1`). The gate read `||fidelity(C_k)|| ≥ α₁·fidelity_baseline`. The refresh computed **two side-effect medians** (loss + fidelity); both cached and refreshed in lockstep.
 
-This means the refresh computes **two side-effect medians** — one over `||fidelity||` and one over per-level loss — over the internal nodes it visits. Both cached, both refreshed in lockstep whenever the refresh runs (full builds and component rebuilds only). The maintenance machinery doesn't get more expensive.
+**Correction over the earlier (Eps2) framing** (locked by the user during Q20, now moot — baseline removed): the ε gate tests `||fidelity(C_k)||`, so its historical baseline was the pure drift-magnitude distribution (`fidelity_baseline`), not the subtree-aggregated loss distribution (`loss_baseline`).
 
-**ε wiring.** The MCP `trigger_maintain` handler computes ε = α₁ · fidelity_baseline from the live in-memory calibration at handler entry — previously the handler ran `MaintainOptions{}`, which defaulted ε to 0.0. With the v0 default α₁ = 1.0 the ε gate is no longer trivially open: a fresh-DB boot gates at ε from the store-default baselines (fidelity_baseline 1.0 → ε = 1.0); a stale-DB boot gates at ε = the last clean-state refresh's medians. `trigger_maintain` does not refresh the baselines internally — the pass runs against the stored clean-state calibration, so ε and the pass's own gates read the same stable baselines. No maintain-library API change: ε stays caller-supplied per `maintain_subtree.hpp` (the `MaintainOptions.epsilon` field); only the app-side handler computes the calibrated form.
-
-**2b. α — own-fidelity gate threshold (α1).** REMOVED. The α-gate is removed with the anchor search narrowed to C_k's children scored by the raw summary embedding (ADR-0005 §3 amendment), which makes the gate redundant. No calibration value ships; the `α` row is dropped from the pool below. `ε` and `k_anchor` are unchanged; `α₁` (the ε ratio) is untouched — it remains the separate ε = α₁ · fidelity_baseline floor.
+**ε wiring (amended).** The MCP `trigger_maintain` handler now computes ε as the absolute `epsilon` from the live config (default 1.0) — no baseline scaling — at handler entry (see `apps/mcp-server/config.hpp:44`). The pass runs against the stored clean-state `loss_baseline`; ε and the pass's own gates no longer share a fidelity baseline. No maintain-library API change: ε stays caller-supplied per `MaintainOptions.epsilon`.
+**2b. α — own-fidelity gate threshold (α1).** REMOVED. The α-gate is removed with the anchor search narrowed to C_k's children scored by the raw summary embedding (ADR-0005 §3 amendment), which makes the gate redundant. No calibration value ships; the `α` row is dropped from the pool below. `ε` and `k_anchor` are unchanged; `α₁` (the former ε ratio) is now removed — ε is absolute (see 2a amendment).
 
 Alternatives rejected (for the removed gate, retained for the record):
 - α = 0.33 (stricter; more fall-to-leaf, loses internal-node-anchor signal).
@@ -117,10 +114,7 @@ Alternatives rejected:
 - (R-β) Global floor `α_f · fidelity_baseline`: introduces a new `α_f` placeholder; uses a global reference for a local-scale test.
 - (R-γ) Hybrid `max(1.5 × local-median, α_f · fidelity_baseline)`: introduces `α_f` for marginal benefit; the local-sibling-median alone auto-tunes to the parent context.
 
-**3d. k_min — Leiden→LLM fallback threshold.** Locked **k_min = 5**. When `re_cluster_subtree(child_set)` is invoked and `|child set| < 5`, route to LLM-facilitated clustering rather than Leiden. Leiden's modularity is unstable on graphs that small; the LLM can enumerate 3-4 nodes directly.
-
-### 4. HNSW/Leiden Hyperparameters — (HC2) library defaults + per-deployment config
-
+**3d. k_min — Leiden→LLM fallback threshold.** **AMENDED — REMOVED by ADR-0021 Decision 1: LLM-facilitated clustering path removed; k_min dropped; sub-floor components are skipped and retried, never LLM-clustered (see `libs/maintain/include/setr/maintain/maintenance_pass.hpp:35` `min_component_size=5`).** Historical: Locked **k_min = 5**. When `re_cluster_subtree(child_set)` is invoked and `|child set| < 5`, route to LLM-facilitated clustering rather than Leiden. Leiden's modularity is unstable on graphs that small; the LLM can enumerate 3-4 nodes directly.
 **HC2 locked.** Ship library defaults; expose `resolution` (Leiden) as per-deployment config; keep HNSW knobs lib-internal because they affect retrieval latency (already bounded by the 1000ms budget per ADR-0002 §6 / ADR-0005 §5) not tree shape.
 
 **Default ship values:**
@@ -151,53 +145,46 @@ Alternatives rejected:
 
 **Arity constraint interaction (superseded by ADR-0017):** the arity ≤ 7 cap is removed, so no post-hoc re-partition exists. A flat community of any size is legal when Leiden does not split it (ADR-0017 §7); singleton communities carry forward to the next level's Leiden instead of being force-merged (ADR-0020).
 
-### 5. T_period — (TP4) Maintenance Cadence
+### 5. T_period — (TP4) Maintenance Cadence — **AMENDED — REMOVED by ADR-0021 Decision 8: routine 5-min maintenance LLM pass removed; replaced by event-driven drain loop + staleness check (specified, wiring deferred; see ADR-0021).**
 
-**TP4 locked.** One host-driven cadence:
-
-- **Maintenance LLM pass every 5 minutes.** Fires between threshold-triggered events (which are the demand-driven front line per ADR-0004 §3b). The maintenance LLM pass is the *scheduler-of-last-resort* — high-churn subtrees will have already been re-summarized by threshold triggers before the 5-minute tick arrives. Keeps LLM cost aligned with actual LLM cost (only the maintenance pass burns LLM tokens).
-
-The maintenance cadence is per-deployment config with 5min as the v0 ship default.
+*Historical (retained for the record, superseded by ADR-0021):* **TP4 locked.** One host-driven cadence: **Maintenance LLM pass every 5 minutes.** Fires between threshold-triggered events (which are the demand-driven front line per ADR-0004 §3b). The maintenance LLM pass is the *scheduler-of-last-resort* — high-churn subtrees will have already been re-summarized by threshold triggers before the 5-minute tick arrives. The maintenance cadence was per-deployment config with 5 min as the v0 ship default.
 
 ### 6. Clean-state baseline refresh — stable baselines, uniform-degradation gate
 
 `refresh_baselines` runs at exactly **two** sites: (1) the end of a full clean-tree `build_tree`; and (2) after a component rebuild in `run_maintenance_pass` Phase 4, and ONLY when `components_rebuilt > 0` (a pass that only re-summarized does not refresh). It does NOT run after `insert_leaf`, at `run_maintenance_pass` Phase 1 (pass start), or in the `trigger_maintain` pre-pass. This clean-state policy supersedes the earlier mutation-driven refresh (slice B7 amendment), which refreshed after every tree-modifying operation.
 
-1. **The baselines are a stable reference from the last clean state.** The maintenance gate is purely relative — `per_level_loss(P) > λ_l · loss_baseline` (λ_l = 2.0) and `||fidelity(P)|| > λ_f · fidelity_baseline` (λ_f = 2.0) — so the old refresh-after-every-mutation policy let the baseline chase degradation: under uniform degradation ("the whole tree rots evenly"), per-level loss and ‖fidelity‖ rise together, the ratios to the freshly refreshed baselines stay put, and the gate never breaches. A stable baseline closes the hole: as the tree degrades uniformly, `per_level_loss` rises relative to the fixed baseline until eventually every node breaches the gate — the whole tree becomes one component — the existing component-rebuild mechanism (ADR-0021) rebuilds it, and Phase 4 refreshes the baselines to the new clean state. Self-correcting; no new machinery.
-2. **`insert_leaf` no longer refreshes.** An insert is a local single-path change; refreshing the global medians after every insert is what let the baselines creep with the accumulated drift. The calibration now stays frozen between clean states.
-3. **No pass-start refresh and no `trigger_maintain` pre-pass.** The pass gates on the calibration-in — the stored clean-state baselines. A pass that recomputes its own reference before measuring would judge the tree against itself and the uniform-degradation hole returns. `trigger_maintain` is now a thin wrapper: run the pass against the stored calibration.
-4. **Phase 4 refreshes only when `components_rebuilt > 0`.** A pass that only re-summarized (the fidelity leg) changed content, not structure — there is no new clean state — so the baselines stay put. Content work must not move the gate reference.
-
+1. **The baselines are a stable reference from the last clean state.** The maintenance gate is now the loss leg `per_level_loss(P) > λ_l · loss_baseline` (λ_l = 2.0, `libs/maintain/include/setr/maintain/maintenance_pass.hpp:27`) OR the faithfulness leg `faithfulness < threshold or unknown` (threshold = 60, `libs/maintain/include/setr/maintain/maintenance_pass.hpp:30` — faithful: `faithfulness.hpp`; fidelity leg `‖fidelity‖ > λ_f·fidelity_baseline` removed by 9bc6a23). The historical fidelity-leg-only formulation is retained below. A stable baseline closes the uniform-degradation hole: as the tree degrades uniformly, `per_level_loss` rises relative to the fixed `loss_baseline` until eventually every node breaches the gate — the whole tree becomes one component — the existing component-rebuild mechanism (ADR-0021) rebuilds…
 **Failure window: the baseline refresh is a second store write after `save_tree`.** The refresh runs after `store.save_tree` has already succeeded — at the end of a build, and after the end-of-pass save when a pass rebuilt a component — so its calibration write is a second store write. If `save_calibration_baselines` throws — rare, same SQLite file, so disk-full/I/O only — the tree is persisted with stale baselines and the caller's in-memory tree state diverges from what the store persisted (the exception propagates). This partial-persistence divergence self-heals on the next clean-state refresh (a full build or a component rebuild), which refreshes the baselines again; fail-fast propagation is intentional and unchanged.
 
 **A drift-triggered full-tree rebuild mechanism is explicitly deferred** — it remains future work, not a planned v0 path. The self-correction above runs entirely through the existing component-rebuild machinery; no new trigger is being added.
 
-## v0 Calibration Pool — Final Locked State
+
+## v0 Calibration Pool — Final Locked State (Amended by 9bc6a23 + ADR-0021)
+
+*Amendment note: rows struck are historical (retained for the record); live rows follow. `refresh_baselines` now collects only the per-level loss median (single float, single row `loss_baseline` — see `libs/core/include/setr/core/tree_store.hpp:33`, `libs/store/src/sqlite_tree_store.cpp:500-514`).*
 
 | Parameter | v0 value | Role | Refresh / Config |
 |---|---|---|---|
-| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score | auto-computed; refreshed at the end of full builds and after component rebuilds (clean-state refresh) |
-| `fidelity_baseline` | (none — auto-computed) | median `||fidelity(P)||` over internal nodes; basis of ε | auto-computed; refreshed at the end of full builds and after component rebuilds (clean-state refresh) |
+| `loss_baseline` | (none — auto-computed) | median per-level loss over internal nodes; denominator in capability score + loss-leg gate | auto-computed; refreshed at the end of full builds and after component rebuilds (clean-state refresh) |
+| ~~`fidelity_baseline`~~ | ~~(none — auto-computed)~~ | ~~median `‖fidelity(P)‖`; basis of ε = α₁·fidelity_baseline~~ — **REMOVED by 9bc6a23** | ~~auto-computed~~ — deleted; legacy row deleted on save (`sqlite_tree_store.cpp:513`) |
 | `τ` | none (optional) | per-child capability quality floor; default no floor — budget-only stopping (ADR-0017) | global per-deployment config, `std::optional<float>` |
 | `β` | placeholder — defer to empirical | loss-vs-direction scalar weight in capability score (per-child form — re-tuning pending, ADR-0017) | global, static (unit-free via loss normalisation) |
-| `α₁` | 1.0 (shipped default) | per-child fidelity floor ratio: ε = α₁ · fidelity_baseline | global, static (unit-free via fidelity normalisation) |
+| `epsilon` | 1.0 (shipped default) | absolute per-child fidelity floor: `‖fidelity(C_k)‖ ≥ epsilon` ⇒ anchors (see `apps/mcp-server/config.hpp:44`, `libs/maintain/include/setr/maintain/maintenance_pass.hpp:24`) | global, static config `calibration.epsilon`; replaces `α₁`/`fidelity_baseline` |
+| ~~`α₁`~~ | ~~1.0~~ | ~~per-child fidelity floor ratio: ε = α₁·fidelity_baseline~~ — **REMOVED by 9bc6a23** | ~~global, static~~ |
 | `k_anchor` | 3 | anchor count per child in offset-aware prompt | global, static |
 | `anomaly-multiplier` | 3× | RC3 sibling anomaly gate multiplier | global, static (local median per candidate) |
 | `N` | 2 | RC2 re-summary floor retry count | global, static |
-| `re_summary_floor` | `1.5 × median({||fidelity(C_i)|| : children of P})` | RC2 post-summary floor | local per parent, computed in maintenance pass |
-| `k_min` | 5 | Leiden→LLM fallback threshold | global, static |
+| `re_summary_floor` | `1.5 × median({‖fidelity(C_i)‖ : children of P})` | RC2 post-summary floor | local per parent, computed in maintenance pass |
+| ~~`k_min`~~ | ~~5~~ | ~~Leiden→LLM fallback threshold~~ — **REMOVED by ADR-0021** | ~~global~~ — skipped/retried via `min_component_size=5` (`maintenance_pass.hpp:35`) |
+| `min_component_size` | 5 | component-rebuild floor (endpoints) | per-deployment config `SETR_CONFIG` (`maintenance_pass.hpp:35`) |
+| `faithfulness_threshold` | 60 | re-summarize iff faithfulness < threshold or unknown (int ∈ [-100,100]) — faithful: `faithfulness.hpp` | global config `calibration.faithfulness_threshold` (`config.hpp:45`, `maintenance_pass.hpp:30`); replaces `λ_f`/`fidelity_baseline` leg |
+| ~~`λ_f` / `fidelity leg`~~ | ~~2.0~~ | ~~‖fidelity‖ > λ_f·fidelity_baseline~~ — **REMOVED by 9bc6a23** | ~~global~~ — faithfulness leg now |
+| `λ_l` | 2.0 | loss leg: `per_level_loss > λ_l·loss_baseline` (`maintenance_pass.hpp:27`) | global, static |
 | `resolution` | 1.0 | Leiden cluster resolution | per-deployment config |
 | HNSW knobs | M=16, ef_construction=200, ef_search=50, k=32 | HNSW graph construction / search depth | lib-internal, not exposed |
-| `T_period_maintenance` | 5min | maintenance LLM pass cadence | per-deployment config |
+| ~~`T_period_maintenance`~~ | ~~5 min~~ | ~~maintenance LLM pass cadence~~ — **REMOVED by ADR-0021 Decision 8** | ~~per-deployment~~ |
 
-**Net: only `(α₁, β, τ)` need an empirical tuning step once the system runs on a real KB.** Everything else either ships at a defensible default or auto-adapts via the clean-state refresh. (α₁ ships at 1.0; β and τ remain empirical placeholders.)
-
-## What stays locked from earlier ADRs
-
-- **ADR-0003 §5** — capability score formula structure (`dot(q_unit, fidelity(P)) + β · per_level_loss(P) < τ`). Superseded by the per-child formula (ADR-0017 §3); retained here as the historical structure. This ADR's calibration of β and τ carries over to the per-child form, with β flagged for re-tuning.
-- **ADR-0005 §3** — offset-aware summarizer template structure (Fb″ anchor search + T2 soft dedupe + uniform invocation). This ADR specifies the calibration of ε and k_anchor; the template itself is unchanged (the α-gate was removed by the ADR-0005 §3 amendment).
-- **ADR-0005 §4** — RC4 state-machine structure (RC3 sibling anomaly + RC2 post-summary floor). This ADR specifies the calibration of anomaly-multiplier, N, k_min, and locks the RC2 post-summary floor formula (R-α) that ADR-0005 §4.2 left as placeholder.
-- **ADR-0004 §2b** — arity ≤ 7 hard cap. REMOVED by ADR-0017; the small-community merge floor is REMOVED by ADR-0020 (singletons carry forward).
+**Net: only `(epsilon, faithfulness_threshold, β, τ)` need an empirical tuning step once the system runs on a real KB (plus `λ_l`/`faithfulness_threshold` placeholders).** Everything else either ships at a defensible default or auto-adapts via the clean-state refresh. (epsilon ships at 1.0, faithfulness_threshold at 60; β, τ and λ_l remain empirical placeholders — historical α₁ shipped at 1.0.)
 - **ADR-0002 §6, ADR-0005 §5** — query-time budget and embedder topology. The only tense calibration interaction (τ/β scale with embedder's vector-magnitude distribution) is defused by the (B-β) loss normalisation.
 
 ## What is explicitly abandoned
@@ -206,7 +193,7 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 - **(G3) per-node adaptive τ:** requires per-node calibration data; premature for v0. Future option.
 - **(G4) full normalisation (cos(q_unit, fidelity_unit) + β · per_level_loss / loss_baseline):** a clean future option. Explicitly deferred — not on the v0 locked roadmap.
 - **(B-α) dimensional β tuned against raw `loss(P)`:** requires re-tuning β whenever the embedder changes. (B-β) loss-normalised form is embedder-independent at fixed β.
-- **(Eps1) absolute ε:** requires embedder-specific tuning; (Eps2-restated) scale-adapts via `fidelity_baseline`.
+- **(Eps1) absolute ε (historical framing of `fidelity_baseline` scaling — now epsilon IS absolute by design, 9bc6a23):** earlier required embedder-specific tuning when scaled; now epsilon is absolute by default (config `epsilon` 1.0) and no longer via `fidelity_baseline`.
 - **(Eps3) per-node ε = median over C's siblings:** would compute a different baseline per parent; not comparable across the tree. (Eps2-restated) gives one baseline for all nodes.
 - **(Eps2-orchestrator's-original) using `loss_baseline` as the ε reference:** apples-to-oranges (loss-vs-loss mixes children's losses). The user-corrected (Eps2-restated) uses `fidelity_baseline` instead.
 - **(R-β) global RC2 post-summary floor `α_f · fidelity_baseline`:** introduces a new `α_f` placeholder; uses a global reference for a local-scale test.
@@ -216,19 +203,19 @@ The maintenance cadence is per-deployment config with 5min as the v0 ship defaul
 
 ## Consequences
 
-1. **Only three parameters need empirical tuning (`α₁, β, τ`).** Everything else ships at a defensible default or auto-adapts via the clean-state refresh. This is a small calibration surface — a single empirical tuning pass can lock all three concurrently.
+1. **Only four parameters need empirical tuning (`epsilon, faithfulness_threshold, β, τ`; plus `λ_l` placeholder).** Historical `α₁` is removed; epsilon is absolute and faithfulness_threshold replaces the fidelity leg. Everything else ships at a defensible default or auto-adapts via the clean-state refresh.
 
-2. **Embedder swaps don't trigger recalibration of β or α₁.** Both are normalised by auto-computed baselines (`loss_baseline`, `fidelity_baseline`) that re-derive on the next clean-state refresh after an embedder change (a full build or a component rebuild). Only `τ` is potentially embedder-sensitive (because the un-normalised fidelity direction can shift scale when the embedder changes); for v0 this is acceptable under (G2)'s per-deployment tuning model.
+2. **Embedder swaps don't trigger recalibration of β.** Historical `α₁`/`fidelity_baseline` normalization is removed (epsilon is absolute; only `loss_baseline` auto-adapts). `loss_baseline = median per-level loss` re-derives on the next clean-state refresh after an embedder change (a full build or a component rebuild). Only `τ` is potentially embedder-sensitive (because the un-normalised fidelity direction can shift scale when the embedder changes); for v0 this is acceptable under (G2)'s per-deployment tuning model.
 
-3. **The two refresh medians are the calibration substrate.** One refresh walk produces both `loss_baseline` and `fidelity_baseline` as side-effects; both cache cleanly between refresh events. This means capability and offset-aware decisions share the same calibration source — they don't drift apart from each other.
+3. **The refresh computes the loss_baseline median only.** Historical two-median (`loss_baseline` + `fidelity_baseline`) substrate is removed; one refresh walk now produces the single `loss_baseline` — see `libs/core/include/setr/core/tree_store.hpp:33` and `libs/store/src/sqlite_tree_store.cpp:500-514` (deletes legacy row).
 
 4. **Maintenance is fully metric-gated.** Every maintainer action (re-summarize or re-cluster) is a response to a concrete metric breach. No LLM-judgement in any trigger; the LLM only generates content once a metric has invoked it. (This consequence was already stated in ADR-0005 §6 Consequence 1; this ADR fills in the concrete metric formulas that ADR-0005 left as placeholders.)
 
-5. **The calibration surface is structured for empirical tuning.** The three remaining placeholders (`α₁, β, τ`) are unit-free or normalised; they can be tuned by a small offline grid-search over a held-out query log without re-deriving any other parameters. No 𝒪(n²) joint tuning needed.
+5. **The calibration surface is structured for empirical tuning.** The remaining placeholders (`epsilon, faithfulness_threshold, β, τ`; plus `λ_l`) are unit-free or normalised where applicable; they can be tuned by a small offline grid-search over a held-out query log without re-deriving any other parameters.
 
 ## Open Questions
 
-None at the ADR level. The three empirical placeholders (`α₁, β, τ`) are deferred to a calibration round that requires real KB data; they are not structural decisions. The eventual tuning step should produce a calibration note (not a new ADR) recording the empirical values.
+None at the ADR level. The empirical placeholders (`epsilon, faithfulness_threshold, β, τ`; plus `λ_l`) are deferred to a calibration round that requires real KB data; they are not structural decisions (historical `α₁`/`λ_f`/`fidelity_baseline` superseded by 9bc6a23 — see header). The eventual tuning step should produce a calibration note (not a new ADR) recording the empirical values.
 
 ## References
 

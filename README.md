@@ -8,7 +8,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up over their leaf-centroids (exact kNN + Leiden), with all summaries generated in a single deferred pass, into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
 - **Query time:** the prompt is embedded once and the tree is walked greedily from a single global best-first heap. Each step pops the child with the highest per-child **capability score** (the direction in which its parent is least capable) and selects it. The result is a **tree cover** — every leaf covered at least once, with carried nodes (all their children selected) hidden from output — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
-- **Maintenance time:** maintenance is event-driven and strictly per-mutation. An **in-process worker thread** (the sole writer to the tree) runs a drain loop: each pass runs a top-down, LLM-free structural phase (lossy nodes form connected components; every component with ≥ 5 endpoints is re-clustered with the build_tree multi-level Leiden loop — knn_graph → leiden_communities → natural_subcluster → materialize → carry singletons forward — and P becomes the root of the rebuilt hierarchy, adopting the primitive root's children while the primitive root becomes a dead node), then a whole-tree fidelity re-summarization (fidelity-leg-only trigger), then refreshes the calibration baselines only if a component was rebuilt. The baselines are a **stable clean-state reference**: they refresh at the end of full builds and after component rebuilds, not after every mutation. The routine 5-minute pass is replaced by a staleness check (on startup and periodically, if last_mutation_at > last_maintained_at, run a pass — **specified; its wiring is deferred, the per-mutation trigger is implemented**), so after maintenance converges the tree looks like it was rebuilt with the build recipe. New facts are inserted deterministically and conflict-blind; conflicts are reconciled during maintenance.
+- **Maintenance time:** maintenance is event-driven and strictly per-mutation. An **in-process worker thread** (the sole writer to the tree) runs a drain loop: each pass runs a top-down, LLM-free structural phase (lossy nodes form connected components; every component with ≥ 5 endpoints is re-clustered with the build_tree multi-level Leiden loop — knn_graph → leiden_communities → natural_subcluster → materialize → carry singletons forward — and P becomes the root of the rebuilt hierarchy, adopting the primitive root's children while the primitive root becomes a dead node), then a whole-tree faithfulness re-summarization (faithfulness < threshold or unknown, default 60), then refreshes the calibration baseline only if a component was rebuilt. The baseline is a single stable clean-state value.
 
 ## Quickstart
 
@@ -72,15 +72,16 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ```json
 {
-  "calibration": { "beta": 1.0, "tau": 0.5, "alpha_1": 1.0 },
-  "default_budget": 4096
+  "calibration": { "beta": 1.0, "tau": 0.5, "epsilon": 1.0, "faithfulness_threshold": 60 },
+  "default_budget": 4096,
+  "max_concurrency": 0,
+  "context_window": 8192
 }
 ```
-
-- Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request.
+- Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request. See `apps/mcp-server/config.hpp:16` for canonical defaults.
 - `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
-- `beta`/`tau`/`alpha_1` must be finite numbers and `alpha_1 >= 0`; `default_budget` is an integer >= 1. `alpha_1` sets the summarizer's ε floor: ε = α₁ · fidelity_baseline.
-- The dynamic baselines are **not** config — they live in the store's calibration table, refreshed from the clean state (at the end of full builds and after component rebuilds, not after every insert or pass): `loss_baseline` = median per-level loss over internal nodes, `fidelity_baseline` = median ‖fidelity‖ over internal nodes.
+- `beta`/`tau`/`epsilon`/`faithfulness_threshold` must be finite; `epsilon >= 0`, `faithfulness_threshold` is an int in [-100,100] default 60; `default_budget` ≥ 1. `epsilon` is absolute per-child fidelity floor (no baseline scaling); `faithfulness_threshold` is the bottom-up re-summarization gate.
+- The dynamic baseline is **not** config — it lives in the store's calibration table as a single row `loss_baseline` = median per-level loss over internal nodes (float, default 1.0), refreshed from the clean state at the end of full builds and after component rebuilds, not after every insert or pass.
 - `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
 
 ## Repository layout
@@ -93,7 +94,7 @@ apps/inspect/        read-only DB inspector: dumps tree shape, per-node properti
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, calibration table)
-libs/maintain/       offline: insert_leaf, summarizer, RC4 state machine, maintenance passes, Leiden, build_tree
+libs/maintain/       offline: insert_leaf, summarizer, component rebuild (find_components/rebuild_component/cluster_hierarchy), maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
 docs/adr/            decision records 0001–0022
 docs/algorithm.md    the algorithm top to bottom, with every debated decision
@@ -116,4 +117,4 @@ tests/               zero-dependency test harnesses per target
 
 ## Status
 
-v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`; dev-facing admin tools `reset` and `setr_switch` outside the locked v0 surface). Three calibration placeholders (τ, β, α₁) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.
+v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`; dev-facing admin tools `reset` and `setr_switch` outside the locked v0 surface). Four calibration placeholders (τ, β, epsilon, faithfulness_threshold) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.

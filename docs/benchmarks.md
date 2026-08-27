@@ -134,6 +134,7 @@ cmake --build build-release
 The embedder model asset must be present (`scripts/fetch_all_minilm_l6_v2.sh`) — without it the app fails, and `--smoke` exits 77 so asset-less CI stays green. `--smoke` is the ctest target `setr_benchmark_smoke` (ladder 100,200; queries 10; repeat 5; `--generate 300`; its out dir is removed at exit).
 
 ## Full-ladder run (Phase 5.2) — DONE
+> **Freshness (2026-08-27):** timings below (e.g. 3211.99 s at 50k, peak 10.04 GB) and RSS/build curve predate 9bc6a23 (calibration: fidelity_baseline → faithfulness, absolute epsilon) and e90b932 (gapped-arena remap + children() const-ref perf) — a rerun will shift. Context-window handling is now via BuildOptions/context_window (summarize_draft.cpp truncation; llm.context_window() budget).
 
 Full Release ladder on `eng_news_2025_100K`, run 2026-08-09 (rungs 100–25000) and 2026-08-10 (rung 50000) on x86_64 / 12 hw threads / 15.4 GiB, deterministic `StubLlm`. All 9 rungs measured; the full 20-column rows live in `bench-out/results.csv` with one `bench-out/tree_<n>.db` per rung (both git-ignored — this table is the in-repo record). `query_total` = query embed + retrieve + context assembly (the E14 verdict columns):
 

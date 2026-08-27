@@ -28,7 +28,7 @@ An omp format project-level config is present in this directory for reference. O
 | --------------- | ------------------------------------------------- | ---------------------------- | --------------------------------------------- |
 | **omp**         | `.omp/mcp.json` (`mcpServers.setr`, priority 100) | `.omp/agents/setr-tester.md` | `.omp/skills/setr-real-case-testing/SKILL.md` |
 
-OMP discovers its config automatically when you copy `.omp` to the repo root and start `omp` in the repo root (`.omp/mcp.json` + `.omp/agents/` + `.omp/skills/`). Keep the two definitions in sync when you change the MCP flags, tool allowlist, or workflow.
+OMP discovers `/.omp/` automatically when you start `omp` in the repo root (`/.omp/mcp.json` + `/.omp/agents/` + `/.omp/skills/`); `e2e/.omp/` is the tracked reference copy kept in sync (both trees byte-identical; keep them in sync).
 
 ## Components
 
