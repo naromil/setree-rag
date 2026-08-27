@@ -18,7 +18,7 @@ const Node &Tree::node(NodeId id) const {
     return nodes_[id];
 }
 
-std::vector<NodeId> Tree::children(NodeId id) const {
+const std::vector<NodeId> &Tree::children(NodeId id) const {
     return node(id).child_ids;
 }
 

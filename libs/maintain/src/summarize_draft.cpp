@@ -201,7 +201,7 @@ UserContent build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
             break;  // node cap: drop this and all remaining children from the end
         }
         require_own_embedding(child, d_emb, "child");
-        const float child_fid_norm = fidelity_norm(child, d_emb);
+        const float child_fid_norm = child.is_leaf ? 0.0F : fidelity_norm(child, d_emb);
         m_sent += setr::core::estimate_tokens(child_text);
 
         content += "Child " + std::to_string(n) + ": " + child_text + "\n";
@@ -340,7 +340,9 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
     for (const NodeId child_id : p.child_ids) {
         const Node &child = tree.node(child_id);
         require_own_embedding(child, d_emb, "child");
-        (void)fidelity_norm(child, d_emb);
+        if (!child.is_leaf) {
+            (void)fidelity_norm(child, d_emb);
+        }
         m_raw += setr::core::estimate_tokens(child.text);
     }
     if (m_raw == 0) {
@@ -365,9 +367,45 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         // overhead. The system prompt is estimated with the RAW M_raw as the
         // budget number — the concrete output_budget differs by < 1 token's
         // worth of digits, so the estimate is stable. The children texts are
-        // truncated to fit (context_window - overhead).
-        const std::size_t overhead =
-            setr::core::estimate_tokens(build_system_prompt(m_raw)) + kContextFramingOverheadTokens;
+        // truncated to fit (context_window - overhead). The fixed 256-token
+        // framing reserve does not cover anchor payloads (full deep-descendant
+        // texts, up to max_context_nodes entries), so anchor tokens must be
+        // counted in overhead or the prompt can systematically exceed
+        // context_window despite the truncation promise.
+        std::size_t anchor_tokens = 0;
+        {
+            std::size_t non_empty = 0;
+            for (const NodeId child_id : p.child_ids) {
+                if (!tree.node(child_id).text.empty()) {
+                    ++non_empty;
+                }
+            }
+            const std::size_t keep_children = std::min(non_empty, opts.max_context_nodes);
+            std::size_t anchor_budget = opts.max_context_nodes - keep_children;
+            std::size_t n = 1;
+            for (const NodeId child_id : p.child_ids) {
+                const Node &child = tree.node(child_id);
+                if (child.text.empty()) {
+                    continue;
+                }
+                if (n > keep_children) {
+                    break;
+                }
+                const float child_fid_norm = child.is_leaf ? 0.0F : fidelity_norm(child, d_emb);
+                if (child_fid_norm >= opts.epsilon && anchor_budget > 0) {
+                    std::vector<Anchor> anchors;
+                    collect_anchors(tree, child_id, d_emb, opts, anchors);
+                    const std::size_t take = std::min(anchor_budget, anchors.size());
+                    for (std::size_t k = 0; k < take; ++k) {
+                        anchor_tokens += setr::core::estimate_tokens(tree.node(anchors[k].id).text);
+                    }
+                    anchor_budget -= take;
+                }
+                ++n;
+            }
+        }
+        const std::size_t overhead = setr::core::estimate_tokens(build_system_prompt(m_raw)) +
+                                     kContextFramingOverheadTokens + anchor_tokens;
         const std::size_t children_budget =
             (context_window > overhead) ? (context_window - overhead) : 0;
         if (m_raw > children_budget) {

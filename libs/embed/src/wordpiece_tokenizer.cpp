@@ -53,11 +53,37 @@ bool is_basic_punctuation(char32_t cp) {
            (cp >= 0x7B && cp <= 0x7E);
 }
 
-// Representative Unicode punctuation that users type (general punctuation block
-// plus common quotes/dashes). Non-exhaustive but covers typical English text.
+// Format characters (Unicode category Cf) that lie inside the General
+// Punctuation block but must NOT be treated as punctuation. HF's
+// _is_punctuation checks `category.startswith("P")`, so Cf is excluded.
+bool is_format_char(char32_t cp) {
+    if (cp >= 0x200B && cp <= 0x200F) return true;  // ZWSP, ZWNJ, ZWJ, LRM, RLM
+    if (cp >= 0x202A && cp <= 0x202E) return true;  // bidi embeddings/overrides
+    if (cp >= 0x2060 && cp <= 0x206F) return true;  // WJ, function apply, invisibles
+    return cp == 0x00AD || cp == 0xFEFF || cp == 0x061C || cp == 0x180E;
+}
+
+// Unicode punctuation beyond ASCII. Covers general punctuation (excluding Cf),
+// CJK symbols/punctuation, and full-width variants. HF's _is_punctuation
+// treats any code point with General_Category starting with 'P' as punctuation;
+// this table is an approximation focusing on the blocks that affect this
+// English-centric vocab on non-Latin input.
 bool is_extra_punctuation(char32_t cp) {
+    if (is_format_char(cp)) return false;
     if (cp >= 0x2000 && cp <= 0x206F) return true;  // General punctuation block
-    return cp == 0x00A1 || cp == 0x00BF || cp == 0x00AB || cp == 0x00BB;
+    if (cp >= 0x3000 && cp <= 0x303F) return true;  // CJK symbols and punctuation
+    if (cp >= 0xFE30 && cp <= 0xFE4F) return true;  // CJK compatibility forms
+    if (cp >= 0xFF00 && cp <= 0xFFEF) {
+        // Full-width punctuation subset: FF01-FF0F, FF1A-FF20, FF3B-FF40, FF5B-FF65.
+        if ((cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
+            (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)) {
+            return true;
+        }
+        return false;
+    }
+    if (cp == 0x00A1 || cp == 0x00BF || cp == 0x00AB || cp == 0x00BB) return true;
+    if (cp == 0x037E || cp == 0x0387) return true;  // Greek question/semicolon
+    return false;
 }
 
 bool is_punctuation(char32_t cp) {
@@ -146,6 +172,8 @@ char32_t lowercase_cp(char32_t cp) {
 
 // Strip accents from a precomposed Latin letter by mapping it to its (already
 // lowercased) base letter. Identity for code points without a diacritic.
+// Note: ø/Ø (U+00F8/U+00D8) never decompose under NFD, so they are preserved
+// as-is (the reference tokenizer keeps them); they are not accent-stripped.
 char32_t strip_accent(char32_t cp) {
     switch (cp) {
         case 0x00E0:
@@ -185,13 +213,11 @@ char32_t strip_accent(char32_t cp) {
         case 0x00F4:
         case 0x00F5:
         case 0x00F6:
-        case 0x00F8:
         case 0x00D2:
         case 0x00D3:
         case 0x00D4:
         case 0x00D5:
-        case 0x00D6:
-        case 0x00D8: return 0x6F;  // -> o
+        case 0x00D6: return 0x6F;  // -> o (excludes ø/Ø)
         case 0x00F9:
         case 0x00FA:
         case 0x00FB:
@@ -205,6 +231,14 @@ char32_t strip_accent(char32_t cp) {
         case 0x00DD: return 0x79;  // -> y
         default: return cp;
     }
+}
+
+std::size_t utf8_char_count(const std::string &s) {
+    std::size_t count = 0;
+    for (char ch : s) {
+        if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) ++count;
+    }
+    return count;
 }
 
 }  // namespace
@@ -226,47 +260,58 @@ WordPieceTokenizer::WordPieceTokenizer(const std::filesystem::path &vocab_path) 
         throw std::runtime_error("WordPieceTokenizer: vocab file was empty: " +
                                  vocab_path.string());
     }
+    auto check = [&](const char *tok, std::int32_t expected) {
+        auto it = vocab_.find(tok);
+        if (it == vocab_.end() || it->second != expected) {
+            throw std::runtime_error(std::string("WordPieceTokenizer: special token ") + tok +
+                                     " has unexpected id");
+        }
+    };
+    check("[PAD]", kPadId);
+    check("[UNK]", kUnkId);
+    check("[CLS]", kClsId);
+    check("[SEP]", kSepId);
+    check("[MASK]", kMaskId);
 }
 
 std::vector<std::int32_t> WordPieceTokenizer::encode(std::string_view text,
                                                      std::size_t max_length) const {
+    if (max_length == 0) return {};
     std::vector<std::int32_t> ids;
     ids.reserve(max_length);
     ids.push_back(kClsId);
+    if (max_length == 1) return ids;
 
     const std::size_t budget = (max_length > 2) ? max_length - 2 : 0;
 
     for (const std::string &word : basic_tokenize(text)) {
-        if (ids.size() >= max_length) break;
-        const std::size_t before = ids.size();
+        if (ids.size() >= 1 + budget) break;
         wordpiece_encode(word, ids);
-        // Right-truncate overflow beyond the [CLS]..[SEP] budget.
         if (ids.size() > 1 + budget) {
             ids.resize(1 + budget);
             break;
         }
-        if (ids.size() == before) break;  // no progress (shouldn't happen)
     }
 
-    ids.push_back(kSepId);
+    if (ids.size() < max_length) ids.push_back(kSepId);
     return ids;
 }
 
 void WordPieceTokenizer::wordpiece_encode(const std::string &word,
                                           std::vector<std::int32_t> &out) const {
-    if (word.size() > kMaxInputCharsPerWord) {
+    if (utf8_char_count(word) > kMaxInputCharsPerWord) {
         out.push_back(kUnkId);
         return;
     }
 
-    // Move `end` (a character boundary) back to the boundary preceding the last
-    // complete UTF-8 code point in [start, end). `start..end` always spans whole
-    // code points, so every prefix substring we try is a valid sequence.
+    // Move `end` back to the start of the last code point in [start, end).
+    // `start..end` always spans whole code points, so every prefix substring
+    // we try is valid UTF-8.
     auto prev_char_boundary = [](const std::string &s, std::size_t start,
                                  std::size_t end) -> std::size_t {
         if (end <= start) return start;
         std::size_t e = end - 1;
-        while (e > start && (static_cast<unsigned char>(s[e - 1]) & 0xC0) == 0x80) {
+        while (e > start && (static_cast<unsigned char>(s[e]) & 0xC0) == 0x80) {
             --e;
         }
         return e;
@@ -274,18 +319,20 @@ void WordPieceTokenizer::wordpiece_encode(const std::string &word,
 
     const std::size_t n = word.size();
     std::size_t start = 0;
-    bool complete = false;
+    std::vector<std::int32_t> tmp;
+    tmp.reserve(8);
+    std::string scratch;
+    scratch.reserve(n + 2);
 
     while (start < n) {
-        // Longest-match-first: try the whole remaining suffix, then shorten by
-        // one complete character at a time.
         std::size_t end = n;
         std::int32_t found = -1;
         std::size_t found_end = 0;
         while (start < end) {
-            std::string piece = word.substr(start, end - start);
-            if (start > 0) piece.insert(0, "##");
-            const auto it = vocab_.find(piece);
+            scratch.clear();
+            if (start > 0) scratch.append("##");
+            scratch.append(word.data() + start, end - start);
+            const auto it = vocab_.find(scratch);
             if (it != vocab_.end()) {
                 found = it->second;
                 found_end = end;
@@ -295,69 +342,60 @@ void WordPieceTokenizer::wordpiece_encode(const std::string &word,
         }
 
         if (found < 0) {
-            // No full split found: the whole word maps to [UNK].
-            out.push_back(kUnkId);
-            complete = true;
+            // No valid split covers the whole word: discard any partial pieces
+            // and emit a single [UNK] for the entire word (HF WordPiece rule).
+            tmp.clear();
+            tmp.push_back(kUnkId);
             break;
         }
-        out.push_back(static_cast<std::int32_t>(found));
+        tmp.push_back(found);
         start = found_end;
-        if (start == n) {
-            complete = true;
-        }
     }
 
-    if (!complete) {
-        out.push_back(kUnkId);
-    }
+    out.insert(out.end(), tmp.begin(), tmp.end());
 }
 
 std::vector<std::string> WordPieceTokenizer::basic_tokenize(std::string_view text) {
-    // Pass 1: clean text (drop control chars, normalize whitespace to space) and
-    // wrap CJK chars with spaces.
-    std::string cleaned;
-    cleaned.reserve(text.size());
-    {
-        const char *it = text.data();
-        const char *end = it + text.size();
-        while (it < end) {
-            const char32_t cp = decode_utf8(it, end);
-            if (is_control(cp)) continue;
-            if (is_whitespace(cp)) {
-                cleaned.push_back(' ');
-            } else if (is_chinese_char(cp)) {
-                cleaned.push_back(' ');
-                encode_utf8(cp, cleaned);
-                cleaned.push_back(' ');
-            } else {
-                encode_utf8(cp, cleaned);
-            }
-        }
-    }
-
-    // Pass 2: lowercase + strip accents, splitting on whitespace and punctuation.
+    // Single pass: clean, CJK-wrap, lowercase + strip accents, and split on
+    // whitespace/punctuation. Avoids the previous two-pass allocation and
+    // repeated UTF-8 decode.
     std::vector<std::string> words;
     std::string current;
+    current.reserve(32);
 
-    const char *it = cleaned.data();
-    const char *end = it + cleaned.size();
+    const char *it = text.data();
+    const char *end = it + text.size();
     while (it < end) {
         const char32_t cp = decode_utf8(it, end);
+        if (is_control(cp)) continue;
         if (is_whitespace(cp)) {
             if (!current.empty()) {
                 words.push_back(std::move(current));
                 current.clear();
+                current.reserve(32);
             }
+            continue;
+        }
+        if (is_chinese_char(cp)) {
+            if (!current.empty()) {
+                words.push_back(std::move(current));
+                current.clear();
+                current.reserve(32);
+            }
+            std::string ch;
+            encode_utf8(cp, ch);
+            words.push_back(std::move(ch));
             continue;
         }
         if (is_punctuation(cp)) {
             if (!current.empty()) {
                 words.push_back(std::move(current));
                 current.clear();
+                current.reserve(32);
             }
-            encode_utf8(cp, current);
-            words.push_back(std::move(current));
-            current.clear();
+            std::string ch;
+            encode_utf8(cp, ch);
+            words.push_back(std::move(ch));
             continue;
         }
         encode_utf8(strip_accent(lowercase_cp(cp)), current);

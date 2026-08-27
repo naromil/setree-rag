@@ -262,8 +262,35 @@ TreeSnapshot snapshot_tree(const core::Tree &t, std::size_t expected_count) {
 }
 
 bool snapshot_equal(const TreeSnapshot &a, const TreeSnapshot &b) {
-    return a.child_ids == b.child_ids && a.texts == b.texts && a.fidelities == b.fidelities &&
-           a.losses == b.losses;
+    if (a.child_ids != b.child_ids || a.texts != b.texts || a.losses != b.losses) {
+        return false;
+    }
+    if (a.fidelities.size() != b.fidelities.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.fidelities.size(); ++i) {
+        const auto &fa = a.fidelities[i];
+        const auto &fb = b.fidelities[i];
+        if (fa == fb) {
+            continue;
+        }
+        auto is_zero = [](const std::vector<float> &v) {
+            for (float x : v) {
+                if (x != 0.0F) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (fa.empty() && is_zero(fb)) {
+            continue;
+        }
+        if (fb.empty() && is_zero(fa)) {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 // Fail-fast assertions: a call that throws the expected exception type returns true;
@@ -564,7 +591,7 @@ core::Tree make_healthy_tree() {
         leaf.is_leaf = true;
         leaf.own_embedding = make_emb({static_cast<float>(i), 0.0F});
         leaf.loss = 0.0F;
-        leaf.fidelity = {0.0F, 0.0F};
+        leaf.fidelity.clear();
         t.add_node(std::move(leaf));
     }
     std::vector<core::NodeId> children;
@@ -997,12 +1024,17 @@ void run_per_node_error_isolation() {
 
         CHECK(res.errors == 1, "P's summarize runtime_error must be isolated and counted", "g4");
         CHECK(res.components_rebuilt == 1, "the rebuild still runs", "g4");
-        // P's summarize throws, so P's own_embedding stays {0.5,0.5} and its fidelity
-        // is 0 after the rebuild — the fidelity leg does not re-summarize P.
-        CHECK(res.nodes_processed == 4, "1 component node + 3 re-summarized", "g4");
-        CHECK(res.nodes_re_summarized == 3, "the new internals + root re-summarized (not P)", "g4");
-        CHECK(llm.call_count() == 6, "3 rebuild calls (the throw counts) + 3 fidelity calls", "g4");
+        // P's summarize throws, so P is restored untouched (child_ids, own_embedding,
+        // text) per the per-node isolation contract — its fidelity is 0 after the
+        // rebuild and the fidelity leg does not re-summarize P. The two new
+        // internals (13,14) summarized before P become orphaned (dead) when P is
+        // restored, so only the root is re-summarized in the fidelity leg.
+        CHECK(res.nodes_processed == 2, "1 component node + 1 re-summarized (root)", "g4");
+        CHECK(res.nodes_re_summarized == 1,
+              "only root re-summarized; P restored, new internals orphaned", "g4");
+        CHECK(llm.call_count() == 4, "3 rebuild calls (the throw counts) + 1 fidelity call", "g4");
         CHECK(tree.node(1).text == "P", "the failed P must be untouched (retried next pass)", "g4");
+        CHECK(tree.node(1).child_ids.size() == 8, "P's children must be restored on failure", "g4");
     }
 
     // The end-of-pass save persists partial progress: the rebuilt hierarchy is

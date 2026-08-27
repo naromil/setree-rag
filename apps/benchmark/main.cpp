@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -131,20 +132,28 @@ void print_usage(std::ostream &out) {
            "in usage or errors)\n"
         << "  --help               show this usage text\n";
 }
-
-// Parses a decimal size >= min_value. Fails fast on a leading sign: strtoull("-1")
-// succeeds as ULLONG_MAX without setting errno, silently becoming the max size
-// instead of a usage error (mirrors mcp-server's parse_size).
+// Canonical decimal size parser — keep byte-identical across
+// apps/mcp-server/main.cpp, apps/benchmark/main.cpp,
+// apps/inspect/inspect.cpp, apps/inspect/host.cpp (ADR-0007: apps are
+// wiring points, libs are deep modules — the 4 copies share one body).
 bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) {
+    // Fail fast on a leading sign: strtoull("-1") succeeds as ULLONG_MAX without
     if (text.empty() || text.front() == '-' || text.front() == '+') {
         return false;
     }
     std::string owned(text);
     char *end = nullptr;
+    errno = 0;
     const unsigned long long value = std::strtoull(owned.c_str(), &end, 10);
+    if (errno == ERANGE) {
+        return false;
+    }
     if (end == owned.c_str() || *end != '\0') {
         return false;
     }
+    // Dead check on LP64 where size_t == unsigned long long: value > size_max never
+    // fires, but kept as documentation of the boundary. Use errno ERANGE above as
+    // the real overflow guard (compare with correct copies in apps/inspect/*).
     const unsigned long long size_max =
         static_cast<unsigned long long>(std::numeric_limits<std::size_t>::max());
     if (value < static_cast<unsigned long long>(min_value) || value > size_max) {

@@ -14,7 +14,7 @@ class Tree {
     Node &node(NodeId id);
     const Node &node(NodeId id) const;
 
-    std::vector<NodeId> children(NodeId id) const;
+    const std::vector<NodeId> &children(NodeId id) const;
     NodeId root() const { return root_id_; }
     void set_root(NodeId id) { root_id_ = id; }
 

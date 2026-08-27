@@ -1,15 +1,16 @@
 #include "setr/store/sqlite_tree_store.hpp"
 
+#include "setr/core/tree_node.hpp"
+#include "setr/core/tree_walk.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
-
-#include "setr/core/tree_node.hpp"
-#include "setr/core/tree_walk.hpp"
 
 namespace setr::store {
 
@@ -96,21 +97,23 @@ void step_to_row(sqlite3_stmt *stmt, const char *what, sqlite3 *db) {
 
 // Steps a statement that must land on DONE (an INSERT/UPDATE/DELETE). Throws otherwise.
 // Also resets the statement so a reused prepared INSERT can be re-bound for the next row.
+// Note: sqlite3_reset after SQLITE_DONE returns the last step's code, so a post-DONE
+// reset error check can never fire — reset is kept for reuse but not error-checked.
 void step_to_done(sqlite3_stmt *stmt, const char *what, sqlite3 *db) {
     const int rc = sqlite3_step(stmt);
     if (rc != SQLITE_DONE) {
         throw_sqlite(what, db);
     }
-    if (sqlite3_reset(stmt) != SQLITE_OK) {
-        throw_sqlite(what, db);
-    }
+    (void)sqlite3_reset(stmt);
 }
 
 // ---------------------------------------------------------------------------
 // Binary serialization — a stable little-endian format shared by save/load:
 //   * std::vector<float> -> u64 LE count, then that many 4-byte LE IEEE-754 floats.
-//   * own_embedding      -> a single embedding, serialized exactly as the
-//                           std::vector<float> above (no per-embedding count).
+//   * own_embedding      -> same as above (one embedding = one vector<float>,
+//   *                      with its u64 LE count prefix). The writer (append_*)
+//   *                      and reader (BlobReader) are symmetric; round-trip must
+//   *                      be bit-identical (see sqlite_tree_store_test).
 // ---------------------------------------------------------------------------
 void append_u64(std::vector<std::byte> &out, std::uint64_t v) {
     for (int i = 0; i < 8; ++i) {
@@ -374,7 +377,20 @@ Tree SqliteTreeStore::load_tree() const {
         throw std::runtime_error(kEmptyStoreMessage);
     }
 
-    Tree tree;
+    // Read every node row (ascending stored id) into memory first, then add the
+    // nodes to the arena. The stored ids are the ORIGINAL arena ids of the nodes
+    // reachable from the root at save time; after a component rebuild the arena
+    // holds dead nodes, so the reachable ids can have gaps (e.g. {3, 4} with
+    // 0-2 dead). The arena hands out fresh dense ids on load, so every stored id
+    // is remapped to its new id and the edge/root rows are translated through
+    // the same map — otherwise a gapped save silently reattaches edges to the
+    // wrong nodes or throws std::out_of_range (Tree::node) on reload. A dense
+    // arena (no rebuild since the last save) makes the map an identity.
+    struct NodeRow {
+        NodeId stored_id;
+        Node node;
+    };
+    std::vector<NodeRow> rows;
 
     const char *select_nodes =
         "SELECT id, text, is_leaf, fidelity, loss, subtree_depth, own_embedding "
@@ -389,6 +405,7 @@ Tree SqliteTreeStore::load_tree() const {
             throw_sqlite("select nodes", db_);
         }
 
+        const int col_id = 0;
         const int col_text = 1;
         const int col_leaf = 2;
         const int col_fidelity = 3;
@@ -396,10 +413,10 @@ Tree SqliteTreeStore::load_tree() const {
         const int col_subtree_depth = 5;
         const int col_own = 6;
 
-        Node n;
-        // add_node() hands out ids from its monotonic counter; nodes are read in
-        // ascending id order so the handed-out ids match the stored ids (id == arena
-        // index for a dense arena).
+        NodeRow row;
+        row.stored_id = static_cast<NodeId>(sqlite3_column_int64(st_nodes.get(), col_id));
+
+        Node &n = row.node;
         const auto *text_ptr = sqlite3_column_text(st_nodes.get(), col_text);
         if (text_ptr == nullptr) {
             n.text.clear();
@@ -424,8 +441,30 @@ Tree SqliteTreeStore::load_tree() const {
             "own_embedding blob");
         n.own_embedding.values = own_reader.take_floats();
 
-        tree.add_node(std::move(n));
+        rows.push_back(std::move(row));
     }
+
+    Tree tree;
+    std::unordered_map<NodeId, NodeId> remap;
+    remap.reserve(rows.size());
+    for (NodeRow &row : rows) {
+        const NodeId new_id = tree.add_node(std::move(row.node));
+        remap.emplace(row.stored_id, new_id);
+    }
+
+    // Translate a stored id through the remap; an edge/root referencing a node
+    // that is not among the saved rows is a corrupt store and fails loudly
+    // (std::out_of_range — the pre-remap load_tree also threw out_of_range from
+    // Tree::node for out-of-bounds ids, and callers depend on that type).
+    auto remapped = [&](NodeId stored, const char *what) -> NodeId {
+        const auto it = remap.find(stored);
+        if (it == remap.end()) {
+            throw std::out_of_range(std::string("SqliteTreeStore: corrupt ") + what +
+                                    ": references node id " + std::to_string(stored) +
+                                    " that is not among the saved nodes");
+        }
+        return it->second;
+    };
 
     const char *select_edges =
         "SELECT parent_id, child_id FROM edges ORDER BY parent_id, child_order";
@@ -438,8 +477,10 @@ Tree SqliteTreeStore::load_tree() const {
         if (rc != SQLITE_ROW) {
             throw_sqlite("select edges", db_);
         }
-        const auto parent = static_cast<NodeId>(sqlite3_column_int64(st_edges.get(), 0));
-        const auto child = static_cast<NodeId>(sqlite3_column_int64(st_edges.get(), 1));
+        const NodeId parent =
+            remapped(static_cast<NodeId>(sqlite3_column_int64(st_edges.get(), 0)), "edge");
+        const NodeId child =
+            remapped(static_cast<NodeId>(sqlite3_column_int64(st_edges.get(), 1)), "edge");
         tree.node(parent).child_ids.push_back(child);
     }
 
@@ -447,7 +488,8 @@ Tree SqliteTreeStore::load_tree() const {
     Prepared st_root(db_, select_root, "select root");
     const int rc = sqlite3_step(st_root.get());
     if (rc == SQLITE_ROW) {
-        tree.set_root(static_cast<NodeId>(sqlite3_column_int64(st_root.get(), 0)));
+        tree.set_root(
+            remapped(static_cast<NodeId>(sqlite3_column_int64(st_root.get(), 0)), "root row"));
     } else if (rc != SQLITE_DONE) {
         throw_sqlite("select root", db_);
     }
@@ -484,22 +526,48 @@ float SqliteTreeStore::load_calibration_baselines() const {
     const char *select = "SELECT value FROM calibration WHERE key = ?1";
     Prepared st_select(db_, select, "select baseline");
 
-    auto read_baseline = [&](const char *key) -> float {
+    auto read_baseline = [&](const char *key, bool &found) -> float {
         if (sqlite3_reset(st_select.get()) != SQLITE_OK) {
             throw_sqlite("reset baseline statement", db_);
         }
+        // sqlite3_reset leaves bindings; clear them before re-binding.
+        if (sqlite3_clear_bindings(st_select.get()) != SQLITE_OK) {
+            throw_sqlite("clear baseline bindings", db_);
+        }
         bind_text(st_select.get(), 1, key, "bind baseline key", db_);
         const int rc = sqlite3_step(st_select.get());
-        float result = kDefaultBaseline;
         if (rc == SQLITE_ROW) {
-            result = static_cast<float>(sqlite3_column_double(st_select.get(), 0));
-        } else if (rc != SQLITE_DONE) {
+            found = true;
+            return static_cast<float>(sqlite3_column_double(st_select.get(), 0));
+        }
+        if (rc != SQLITE_DONE) {
             throw_sqlite("select baseline", db_);
         }
-        return result;
+        found = false;
+        return kDefaultBaseline;
     };
 
-    return read_baseline("loss_baseline");
+    bool loss_found = false;
+    const float loss = read_baseline("loss_baseline", loss_found);
+    if (loss_found) {
+        return loss;
+    }
+    // Migration for pre-rename DBs (ADR-0010): older saves stored the
+    // baseline under "fidelity_baseline". New saves delete that row but a
+    // pre-rename DB silently served the 1.0 default. If the legacy row
+    // exists, use it (and warn) so the tree does not run with a wrong
+    // baseline; the next save will persist it under the new key and delete
+    // the legacy row.
+    bool fid_found = false;
+    const float legacy = read_baseline("fidelity_baseline", fid_found);
+    if (fid_found) {
+        std::fprintf(stderr,
+                     "SqliteTreeStore: migrating legacy calibration key "
+                     "'fidelity_baseline' -> 'loss_baseline' (value=%.6g)\n",
+                     static_cast<double>(legacy));
+        return legacy;
+    }
+    return kDefaultBaseline;
 }
 
 }  // namespace setr::store

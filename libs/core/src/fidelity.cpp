@@ -16,13 +16,15 @@ void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
     Node &node = tree.node(id);
 
     // Leaves are their own representative: zero fidelity and zero loss by definition.
+    // Empty fidelity = zero contribution (PERF 5): avoids 4*d_emb bytes per leaf in
+    // memory and persisted blobs. Parent loop skips empty fidelity vectors.
     if (node.is_leaf) {
-        node.fidelity = std::vector<float>(d_emb, 0.0F);
+        node.fidelity.clear();
         node.loss = 0.0F;
         return;
     }
 
-    const std::vector<NodeId> child_ids = tree.children(id);
+    const std::vector<NodeId> &child_ids = tree.children(id);
     if (child_ids.empty()) {
         throw std::logic_error("compute_fidelity_loss: internal node has no children");
     }
@@ -47,7 +49,6 @@ void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
 
     std::vector<float> centroid(d_emb, 0.0F);
     float child_loss_sum = 0.0F;
-
     for (NodeId child_id : child_ids) {
         const Node &child = tree.node(child_id);
 
@@ -61,7 +62,12 @@ void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
                 ", got " + std::to_string(child_emb.size()) + ")");
         }
         for (std::size_t d = 0; d < d_emb; ++d) {
-            centroid[d] += child_emb[d] + child.fidelity[d];
+            centroid[d] += child_emb[d];
+        }
+        if (!child.fidelity.empty()) {
+            for (std::size_t d = 0; d < d_emb; ++d) {
+                centroid[d] += child.fidelity[d];
+            }
         }
         child_loss_sum += child.loss;
     }

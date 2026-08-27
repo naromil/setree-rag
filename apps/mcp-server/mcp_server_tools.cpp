@@ -23,7 +23,7 @@
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/insert_leaf.hpp"
 #include "setr/mcp/mcp_server.hpp"
-
+#include "setr/store/store_helpers.hpp"
 namespace setr::app {
 namespace {
 
@@ -116,9 +116,9 @@ const nlohmann::json kSwitchInputSchema = {
 constexpr const char *kTargetLlmNotConfigured =
     "TargetLLM not configured — start server with --llm-base-url";
 
-// Blank means empty or all-whitespace (std::isspace on every char) — the same
-// predicate insert_leaf and build_tree enforce internally (as invalid_argument),
-// surfaced here as a tool-level isError at the boundary.
+// Canonical blank predicate — keep byte-identical across
+// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
+// apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
 bool is_blank(std::string_view text) {
     for (const char c : text) {
         if (!std::isspace(static_cast<unsigned char>(c))) {
@@ -168,15 +168,11 @@ std::string describe_pass(const maintain::MaintainPassResult &pass) {
            ", errors=" + std::to_string(pass.errors);
 }
 
-// The three SQLite sidecar siblings of a db file (`-wal`, `-shm`, `-journal`).
-// Reset refuses to archive onto them and removes them (first) before the db.
+// Thin wrapper over the store's canonical sidecar list (the ONE list in
+// setr/store/store_helpers.hpp). Kept for local readability — the suffixes
+// themselves live in store::kSidecarSuffixes.
 std::vector<std::filesystem::path> db_sidecars(const std::filesystem::path &db_path) {
-    std::vector<std::filesystem::path> sidecars;
-    sidecars.reserve(3);
-    for (const std::string_view suffix : {"-wal", "-shm", "-journal"}) {
-        sidecars.emplace_back(db_path.string() + std::string(suffix));
-    }
-    return sidecars;
+    return store::sidecar_paths(db_path);
 }
 
 // The shared reset/switch archive mechanism: validates `archive_path` against
@@ -239,24 +235,10 @@ std::optional<std::string> require_read_write_store(const store::SqliteTreeStore
     return std::nullopt;
 }
 
-// The shared reset/switch sidecar-removal loop: removes the `-wal`/`-shm`/
-// `-journal` siblings of the tracked db FIRST (the db itself is removed/renamed
-// LAST by the caller, so any real failure leaves the old db intact). An absent
-// sidecar (clear error_code, remove returns false) counts as success. On a
-// removal error the store is reopened and the full prefixed isError text is
-// returned ("reset: failed to remove sidecar ..." / "setr_switch: failed to
-// remove sidecar ..."); otherwise nullopt.
+// Thin wrapper over the store's canonical sidecar remover (the ONE destructive
+// sequence helper in setr/store/store_helpers.hpp).
 std::optional<std::string> remove_sidecars(store::SqliteTreeStore &store, std::string_view tool) {
-    for (const std::filesystem::path &sidecar : db_sidecars(store.db_path())) {
-        std::error_code remove_ec;
-        std::filesystem::remove(sidecar, remove_ec);
-        if (remove_ec) {
-            store.reopen();
-            return std::string(tool) + ": failed to remove sidecar " + sidecar.string() + ": " +
-                   remove_ec.message();
-        }
-    }
-    return std::nullopt;
+    return store::remove_store_sidecars(store, tool);
 }
 
 // The shared reset/switch reopen + baseline reload: reopens the (fresh or
@@ -785,6 +767,21 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                 return mcp::McpToolResult{"setr_switch: copy to temp failed: " +
                                               std::string(ex.what()),
                                           /*is_error=*/true};
+            }
+            // Validate the temp copy before the destructive rename (BUG14): a torn
+            // source or truncated copy_file must not silently install.
+            try {
+                store::SqliteTreeStore temp_store(temp_path, /*read_only=*/true);
+                (void)temp_store.load_tree();
+            } catch (const std::runtime_error &ex) {
+                if (std::string_view(ex.what()) != store::kEmptyStoreMessage) {
+                    std::error_code ec;
+                    std::filesystem::remove(temp_path, ec);
+                    return mcp::McpToolResult{"setr_switch: temp copy is not a valid setr db: " +
+                                                  std::string(ex.what()),
+                                              /*is_error=*/true};
+                }
+                // Empty temp is legal — matches empty source handling.
             }
 
             // The source is validated and the temp copy succeeded; only now perform

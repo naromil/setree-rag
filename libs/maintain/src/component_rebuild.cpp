@@ -162,7 +162,7 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
                       " own_embedding dimension " + std::to_string(e.own_embedding.values.size()) +
                       " != d_emb=" + std::to_string(d_emb));
         }
-        if (e.fidelity.size() != d_emb) {
+        if (!e.is_leaf && e.fidelity.size() != d_emb) {
             malformed("component_rebuild: endpoint id=" + std::to_string(endpoint) +
                       " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
                       " (got " + std::to_string(e.fidelity.size()) + ")");
@@ -216,6 +216,12 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
     // adopts the primitive root's children and own_embedding. The primitive's
     // new_root becomes a dead (unreferenced) node left in the arena — the arena
     // stays append-only, the old lossy region's nodes remain unreferenced too.
+    // Snapshot P before adopt so a runtime_error during its summarize can restore
+    // P untouched (child_ids/own_embedding/text) per the per-node isolation
+    // contract — failure does not leave P with new children + stale text.
+    std::vector<NodeId> old_child_ids = tree.node(P).child_ids;
+    Embedding old_embedding = tree.node(P).own_embedding;
+    std::string old_text = tree.node(P).text;
     tree.node(P).child_ids = tree.node(new_root).child_ids;
     tree.node(P).own_embedding = tree.node(new_root).own_embedding;
 
@@ -249,6 +255,9 @@ ComponentRebuildResult rebuild_component(Tree &tree, const setr::core::Embedder 
     try {
         (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
     } catch (const std::runtime_error &) {
+        tree.node(P).child_ids = std::move(old_child_ids);
+        tree.node(P).own_embedding = std::move(old_embedding);
+        tree.node(P).text = std::move(old_text);
         ++out.errors;
     }
     return out;

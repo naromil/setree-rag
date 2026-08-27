@@ -1,7 +1,7 @@
 #include "setr/core/capability.hpp"
 
 #include <cstddef>
-#include <vector>
+#include <stdexcept>
 
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
@@ -16,23 +16,38 @@ float capability_score(const Node &parent, const Node &child, const Embedding &q
     // direction the prompt cares about. All quantities are stored (ADR-0009). An empty
     // component contributes nothing (empty vector = zero contribution).
     const std::size_t d_emb = q_unit.dim();
-    std::vector<float> direction(d_emb, 0.0F);
-    if (!child.own_embedding.values.empty()) {
-        for (std::size_t i = 0; i < d_emb; ++i) {
-            direction[i] += child.own_embedding.values[i];
-        }
+    // Validate dimensions before indexing: non-empty wrong-dim vectors are OOB (UB).
+    if (!child.own_embedding.values.empty() && child.own_embedding.values.size() != d_emb) {
+        throw std::logic_error("capability_score: child.own_embedding dimension " +
+                               std::to_string(child.own_embedding.values.size()) +
+                               " != q_unit.dim()=" + std::to_string(d_emb));
     }
-    if (!child.fidelity.empty()) {
-        for (std::size_t i = 0; i < d_emb; ++i) {
-            direction[i] += child.fidelity[i];
-        }
+    if (!child.fidelity.empty() && child.fidelity.size() != d_emb) {
+        throw std::logic_error("capability_score: child.fidelity dimension " +
+                               std::to_string(child.fidelity.size()) +
+                               " != q_unit.dim()=" + std::to_string(d_emb));
     }
-    if (!parent.own_embedding.values.empty()) {
-        for (std::size_t i = 0; i < d_emb; ++i) {
-            direction[i] -= parent.own_embedding.values[i];
-        }
+    if (!parent.own_embedding.values.empty() && parent.own_embedding.values.size() != d_emb) {
+        throw std::logic_error("capability_score: parent.own_embedding dimension " +
+                               std::to_string(parent.own_embedding.values.size()) +
+                               " != q_unit.dim()=" + std::to_string(d_emb));
     }
-    const float directional = q_unit.dot(Embedding{std::move(direction)});
+    // Fuse three dots directly against q_unit without allocating an intermediate vector (PERF 2).
+    double directional = 0.0;
+    for (std::size_t i = 0; i < d_emb; ++i) {
+        double term = 0.0;
+        if (!child.own_embedding.values.empty()) {
+            term += static_cast<double>(child.own_embedding.values[i]);
+        }
+        if (!child.fidelity.empty()) {
+            term += static_cast<double>(child.fidelity[i]);
+        }
+        if (!parent.own_embedding.values.empty()) {
+            term -= static_cast<double>(parent.own_embedding.values[i]);
+        }
+        directional += static_cast<double>(q_unit.values[i]) * term;
+    }
+    const float directional_f = static_cast<float>(directional);
 
     // per_level_loss(P) / loss_baseline is a scale-adaptive safeguard (ADR-0006
     // §1): the ratio keeps β unit-free across embedders. loss_baseline is the
@@ -52,7 +67,7 @@ float capability_score(const Node &parent, const Node &child, const Embedding &q
         loss_ratio = per_level_loss(parent) / cal.loss_baseline;
     }
     const float loss_term = cal.beta * loss_ratio;
-    return directional + loss_term;
+    return directional_f + loss_term;
 }
 
 }  // namespace setr::core

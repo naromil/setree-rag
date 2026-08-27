@@ -139,6 +139,23 @@ int TempDb::g_serial = 0;
 
 bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
+        // PERF 5: leaf fidelity is now empty (zero contribution) rather than a
+        // d_emb zero vector. Treat empty vs all-zero as equal for backwards
+        // compatibility with pre-existing expectations.
+        auto is_all_zero = [](const std::vector<float> &v) {
+            for (float x : v) {
+                if (std::fabs(static_cast<double>(x)) > kTol) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (a.empty() && is_all_zero(b)) {
+            return true;
+        }
+        if (b.empty() && is_all_zero(a)) {
+            return true;
+        }
         return false;
     }
     for (std::size_t i = 0; i < a.size(); ++i) {

@@ -26,13 +26,14 @@ setr_configure_target(setr_benchmark)
 
 # --- ctest smoke target (Phase 3) ---
 # --smoke runs the tiny ladder (100, 200) over a generated adversarial corpus
-# into a per-config out dir that the app itself removes at exit (smoke-out never
-# litters the build tree). When the model asset is absent the app exits 77 →
-# SKIP_RETURN_CODE 77 (mirrors tests/embed/onnx_smoke wiring), so asset-less CI
-# stays green; TIMEOUT 300 guards the embed + build phases on slow machines.
-add_test(NAME setr_benchmark_smoke
-         COMMAND setr-benchmark --smoke --generate 300
-                 --out "${CMAKE_CURRENT_BINARY_DIR}/smoke-out")
-set_tests_properties(setr_benchmark_smoke PROPERTIES
-    SKIP_RETURN_CODE 77
-    TIMEOUT 300)
+# into a per-run tmpdir that is trap-cleaned on exit, so a killed run never
+# poisons future smokes (mirrors the benchmark corpus fetch atomic rename).
+# When the model asset is absent the app exits 77 → SKIP_RETURN_CODE 77
+# (mirrors tests/embed/onnx_smoke wiring), so asset-less CI stays green;
+# TIMEOUT 300 guards the embed + build phases on slow machines.
+add_test(
+    NAME setr_benchmark_smoke
+    COMMAND bash -c
+            "tmp=$(mktemp -d \"${CMAKE_CURRENT_BINARY_DIR}/smoke-out.XXXXXX\"); trap 'rm -rf \"$tmp\"' EXIT; \"$1\" --smoke --generate 300 --out \"$tmp\""
+            bash "$<TARGET_FILE:setr_benchmark>")
+set_tests_properties(setr_benchmark_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

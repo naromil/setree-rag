@@ -7,6 +7,9 @@
 namespace setr::core {
 
 std::vector<NodeId> collect_all_ids(const Tree &tree) {
+    if (tree.empty()) {
+        return {};
+    }
     std::vector<NodeId> ids;
     std::unordered_set<NodeId> visited;
     std::function<void(NodeId)> visit = [&](NodeId id) {

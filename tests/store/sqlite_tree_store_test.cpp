@@ -202,6 +202,70 @@ void run_round_trip_same_connection() {
           "subtree_depth must round-trip per node", "round-trip");
 }
 
+// A gapped-arena round-trip: the reachable nodes carry NON-DENSE ids (dead
+// nodes sit in the arena between them — the shape a component rebuild leaves
+// behind). save_tree persists only the nodes reachable from the root, so the
+// stored ids have gaps; the reload must remap them to dense arena ids and
+// translate every edge and the root through the same map. Before the remap fix
+// this reload threw std::out_of_range (raw stored ids hit Tree::node).
+void run_gapped_arena_round_trip() {
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+
+    core::Tree t;
+    // Dead nodes 0..2: in the arena, never reachable from the root.
+    for (int i = 0; i < 3; ++i) {
+        core::Node dead;
+        dead.text = "dead" + std::to_string(i);
+        dead.is_leaf = true;
+        t.add_node(std::move(dead));
+    }
+    // Live subtree: root 3 -> [4, 5]; 4 -> [6, 7]. Stored ids are non-dense.
+    core::Node root;
+    root.text = "root summary";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.5F, 0.5F});
+    const core::NodeId r = t.add_node(std::move(root));  // id 3
+    core::Node a;
+    a.text = "A summary";
+    a.is_leaf = false;
+    a.own_embedding = make_emb({0.4F, 0.4F});
+    const core::NodeId a_id = t.add_node(std::move(a));  // id 4
+    core::Node b;
+    b.text = "B summary";
+    b.is_leaf = false;
+    b.own_embedding = make_emb({0.6F, 0.6F});
+    const core::NodeId b_id = t.add_node(std::move(b));  // id 5
+    core::Node l1;
+    l1.text = "l1 fact";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({0.1F, 0.0F});
+    const core::NodeId l1_id = t.add_node(std::move(l1));  // id 6
+    core::Node l2;
+    l2.text = "l2 fact";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({0.0F, 0.1F});
+    const core::NodeId l2_id = t.add_node(std::move(l2));  // id 7
+    t.node(r).child_ids = {a_id, b_id};
+    t.node(a_id).child_ids = {l1_id, l2_id};
+    t.set_root(r);
+
+    CHECK(t.size() == 8, "precondition: 8 nodes in the arena (3 dead + 5 live)", "gapped arena");
+
+    store.save_tree(t);  // persists only the reachable nodes (stored ids 3..7)
+    const core::Tree loaded = store.load_tree();
+    CHECK(loaded.size() == 5, "the loaded tree holds only the reachable nodes", "gapped arena");
+    // The remap must land the tree on dense ids: root 0, A 1, B 2, l1 3, l2 4.
+    CHECK(loaded.root() == 0 && loaded.node(0).text == "root summary",
+          "the root row must remap to the new root id", "gapped arena");
+    CHECK(loaded.node(0).child_ids == (std::vector<core::NodeId>{1, 2}),
+          "edges must remap to the new ids", "gapped arena");
+    CHECK(loaded.node(1).child_ids == (std::vector<core::NodeId>{3, 4}),
+          "edges must remap to the new ids", "gapped arena");
+    CHECK(loaded.node(3).text == "l1 fact" && loaded.node(4).text == "l2 fact",
+          "ascending stored-id order must be preserved", "gapped arena");
+}
+
 void run_calibration_round_trip() {
     const TempDb db;
     store::SqliteTreeStore store(db.path);
@@ -459,6 +523,7 @@ void run_journal_mode_delete() {
 
 int main() {
     run_round_trip_same_connection();
+    run_gapped_arena_round_trip();
     run_calibration_round_trip();
     run_durability_across_connection();
     run_empty_throws();

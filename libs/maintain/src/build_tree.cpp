@@ -24,7 +24,9 @@ using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
 
-// True when `text` is empty or made up solely of whitespace chars.
+// Canonical blank predicate — keep byte-identical across
+// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
+// apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
 bool is_blank(std::string_view text) {
     for (const char c : text) {
         if (!std::isspace(static_cast<unsigned char>(c))) {

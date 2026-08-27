@@ -43,6 +43,22 @@ fetch() { # fetch <url> <dest>
     fi
 }
 
+fetch_atomic() { # fetch_atomic <url> <dest> — atomic via mktemp + mv (mirrors fetch_benchmark_corpus.sh)
+    local url="$1" dest="$2"
+    local tmp_dir tmp_file
+    tmp_dir="$(mktemp -d "${ASSET_DIR}/.tmp.XXXXXX")"
+    tmp_file="${tmp_dir}/$(basename "${dest}")"
+    trap "rm -rf \"${tmp_dir}\"" EXIT
+    fetch "${url}" "${tmp_file}"
+    if [[ ! -s "${tmp_file}" ]]; then
+        echo "error: downloaded file is empty: ${tmp_file}" >&2
+        exit 1
+    fi
+    mv "${tmp_file}" "${dest}"
+    rm -rf "${tmp_dir}"
+    trap - EXIT
+}
+
 mkdir -p "${ASSET_DIR}"
 
 if [[ -f "${VOCAB_FILE}" ]]; then
@@ -56,7 +72,7 @@ if [[ -f "${MODEL_FILE}" ]]; then
     echo "model already present: ${MODEL_FILE}"
 else
     echo "downloading model.onnx -> ${MODEL_FILE}"
-    fetch "${MODEL_URL}" "${MODEL_FILE}"
+    fetch_atomic "${MODEL_URL}" "${MODEL_FILE}"
 fi
 
 echo "done. model: ${MODEL_FILE}"

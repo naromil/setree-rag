@@ -56,16 +56,11 @@ void faithfulness_pass_from(Tree &tree, const setr::core::Embedder &embedder, co
     if (cur.own_embedding.values.empty()) {
         should_resummarize = true;  // unknown → below threshold
     } else {
-        try {
-            const std::optional<int> faith =
-                setr::core::compute_faithfulness(cur.own_embedding, cur.fidelity);
-            if (!faith.has_value()) {
-                should_resummarize = true;  // unknown diverse root
-            } else if (*faith < threshold) {
-                should_resummarize = true;
-            }
-        } catch (const std::logic_error &) {
-            // Dimension mismatch → treat as unknown → resummarize.
+        const std::optional<int> faith =
+            setr::core::compute_faithfulness(cur.own_embedding, cur.fidelity);
+        if (!faith.has_value()) {
+            should_resummarize = true;  // unknown diverse root
+        } else if (*faith < threshold) {
             should_resummarize = true;
         }
     }

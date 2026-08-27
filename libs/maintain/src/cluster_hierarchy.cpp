@@ -1,6 +1,11 @@
 #include "setr/maintain/cluster_hierarchy.hpp"
 
+#include "setr/core/embedding.hpp"
+#include "setr/core/fidelity.hpp"
+#include "setr/maintain/clustering.hpp"
+#include "setr/maintain/leiden.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <limits>
 #include <map>
@@ -11,12 +16,15 @@
 #include <utility>
 #include <vector>
 
-#include "setr/core/embedding.hpp"
-#include "setr/core/fidelity.hpp"
-#include "setr/maintain/clustering.hpp"
-#include "setr/maintain/leiden.hpp"
-
 namespace setr::maintain {
+
+// COUPLING NOTE (C1): the two per-level loops below (~200 lines each) share
+// the kNN → Leiden → subcluster → materialize → carry recipe but diverge
+// only in forced groups / reproduction (endpoint-aware). Kept as two explicit
+// loops — a single parameterized per-level step would couple the leaf-only
+// path to endpoint reproduction and cohesion bookkeeping, harming readability
+// for a marginal DRY win. The divergence caused BUG4; the fix is the
+// level >= max_height gate in both loops (see ADR-0022).
 
 namespace {
 
@@ -511,12 +519,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
             centroids.insert(centroids.end(), carried_centroids.begin(), carried_centroids.end());
         }
         // The loop always breaks (convergence, the degenerate guard, or the cap
-        // guard); failing to do so is a logic error, not a data condition.
-        if (!built) {
-            throw std::logic_error(
-                "cluster_hierarchy: internal error — clustering loop exhausted its "
-                "level cap without converging");
-        }
+        // guard); failing to do so is unreachable — cap_reached guarantees built.
+        assert(built && "cluster_hierarchy: clustering loop exhausted its level cap");
         return ClusterHierarchyResult{root, std::move(levels)};
     }
 
@@ -748,8 +752,13 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         }
         levels.push_back(level_nodes);
 
-        // 1 community -> that node is the root (free or reproduced).
-        if (community_count == 1) {
+        // 1 community -> that node is the root (free or reproduced) — but only
+        // once every endpoint subtree is fully reproduced (lvl >= max_height):
+        // a premature break below max_height would leave the subtree roots
+        // pending reproduction and silently drop their summaries + fidelity,
+        // losing tree levels (ADR-0022). Mirrors the degenerate guard's
+        // level >= max_height gate.
+        if (community_count == 1 && lvl >= max_height) {
             root = single_root;
             built = true;
             break;
@@ -763,11 +772,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         centroids.insert(centroids.end(), carried_centroids.begin(), carried_centroids.end());
     }
     // The loop always breaks (convergence, the degenerate guard, or the cap
-    // guard); failing to do so is a logic error, not a data condition.
-    if (!built) {
-        throw std::logic_error("cluster_hierarchy: internal error — clustering loop exhausted its "
-                               "level cap without converging");
-    }
+    // guard); failing to do so is unreachable — cap_reached guarantees built.
+    assert(built && "cluster_hierarchy: clustering loop exhausted its level cap");
     return ClusterHierarchyResult{root, std::move(levels), reproduced_count};
 }
 

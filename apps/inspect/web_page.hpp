@@ -776,7 +776,17 @@ function clear(node) {
 
 function truncateText(text, max) {
   if (max <= 0 || text.length <= max) return text;
-  return text.slice(0, max) + "…";
+  let cut = max;
+  // Don't split a UTF-16 surrogate pair (hi 0xD800-0xDBFF followed by lo 0xDC00-0xDFFF) —
+  // lone surrogates render as replacement characters.
+  if (cut < text.length) {
+    const hi = text.charCodeAt(cut - 1);
+    const lo = text.charCodeAt(cut);
+    if (hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF) {
+      cut -= 1;
+    }
+  }
+  return text.slice(0, cut) + "…";
 }
 
 function fmtValue(value) {

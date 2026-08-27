@@ -270,7 +270,7 @@ core::NodeId add_leaf(core::Tree &tree, std::string text, std::vector<float> emb
     n.text = std::move(text);
     n.is_leaf = true;
     n.own_embedding = make_emb(std::move(emb));
-    n.fidelity = {0.0F, 0.0F};
+    n.fidelity.clear();
     return tree.add_node(std::move(n));
 }
 
@@ -446,6 +446,40 @@ void run_wrapper_one_child_no_premature_stop() {
           "wrapper subtree reproduced exactly", "wrapper");
 }
 
+// Multi-level endpoint reproduction with a free node interleaved below the
+// endpoint root (regression pin for the community_count==1 break gate): R
+// (height 3) -> {X (height 2, chain to P1/P2), W (height 1)}. At level 2, W's
+// reproduction is a FREE node sitting next to X's forced reproduction group —
+// the exact configuration where a premature `community_count == 1` break (or
+// a forced-group merge) would end the loop below max_height and drop R's
+// summary + fidelity. The endpoint root must be reproduced at its natural
+// level with its inherited text, and the subtree must survive exactly.
+void run_multilevel_endpoint_reproduction_with_free_interleave() {
+    core::Tree tree;
+    const core::NodeId l1 = add_leaf(tree, "l1", {1.0F, 0.0F});
+    const core::NodeId l2 = add_leaf(tree, "l2", {0.0F, 1.0F});
+    const core::NodeId l3 = add_leaf(tree, "l3", {1.0F, 0.0F});
+    const core::NodeId l4 = add_leaf(tree, "l4", {0.0F, 1.0F});
+    const core::NodeId w1 = add_leaf(tree, "w1", {0.5F, 0.5F});
+    const core::NodeId w2 = add_leaf(tree, "w2", {0.5F, 0.5F});
+    const core::NodeId P1 = add_internal(tree, "P1 summary", {l1, l2}, {0.1F, 0.2F});
+    const core::NodeId P2 = add_internal(tree, "P2 summary", {l3, l4}, {0.3F, 0.4F});
+    const core::NodeId X = add_internal(tree, "X summary", {P1, P2}, {0.5F, 0.6F});
+    const core::NodeId W = add_internal(tree, "W summary", {w1, w2}, {0.7F, 0.8F});
+    const core::NodeId R = add_internal(tree, "R summary", {X, W}, {0.9F, 0.9F});
+    // Heights: l*/w* = 0, P1/P2/W = 1, X = 2, R = 3 -> max_height 3.
+
+    const maintain::ClusterHierarchyResult ch =
+        maintain::cluster_hierarchy(tree, {R}, dummy_centroids(1, 2), 1.0F, 32, 2);
+
+    CHECK(ch.reproduced_count == 5, "P1, P2, X, W and R must all be reproduced", "multi-level");
+    const core::NodeId R2 = find_reproduced(tree, R);
+    CHECK(R2 != 0 && ch.root == R2, "the endpoint root must be reproduced and BE the returned root",
+          "multi-level");
+    CHECK(canonical_shape(tree, R) == canonical_shape(tree, ch.root),
+          "the multi-level subtree must be reproduced exactly", "multi-level");
+}
+
 // Extraction correctness through the public API: with mixed leaf + internal
 // members, levels[0] is the ascending dissolved leaf set and reproduced_count
 // matches the number of endpoint-subtree internal nodes.
@@ -517,6 +551,7 @@ int main() {
     run_forced_grouping_reproduces_unbalanced_subtree();
     run_self_weight_stickiness();
     run_wrapper_one_child_no_premature_stop();
+    run_multilevel_endpoint_reproduction_with_free_interleave();
     run_extraction_through_public_api();
     run_leaf_descendant_of_internal_throws();
     run_determinism();

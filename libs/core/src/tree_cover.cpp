@@ -3,7 +3,6 @@
 #include "setr/core/tokens.hpp"
 
 #include <cstddef>
-#include <functional>
 #include <queue>
 #include <stdexcept>
 #include <unordered_set>
@@ -11,30 +10,6 @@
 #include <vector>
 
 namespace setr::core {
-namespace {
-
-// Parse-don't-validate (Law 2): check, ONCE at the boundary, that every internal node's
-// stored fidelity shares the embedder's ambient dimension. This replaces the old
-// per-internal-node embedding (which existed only to discover the dimension) with a
-// single cheap walk — no embedding happens on the query path (ADR-0007's 1000ms budget).
-// A non-empty fidelity of the wrong dimension is a geometric corruption that would poison
-// every capability dot product, so it fails fast with a descriptive error. Leaves carry
-// no fidelity by definition and are skipped.
-void validate_fidelity_dimension(const Tree &tree, std::size_t d_emb) {
-    std::function<void(NodeId)> visit = [&](NodeId id) {
-        const Node &n = tree.node(id);
-        if (!n.is_leaf && !n.fidelity.empty() && n.fidelity.size() != d_emb) {
-            throw std::logic_error(
-                "select_tree_cover: stored fidelity dimension != embedder dimension");
-        }
-        for (NodeId child : tree.children(id)) {
-            visit(child);
-        }
-    };
-    visit(tree.root());
-}
-
-}  // namespace
 
 TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Embedding &q_unit,
                             const Calibration &cal, std::size_t max_tokens) {
@@ -50,10 +25,6 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
     if (tree.empty()) {
         return {};
     }
-
-    // Obtain the ambient dimension once, then validate all stored fidelities against it
-    // up front. This is the single boundary check: no per-node embedding.
-    validate_fidelity_dimension(tree, embedder.dim());
 
     const NodeId root_id = tree.root();
     const Node &root_node = tree.node(root_id);
@@ -86,7 +57,6 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
         float score;
         NodeId child_id;
         NodeId parent_id;
-        std::size_t depth;
     };
     const auto heap_less = [](const HeapEntry &a, const HeapEntry &b) {
         if (a.score != b.score) {
@@ -101,7 +71,7 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
         for (NodeId child : tree.children(root_id)) {
             const Node &child_node = tree.node(child);
             const float score = capability_score(root_node, child_node, q_unit, cal);
-            heap.push(HeapEntry{score, child, root_id, 1});
+            heap.push(HeapEntry{score, child, root_id});
         }
     }
 
@@ -110,7 +80,6 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
         heap.pop();
         const NodeId child_id = top.child_id;
         const NodeId parent_id = top.parent_id;
-        const std::size_t depth = top.depth;
 
         // Optional quality floor (ADR-0017 §4): the heap is sorted descending by score,
         // so if the best remaining child scores below τ, all do — stop entirely.
@@ -159,28 +128,42 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
                 for (NodeId grandchild : tree.children(child_id)) {
                     const Node &gc_node = tree.node(grandchild);
                     const float gscore = capability_score(child_node, gc_node, q_unit, cal);
-                    heap.push(HeapEntry{gscore, grandchild, child_id, depth + 1});
+                    heap.push(HeapEntry{gscore, grandchild, child_id});
                 }
             }
         }
         // Else: discard C_i — no mutation, no rollback needed.
     }
 
-    // Build the TreeCover: DFS from root in tree order, skipping carried nodes, collecting
-    // the non-carried selected nodes. `token_count` is the sum of the non-carried tokens
-    // (ADR-0017 §5c) — carried nodes never appear in the struct.
+    // Build the TreeCover: explicit-stack DFS from root in tree order, skipping carried
+    // nodes, collecting the non-carried selected nodes. This single walk also validates
+    // fidelity dimensions (PERF 1: merged into collect, no separate full-tree walk, no
+    // std::function recursion, no per-node allocation via children() by value).
+    // `token_count` is the sum of the non-carried tokens (ADR-0017 §5c) — carried nodes
+    // never appear in the struct.
     TreeCover cover;
-    std::function<void(NodeId, std::size_t)> collect = [&](NodeId id, std::size_t depth) {
+    cover.nodes.reserve(selected.size());
+    const std::size_t d_emb = embedder.dim();
+    std::vector<std::pair<NodeId, std::size_t>> stack;
+    stack.reserve(tree.size());
+    stack.emplace_back(root_id, 0);
+    while (!stack.empty()) {
+        const auto [id, depth] = stack.back();
+        stack.pop_back();
         const Node &n = tree.node(id);
+        if (!n.is_leaf && !n.fidelity.empty() && n.fidelity.size() != d_emb) {
+            throw std::logic_error(
+                "select_tree_cover: stored fidelity dimension != embedder dimension");
+        }
         if (selected.count(id) && !carried.count(id)) {
             cover.nodes.push_back(SelectedNode{id, &n, depth});
             cover.token_count += estimate_tokens(n.text);
         }
-        for (NodeId child : tree.children(id)) {
-            collect(child, depth + 1);
+        const std::vector<NodeId> &children = tree.children(id);
+        for (auto it = children.rbegin(); it != children.rend(); ++it) {
+            stack.emplace_back(*it, depth + 1);
         }
-    };
-    collect(root_id, 0);
+    }
 
     return cover;
 }

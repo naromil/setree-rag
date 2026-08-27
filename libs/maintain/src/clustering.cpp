@@ -1,6 +1,7 @@
 #include "setr/maintain/clustering.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
@@ -38,10 +39,8 @@ void require_same_dimensions(const std::vector<Embedding> &embeddings, const cha
     }
 }
 
-// Full pairwise cosine-similarity matrix, negative similarities clamped to 0
-// (negative sims are NOT edges anywhere in the pipeline), diagonal 0 (self-edges
-// are never emitted). The matrix is symmetric.
-std::vector<std::vector<float>> pairwise_similarities(const std::vector<Embedding> &embeddings) {
+[[maybe_unused]] std::vector<std::vector<float>>
+pairwise_similarities(const std::vector<Embedding> &embeddings) {
     const std::size_t n = embeddings.size();
     std::vector<std::vector<float>> sim(n, std::vector<float>(n, 0.0F));
     for (std::size_t i = 0; i < n; ++i) {
@@ -136,47 +135,68 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     }
     require_same_dimensions(embeddings, "knn_graph");
 
-    // Copy + L2-normalize up front; neighbors are chosen over unit vectors per
-    // the ADR-0006 §7 recipe (cosine is scale-invariant, so normalization does
-    // not change the result).
-    std::vector<Embedding> unit;
-    unit.reserve(n);
-    for (const Embedding &e : embeddings) {
-        Embedding copy = e;
-        copy.normalize();
-        unit.push_back(std::move(copy));
+    // Precompute L2 norms to avoid re-normalizing/copying every embedding (PERF 7).
+    // Cosine is computed as dot/(norm_i*norm_j) without materializing unit vectors
+    // and without the n×n similarity matrix (only top-k per row are consumed).
+    std::vector<double> norms(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        norms[i] = std::sqrt(static_cast<double>(embeddings[i].norm_squared()));
     }
-    const std::vector<std::vector<float>> sim = pairwise_similarities(unit);
+    auto cosine_no_copy = [&](std::size_t a, std::size_t b) -> float {
+        const double denom = norms[a] * norms[b];
+        if (denom <= std::numeric_limits<float>::epsilon()) {
+            return 0.0F;
+        }
+        double dot = 0.0;
+        const auto &av = embeddings[a].values;
+        const auto &bv = embeddings[b].values;
+        for (std::size_t d = 0; d < av.size(); ++d) {
+            dot += static_cast<double>(av[d]) * static_cast<double>(bv[d]);
+        }
+        return static_cast<float>(dot / denom);
+    };
 
-    // Collect the undirected edge set {min,max} from the chosen directed pairs.
     std::vector<std::pair<std::size_t, std::size_t>> edge_set;
+    edge_set.reserve(n * std::min(k, n - 1));
     const bool complete = k >= n - 1;
     if (complete) {
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = i + 1; j < n; ++j) {
-                if (sim[i][j] > 0.0F) {
+                const float s = cosine_no_copy(i, j);
+                if (s > 0.0F) {
                     edge_set.emplace_back(i, j);
                 }
             }
         }
     } else {
+        std::vector<std::pair<float, std::size_t>> candidates;
         for (std::size_t i = 0; i < n; ++i) {
-            std::vector<std::size_t> candidates;
+            candidates.clear();
             candidates.reserve(n - 1);
             for (std::size_t j = 0; j < n; ++j) {
-                if (j != i && sim[i][j] > 0.0F) {
-                    candidates.push_back(j);
+                if (j == i) {
+                    continue;
+                }
+                const float s = cosine_no_copy(i, j);
+                if (s > 0.0F) {
+                    candidates.emplace_back(s, j);
                 }
             }
-            std::sort(candidates.begin(), candidates.end(), [&](std::size_t a, std::size_t b) {
-                if (sim[i][a] != sim[i][b]) {
-                    return sim[i][a] > sim[i][b];
-                }
-                return a < b;
-            });
+            if (candidates.empty()) {
+                continue;
+            }
             const std::size_t take = std::min(k, candidates.size());
+            auto cmp = [](const std::pair<float, std::size_t> &a,
+                          const std::pair<float, std::size_t> &b) {
+                if (a.first != b.first) {
+                    return a.first > b.first;
+                }
+                return a.second < b.second;
+            };
+            std::sort(candidates.begin(), candidates.end(), cmp);
             for (std::size_t t = 0; t < take; ++t) {
-                edge_set.emplace_back(std::min(i, candidates[t]), std::max(i, candidates[t]));
+                const std::size_t j = candidates[t].second;
+                edge_set.emplace_back(std::min(i, j), std::max(i, j));
             }
         }
     }
@@ -184,7 +204,8 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     edge_set.erase(std::unique(edge_set.begin(), edge_set.end()), edge_set.end());
 
     for (const auto &edge : edge_set) {
-        const float w = sim[edge.first][edge.second];
+        // Recompute weight from cosine (same as above) to avoid storing matrix.
+        const float w = cosine_no_copy(edge.first, edge.second);
         graph.adj[edge.first].push_back(GraphEdge{edge.second, w});
         graph.adj[edge.second].push_back(GraphEdge{edge.first, w});
     }

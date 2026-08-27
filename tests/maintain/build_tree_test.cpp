@@ -317,6 +317,20 @@ int TempDb::g_serial = 0;
 
 bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
     if (a.size() != b.size()) {
+        auto is_all_zero = [](const std::vector<float> &v) {
+            for (float x : v) {
+                if (std::fabs(static_cast<double>(x)) > kTol) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (a.empty() && is_all_zero(b)) {
+            return true;
+        }
+        if (b.empty() && is_all_zero(a)) {
+            return true;
+        }
         return false;
     }
     for (std::size_t i = 0; i < a.size(); ++i) {
@@ -990,11 +1004,12 @@ void run_centroid_identity() {
         }
         // The build-time centroid of P is the size-unweighted mean of its
         // children's (own_embedding + fidelity) — the exact DP recurrence.
+        // Leaf children have empty fidelity (PERF 5: empty=zero).
         std::vector<float> centroid(2, 0.0F);
         for (const core::NodeId child : node.child_ids) {
             const core::Node &c = res.tree.node(child);
-            centroid[0] += c.own_embedding.values[0] + c.fidelity[0];
-            centroid[1] += c.own_embedding.values[1] + c.fidelity[1];
+            centroid[0] += c.own_embedding.values[0] + (c.fidelity.empty() ? 0.0F : c.fidelity[0]);
+            centroid[1] += c.own_embedding.values[1] + (c.fidelity.empty() ? 0.0F : c.fidelity[1]);
         }
         const float count = static_cast<float>(node.child_ids.size());
         centroid[0] /= count;

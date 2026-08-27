@@ -14,9 +14,9 @@ namespace setr::bench {
 
 namespace {
 
-// True when `line` is empty or all whitespace — the same "blank" predicate
-// build_tree enforces on leaf texts (an all-whitespace line would otherwise
-// abort the build with std::invalid_argument).
+// Canonical blank predicate — keep byte-identical across
+// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
+// apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
 bool is_blank(std::string_view line) {
     for (const char c : line) {
         if (!std::isspace(static_cast<unsigned char>(c))) {

@@ -29,13 +29,15 @@
 #include "setr/core/fidelity.hpp"
 
 #include "inspect.hpp"
+#include "text_utils.hpp"
 
 namespace setr::inspect {
 
 namespace {
-
-// Parses a decimal size >= min_value, conversion-clean under
-// -Wconversion/-Wsign-conversion (mirrors apps/mcp-server/main.cpp::parse_size).
+// Canonical decimal size parser — keep byte-identical across
+// apps/mcp-server/main.cpp, apps/benchmark/main.cpp,
+// apps/inspect/inspect.cpp, apps/inspect/host.cpp (ADR-0007: apps are
+// wiring points, libs are deep modules — the 4 copies share one body).
 bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) {
     // Fail fast on a leading sign: strtoull("-1") succeeds as ULLONG_MAX without
     // setting errno, silently becoming the max size instead of a usage error.
@@ -528,136 +530,9 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline,
 
 namespace {
 
-// Replaces every invalid UTF-8 sequence with U+FFFD (EF BF BD); the result
-// is always valid UTF-8 for safe JSON dumping (nlohmann::json::dump rejects
-// invalid UTF-8 with type_error.316). Mirrors the helper in host.cpp — each
-// TU owns its copy to keep the CLI and host decoupled.
-std::string sanitize_utf8(const std::string &s) {
-    std::string out;
-    out.reserve(s.size());
-    for (std::size_t i = 0; i < s.size();) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c <= 0x7Fu) {
-            out.push_back(static_cast<char>(c));
-            ++i;
-            continue;
-        }
-        if (c >= 0xC2u && c <= 0xDFu) {
-            if (i + 1 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u) {
-                out.push_back(s[i]);
-                out.push_back(s[i + 1]);
-                i += 2;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c == 0xE0u) {
-            if (i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0xA0u &&
-                static_cast<unsigned char>(s[i + 1]) <= 0xBFu &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 3));
-                i += 3;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c >= 0xE1u && c <= 0xECu) {
-            if (i + 2 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 3));
-                i += 3;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c == 0xEDu) {
-            if (i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80u &&
-                static_cast<unsigned char>(s[i + 1]) <= 0x9Fu &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 3));
-                i += 3;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c >= 0xEEu && c <= 0xEFu) {
-            if (i + 2 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 3));
-                i += 3;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c == 0xF0u) {
-            if (i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x90u &&
-                static_cast<unsigned char>(s[i + 1]) <= 0xBFu &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
-                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 4));
-                i += 4;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c >= 0xF1u && c <= 0xF3u) {
-            if (i + 3 < s.size() && (static_cast<unsigned char>(s[i + 1]) & 0xC0u) == 0x80u &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
-                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 4));
-                i += 4;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        if (c == 0xF4u) {
-            if (i + 3 < s.size() && static_cast<unsigned char>(s[i + 1]) >= 0x80u &&
-                static_cast<unsigned char>(s[i + 1]) <= 0x8Fu &&
-                (static_cast<unsigned char>(s[i + 2]) & 0xC0u) == 0x80u &&
-                (static_cast<unsigned char>(s[i + 3]) & 0xC0u) == 0x80u) {
-                out.append(s.substr(i, 4));
-                i += 4;
-                continue;
-            }
-            out.append("\xEF\xBF\xBD");
-            ++i;
-            continue;
-        }
-        out.append("\xEF\xBF\xBD");
-        ++i;
-    }
-    return out;
-}
-
-// Truncates `s` to `n` bytes (n==0 disables) with a trailing ellipsis, but
-// never splits a UTF-8 codepoint: the sanitized prefix is cut back to the
-// previous character boundary when n lands inside a multi-byte sequence.
-std::string truncate_text(const std::string &s, std::size_t n) {
-    const std::string clean = sanitize_utf8(s);
-    if (n == 0 || clean.size() <= n) {
-        return clean;
-    }
-    std::size_t cut = n;
-    while (cut > 0 && cut < clean.size() &&
-           (static_cast<unsigned char>(clean[cut]) & 0xC0u) == 0x80u) {
-        --cut;
-    }
-    return clean.substr(0, cut) + "...";
-}
+// sanitize_utf8 / truncate_text live in text_utils.{hpp,cpp} — the single
+// source of truth for the inspect app (previously duplicated verbatim
+// between inspect.cpp and host.cpp).
 
 // Formats a float with %.6g, matching the number rendering used for JSON.
 std::string fmt_float(float v) {

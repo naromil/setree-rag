@@ -3,7 +3,7 @@
 # testing). nlohmann-json comes in via PkgConfig, matching the app's own links.
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
-add_executable(setr_inspect_test inspect_test.cpp ../../apps/inspect/inspect.cpp)
+add_executable(setr_inspect_test inspect_test.cpp ../../apps/inspect/inspect.cpp ../../apps/inspect/text_utils.cpp)
 target_include_directories(setr_inspect_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/inspect)
 target_link_libraries(setr_inspect_test PRIVATE
@@ -18,7 +18,8 @@ add_test(NAME setr_inspect_test COMMAND setr_inspect_test)
 find_package(Threads REQUIRED)
 add_executable(setr_host_test host_test.cpp
     ../../apps/inspect/inspect.cpp
-    ../../apps/inspect/host.cpp)
+    ../../apps/inspect/host.cpp
+    ../../apps/inspect/text_utils.cpp)
 target_include_directories(setr_host_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../apps/inspect)
 target_link_libraries(setr_host_test PRIVATE

@@ -750,8 +750,9 @@ void run_missing_root_row() {
           "missing root row must be called out", "corrupt missing root");
 }
 
-// Group B3 — an edge to a missing node must throw std::out_of_range from the
-// walk, not walk on silently.
+// Group B3 — an edge to a missing node must throw std::out_of_range at LOAD
+// time (load_tree translates stored ids and fails fast on a dangling
+// reference), not load a tree with a dangling child for the walk to trip over.
 void run_out_of_bounds_child() {
     const TempDb db;
     {
@@ -763,15 +764,13 @@ void run_out_of_bounds_child() {
     }
 
     store::SqliteTreeStore store(db.path);
-    const core::Tree loaded = store.load_tree();
     bool threw_out_of_range = false;
     try {
-        (void)inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+        (void)store.load_tree();
     } catch (const std::out_of_range &) {
         threw_out_of_range = true;
     }
-    CHECK(threw_out_of_range,
-          "an edge to a missing node must throw std::out_of_range from the walk",
+    CHECK(threw_out_of_range, "an edge to a missing node must throw std::out_of_range at load",
           "corrupt oob child");
 }
 

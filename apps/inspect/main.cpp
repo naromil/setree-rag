@@ -26,11 +26,10 @@ std::string usage_text();
 
 namespace {
 
-// The store's pinned "no nodes" message (SqliteTreeStore::load_tree,
-// sqlite_tree_store.cpp) — a fresh database is a legal empty tree; anything
-// else rethrows and fails fast.
-constexpr const char *kEmptyStoreMessage =
-    "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
+// Use the store's pinned empty-store message (SqliteTreeStore::load_tree) — a
+// fresh database is a legal empty tree; anything else rethrows and fails fast.
+// The constant lives in setr/store/sqlite_tree_store.hpp (the ONE source of truth)
+// and is referenced via store::kEmptyStoreMessage below.
 
 // Signal flag: written ONLY by the async-signal-safe handler below (no
 // close(), no I/O — nothing else), read by the server's run() loop.
@@ -52,7 +51,7 @@ std::function<Inspection()> make_build_inspection(const Options &opts, bool root
         try {
             tree = store.load_tree();
         } catch (const std::exception &e) {
-            if (std::strcmp(e.what(), kEmptyStoreMessage) != 0) {
+            if (std::strcmp(e.what(), store::kEmptyStoreMessage) != 0) {
                 throw;
             }
             // Empty store: load_inspection below yields a well-formed empty
@@ -158,7 +157,7 @@ int run(int argc, char **argv) {
         try {
             tree = store.load_tree();
         } catch (const std::exception &e) {
-            if (std::strcmp(e.what(), kEmptyStoreMessage) == 0) {
+            if (std::strcmp(e.what(), store::kEmptyStoreMessage) == 0) {
                 fputs("empty tree\n", stdout);
                 return 0;
             }

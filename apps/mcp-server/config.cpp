@@ -44,6 +44,13 @@ ServerConfig load_config_file(const std::filesystem::path &path) {
     json doc;
     try {
         in >> doc;
+        // Strict trailing-garbage check: `in >> doc` skips leading whitespace and
+        // parses one JSON value, but ignores anything after it. A stray token
+        // after the object must fail the boot like an unknown key does.
+        char trailing = '\0';
+        if (in >> trailing) {
+            config_error(path, "trailing garbage after JSON value");
+        }
     } catch (const json::parse_error &ex) {
         config_error(path, std::string("JSON parse error: ") + ex.what());
     } catch (const json::out_of_range &ex) {

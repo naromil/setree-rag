@@ -8,7 +8,7 @@
 
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/insert_leaf.hpp"
-
+#include "setr/store/store_helpers.hpp"
 namespace setr::app {
 
 MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &embedder,
@@ -59,7 +59,7 @@ void MaintenanceWorker::request_maintain() {
 
 bool MaintenanceWorker::is_idle() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return queue_.empty() && !draining_;
+    return queue_.empty() && !draining_ && !maintenance_requested_;
 }
 
 void MaintenanceWorker::stop() {
@@ -67,6 +67,10 @@ void MaintenanceWorker::stop() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stop_) {
             return;  // idempotent: a second stop is a no-op
+        }
+        if (!queue_.empty() || maintenance_requested_) {
+            std::fprintf(stderr, "MaintenanceWorker::stop: dropping %zu queued mutation(s)%s\n",
+                         queue_.size(), maintenance_requested_ ? " with pending maintenance" : "");
         }
         stop_ = true;
     }
@@ -124,26 +128,15 @@ std::size_t MaintenanceWorker::drain_once() {
             continue;
         }
         if (std::holds_alternative<ResetMutation>(mutation)) {
-            // Destructive reset, mirroring the reset tool handler's sequence:
-            // close, remove the sidecars FIRST and the db LAST (so any real
-            // failure leaves the old db intact for reopen), then reopen a fresh
-            // empty store and replace the tree with the empty arena. The worker
-            // holds tree_mutex_ for the whole drain, so no reader observes a
-            // half-reset state. The common baseline reload below picks up the
-            // fresh store's (1.0, 1.0) defaults.
+            // Destructive reset — the canonical close → remove sidecars → remove
+            // db → reopen sequence shared with the reset tool handler
+            // (the sidecar list is the ONE list in setr/store/store_helpers.hpp,
+            // the helper there is the single source of truth).
             try {
                 store_.close();
-                for (const std::string_view suffix : {"-wal", "-shm", "-journal"}) {
-                    std::error_code remove_ec;
-                    std::filesystem::remove(store_.db_path().string() + std::string(suffix),
-                                            remove_ec);
-                    if (remove_ec) {
-                        store_.reopen();
-                        throw std::runtime_error(
-                            "MaintenanceWorker: reset failed to remove sidecar " +
-                            store_.db_path().string() + std::string(suffix) + ": " +
-                            remove_ec.message());
-                    }
+                if (const std::optional<std::string> error =
+                        store::remove_store_sidecars(store_, "MaintenanceWorker: reset")) {
+                    throw std::runtime_error(*error);
                 }
                 std::error_code db_remove_ec;
                 std::filesystem::remove(store_.db_path(), db_remove_ec);
@@ -167,6 +160,13 @@ std::size_t MaintenanceWorker::drain_once() {
             if (llm_ == nullptr) {
                 throw std::logic_error(
                     "MaintenanceWorker: build mutation requires a configured TargetLLM");
+            }
+            // BUG5: re-check emptiness at apply time — a queued build wipes
+            // already-acked inserts (build_tree replace-all save). If the tree is
+            // no longer empty when this mutation drains, skip the build.
+            if (!tree_.empty()) {
+                throw std::logic_error(
+                    "MaintenanceWorker: build mutation skipped — tree is not empty at apply time");
             }
             std::vector<maintain::LeafInput> leaves;
             leaves.reserve(build.assertions.size());
@@ -235,7 +235,9 @@ void MaintenanceWorker::run_loop() {
         if (stop_) {
             return;
         }
-        maintenance_requested_ = false;
+        // drain_once owns clearing maintenance_requested_ (it snapshots the flag
+        // under the mutex): a pre-clear here would eat the very request that woke
+        // the loop, so request_maintain with an empty queue would never run a pass.
         lock.unlock();
         drain_once();
         lock.lock();

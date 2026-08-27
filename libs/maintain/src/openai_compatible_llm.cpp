@@ -25,6 +25,7 @@
 #include "setr/maintain/openai_compatible_llm.hpp"
 
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -33,7 +34,6 @@
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
-
 namespace setr::maintain {
 namespace {
 
@@ -73,9 +73,15 @@ ThreadLocalCurlContext &thread_curl_context() {
 }
 
 // curl write callback: appends every received chunk to the scratch response buffer.
-std::size_t on_write(char *data, std::size_t size, std::size_t nmemb, void *userdata) {
+// noexcept — std::string::append can throw; catch and return 0 to signal curl failure
+// without propagating an exception across the C callback boundary (UB otherwise).
+std::size_t on_write(char *data, std::size_t size, std::size_t nmemb, void *userdata) noexcept {
     auto *buf = static_cast<std::string *>(userdata);
-    buf->append(data, size * nmemb);
+    try {
+        buf->append(data, size * nmemb);
+    } catch (...) {
+        return 0;
+    }
     return size * nmemb;
 }
 
@@ -123,14 +129,14 @@ std::string describe_failure(CURLcode result, long http_code, const std::string 
 }
 
 void sleep_backoff(int retry_number) {
+    // retry_number < 1 is unreachable: callers only pass `attempt` (1..max_attempts-1).
+    assert(retry_number >= 1 && "sleep_backoff: retry_number must be >= 1");
     if (retry_number < 1) {
-        throw std::logic_error("OpenAiCompatibleLlm::sleep_backoff called with retry_number " +
-                               std::to_string(retry_number) + " (expected >= 1)");
+        return;
     }
     const std::size_t idx = (retry_number <= 3) ? static_cast<std::size_t>(retry_number - 1) : 2;
     std::this_thread::sleep_for(std::chrono::milliseconds(kBackoffMs[idx]));
 }
-
 // RAII for a curl_slist header chain: freed on scope exit whether complete() returns
 // or throws, so no manual free is needed on any path.
 struct CurlSlistGuard {
@@ -270,7 +276,10 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams &params) const {
                                  std::to_string(attempt) +
                                  " attempt(s): " + describe_failure(result, http_code, excerpt));
     }
-    throw std::logic_error("OpenAiCompatibleLlm::complete retry loop fell through");
+    // Unreachable: every path in the loop either returns or throws. Keep assert for
+    // debug builds; terminate in release if ever reached.
+    assert(false && "OpenAiCompatibleLlm::complete retry loop fell through");
+    std::terminate();
 }
 
 }  // namespace setr::maintain

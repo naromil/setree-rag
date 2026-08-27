@@ -26,7 +26,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -138,6 +140,7 @@ class FakeLLM : public maintain::TargetLLM {
         std::lock_guard<std::mutex> lock(requests_mutex_);
         requests_.push_back(params);
         const std::size_t i = call_count_++;
+        calls_cv_.notify_all();
         if (i < script_.size() && script_[i] == kThrowSentinel) {
             throw std::runtime_error("simulated transport failure");
         }
@@ -148,11 +151,20 @@ class FakeLLM : public maintain::TargetLLM {
 
     std::size_t call_count() const { return call_count_.load(); }
 
+    // Blocking wait until at least `n` completions have been made, bounded by
+    // `timeout` (false on timeout). The real-thread test observes the pass this
+    // way — deterministic, no wall-clock polling.
+    bool wait_for_calls(std::size_t n, std::chrono::milliseconds timeout) const {
+        std::unique_lock<std::mutex> lock(requests_mutex_);
+        return calls_cv_.wait_for(lock, timeout, [&] { return call_count_ >= n; });
+    }
+
   private:
     std::vector<std::string> script_;
     mutable std::atomic<std::size_t> call_count_{0};
     mutable std::vector<maintain::ChatParams> requests_;
     mutable std::mutex requests_mutex_;
+    mutable std::condition_variable calls_cv_;
 };
 
 // A unique temp db path under the system temp dir; removed on destruction (mirrors
@@ -384,6 +396,58 @@ void run_request_maintain_forces_pass() {
 }
 
 // -----------------------------------------------------------------------------------
+// (5b) request_maintain runs a pass on the REAL worker thread with an empty queue
+// -----------------------------------------------------------------------------------
+
+void run_request_maintain_runs_pass_on_thread() {
+    // Regression for the run_loop pre-clear bug: run_loop used to clear
+    // maintenance_requested_ BEFORE drain_once() snapshots it, so the very
+    // request that woke the loop was lost — request_maintain with an empty
+    // queue never ran a pass. drain_once alone was always correct (the
+    // direct-drive tests above cannot see the bug), so this test drives the
+    // real thread. The tree has an ANTI-ALIGNED root: own_embedding (-1,0)
+    // against children (2,0)+(0,1), so fidelity(R) = (1,1) and faithfulness =
+    // cos((-1,0), (-1,0)+(1,1)) = cos((-1,0), (0,1)) = 0 < threshold 60 — the
+    // pass MUST re-summarize R on any tree state (no baseline or
+    // component-size gating involved), so the FakeLLM call count is the
+    // observable that a pass actually ran. The 10s bound only fires under the
+    // bug (no pass ever runs); with the fix the fake answers instantly and the
+    // pass completes in milliseconds.
+    WorkerFixture fx(/*engage_llm=*/true, {"bad1", "bad2"});
+    core::Tree t;
+    core::Node p;
+    p.text = "P";
+    p.is_leaf = false;
+    p.own_embedding = make_emb({-1.0F, 0.0F});
+    t.add_node(std::move(p));  // id 0
+    core::Node l1;
+    l1.text = "L1 fact";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({2.0F, 0.0F});
+    t.add_node(std::move(l1));  // id 1
+    core::Node l2;
+    l2.text = "L2 fact";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({0.0F, 1.0F});
+    t.add_node(std::move(l2));  // id 2
+    t.node(0).child_ids = {1, 2};
+    t.set_root(0);
+    core::compute_fidelity_loss(t, kDim);
+    core::compute_subtree_depths(t);
+    fx.store.save_tree(t);
+    fx.tree = fx.store.load_tree();
+
+    fx.worker->start();
+    fx.worker->request_maintain();
+    const bool reached = fx.llm->wait_for_calls(1, std::chrono::seconds(10));
+    CHECK(reached && fx.llm->call_count() >= 1,
+          "request_maintain must run a maintenance pass on the worker thread even "
+          "with an empty queue",
+          "thread request maintain");
+    fx.worker->stop();
+}
+
+// -----------------------------------------------------------------------------------
 // (6) stop terminates the loop
 // -----------------------------------------------------------------------------------
 
@@ -601,6 +665,7 @@ int main() {
     run_drain_runs_maintain();
     run_drain_coalesces_burst();
     run_request_maintain_forces_pass();
+    run_request_maintain_runs_pass_on_thread();
     run_stop_terminates_loop();
     run_calib_reloaded_after_drain();
     run_failure_isolation();

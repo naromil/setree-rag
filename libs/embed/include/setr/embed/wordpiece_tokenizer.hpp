@@ -20,7 +20,7 @@ namespace setr::embed {
 // is const and thread-safe — concurrent reads only touch the read-only vocab_.
 class WordPieceTokenizer {
   public:
-    // Special token IDs (constant for any BERT-uncased vocab, verified at load).
+    // Special token IDs (constant for this vocab; ctor verifies the mapping).
     static constexpr std::int32_t kPadId = 0;
     static constexpr std::int32_t kUnkId = 100;
     static constexpr std::int32_t kClsId = 101;
@@ -40,11 +40,6 @@ class WordPieceTokenizer {
     // overflow is discarded (BertTokenizer's right/longest_first truncation
     // degrades to right truncation for a single sentence).
     std::vector<std::int32_t> encode(std::string_view text, std::size_t max_length = 256) const;
-
-    // True if the token id is a WordPiece continuation (starts with "##").
-    static bool is_continuation(std::string_view token) {
-        return token.size() >= 2 && token[0] == '#' && token[1] == '#';
-    }
 
   private:
     // BasicTokenizer pass: clean text, add spaces around CJK, lowercase, split

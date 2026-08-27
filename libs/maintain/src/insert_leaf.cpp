@@ -18,7 +18,9 @@ namespace setr::maintain {
 
 namespace {
 
-// True when `text` is empty or made up solely of whitespace chars.
+// Canonical blank predicate — keep byte-identical across
+// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
+// apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
 bool is_blank(std::string_view text) {
     for (const char c : text) {
         if (!std::isspace(static_cast<unsigned char>(c))) {
@@ -32,9 +34,9 @@ bool is_blank(std::string_view text) {
     throw std::logic_error(message);
 }
 
-// A node whose own_embedding is missing/wrong-dimension is unrepresentable in the
-// fidelity arithmetic (design decision (B): every embedding is read from stored
-// state). Reject it the moment it would participate in any computation.
+// Canonical embedding guard — keep structure byte-identical across
+// insert_leaf.cpp / summarize_draft.cpp / component_rebuild.cpp (the
+// message prefix is caller-specific, the two checks are the shared shape).
 void require_own_embedding(const setr::core::Node &node, std::size_t d_emb, const char *role) {
     if (node.own_embedding.values.empty()) {
         malformed(std::string("insert_leaf: ") + role + " id=" + std::to_string(node.id) +
@@ -45,79 +47,6 @@ void require_own_embedding(const setr::core::Node &node, std::size_t d_emb, cons
                   " own_embedding dimension " + std::to_string(node.own_embedding.values.size()) +
                   " != d_emb=" + std::to_string(d_emb));
     }
-}
-
-// Linear parent lookup: Tree has no parent pointer, so scan child_ids.
-// Must scan only reachable nodes (collect_all_ids) — tree.size() is not the
-// maximum NodeId when the arena contains dead (unreachable) nodes after a
-// component rebuild, and iterating 0..size()-1 would miss high IDs or hit dead
-// slots. Throws logic_error when no parent exists (corrupt or leaf==root).
-[[maybe_unused]] setr::core::NodeId find_parent_of(const setr::core::Tree &tree,
-                                                   setr::core::NodeId child) {
-    const std::vector<setr::core::NodeId> ids = setr::core::collect_all_ids(tree);
-    for (const setr::core::NodeId cand : ids) {
-        if (cand == child) {
-            continue;
-        }
-        const setr::core::Node &node = tree.node(cand);
-        for (const setr::core::NodeId cid : node.child_ids) {
-            if (cid == child) {
-                return cand;
-            }
-        }
-    }
-    malformed("insert_leaf: parent of leaf id=" + std::to_string(child) +
-              " not found (corrupt tree or leaf is root)");
-    return 0;  // unreachable
-}
-
-// Ancestor chain from `start` up to `root` inclusive, returned root-first.
-// Throws on cycle or when a link is missing.
-// Builds a single child→parent map in O(N) from the reachable set, then walks
-// O(depth). The previous version called find_parent_of() per level → O(depth·N).
-[[maybe_unused]] std::vector<setr::core::NodeId> ancestors_to_root(const setr::core::Tree &tree,
-                                                                   setr::core::NodeId start) {
-    const std::vector<setr::core::NodeId> ids = setr::core::collect_all_ids(tree);
-    std::unordered_map<setr::core::NodeId, setr::core::NodeId> parent_of;
-    parent_of.reserve(ids.size() * 2);
-    for (const setr::core::NodeId pid : ids) {
-        for (const setr::core::NodeId cid : tree.node(pid).child_ids) {
-            // First parent wins; duplicate child edges would be a corrupt tree but
-            // retaining the first keeps the error deterministic. A real multi-parent
-            // check could throw, but insert only needs one valid parent path.
-            parent_of.try_emplace(cid, pid);
-        }
-    }
-
-    std::vector<setr::core::NodeId> chain;
-    chain.reserve(16);
-    std::unordered_set<setr::core::NodeId> seen;
-    seen.reserve(16);
-    const setr::core::NodeId root = tree.root();
-    setr::core::NodeId cur = start;
-    chain.push_back(cur);
-    seen.insert(cur);
-    const std::size_t limit = ids.size() + 1;
-    while (cur != root) {
-        if (chain.size() > limit) {
-            malformed("insert_leaf: cyclic child pointer — ancestor walk exceeded tree size");
-        }
-        const auto it = parent_of.find(cur);
-        if (it == parent_of.end()) {
-            malformed("insert_leaf: parent of node id=" + std::to_string(cur) +
-                      " not found (corrupt tree or node is root)");
-        }
-        const setr::core::NodeId parent = it->second;
-        if (!seen.insert(parent).second) {
-            malformed("insert_leaf: cyclic child pointer — ancestor walk re-visited id=" +
-                      std::to_string(parent));
-        }
-        chain.push_back(parent);
-        cur = parent;
-    }
-    // chain is [start, ..., root]; reverse to root-first (descent_path convention).
-    std::vector<setr::core::NodeId> root_first(chain.rbegin(), chain.rend());
-    return root_first;
 }
 
 }  // namespace
@@ -183,7 +112,6 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
             }
         }
 
-        const setr::core::Embedding new_emb_wrapped{emb};
         setr::core::NodeId best_leaf = std::numeric_limits<setr::core::NodeId>::max();
         float best_similarity = std::numeric_limits<float>::lowest();
         for (const setr::core::NodeId id : ids) {
@@ -192,7 +120,7 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
                 continue;
             }
             require_own_embedding(node, d_emb, "leaf candidate");
-            const float s = setr::core::cosine_similarity(new_emb_wrapped, node.own_embedding);
+            const float s = setr::core::cosine_similarity(leaf_embedding, node.own_embedding);
             if (s > best_similarity || (s == best_similarity && id < best_leaf)) {
                 best_similarity = s;
                 best_leaf = id;
@@ -243,11 +171,7 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
                           " (got " + std::to_string(anc_node.fidelity.size()) + ")");
             }
         }
-        const std::size_t limit = ids.size() + 1;
         while (cur != root) {
-            if (root_first.size() > limit) {
-                malformed("insert_leaf: cyclic child pointer — ancestor walk exceeded tree size");
-            }
             const auto it = parent_of.find(cur);
             if (it == parent_of.end()) {
                 malformed("insert_leaf: parent of node id=" + std::to_string(cur) +
@@ -277,37 +201,26 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     }
 
     // Create the new leaf node (its own_embedding is the boundary-embedded
-    // vector; a fresh leaf carries zero fidelity/loss by the DP's definition).
+    // vector; a fresh leaf carries zero fidelity/loss by the DP's definition —
+    // empty fidelity = zero contribution (PERF 5)).
     setr::core::Node leaf;
     leaf.text = std::string(assertion_text);
     leaf.is_leaf = true;
     leaf.own_embedding = leaf_embedding;
-    leaf.fidelity = std::vector<float>(d_emb, 0.0F);
+    leaf.fidelity.clear();
     leaf.loss = 0.0F;
     const setr::core::NodeId leaf_id = tree.add_node(std::move(leaf));
 
     // Attach the new leaf as a sibling of the most similar leaf (same parent).
     tree.node(accepting_parent).child_ids.push_back(leaf_id);
 
-    // Propagate fidelity/loss to the root (PD1) via the canonical Subtree-scope DP
-    // (core::compute_subtree_fidelity_loss, ADR-0015) along the affected chain —
-    // [accepting_parent, ..., root] in forward order = bottom-up. This is
-    // semantically incremental (only the affected chain is guaranteed fresh), NOT
-    // a node-count saving: the root call subsumes the whole tree, and intermediate
-    // chain subtrees are recomputed inside their ancestor calls. Correctness holds
-    // (bit-identical to the whole-tree result for the affected nodes) because the
-    // Subtree DP shares the ONE canonical ADR-0003 §3-§4 recurrence — no
-    // maintain-side copy of the math (ADR-0018 §7, ADR-0015).
-    //
-    // NOTE (M16): the path-local recompute no longer validates OFF-PATH nodes — a
-    // corrupt off-path node goes undetected at insert time (the whole-tree DP would
-    // have thrown). Inherent to ADR-0018 §7. On-path leaf children validation
-    // happens via the global leaf scan + ancestor chain checks above.
     std::vector<setr::core::NodeId> affected_path(descent_path.rbegin(), descent_path.rend());
-    for (const setr::core::NodeId id : affected_path) {
-        setr::core::compute_subtree_fidelity_loss(tree, id, d_emb);
-    }
-
+    // One whole-tree DP pass is faster than the previous O(depth*N) "incremental"
+    // chain (each ancestor re-walked its subtree; root subsumes the whole tree) and
+    // re-validates off-path nodes (fixing the M16 regression where off-path
+    // corruption went undetected). The single pass shares the canonical ADR-0003
+    // recurrence — no maintain-side math copy.
+    setr::core::compute_fidelity_loss(tree, d_emb);
     // The arena shape changed (a new leaf edge), so every node's subtree_depth is
     // stale; recompute it with the same canonical whole-tree pass. Depths are pure
     // structure (no embedder), so this second pass is cheap.

@@ -22,19 +22,19 @@ float Embedding::dot(const Embedding &rhs) const {
     if (values.size() != rhs.values.size()) {
         throw std::invalid_argument("Embedding::dot: dimension mismatch");
     }
-    float acc = 0.0F;
+    double acc = 0.0;
     for (std::size_t i = 0; i < values.size(); ++i) {
-        acc += values[i] * rhs.values[i];
+        acc += static_cast<double>(values[i]) * static_cast<double>(rhs.values[i]);
     }
-    return acc;
+    return static_cast<float>(acc);
 }
 
 float Embedding::norm_squared() const {
-    float acc = 0.0F;
+    double acc = 0.0;
     for (float value : values) {
-        acc += value * value;
+        acc += static_cast<double>(value) * static_cast<double>(value);
     }
-    return acc;
+    return static_cast<float>(acc);
 }
 
 float cosine_similarity(const Embedding &a, const Embedding &b) {

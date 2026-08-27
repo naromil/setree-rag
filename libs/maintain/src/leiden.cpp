@@ -161,12 +161,15 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
 // Connectivity of the induced subgraph of `verts` (local indices into the local
 // adjacency) after removing `exclude` (also a local index, a member of verts).
 // True when the remaining vertices are all in one component (or at most one
-// remains).
+// remains). Scratch buffers `in_set`, `seen`, `stack` are reused across calls
+// (PERF 8) to avoid per-candidate allocation.
 bool connected_without(const std::vector<std::vector<std::size_t>> &adj,
-                       const std::vector<std::size_t> &verts, std::size_t exclude) {
-    std::vector<bool> in_set(adj.size(), false);
+                       const std::vector<std::size_t> &verts, std::size_t exclude,
+                       std::vector<char> &in_set, std::vector<char> &seen,
+                       std::vector<std::size_t> &stack) {
+    std::fill(in_set.begin(), in_set.end(), 0);
     for (const std::size_t v : verts) {
-        in_set[v] = true;
+        in_set[v] = 1;
     }
     std::size_t start = 0;
     while (start < verts.size() && verts[start] == exclude) {
@@ -178,10 +181,10 @@ bool connected_without(const std::vector<std::vector<std::size_t>> &adj,
     if (start >= verts.size()) {
         return true;
     }
-    std::vector<bool> seen(adj.size(), false);
-    std::vector<std::size_t> stack;
+    std::fill(seen.begin(), seen.end(), 0);
+    stack.clear();
     stack.push_back(verts[start]);
-    seen[verts[start]] = true;
+    seen[verts[start]] = 1;
     std::size_t count = 0;
     while (!stack.empty()) {
         const std::size_t u = stack.back();
@@ -191,13 +194,12 @@ bool connected_without(const std::vector<std::vector<std::size_t>> &adj,
             if (!in_set[nb] || nb == exclude || seen[nb]) {
                 continue;
             }
-            seen[nb] = true;
+            seen[nb] = 1;
             stack.push_back(nb);
         }
     }
     return count == verts.size() - 1;
 }
-
 // Refinement phase: within each coarse community, constrained local moving on
 // the induced subgraph (vertices start in their own sub-community and cannot
 // leave the coarse community). A vertex is not moved out of its sub-community
@@ -293,6 +295,14 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
             }
         }
         if (m > 0.0F) {
+            // Reusable scratch buffers for connectivity checks (PERF 8): avoid
+            // O(sz) allocation per candidate move.
+            std::vector<char> in_set(sz, 0);
+            std::vector<char> seen(sz, 0);
+            std::vector<std::size_t> conn_stack;
+            conn_stack.reserve(sz);
+            std::vector<std::size_t> cur_members;
+            cur_members.reserve(sz);
             for (int pass = 0; pass < 128; ++pass) {
                 bool any_move = false;
                 for (std::size_t i = 0; i < sz; ++i) {
@@ -319,13 +329,14 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
                         if (gain <= best_gain) {
                             continue;
                         }
-                        std::vector<std::size_t> cur_members;
+                        cur_members.clear();
                         for (std::size_t j = 0; j < sz; ++j) {
                             if (sub[j] == cur) {
                                 cur_members.push_back(j);
                             }
                         }
-                        if (cur_members.size() > 1 && !connected_without(ln, cur_members, i)) {
+                        if (cur_members.size() > 1 &&
+                            !connected_without(ln, cur_members, i, in_set, seen, conn_stack)) {
                             continue;  // would disconnect: i stays
                         }
                         best = c;

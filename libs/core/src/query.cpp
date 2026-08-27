@@ -21,6 +21,11 @@ TreeCover retrieve(const Tree &tree, const Embedder &embedder, const Calibration
     if (prompt.empty()) {
         throw std::invalid_argument("retrieve: prompt must not be empty");
     }
+    // Cheap early exits before the ONNX prompt embedding (PERF 3): max_tokens==0 and
+    // empty tree never need an embedding and are the common degenerate paths.
+    if (max_tokens == 0 || tree.empty()) {
+        return {};
+    }
 
     const std::size_t d_emb = embedder.dim();
     Embedding q_unit = embedder.embed_normalized(prompt);
