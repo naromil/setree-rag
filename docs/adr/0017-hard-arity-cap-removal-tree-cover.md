@@ -1,6 +1,6 @@
 # ADR-0017: Hard Arity Cap Removal — Tree Cover, Global Heap Retrieval, Carry Model
 
-**Status:** Accepted
+**Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration** — `loss_baseline` normalization retired; capability `β·per_level_loss` raw (see ADR-0023).
 **Date:** 2026-08-17
 **Source:** Grilling session — Hard Arity Cap Removal (Q1–Q11)
 **Amends:** ADR-0002 §2 (tree cut → tree cover), ADR-0004 §2b (arity cap removed), ADR-0006 §1 (per-child capability formula)

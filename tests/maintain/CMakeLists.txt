@@ -70,19 +70,6 @@ setr_configure_target(setr_maintain_thread_pool_test)
 add_test(NAME setr_maintain_thread_pool_test COMMAND
     setr_maintain_thread_pool_test)
 
-# The ADR-0021 component-rebuild test (structural phase): the loss-leg component
-# scan and the per-component rebuild (partition equality with the shared
-# cluster_hierarchy primitive, P-as-rebuilt-root, below-floor skip, WholeTree-scope
-# ancestor fidelity, fail-fast guards). Pure arithmetic + fake embedder/LLM
-# doubles — setr_maintain only, no store.
-add_executable(setr_maintain_component_rebuild_test component_rebuild_test.cpp)
-target_link_libraries(setr_maintain_component_rebuild_test PRIVATE setr_maintain)
-set_target_properties(setr_maintain_component_rebuild_test PROPERTIES
-    OUTPUT_NAME "setr-maintain-component-rebuild-test")
-setr_configure_target(setr_maintain_component_rebuild_test)
-add_test(NAME setr_maintain_component_rebuild_test COMMAND
-    setr_maintain_component_rebuild_test)
-
 # The ADR-0021 whole-tree fidelity re-summarization leg (Phase 3): the
 # fidelity-leg gate, leaf-parent handling, per-node error isolation, and the
 # stale-ancestor case. Pure arithmetic + fake embedder/LLM doubles —
@@ -123,3 +110,12 @@ set_target_properties(setr_maintain_maintenance_pass_test PROPERTIES
 setr_configure_target(setr_maintain_maintenance_pass_test)
 add_test(NAME setr_maintain_maintenance_pass_test COMMAND
     setr_maintain_maintenance_pass_test)
+
+# The ADR-0023 incremental HIT-oracle rebuild test (G1 patching, HierarchyState
+# oracle, faithfulness-gated reuse) — replaces component_rebuild_test (now git-rm'd).
+add_executable(setr_maintain_incremental_rebuild_test incremental_rebuild_test.cpp)
+target_link_libraries(setr_maintain_incremental_rebuild_test PRIVATE setr_maintain setr_store)
+set_target_properties(setr_maintain_incremental_rebuild_test PROPERTIES
+    OUTPUT_NAME "setr-maintain-incremental-rebuild-test")
+setr_configure_target(setr_maintain_incremental_rebuild_test)
+add_test(NAME setr_maintain_incremental_rebuild_test COMMAND setr_maintain_incremental_rebuild_test)

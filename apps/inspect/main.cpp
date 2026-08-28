@@ -41,7 +41,7 @@ void handle_signal(int /*signum*/) {
 
 // Builds the Inspection snapshot from the store: read-only open, load_tree
 // (the empty-store message becomes a VALID EMPTY Inspection, not an error),
-// then calibration baselines, then the inspection walk. Boot and POST
+// then the inspection walk. Boot and POST
 // /api/reload share this single closure so their semantics are identical.
 std::function<Inspection()> make_build_inspection(const Options &opts, bool root_row_present) {
     return [db_path = opts.db_path, root_row_present]() -> Inspection {
@@ -59,8 +59,7 @@ std::function<Inspection()> make_build_inspection(const Options &opts, bool root
             // an empty tree (verified empirically in the smoke test).
         }
 
-        const float loss_baseline = store.load_calibration_baselines();
-        return load_inspection(tree, loss_baseline, /*wanted=*/std::nullopt, root_row_present);
+        return load_inspection(tree, /*wanted=*/std::nullopt, root_row_present);
     };
 }
 
@@ -164,10 +163,7 @@ int run(int argc, char **argv) {
             throw;
         }
 
-        const float loss_baseline = store.load_calibration_baselines();
-
-        const Inspection ins =
-            load_inspection(tree, loss_baseline, opts.node_id, pr.root_row_present);
+        const Inspection ins = load_inspection(tree, opts.node_id, pr.root_row_present);
 
         if (opts.json) {
             fputs(format_json(ins, opts.full_vectors, opts.node_id).c_str(), stdout);

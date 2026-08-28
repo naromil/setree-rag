@@ -1,10 +1,10 @@
 # ADR-0005: Maintenance State-Machine, Offset-Aware Summarizer Template, and Query-Time Latency Budget
 
-**Status:** Accepted
+**Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration** — `loss_baseline`/`fidelity_baseline`/`refresh_baselines` retired; `HierarchyState` persisted atomically (see ADR-0023).
 **Date:** 2026-07-31
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
 **Amends:** ADR-0004 §3c (re-cluster authority tightened to RC4 state-machine)
-**Amended by:** ADR-0017 (RC4 arity-anomaly trigger T4 removed); ADR-0021 (RC4 re-cluster authority superseded by the event-driven component rebuild).
+**Amended by:** ADR-0017 (RC4 arity-anomaly trigger T4 removed); ADR-0021 (RC4 re-cluster authority superseded by the event-driven component rebuild); **ADR-0023 (baseline calibration & HIT oracle)**.
 **Resolves:** ADR-0004 Open Question "Propagation depth cap" (PD1 — propagate to root)
 
 ## Context

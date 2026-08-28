@@ -2,10 +2,12 @@
 
 #include "setr/core/tree_node.hpp"
 #include "setr/core/tree_walk.hpp"
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -20,8 +22,8 @@ using setr::core::collect_all_ids;
 using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
-
 constexpr std::size_t kU64Bytes = 8;
+constexpr std::size_t kU32Bytes = 4;
 constexpr std::size_t kF32Bytes = 4;
 
 // ---------------------------------------------------------------------------
@@ -143,12 +145,19 @@ std::vector<std::byte> serialize_floats(const std::vector<float> &floats) {
     append_floats(out, floats);
     return out;
 }
-
 // Little-endian scalar readers. `p` points at the LSB-first bytes.
 std::uint64_t read_u64(const std::byte *p) {
     std::uint64_t v = 0;
     for (int i = 7; i >= 0; --i) {
         v = (v << 8) | static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[i]));
+    }
+    return v;
+}
+
+std::uint32_t read_u32(const std::byte *p) {
+    std::uint32_t v = 0;
+    for (int i = 3; i >= 0; --i) {
+        v = (v << 8) | static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[i]));
     }
     return v;
 }
@@ -163,6 +172,13 @@ float read_f32(const std::byte *p) {
     return f;
 }
 
+void append_u32(std::vector<std::byte> &out, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+        out.push_back(static_cast<std::byte>(v & 0xFFu));
+        v >>= 8;
+    }
+}
+
 // Bounds-checked cursor over a blob; every unterminated/invalid field fails fast.
 class BlobReader {
   public:
@@ -173,6 +189,13 @@ class BlobReader {
         require(kU64Bytes);
         const std::uint64_t v = read_u64(data_ + pos_);
         pos_ += kU64Bytes;
+        return v;
+    }
+
+    std::uint32_t take_u32() {
+        require(kU32Bytes);
+        const std::uint32_t v = read_u32(data_ + pos_);
+        pos_ += kU32Bytes;
         return v;
     }
 
@@ -213,8 +236,100 @@ class BlobReader {
     const char *what_;
 };
 
-}  // namespace
+// ---------------------------------------------------------------------------
+// HierarchyState serialization — little-endian, deterministic.
+// community_assignment: u64 LE count, then count * u32 LE (community ids).
+// knn_adjacency: u64 LE N (vertices), then for each u: u32 LE count, then
+//   count * (u32 LE v, f32 LE w) pairs. Both N and per-vertex lists are sorted
+std::vector<std::byte> serialize_community_assignment(const std::vector<std::size_t> &assignment) {
+    std::vector<std::byte> out;
+    append_u64(out, static_cast<std::uint64_t>(assignment.size()));
+    for (std::size_t c : assignment) {
+        if (c > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error("SqliteTreeStore: community id exceeds UINT32_MAX");
+        }
+        assert(c <= std::numeric_limits<std::uint32_t>::max());
+        append_u32(out, static_cast<std::uint32_t>(c));
+    }
+    return out;
+}
 
+std::vector<std::byte>
+serialize_knn_adjacency(const std::vector<std::vector<std::pair<std::size_t, float>>> &adj) {
+    std::vector<std::byte> out;
+    append_u64(out, static_cast<std::uint64_t>(adj.size()));
+    for (const auto &neighbors : adj) {
+        if (neighbors.size() > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::runtime_error("SqliteTreeStore: knn adjacency size exceeds UINT32_MAX");
+        }
+        append_u32(out, static_cast<std::uint32_t>(neighbors.size()));
+        for (const auto &pr : neighbors) {
+            if (pr.first > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::runtime_error("SqliteTreeStore: knn neighbor id exceeds UINT32_MAX");
+            }
+            assert(pr.first <= std::numeric_limits<std::uint32_t>::max());
+            append_u32(out, static_cast<std::uint32_t>(pr.first));
+            append_f32(out, pr.second);
+        }
+    }
+    return out;
+}
+
+std::vector<std::size_t> deserialize_community_assignment(const void *data, std::size_t len,
+                                                          const char *what) {
+    BlobReader r(data, len, what);
+    const std::uint64_t count = r.take_u64();
+    if (count > (1ULL << 28)) {
+        throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what +
+                                 ": implausible community count");
+    }
+    if (len >= 8 && count > (len - 8) / 4) {
+        throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what +
+                                 ": implausible community count");
+    }
+    std::vector<std::size_t> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (std::uint64_t i = 0; i < count; ++i) {
+        out.push_back(static_cast<std::size_t>(r.take_u32()));
+    }
+    return out;
+}
+
+std::vector<std::vector<std::pair<std::size_t, float>>>
+deserialize_knn_adjacency(const void *data, std::size_t len, const char *what) {
+    BlobReader r(data, len, what);
+    const std::uint64_t n = r.take_u64();
+    if (n > (1ULL << 28)) {
+        throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what +
+                                 ": implausible knn vertex count");
+    }
+    if (len >= 8 && n > (len - 8) / 4) {
+        throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what +
+                                 ": implausible knn vertex count");
+    }
+    std::vector<std::vector<std::pair<std::size_t, float>>> out;
+    out.reserve(static_cast<std::size_t>(n));
+    for (std::uint64_t u = 0; u < n; ++u) {
+        const std::uint32_t cnt = r.take_u32();
+        if (cnt > (1U << 28)) {
+            throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what +
+                                     ": implausible knn degree");
+        }
+        // Each neighbor is 8 bytes (u32 + f32); remaining bytes check via BlobReader will
+        // fail on truncated, but pre-check implausible degree vs remaining length.
+        std::vector<std::pair<std::size_t, float>> neighbors;
+        neighbors.reserve(cnt);
+        for (std::uint32_t k = 0; k < cnt; ++k) {
+            const std::uint32_t v = r.take_u32();
+            const float w = r.take_f32();
+            neighbors.emplace_back(static_cast<std::size_t>(v), w);
+        }
+        out.push_back(std::move(neighbors));
+    }
+    return out;
+}
+
+}  // namespace
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
@@ -301,12 +416,26 @@ void SqliteTreeStore::create_schema() {
         "  child_order INTEGER NOT NULL,"
         "  PRIMARY KEY(parent_id, child_id));"
         "CREATE TABLE IF NOT EXISTS root(node_id INTEGER NOT NULL);"
-        "CREATE TABLE IF NOT EXISTS calibration(key TEXT PRIMARY KEY, value REAL NOT NULL);";
+        "CREATE TABLE IF NOT EXISTS calibration(key TEXT PRIMARY KEY, value REAL NOT NULL);"
+        "CREATE TABLE IF NOT EXISTS hierarchy_state("
+        "  level INTEGER PRIMARY KEY,"
+        "  community_assignment BLOB NOT NULL,"
+        "  knn_adjacency BLOB NOT NULL,"
+        "  height INTEGER NOT NULL);";
     exec(schema, "create schema");
 }
 
 void SqliteTreeStore::save_tree(const Tree &tree) {
-    exec("BEGIN", "begin save_tree transaction");
+    // Atomic replacement: BEGIN IMMEDIATE + DELETE nodes/edges/root, then
+    // re-insert reachable nodes. This mirrors save_tree_with_hierarchy's
+    // transactional pattern (BEGIN IMMEDIATE for consistency) but intentionally
+    // leaves hierarchy_state untouched — it is stale after a plain save_tree.
+    // Callers that need atomic tree+hierarchy persistence must use
+    // save_tree_with_hierarchy, which replaces nodes/edges/root AND
+    // hierarchy_state in a single transaction. All DELETEs are unconditional —
+    // create_schema ensures the tables exist (no sqlite_master probe needed).
+    // save_tree does not touch hierarchy_state.
+    exec("BEGIN IMMEDIATE", "begin save_tree transaction");
     try {
         exec("DELETE FROM nodes", "clear nodes");
         exec("DELETE FROM edges", "clear edges");
@@ -497,77 +626,208 @@ Tree SqliteTreeStore::load_tree() const {
     return tree;
 }
 
-void SqliteTreeStore::save_calibration_baselines(float loss_baseline) {
-    exec("BEGIN", "begin save baselines transaction");
+void SqliteTreeStore::save_hierarchy_state(const setr::maintain::HierarchyState &state) {
+    exec("BEGIN IMMEDIATE", "begin save_hierarchy_state transaction");
+    try {
+        exec("DELETE FROM hierarchy_state", "clear hierarchy_state");
+        if (!state.levels.empty()) {
+            const char *insert =
+                "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height) "
+                "VALUES(?1, ?2, ?3, ?4)";
+            Prepared st(db_, insert, "insert hierarchy_state");
+            for (std::size_t lvl = 0; lvl < state.levels.size(); ++lvl) {
+                const auto &per = state.levels[lvl];
+                const std::vector<std::byte> ca =
+                    serialize_community_assignment(per.community_assignment);
+                const std::vector<std::byte> knn = serialize_knn_adjacency(per.knn_adjacency);
+                bind_int64(st.get(), 1, static_cast<std::int64_t>(lvl), "bind hierarchy level",
+                           db_);
+                bind_blob(st.get(), 2, ca, "bind community_assignment", db_);
+                bind_blob(st.get(), 3, knn, "bind knn_adjacency", db_);
+                bind_int64(st.get(), 4, static_cast<std::int64_t>(per.height),
+                           "bind hierarchy height", db_);
+                step_to_done(st.get(), "insert hierarchy_state", db_);
+            }
+        }
+        exec("COMMIT", "commit save_hierarchy_state transaction");
+    } catch (...) {
+        exec("ROLLBACK", "rollback save_hierarchy_state transaction");
+        throw;
+    }
+}
+
+setr::maintain::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
+    setr::maintain::HierarchyState out;
+    // If the table does not exist (legacy DB) return empty rather than throwing.
+    // Check via sqlite_master to avoid parsing error messages.
+    try {
+        const char *check =
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='hierarchy_state'";
+        Prepared st_check(db_, check, "check hierarchy_state table");
+        step_to_row(st_check.get(), "check hierarchy_state table", db_);
+        const std::int64_t exists = sqlite3_column_int64(st_check.get(), 0);
+        if (exists == 0) {
+            return out;
+        }
+    } catch (const std::runtime_error &e) {
+        std::string msg = e.what();
+        if (msg.find("no such table") != std::string::npos) {
+            return out;
+        }
+        throw;
+    }
+    try {
+        const char *select = "SELECT level, community_assignment, knn_adjacency, height FROM "
+                             "hierarchy_state ORDER BY level";
+        Prepared st(db_, select, "select hierarchy_state");
+        std::vector<setr::maintain::PerLevelHierarchyState> levels;
+        while (true) {
+            const int rc = sqlite3_step(st.get());
+            if (rc == SQLITE_DONE) {
+                break;
+            }
+            if (rc != SQLITE_ROW) {
+                throw_sqlite("select hierarchy_state", db_);
+            }
+            const std::int64_t lvl = sqlite3_column_int64(st.get(), 0);
+            const void *ca_data = sqlite3_column_blob(st.get(), 1);
+            const std::size_t ca_len = static_cast<std::size_t>(sqlite3_column_bytes(st.get(), 1));
+            const void *knn_data = sqlite3_column_blob(st.get(), 2);
+            const std::size_t knn_len = static_cast<std::size_t>(sqlite3_column_bytes(st.get(), 2));
+            const std::uint32_t height =
+                static_cast<std::uint32_t>(sqlite3_column_int64(st.get(), 3));
+            if (static_cast<std::size_t>(lvl) != levels.size()) {
+                throw std::runtime_error(
+                    "SqliteTreeStore: corrupt hierarchy_state: non-contiguous level " +
+                    std::to_string(lvl));
+            }
+            setr::maintain::PerLevelHierarchyState per;
+            per.community_assignment =
+                deserialize_community_assignment(ca_data, ca_len, "community_assignment blob");
+            per.knn_adjacency = deserialize_knn_adjacency(knn_data, knn_len, "knn_adjacency blob");
+            per.height = height;
+            levels.push_back(std::move(per));
+        }
+        out.levels = std::move(levels);
+    } catch (const std::runtime_error &e) {
+        std::string msg = e.what();
+        if (msg.find("no such table") != std::string::npos) {
+            return setr::maintain::HierarchyState{};
+        }
+        throw;
+    }
+    return out;
+}
+
+void SqliteTreeStore::save_tree_with_hierarchy(const setr::core::Tree &tree,
+                                               const setr::maintain::HierarchyState &state) {
+    exec("BEGIN IMMEDIATE", "begin save_tree_with_hierarchy transaction");
+    try {
+        exec("DELETE FROM nodes", "clear nodes");
+        exec("DELETE FROM edges", "clear edges");
+        exec("DELETE FROM root", "clear root");
+        exec("DELETE FROM hierarchy_state", "clear hierarchy_state");
+        if (!tree.empty()) {
+            std::vector<NodeId> ids = collect_all_ids(tree);
+            const char *insert_node =
+                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
+                "own_embedding) "
+                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+            const char *insert_edge =
+                "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
+            const char *insert_root = "INSERT INTO root(node_id) VALUES(?1)";
+            Prepared st_node(db_, insert_node, "insert node");
+            Prepared st_edge(db_, insert_edge, "insert edge");
+            Prepared st_root(db_, insert_root, "insert root");
+            for (const NodeId id : ids) {
+                const Node &n = tree.node(id);
+                const std::vector<std::byte> fidelity = serialize_floats(n.fidelity);
+                const std::vector<std::byte> own = serialize_floats(n.own_embedding.values);
+                bind_int64(st_node.get(), 1, static_cast<std::int64_t>(id), "bind node id", db_);
+                bind_text(st_node.get(), 2, n.text, "bind node text", db_);
+                bind_int64(st_node.get(), 3, n.is_leaf ? 1 : 0, "bind node leaf", db_);
+                bind_blob(st_node.get(), 4, fidelity, "bind node fidelity", db_);
+                bind_double(st_node.get(), 5, static_cast<double>(n.loss), "bind node loss", db_);
+                bind_int64(st_node.get(), 6, static_cast<std::int64_t>(n.subtree_depth),
+                           "bind node subtree_depth", db_);
+                bind_blob(st_node.get(), 7, own, "bind node own_embedding", db_);
+                step_to_done(st_node.get(), "insert node", db_);
+                const std::vector<NodeId> child_ids = tree.children(id);
+                for (std::size_t order = 0; order < child_ids.size(); ++order) {
+                    bind_int64(st_edge.get(), 1, static_cast<std::int64_t>(id), "bind edge parent",
+                               db_);
+                    bind_int64(st_edge.get(), 2, static_cast<std::int64_t>(child_ids[order]),
+                               "bind edge child", db_);
+                    bind_int64(st_edge.get(), 3, static_cast<std::int64_t>(order),
+                               "bind edge order", db_);
+                    step_to_done(st_edge.get(), "insert edge", db_);
+                }
+            }
+            bind_int64(st_root.get(), 1, static_cast<std::int64_t>(tree.root()), "bind root", db_);
+            step_to_done(st_root.get(), "insert root", db_);
+        }
+        if (!state.levels.empty()) {
+            const char *insert_h =
+                "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height) "
+                "VALUES(?1, ?2, ?3, ?4)";
+            Prepared st_h(db_, insert_h, "insert hierarchy_state");
+            for (std::size_t lvl = 0; lvl < state.levels.size(); ++lvl) {
+                const auto &per = state.levels[lvl];
+                const std::vector<std::byte> ca =
+                    serialize_community_assignment(per.community_assignment);
+                const std::vector<std::byte> knn = serialize_knn_adjacency(per.knn_adjacency);
+                bind_int64(st_h.get(), 1, static_cast<std::int64_t>(lvl), "bind hierarchy level",
+                           db_);
+                bind_blob(st_h.get(), 2, ca, "bind community_assignment", db_);
+                bind_blob(st_h.get(), 3, knn, "bind knn_adjacency", db_);
+                bind_int64(st_h.get(), 4, static_cast<std::int64_t>(per.height),
+                           "bind hierarchy height", db_);
+                step_to_done(st_h.get(), "insert hierarchy_state", db_);
+            }
+        }
+        exec("COMMIT", "commit save_tree_with_hierarchy transaction");
+    } catch (...) {
+        exec("ROLLBACK", "rollback save_tree_with_hierarchy transaction");
+        throw;
+    }
+}
+
+// legacy compat: calibration table retained for old DBs, key "loss_baseline" — not used by
+// capability path ADR-0023
+void SqliteTreeStore::save_calibration_baselines(float v) {
+    exec("BEGIN", "begin save_calibration_baselines transaction");
     try {
         const char *upsert = "INSERT INTO calibration(key, value) VALUES(?1, ?2) "
-                             "ON CONFLICT(key) DO UPDATE SET value = excluded.value";
-        Prepared st_upsert(db_, upsert, "upsert baseline");
-
-        bind_text(st_upsert.get(), 1, "loss_baseline", "bind baseline key", db_);
-        bind_double(st_upsert.get(), 2, static_cast<double>(loss_baseline), "bind baseline value",
-                    db_);
-        step_to_done(st_upsert.get(), "upsert loss baseline", db_);
-
-        // Backward-compatible cleanup: remove any legacy fidelity_baseline row.
-        const char *del = "DELETE FROM calibration WHERE key = 'fidelity_baseline'";
-        exec(del, "delete legacy fidelity baseline");
-
-        exec("COMMIT", "commit save baselines transaction");
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+        Prepared st(db_, upsert, "upsert calibration");
+        bind_text(st.get(), 1, "loss_baseline", "bind calibration key", db_);
+        bind_double(st.get(), 2, static_cast<double>(v), "bind calibration value", db_);
+        step_to_done(st.get(), "upsert calibration", db_);
+        exec("COMMIT", "commit save_calibration_baselines transaction");
     } catch (...) {
-        exec("ROLLBACK", "rollback save baselines transaction");
+        exec("ROLLBACK", "rollback save_calibration_baselines transaction");
         throw;
     }
 }
 
 float SqliteTreeStore::load_calibration_baselines() const {
-    constexpr float kDefaultBaseline = 1.0F;
-
     const char *select = "SELECT value FROM calibration WHERE key = ?1";
-    Prepared st_select(db_, select, "select baseline");
-
-    auto read_baseline = [&](const char *key, bool &found) -> float {
-        if (sqlite3_reset(st_select.get()) != SQLITE_OK) {
-            throw_sqlite("reset baseline statement", db_);
-        }
-        // sqlite3_reset leaves bindings; clear them before re-binding.
-        if (sqlite3_clear_bindings(st_select.get()) != SQLITE_OK) {
-            throw_sqlite("clear baseline bindings", db_);
-        }
-        bind_text(st_select.get(), 1, key, "bind baseline key", db_);
-        const int rc = sqlite3_step(st_select.get());
+    try {
+        Prepared st(db_, select, "select calibration");
+        bind_text(st.get(), 1, "loss_baseline", "bind calibration key", db_);
+        int rc = sqlite3_step(st.get());
         if (rc == SQLITE_ROW) {
-            found = true;
-            return static_cast<float>(sqlite3_column_double(st_select.get(), 0));
+            double v = sqlite3_column_double(st.get(), 0);
+            return static_cast<float>(v);
         }
-        if (rc != SQLITE_DONE) {
-            throw_sqlite("select baseline", db_);
-        }
-        found = false;
-        return kDefaultBaseline;
-    };
-
-    bool loss_found = false;
-    const float loss = read_baseline("loss_baseline", loss_found);
-    if (loss_found) {
-        return loss;
+        if (rc == SQLITE_DONE) return 1.0F;
+        throw_sqlite("select calibration", db_);
+    } catch (const std::runtime_error &e) {
+        std::string msg = e.what();
+        if (msg.find("no such table") != std::string::npos) return 1.0F;
+        throw;
     }
-    // Migration for pre-rename DBs (ADR-0010): older saves stored the
-    // baseline under "fidelity_baseline". New saves delete that row but a
-    // pre-rename DB silently served the 1.0 default. If the legacy row
-    // exists, use it (and warn) so the tree does not run with a wrong
-    // baseline; the next save will persist it under the new key and delete
-    // the legacy row.
-    bool fid_found = false;
-    const float legacy = read_baseline("fidelity_baseline", fid_found);
-    if (fid_found) {
-        std::fprintf(stderr,
-                     "SqliteTreeStore: migrating legacy calibration key "
-                     "'fidelity_baseline' -> 'loss_baseline' (value=%.6g)\n",
-                     static_cast<double>(legacy));
-        return legacy;
-    }
-    return kDefaultBaseline;
+    return 1.0F;
 }
 
 }  // namespace setr::store

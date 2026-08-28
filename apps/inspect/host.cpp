@@ -503,8 +503,6 @@ std::string HostServer::dispatch(const HttpRequest &req) {
             body["max_depth"] = ins->max_depth;
             body["max_arity"] = ins->max_arity;
             body["root_id"] = ins->root_id;
-            body["loss_baseline"] = ins->loss_baseline;
-            body["defaults_in_effect"] = ins->defaults_in_effect;
             body["warnings"] = ins->warnings;
             return json_response(body);
         }

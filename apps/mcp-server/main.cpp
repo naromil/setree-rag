@@ -349,8 +349,7 @@ int main(int argc, char *argv[]) {
                          ex.what());
         }
 
-        const float loss_baseline = tree_store.load_calibration_baselines();
-        core::Calibration calib{cfg.beta, cfg.tau, loss_baseline};
+        core::Calibration calib{cfg.beta, cfg.tau};
 
         // The Target LLM is OPTIONAL: built only when --llm-base-url is present.
         // The API key is env-first (SETR_LLM_API_KEY); --llm-api-key is an
@@ -388,13 +387,14 @@ int main(int argc, char *argv[]) {
         std::mutex tree_mutex;
         app::MaintenanceWorker worker(tree, onnx_embedder, llm ? &*llm : nullptr, tree_store, calib,
                                       cfg.epsilon, cfg.faithfulness_threshold, cfg.max_concurrency,
-                                      tree_mutex);
+                                      tree_mutex, cfg.resolution, cfg.k_neighbors);
         worker.start();
 
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
                                           cfg.default_budget, tree_mutex, cfg.epsilon,
-                                          cfg.faithfulness_threshold, cfg.max_concurrency, &worker);
+                                          cfg.faithfulness_threshold, cfg.max_concurrency,
+                                          cfg.resolution, cfg.k_neighbors, &worker);
         setr::app::register_dev_tools(server, tree, tree_store, calib, tree_mutex, &worker);
         mcp::serve_stdio(server, std::cin, std::cout);
         worker.stop();  // EOF on stdin: stop and join the worker before exiting

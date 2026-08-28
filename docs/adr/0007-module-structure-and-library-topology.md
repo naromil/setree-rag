@@ -1,6 +1,6 @@
 # ADR-0007: Module Structure and Library Topology
 
-**Status:** Accepted
+**Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration** — `loss_baseline`/`fidelity_baseline`/`refresh_baselines`/`save_calibration_baselines` retired; capability `β·per_level_loss` raw, `HierarchyState` persisted atomically (see ADR-0023).
 **Date:** 2026-08-02
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview (module-boundary grilling)
 **Amends:** ADR-0004 §1b (conflict-resolution responsibility — see Decision 9 and the amendment section)

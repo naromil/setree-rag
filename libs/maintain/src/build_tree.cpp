@@ -11,9 +11,11 @@
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/maintain/cluster_hierarchy.hpp"
-#include "setr/maintain/maintenance_pass.hpp"
+#include "setr/maintain/clustering.hpp"
+#include "setr/maintain/incremental_rebuild.hpp"
 #include "setr/maintain/summarize_draft.hpp"
 #include "setr/maintain/thread_pool.hpp"
+#include "setr/store/sqlite_tree_store.hpp"
 
 namespace setr::maintain {
 
@@ -24,9 +26,6 @@ using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
 
-// Canonical blank predicate — keep byte-identical across
-// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
-// apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
 bool is_blank(std::string_view text) {
     for (const char c : text) {
         if (!std::isspace(static_cast<unsigned char>(c))) {
@@ -41,7 +40,6 @@ bool is_blank(std::string_view text) {
 BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::Embedder &embedder,
                        const TargetLLM &llm, setr::core::TreeStore &store,
                        const BuildOptions &opts) {
-    // Guard clauses, before any embedding, LLM call, or tree mutation.
     const std::size_t d_emb = embedder.dim();
     if (d_emb == 0) {
         throw std::logic_error("build_tree: embedder.dim() must be positive");
@@ -61,40 +59,48 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     Tree tree;
     const std::size_t leaf_count = leaves.size();
 
-    // 0 leaves: an empty tree (root id 0), persisted like any other build. The
-    // baseline refresh skips its write for an empty tree (no median exists).
     if (leaf_count == 0) {
-        store.save_tree(tree);
-        (void)refresh_baselines(tree, store, core::Calibration{});
+        // Empty tree: no hierarchy
+        if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
+            HierarchyState hs;
+            sqlite->save_tree_with_hierarchy(tree, hs);
+        } else {
+            store.save_tree(tree);
+        }
         return BuildResult{std::move(tree), 0};
     }
 
-    // 1 leaf: a single leaf root — no LLM call, fidelity/depth computed and
-    // persisted.
     if (leaf_count == 1) {
-        const std::vector<float> emb = embedder.embed(leaves[0].text);
+        const LeafInput &leaf = leaves.front();
+        const std::vector<float> emb = embedder.embed(leaf.text);
         if (emb.size() != d_emb) {
             throw std::logic_error("build_tree: embedder returned " + std::to_string(emb.size()) +
                                    " floats but dim()=" + std::to_string(d_emb));
         }
-        Node leaf;
-        leaf.text = leaves[0].text;
-        leaf.is_leaf = true;
-        leaf.own_embedding = Embedding{emb};
-        leaf.fidelity = std::vector<float>(d_emb, 0.0F);
-        tree.add_node(std::move(leaf));
+        Node leaf_node;
+        leaf_node.text = leaf.text;
+        leaf_node.is_leaf = true;
+        leaf_node.own_embedding = Embedding{emb};
+        leaf_node.fidelity = std::vector<float>(d_emb, 0.0F);
+        tree.add_node(std::move(leaf_node));
         tree.set_root(0);
         setr::core::compute_fidelity_loss(tree, d_emb);
         setr::core::compute_subtree_depths(tree);
-        store.save_tree(tree);
-        // A leaf-only tree has no internal nodes: the refresh skips its write.
-        (void)refresh_baselines(tree, store, core::Calibration{});
+        if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
+            HierarchyState hs;
+            // Single leaf has one level
+            hs.levels.push_back(PerLevelHierarchyState{});
+            hs.levels.back().community_assignment = {0};
+            hs.levels.back().knn_adjacency =
+                std::vector<std::vector<std::pair<std::size_t, float>>>(1);
+            hs.levels.back().height = 0;
+            sqlite->save_tree_with_hierarchy(tree, hs);
+        } else {
+            store.save_tree(tree);
+        }
         return BuildResult{std::move(tree), 0};
     }
 
-    // Multi-leaf: create ALL leaf nodes first (arena ids 0..L-1 in input order),
-    // embedding each text exactly once. Leaves carry a zero fidelity so the first
-    // summarize's boundary pass finds a computed fidelity of the right dimension.
     for (const LeafInput &leaf : leaves) {
         const std::vector<float> emb = embedder.embed(leaf.text);
         if (emb.size() != d_emb) {
@@ -109,9 +115,6 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         tree.add_node(std::move(leaf_node));
     }
 
-    // The current level's nodes and their LLM-free centroids (leaves: centroid =
-    // own_embedding, since fidelity is 0). `levels` records every level of the
-    // hierarchy (levels[0] = leaves) for the deferred summarization pass.
     std::vector<NodeId> members;
     members.reserve(leaf_count);
     std::vector<Embedding> member_centroids;
@@ -122,38 +125,15 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         member_centroids.push_back(tree.node(id).own_embedding);
     }
 
-    // One worker pool per build_tree call, reused across ALL levels of the
-    // deferred summarization pass (ADR-0015 §2). 0 = auto = up to 256 in-flight
-    // summarization calls; the pool spawns workers LAZILY per batch, so a
-    // serial-only build (1 node per level, or opts.max_concurrency == 1) never
-    // spawns a thread. The pool lives for the whole function and joins its
-    // workers on scope exit.
     constexpr std::size_t kAutoConcurrencyCap = 256;
     ThreadPool pool(opts.max_concurrency == 0 ? kAutoConcurrencyCap : opts.max_concurrency);
 
-    // Deterministic multi-level clustering loop, extracted into the shared
-    // cluster_hierarchy primitive (ADR-0021 Decision 9): per level exact-kNN +
-    // Leiden + natural sub-clustering over the level's centroids, one internal
-    // node per community of size >= 2 (birth own_embedding = mean of the
-    // members' own_embeddings, text ""), singleton carry-forward with leaf
-    // wrapping (Layer Invariant, ADR-0018 §1), and the degenerate guard. NO
-    // summarization happens here — every internal node is created with a
-    // placeholder text and birth embedding, and all summarization is deferred
-    // to a single global pass after the hierarchy is built. The primitive
-    // returns the root id WITHOUT mutating the arena's root; build_tree
-    // re-roots at convergence.
     ClusterHierarchyResult result =
         cluster_hierarchy(tree, std::move(members), std::move(member_centroids), opts.resolution,
                           opts.k_neighbors, d_emb);
     tree.set_root(result.root);
     const std::vector<std::vector<NodeId>> &levels = result.levels;
 
-    // Deferred global summarization pass, bottom-up (depth 1 .. root): each
-    // level's nodes are summarized via the read-only draft + a Subtree-scope
-    // commit. A level's nodes are disjoint subtrees, so they can be batched on
-    // the pool; the final root (a single-element level) is always serial, and its
-    // Subtree-scope commit IS the canonical whole-tree fidelity DP — so no
-    // separate compute_fidelity_loss is needed after the pass.
     for (std::size_t depth = 1; depth < levels.size(); ++depth) {
         const std::vector<NodeId> &level_nodes = levels[depth];
         const std::size_t level_size = level_nodes.size();
@@ -172,14 +152,36 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         }
     }
 
-    // The final root's Subtree-scope commit already ran the canonical fidelity DP
-    // from the root; only the structural depth pass remains.
     setr::core::compute_subtree_depths(tree);
-    store.save_tree(tree);
-    // Mutation-driven calibration (ADR-0006 §1/§2a): refresh the baselines over
-    // the built tree and persist them. The return value is discarded — the store
-    // write is the point; callers reload from the store.
-    (void)refresh_baselines(tree, store, core::Calibration{});
+
+    // Populate HierarchyState from freshly built levels
+    if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
+        // Build per-level graphs via knn_graph on centroids derived from tree
+        std::vector<Graph> per_level_graphs;
+        per_level_graphs.reserve(levels.size());
+        for (auto &lvl_nodes : levels) {
+            std::vector<Embedding> cents;
+            cents.reserve(lvl_nodes.size());
+            for (NodeId nid : lvl_nodes) {
+                const Node &nd = tree.node(nid);
+                if (nd.fidelity.empty())
+                    cents.push_back(nd.own_embedding);
+                else {
+                    Embedding c;
+                    c.values.resize(d_emb);
+                    for (std::size_t i = 0; i < d_emb; ++i)
+                        c.values[i] = nd.own_embedding.values[i] + nd.fidelity[i];
+                    cents.push_back(std::move(c));
+                }
+            }
+            per_level_graphs.push_back(knn_graph(cents, opts.k_neighbors));
+        }
+        HierarchyState hs = build_hierarchy_state(tree, levels, per_level_graphs, opts.k_neighbors,
+                                                  opts.resolution);
+        sqlite->save_tree_with_hierarchy(tree, hs);
+    } else {
+        store.save_tree(tree);
+    }
     return BuildResult{std::move(tree), result.root};
 }
 

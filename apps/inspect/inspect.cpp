@@ -306,7 +306,7 @@ ProbeResult probe_readonly_db(const std::string &path) {
         sqlite3_close(db);
         return ProbeResult{ProbeStatus::NotSqlite, "", false};
     }
-    static constexpr std::array<const char *, 4> kTables{"nodes", "edges", "root", "calibration"};
+    static constexpr std::array<const char *, 3> kTables{"nodes", "edges", "root"};
     for (const char *table_name : kTables) {
         sqlite3_stmt *stmt = nullptr;
         const int prepare_rc = sqlite3_prepare_v2(
@@ -463,12 +463,10 @@ void walk_preorder(const core::Tree &tree, core::NodeId id, WalkState &state, In
 
 }  // namespace
 
-Inspection load_inspection(const core::Tree &tree, float loss_baseline,
-                           std::optional<std::uint64_t> wanted, bool root_row_present) {
+Inspection load_inspection(const core::Tree &tree, std::optional<std::uint64_t> wanted,
+                           bool root_row_present) {
     Inspection inspection;
     inspection.root_id = tree.root();
-    inspection.loss_baseline = loss_baseline;
-    inspection.defaults_in_effect = loss_baseline == 1.0F;
 
     // A missing root table row still leaves the arena walkable, so we walk the
     // stored root id (node 0) and say so.
@@ -482,15 +480,9 @@ Inspection load_inspection(const core::Tree &tree, float loss_baseline,
     }
 
     // Per-node health warnings in node id order (walked nodes only; a `wanted`
-    // extra does not participate). The loss warning compares PER-LEVEL loss
-    // (raw loss divided by subtree_depth + 1) against the per-level baseline —
-    // the same convention as the capability score and maintenance gates.
+    // extra does not participate).
     for (const auto &[node_id, index] : state.walked_index) {
         const NodeInfo &info = inspection.nodes[index];
-        if (loss_baseline > 0.0F && per_level_loss(tree.node(node_id)) > 2.0F * loss_baseline) {
-            inspection.warnings.push_back("node " + std::to_string(node_id) +
-                                          " per-level loss exceeds 2.0x loss baseline");
-        }
         // Faithfulness warnings: dim mismatch (embedding/fidelity dim differ while both
         // non-empty) is distinct from generic unknown (r<eps) and gets its own
         // "faithfulness unknown (embedding/fidelity dim mismatch)" warning; the
@@ -594,11 +586,6 @@ std::string format_dump(const Inspection &ins, std::size_t truncate) {
     out += " internal=" + std::to_string(ins.internal_count);
     out += " max_depth=" + std::to_string(ins.max_depth);
     out += " max_arity=" + std::to_string(ins.max_arity);
-    out += "\n";
-    out += "loss_baseline=" + fmt_float(ins.loss_baseline);
-    if (ins.defaults_in_effect) {
-        out += " (defaults in effect)";
-    }
     out += "\n";
     for (const NodeInfo &info : ins.nodes) {
         out.append(info.depth * 2, ' ');
@@ -774,8 +761,6 @@ std::string format_json(const Inspection &ins, bool full_vectors,
     meta["max_depth"] = ins.max_depth;
     meta["max_arity"] = ins.max_arity;
     meta["root_id"] = ins.root_id;
-    meta["loss_baseline"] = ins.loss_baseline;
-    meta["defaults_in_effect"] = ins.defaults_in_effect;
     meta["warnings"] = ins.warnings;
 
     nlohmann::json output;

@@ -1,7 +1,7 @@
 # ADR-0006: v0 Calibration Lockdown — Capability Score, Offset-Aware Floor, Maintenance Gates
 
 **Status:** Accepted *(Amended — see below)*
-**Amended by:** ADR-0021 (removes T_period 5 min, k_min 5) — see also commit 9bc6a23 (drops fidelity_baseline/alpha_1/lambda_fid → absolute epsilon + faithfulness_threshold, faithfulness.hpp; single float persistence via `libs/core/include/setr/core/tree_store.hpp:33`, `libs/store/src/sqlite_tree_store.cpp:500-571`, `apps/mcp-server/config.hpp:44`)
+**Amended by:** ADR-0021 (removes T_period 5 min, k_min 5), **ADR-0023 (retires `loss_baseline`/`refresh_baselines`/`save_calibration_baselines`; capability `β·per_level_loss` raw, `HierarchyState` persisted atomically — superseded for baseline calibration)** — see also commit 9bc6a23 (drops fidelity_baseline/alpha_1/lambda_fid → absolute epsilon + faithfulness_threshold, faithfulness.hpp; single float persistence via `libs/core/include/setr/core/tree_store.hpp:33`, `libs/store/src/sqlite_tree_store.cpp:500-571`, `apps/mcp-server/config.hpp:44`)
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
 **Resolves:** ADR-0003 Open Questions "Threshold τ and β calibration" and "1000ms latency budget breakdown under (Ca)"; ADR-0005 Open Questions (all pooled calibration placeholders).
 

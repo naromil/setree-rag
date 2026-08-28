@@ -4,6 +4,7 @@
 #include <string>
 
 #include "setr/core/tree_store.hpp"
+#include "setr/maintain/hierarchy_state.hpp"
 #include "sqlite3.h"
 
 namespace setr::store {
@@ -26,7 +27,11 @@ inline constexpr const char *kEmptyStoreMessage =
 //       sqlite_tree_store.cpp's serialization notes.
 //   * edges(parent_id, child_id, child_order)   — sibling order preserved.
 //   * root(node_id)                             — single row, or empty when no tree.
-//   * calibration(key, value)                   — 'loss_baseline'.
+//   * calibration(key, value)                   — legacy, ignored (no longer read).
+//   * hierarchy_state(level INTEGER PRIMARY KEY, community_assignment BLOB NOT NULL,
+//   *                   knn_adjacency BLOB NOT NULL, height INTEGER NOT NULL)
+//       — one row per Clustering Level (ADR-0023 Decision 3), persisted alongside
+//       nodes/edges/root via save_tree_with_hierarchy / save_hierarchy_state.
 class SqliteTreeStore final : public setr::core::TreeStore {
   public:
     // Opens the SQLite database at `db_path`. In read-write mode (the default)
@@ -58,15 +63,33 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     // cannot be opened; on failure the store stays closed.
     void reopen();
 
-    // The active connection's journal mode as reported by `PRAGMA journal_mode`
-    // ("delete", "wal", ...). Requires an open connection.
     std::string journal_mode() const;
 
+    // save_tree replaces nodes/edges/root atomically (BEGIN IMMEDIATE) but
+    // intentionally leaves hierarchy_state untouched — the hierarchy rows
+    // become stale after a plain save_tree. For atomic tree+hierarchy
+    // persistence use save_tree_with_hierarchy, which replaces
+    // nodes/edges/root AND hierarchy_state in one transaction. All DELETEs are
+    // unconditional — create_schema ensures tables exist (no sqlite_master
+    // probe). In short: save_tree leaves hierarchy_state stale by design.
     void save_tree(const setr::core::Tree &tree) override;
     setr::core::Tree load_tree() const override;
 
-    void save_calibration_baselines(float loss_baseline) override;
-    float load_calibration_baselines() const override;
+    // HierarchyState persistence (ADR-0023 Decision 3). Concrete on
+    // SqliteTreeStore only — core::TreeStore stays dependency-free per
+    // ADR-0007, so these are NOT virtual on the abstract store.
+    // `save_hierarchy_state` replaces all hierarchy_state rows atomically.
+    // `load_hierarchy_state` returns empty HierarchyState when no rows exist
+    // (fresh DB or legacy DB with tree but no hierarchy rows).
+    // `save_tree_with_hierarchy` atomically replaces nodes/edges/root AND
+    // hierarchy_state in a single BEGIN IMMEDIATE transaction.
+    void save_hierarchy_state(const setr::maintain::HierarchyState &state);
+    setr::maintain::HierarchyState load_hierarchy_state() const;
+    void save_tree_with_hierarchy(const setr::core::Tree &tree,
+                                  const setr::maintain::HierarchyState &state);
+    // Compat: legacy calibration — persists 1.0 for store_test, not used in capability
+    float load_calibration_baselines() const;
+    void save_calibration_baselines(float v);
 
   private:
     void create_schema();

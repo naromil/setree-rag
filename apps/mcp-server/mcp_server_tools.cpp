@@ -165,7 +165,12 @@ std::string describe_pass(const maintain::MaintainPassResult &pass) {
            ", components_rebuilt=" + std::to_string(pass.components_rebuilt) +
            ", components_skipped=" + std::to_string(pass.components_skipped) +
            ", nodes_re_summarized=" + std::to_string(pass.nodes_re_summarized) +
-           ", errors=" + std::to_string(pass.errors);
+           ", errors=" + std::to_string(pass.errors) +
+           ", levels_rebuilt=" + std::to_string(pass.levels_rebuilt) +
+           ", parents_created=" + std::to_string(pass.parents_created) +
+           ", wrappers_created=" + std::to_string(pass.wrappers_created) +
+           ", empty_nodes=" + std::to_string(pass.empty_nodes) +
+           ", reused_nodes=" + std::to_string(pass.reused_nodes);
 }
 
 // Thin wrapper over the store's canonical sidecar list (the ONE list in
@@ -241,14 +246,12 @@ std::optional<std::string> remove_sidecars(store::SqliteTreeStore &store, std::s
     return store::remove_store_sidecars(store, tool);
 }
 
-// The shared reset/switch reopen + baseline reload: reopens the (fresh or
-// switched) store and reloads the calibration baselines it carries into `calib`
-// (beta/tau untouched). If the reopen throws (std::runtime_error) it propagates
+// The shared reset/switch reopen: reopens the (fresh or switched) store.
+// If the reopen throws (std::runtime_error) it propagates
 // to the dispatch layer (-> isError); the store stays closed and the server must
 // be restarted.
-void reopen_and_reload_baselines(store::SqliteTreeStore &store, core::Calibration &calib) {
+void reopen_store(store::SqliteTreeStore &store) {
     store.reopen();
-    calib.loss_baseline = store.load_calibration_baselines();
 }
 
 // The pre-mutation arena snapshot both reset and switch report in their result
@@ -270,7 +273,8 @@ void register_default_tools(
     core::TreeStore &store,
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
     core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex, float epsilon,
-    int faithfulness_threshold, std::size_t max_concurrency, MaintenanceWorker *worker) {
+    int faithfulness_threshold, std::size_t max_concurrency, float resolution,
+    std::size_t k_neighbors, MaintenanceWorker *worker) {
     server.register_tool(
         "retrieve",
         "Retrieves context for a prompt from the knowledge tree. The `budget` (in "
@@ -325,8 +329,8 @@ void register_default_tools(
     server.register_tool(
         "trigger_maintain", "Runs one maintenance pass over the knowledge tree.",
         kTriggerMaintainInputSchema,
-        [&tree, &embedder, &store, &calib, &llm, epsilon, faithfulness_threshold,
-         worker](const nlohmann::json &) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &calib, &llm, epsilon, faithfulness_threshold, resolution,
+         k_neighbors, worker](const nlohmann::json &) -> mcp::McpToolResult {
             // Guard — the LLM gate, UNCONDITIONAL: every pass requires the Target
             // LLM for summarization. The server deliberately boots without LLM
             // config (retrieve works); trigger_maintain is one of the surfaces
@@ -335,7 +339,8 @@ void register_default_tools(
                 return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
             }
             // With a worker wired (phase 3), request an asynchronous pass and
-            // ack immediately; the worker runs it and reloads the baselines.
+            // ack immediately; the worker runs incremental rebuild with hierarchy
+            // persistence (baseline reload retired per ADR-0023).
             if (worker != nullptr) {
                 worker->request_maintain();
                 return mcp::McpToolResult{"maintenance requested", /*is_error=*/false};
@@ -345,12 +350,11 @@ void register_default_tools(
             // ε and faithfulness_threshold are captured HERE from the in-memory
             // config at lambda entry (epsilon is absolute, no baseline scaling).
             const maintain::MaintainOptions opts{.epsilon = epsilon,
-                                                 .faithfulness_threshold = faithfulness_threshold};
+                                                 .faithfulness_threshold = faithfulness_threshold,
+                                                 .resolution = resolution,
+                                                 .k_neighbors = k_neighbors};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
-            // Reload the baselines the pass just persisted so subsequent retrieves
-            // run against the refreshed medians.
-            calib.loss_baseline = store.load_calibration_baselines();
             return mcp::McpToolResult{describe_pass(pass), /*is_error=*/false};
         });
 
@@ -383,20 +387,18 @@ void register_default_tools(
             }
             // With a worker wired (phase 3), enqueue the leaf insertion and ack
             // immediately; the worker applies it (and runs a maintenance pass)
-            // asynchronously and reloads the baselines.
+            // asynchronously with hierarchy persistence (baseline reload retired
+            // per ADR-0023).
             if (worker != nullptr) {
                 worker->enqueue_insert(assertion);
                 return mcp::McpToolResult{"insert queued", /*is_error=*/false};
             }
             // Synchronous fallback (no worker — the test seam): deterministic,
-            // no-LLM insertion; persists inside. The insert does NOT refresh the
-            // baselines (the baseline stays at the last clean-state reference),
-            // so the reload after is a harmless no-op reading whatever the store
-            // holds — kept so calib mirrors the store.
+            // no-LLM insertion; persists hierarchy atomically inside
+            // (baseline reload retired per ADR-0023).
             std::lock_guard<std::mutex> lock(tree_mutex);
             const maintain::InsertResult result =
                 maintain::insert_leaf(tree, embedder, store, assertion);
-            calib.loss_baseline = store.load_calibration_baselines();
             return mcp::McpToolResult{"inserted: id=" + std::to_string(result.new_node) +
                                           " affected_path=[" + join_ids(result.affected_path) + "]",
                                       /*is_error=*/false};
@@ -405,8 +407,8 @@ void register_default_tools(
     server.register_tool(
         "build", "Builds a fresh knowledge tree from atomic assertions (only into an empty store).",
         kBuildInputSchema,
-        [&tree, &embedder, &store, &llm, &calib, &tree_mutex, epsilon, max_concurrency,
-         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &llm, &calib, &tree_mutex, epsilon, max_concurrency, resolution,
+         k_neighbors, worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
             // Target LLM for summarization (the 1-assertion shape build_tree could
             // serve without it is closed by the size guard below, not this gate).
@@ -457,7 +459,8 @@ void register_default_tools(
             }
 
             // With a worker wired (phase 3), enqueue the build and ack immediately;
-            // the worker builds asynchronously (and reloads the baselines).
+            // the worker builds asynchronously with hierarchy persistence
+            // (baseline reload retired per ADR-0023).
             if (worker != nullptr) {
                 std::vector<std::string> texts;
                 texts.reserve(assertions.size());
@@ -480,29 +483,20 @@ void register_default_tools(
             maintain::BuildOptions opts;
             // ε is absolute (no baseline scaling); max_concurrency comes from
             // the server config (0 = auto = up to 256 in-flight calls per level,
-            // 1 = serial, >= 2 = explicit cap). The rest of BuildOptions stays
+            // 1 = serial, >= 2 = explicit cap). resolution/k_neighbors carry the
+            // in-memory config (defaults 1.0 / 32). The rest of BuildOptions stays
             // at the ship defaults.
+            opts.resolution = resolution;
+            opts.k_neighbors = k_neighbors;
             opts.summarize.epsilon = epsilon;
             opts.max_concurrency = max_concurrency;
 
-            // build_tree clusters a LOCAL arena and persists it inside via a
-            // two-write sequence: (1) save_tree persists the new tree, then (2)
-            // the end-of-pass refresh_baselines persists the calibration
-            // baselines. If write (2) throws, the store holds the new tree with
-            // stale baselines while the in-memory `tree` is NOT adopted (the
-            // exception propagates before the move below) — a partial-persistence
-            // window that self-heals on the next build or component rebuild
-            // (which refreshes the baselines again). The exception still
-            // propagates uncaught (fail fast). Adopt the arena only on success
-            // (plain value move; ids stay stable, so `result.root` remains
-            // valid). The build ends with a baseline refresh (the last
-            // clean-state reference), so reload the freshly-persisted medians
-            // into calib for subsequent retrieves.
+            // build_tree clusters a LOCAL arena and persists it inside via
+            // save_tree. Adopt the arena only on success (plain value move;
+            // ids stay stable, so `result.root` remains valid).
             maintain::BuildResult result =
                 maintain::build_tree(leaves, embedder, llm->get(), store, opts);
             tree = std::move(result.tree);
-
-            calib.loss_baseline = store.load_calibration_baselines();
 
             const core::Node &root_node = tree.node(result.root);
             const ArenaTallies tallies = tally_arena(tree);
@@ -514,19 +508,13 @@ void register_default_tools(
         });
 
     server.register_tool(
-        "stats", "Reports structural statistics and calibration baseline for the knowledge tree.",
-        kStatsInputSchema,
-        [&tree, &store, &tree_mutex](const nlohmann::json &) -> mcp::McpToolResult {
+        "stats", "Reports structural statistics for the knowledge tree.", kStatsInputSchema,
+        [&tree, &tree_mutex](const nlohmann::json &) -> mcp::McpToolResult {
             // The worker may be mid-drain (mutating tree); lock the shared tree
             // mutex around the read so stats reports a consistent tree.
             std::lock_guard<std::mutex> lock(tree_mutex);
-            // load_calibration_baselines never throws: with nothing ever saved it
-            // returns the 1.0 default — report gracefully.
-            const float loss_baseline = store.load_calibration_baselines();
             if (tree.empty()) {
-                return mcp::McpToolResult{"empty tree: 0 nodes, loss_baseline=" +
-                                              std::to_string(loss_baseline),
-                                          /*is_error=*/false};
+                return mcp::McpToolResult{"empty tree: 0 nodes", /*is_error=*/false};
             }
             const core::Node &root_node = tree.node(tree.root());
             const ArenaTallies tallies = tally_arena(tree);
@@ -536,8 +524,7 @@ void register_default_tools(
                     " internal=" + std::to_string(tallies.nodes - tallies.leaves) +
                     " root=" + std::to_string(root_node.id) + " depth=" +
                     std::to_string(root_node.subtree_depth) + " root_text=" + root_node.text +
-                    " max_arity=" + std::to_string(tallies.max_arity) +
-                    " loss_baseline=" + std::to_string(loss_baseline),
+                    " max_arity=" + std::to_string(tallies.max_arity),
                 /*is_error=*/false};
         });
 }
@@ -616,7 +603,7 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
             // Reopen a fresh empty store. If this throws (std::runtime_error) it
             // propagates to the dispatch layer (-> isError); the store stays
             // closed and the server must be restarted (the old db is gone).
-            reopen_and_reload_baselines(store, calib);
+            reopen_store(store);
 
             tree = core::Tree{};
 
@@ -632,9 +619,7 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
             if (archive.has_value()) {
                 result += " archived=" + *archive;
             }
-            result +=
-                " store is empty (0 nodes, loss_baseline=" + std::to_string(calib.loss_baseline) +
-                ")";
+            result += " store is empty (0 nodes)";
             return mcp::McpToolResult{result, /*is_error=*/false};
         });
 
@@ -823,11 +808,14 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
             // Reopen the switched store. If this throws (std::runtime_error) it
             // propagates to the dispatch layer (-> isError); the store stays
             // closed and the server must be restarted (the old db is gone).
-            reopen_and_reload_baselines(store, calib);
+            reopen_store(store);
 
-            // Adopt the pre-flight-loaded source tree and reload the baselines the
-            // switched db carries; beta/tau are untouched.
+            // Adopt the pre-flight-loaded source tree and reload hierarchy state.
             tree = std::move(source_tree);
+            if (worker != nullptr) {
+                // HierarchyState is private — reload via worker; logs on failure.
+                worker->reload_hierarchy();
+            }
 
             if (tree.empty()) {
                 return mcp::McpToolResult{
@@ -842,8 +830,7 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                                  " root=" + snapshot.root_text + ") source=" + source_path +
                                  " now nodes=" + std::to_string(source_tallies.nodes) +
                                  " leaves=" + std::to_string(source_tallies.leaves) +
-                                 " root=" + std::to_string(tree.root()) +
-                                 " loss_baseline=" + std::to_string(calib.loss_baseline);
+                                 " root=" + std::to_string(tree.root());
             if (archive.has_value()) {
                 result += " archived=" + *archive;
             }

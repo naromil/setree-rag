@@ -8,7 +8,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up over their leaf-centroids (exact kNN + Leiden), with all summaries generated in a single deferred pass, into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
 - **Query time:** the prompt is embedded once and the tree is walked greedily from a single global best-first heap. Each step pops the child with the highest per-child **capability score** (the direction in which its parent is least capable) and selects it. The result is a **tree cover** — every leaf covered at least once, with carried nodes (all their children selected) hidden from output — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
-- **Maintenance time:** maintenance is event-driven and strictly per-mutation. An **in-process worker thread** (the sole writer to the tree) runs a drain loop: each pass runs a top-down, LLM-free structural phase (lossy nodes form connected components; every component with ≥ 5 endpoints is re-clustered with the build_tree multi-level Leiden loop — knn_graph → leiden_communities → natural_subcluster → materialize → carry singletons forward — and P becomes the root of the rebuilt hierarchy, adopting the primitive root's children while the primitive root becomes a dead node), then a whole-tree faithfulness re-summarization (faithfulness < threshold or unknown, default 60), then refreshes the calibration baseline only if a component was rebuilt. The baseline is a single stable clean-state value.
+- **Maintenance time:** maintenance is event-driven and strictly per-mutation. An **in-process worker thread** (the sole writer to the tree) runs a drain loop: each pass runs a two-phase, always-upward incremental rebuild — dirty Clustering Levels (any member-set or centroid change dirties that level and all ancestors to the root) are reclustered via the shared `cluster_hierarchy` primitive with G1 `O(level_size·d)` kNN patching and interval carry-forward on `height = subtree_depth`, persisted atomically as `HierarchyState` (per-level `CommunityState` + kNN adjacency) alongside the tree — then a whole-tree faithfulness re-summarization (faithfulness < threshold or unknown, default 60). Baselines (`loss_baseline`/`fidelity_baseline`/`refresh_baselines`/`save_calibration_baselines`) are retired by ADR-0023; capability is `β·per_level_loss` raw and `HierarchyState` is the persisted oracle (see ADR-0023).
 
 ## Quickstart
 
@@ -80,8 +80,8 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 ```
 - Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request. See `apps/mcp-server/config.hpp:16` for canonical defaults.
 - `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
-- `beta`/`tau`/`epsilon`/`faithfulness_threshold` must be finite; `epsilon >= 0`, `faithfulness_threshold` is an int in [-100,100] default 60; `default_budget` ≥ 1. `epsilon` is absolute per-child fidelity floor (no baseline scaling); `faithfulness_threshold` is the bottom-up re-summarization gate.
-- The dynamic baseline is **not** config — it lives in the store's calibration table as a single row `loss_baseline` = median per-level loss over internal nodes (float, default 1.0), refreshed from the clean state at the end of full builds and after component rebuilds, not after every insert or pass.
+- `beta`/`tau`/`epsilon`/`faithfulness_threshold` must be finite; `epsilon >= 0`, `faithfulness_threshold` is an int in [-100,100] default 60; `default_budget` ≥ 1. `epsilon` is absolute per-child fidelity floor (no baseline scaling); `faithfulness_threshold` is the bottom-up re-summarization gate. Capability is `β·per_level_loss` raw (no `loss_baseline` normalization — ADR-0023).
+- The dynamic baseline is **retired by ADR-0023** — the store no longer has a calibration table; `HierarchyState` (per-Clustering-Level `CommunityState` + kNN adjacency) is persisted atomically with `save_tree` as the HIT oracle. Historical `loss_baseline` (median per-level loss, `save_calibration_baselines`/`refresh_baselines`) is superseded.
 - `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
 
 ## Repository layout
@@ -93,10 +93,10 @@ apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency
 apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, calibration baselines, health diagnostics; `host` mode serves the same data as a web UI (never writes)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
-libs/store/          SQLite TreeStore (schema, serialization, calibration table)
-libs/maintain/       offline: insert_leaf, summarizer, component rebuild (find_components/rebuild_component/cluster_hierarchy), maintenance passes, Leiden, build_tree
+libs/store/          SQLite TreeStore (schema, serialization, HierarchyState per-level persistence)
+libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
-docs/adr/            decision records 0001–0022
+docs/adr/            decision records 0001–0023
 docs/algorithm.md    the algorithm top to bottom, with every debated decision
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
@@ -111,8 +111,7 @@ tests/               zero-dependency test harnesses per target
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
-- **docs/benchmarks.md** — the E15/E14 benchmark harness: corpus, CLI reference, ladder semantics, outputs, memory.
-- **docs/adr/0001–0022** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild).
+- **docs/adr/0001–0023** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild).
 - [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
 
 ## Status

@@ -115,8 +115,6 @@ class NoopTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float) override {}
-    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // A unique temp DB path under the system temp dir; removed on destruction (mirrors
@@ -1123,40 +1121,6 @@ void run_insert_no_split() {
     CHECK(tree.node(root).subtree_depth == 1, "root's subtree depth must be 1", "no-split");
 }
 
-// -----------------------------------------------------------------------------------
-// (8) Insert does NOT refresh the calibration baselines (ADR-0006 §1/§2a policy):
-// the baseline stays at the last clean-state reference, so after an insert into a
-// REAL store, load_calibration_baselines still returns the (1.0, 1.0) defaults.
-// -----------------------------------------------------------------------------------
-void run_insert_does_not_refresh_baselines() {
-    const TempDb db;
-    {
-        store::SqliteTreeStore store(db.path);
-        core::Tree tree = make_three_branch_tree();
-        store.save_tree(tree);  // initial (canonical) tree on disk
-        core::compute_fidelity_loss(tree, 2);
-        core::compute_subtree_depths(tree);
-        FakeEmbedder emb(2);
-        emb.overrides["cluster-b fact"] = {10.0F, 0.0F};
-
-        // Precondition: nothing saved yet -> the store serves the defaults.
-        const auto before = store.load_calibration_baselines();
-        CHECK(std::fabs(static_cast<double>(before) - 1.0) <= kTol &&
-                  std::fabs(static_cast<double>(before) - 1.0) <= kTol,
-              "precondition: the store must start at the (1.0, 1.0) defaults", "calib-insert");
-
-        (void)maintain::insert_leaf(tree, emb, store, "cluster-b fact");
-
-        // Insert no longer refreshes: the baseline stays at the last clean-state
-        // reference, so the store keeps the (1.0, 1.0) defaults.
-        const auto stored = store.load_calibration_baselines();
-        CHECK(std::fabs(static_cast<double>(stored) - 1.0) <= kTol &&
-                  std::fabs(static_cast<double>(stored) - 1.0) <= kTol,
-              "the insert must not refresh the baselines — the store keeps defaults",
-              "calib-insert");
-    }
-}
-
 }  // namespace
 
 int main() {
@@ -1175,7 +1139,6 @@ int main() {
     run_fail_fast();
     run_corrupted_leaf_child_fail_fast();
     run_insert_no_split();
-    run_insert_does_not_refresh_baselines();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-insert-leaf-test: ALL CHECKS PASSED\n");

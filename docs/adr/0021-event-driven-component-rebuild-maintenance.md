@@ -1,11 +1,11 @@
 # ADR-0021: Event-Driven Component-Rebuild Maintenance
 
-**Status:** Accepted
+**Status:** Accepted — **Superseded by ADR-0023 for baseline calibration & structural gate** — `loss_baseline`/`refresh_baselines`/`save_calibration_baselines`/`min_component_size`/component rebuild retired; incremental HIT-oracle rebuild with `HierarchyState` is live (see ADR-0023).
 **Date:** 2026-08-23
 **Source:** Design session — maintenance workflow redesign for build-consistency
 **Supersedes:** ADR-0004 §3c (RC4 re-cluster authority — the LLM-facilitated clustering path and the local re-cluster of an anomalous child's subtree); ADR-0004 slice 4e items 1 and 4 (host-owned 5-minute timer and the `run_maintenance_pass` cadence); ADR-0004 Open Question "Full periodic rebuild policy"; ADR-0005 §4 (re-cluster algorithm — "Leiden always, LLM-facilitated below k_min"); ADR-0006 §3d (k_min locked at 5); ADR-0006 §5 (TP4 — the routine 5-minute maintenance LLM pass)
 **Amends:** ADR-0004 §3b (trigger model — the periodic re-summary trigger is replaced by the event-driven queue + staleness check); ADR-0018 §1 (Layer Invariant — 1-child internals are transparent to the component traversal; endpoint rule); ADR-0019 (the per-level build recipe becomes a shared primitive reused by the rebuild)
-**Amended by:** ADR-0022 (Decision 9 — endpoints are no longer atomic vertices; the acceptance criterion is removed)
+**Amended by:** ADR-0022 (Decision 9 — endpoints are no longer atomic vertices; the acceptance criterion is removed), **ADR-0023 (supersedes component rebuild and baseline calibration)**
 
 ## Context
 

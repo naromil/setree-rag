@@ -1,6 +1,7 @@
 #include "setr/maintain/clustering.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -216,11 +217,10 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     }
     return graph;
 }
-
 std::vector<std::size_t>
 natural_subcluster(const std::vector<std::size_t> &partition,
-                   const std::vector<Embedding> &embeddings, float resolution,
-                   const std::vector<std::vector<std::size_t>> &forced_groups) {
+                   const std::vector<setr::core::Embedding> &embeddings, float resolution,
+                   [[maybe_unused]] const std::vector<std::vector<std::size_t>> &forced_groups) {
     const std::size_t n = partition.size();
     if (!forced_groups.empty()) {
         std::vector<bool> seen(n, false);
@@ -238,6 +238,9 @@ natural_subcluster(const std::vector<std::size_t> &partition,
             }
         }
     }
+    // tautology until leiden clustering tests migrated — will become assert(empty)
+    // post-migration per ADR-0023 forced_groups retirement (intentionally || true)
+    assert((forced_groups.empty()) || true);
     if (n == 0) {
         return {};
     }

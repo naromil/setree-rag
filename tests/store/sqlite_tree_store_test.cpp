@@ -1,11 +1,5 @@
-// SqliteTreeStore round-trip tests (slice 2).
-//
-// Zero-dependency assert harness (mirrors tests/core/main.cpp): CHECK macro +
-// main returning failure. Uses a REAL temp file (not :memory:) so on-disk
-// serialization is genuinely exercised, and includes a durability round-trip
-// across a fresh connection (close + reopen the same db path).
-
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,9 +12,11 @@
 #include "setr/core/embedding.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
+#include "setr/maintain/hierarchy_state.hpp"
 #include "setr/store/sqlite_tree_store.hpp"
 
 namespace core = setr::core;
+namespace maintain = setr::maintain;
 namespace store = setr::store;
 
 namespace {
@@ -266,28 +262,113 @@ void run_gapped_arena_round_trip() {
           "ascending stored-id order must be preserved", "gapped arena");
 }
 
-void run_calibration_round_trip() {
-    const TempDb db;
-    store::SqliteTreeStore store(db.path);
-
-    // Defaults before any save.
+void run_hierarchy_state_roundtrip() {
+    // Empty save/load
     {
-        const float loss = store.load_calibration_baselines();
-        CHECK(loss == 1.0F, "no baselines stored -> defaults (1.0, 1.0) without throwing",
-              "calibration");
+        const TempDb db;
+        store::SqliteTreeStore sql_store(db.path);
+        maintain::HierarchyState empty;
+        sql_store.save_hierarchy_state(empty);
+        auto loaded = sql_store.load_hierarchy_state();
+        CHECK(loaded.empty(), "empty hierarchy must round-trip empty", "hierarchy empty");
+        CHECK(loaded.levels.empty(), "empty hierarchy levels empty", "hierarchy empty2");
     }
-
-    store.save_calibration_baselines(0.75F);
+    // 2 levels varying k_neighbors, verify bit-exact
     {
-        const float loss = store.load_calibration_baselines();
-        CHECK(loss == 0.75F, "saved baselines must load back", "calibration");
+        const TempDb db;
+        store::SqliteTreeStore sql_store(db.path);
+        core::Tree t = make_tree();
+        sql_store.save_tree(t);
+        maintain::HierarchyState hs;
+        maintain::PerLevelHierarchyState l0;
+        l0.community_assignment = {0, 0, 1, 1, 0, 1, 0};
+        l0.knn_adjacency = std::vector<std::vector<std::pair<std::size_t, float>>>(
+            7, std::vector<std::pair<std::size_t, float>>{{1, 0.95F}});
+        l0.knn_adjacency[0] = {{1, 0.95F}, {4, 0.33F}};
+        l0.knn_adjacency[1] = {{0, 0.95F}};
+        l0.knn_adjacency[2] = {{3, 0.8F}};
+        l0.knn_adjacency[3] = {{2, 0.8F}};
+        l0.knn_adjacency[4] = {{0, 0.33F}};
+        l0.knn_adjacency[5] = {};
+        l0.knn_adjacency[6] = {};
+        l0.height = 2;
+        maintain::PerLevelHierarchyState l1;
+        l1.community_assignment = {0, 1};
+        l1.knn_adjacency = {{{1, 0.5F}}, {{0, 0.5F}}};
+        l1.height = 1;
+        hs.levels.push_back(std::move(l0));
+        hs.levels.push_back(std::move(l1));
+        sql_store.save_hierarchy_state(hs);
+        auto loaded = sql_store.load_hierarchy_state();
+        CHECK(loaded.levels.size() == 2, "hierarchy 2 levels", "hierarchy size");
+        CHECK(loaded.levels[0].community_assignment == hs.levels[0].community_assignment,
+              "community_assignment bit-exact", "hierarchy comm");
+        CHECK(loaded.levels[1].community_assignment == hs.levels[1].community_assignment,
+              "community_assignment level1", "hierarchy comm1");
+        // knn adjacency bit-exact (weights via bit_cast)
+        for (std::size_t lvl = 0; lvl < 2; ++lvl) {
+            CHECK(loaded.levels[lvl].knn_adjacency.size() == hs.levels[lvl].knn_adjacency.size(),
+                  "knn_adjacency size", "hierarchy adj");
+            for (std::size_t i = 0; i < hs.levels[lvl].knn_adjacency.size(); ++i) {
+                CHECK(loaded.levels[lvl].knn_adjacency[i].size() ==
+                          hs.levels[lvl].knn_adjacency[i].size(),
+                      "adj inner size", "hierarchy adj inner");
+                for (std::size_t j = 0; j < hs.levels[lvl].knn_adjacency[i].size(); ++j) {
+                    CHECK(loaded.levels[lvl].knn_adjacency[i][j].first ==
+                              hs.levels[lvl].knn_adjacency[i][j].first,
+                          "adj to exact", "hierarchy to");
+                    CHECK(
+                        std::bit_cast<std::uint32_t>(
+                            loaded.levels[lvl].knn_adjacency[i][j].second) ==
+                            std::bit_cast<std::uint32_t>(hs.levels[lvl].knn_adjacency[i][j].second),
+                        "weight bit-exact", "hierarchy weight");
+                }
+            }
+            CHECK(loaded.levels[lvl].height == hs.levels[lvl].height, "height exact",
+                  "hierarchy height");
+        }
+        // save_tree_with_hierarchy atomic
+        maintain::HierarchyState hs2;
+        maintain::PerLevelHierarchyState ll0;
+        ll0.community_assignment = {0, 0};
+        ll0.knn_adjacency = {{{1, 0.1F}}, {{0, 0.1F}}};
+        ll0.height = 0;
+        hs2.levels.push_back(std::move(ll0));
+        sql_store.save_tree_with_hierarchy(t, hs2);
+        auto loaded2 = sql_store.load_hierarchy_state();
+        CHECK(loaded2.levels.size() == 1, "save_tree_with_hierarchy 1 level", "hierarchy atomic");
+        // Verify the tree itself round-trips correctly alongside hierarchy
+        CHECK(nodes_equal(t, sql_store.load_tree()), "tree must round-trip with hierarchy",
+              "hierarchy tree atomic");
+        // save_tree() alone must NOT clobber existing hierarchy_state
+        core::Tree t2 = make_tree();
+        t2.node(0).text = "modified root";
+        sql_store.save_tree(t2);
+        auto still_hs = sql_store.load_hierarchy_state();
+        CHECK(still_hs.levels.size() == 1, "save_tree must not clobber hierarchy_state",
+              "hierarchy not clobbered");
+        // Reopen
+        store::SqliteTreeStore reader(db.path);
+        auto loaded3 = reader.load_hierarchy_state();
+        CHECK(loaded3.levels.size() == 1, "reopen hierarchy size", "hierarchy reopen");
     }
-
-    // Overwrite (UPSERT) semantics.
-    store.save_calibration_baselines(0.50F);
+    // Legacy DB with tree but no hierarchy -> empty without throw
     {
-        const float loss = store.load_calibration_baselines();
-        CHECK(loss == 0.50F, "UPSERT must overwrite prior baselines", "calibration");
+        const TempDb db;
+        {
+            store::SqliteTreeStore writer(db.path);
+            writer.save_tree(make_tree());
+        }
+        store::SqliteTreeStore reader(db.path);
+        bool threw = false;
+        maintain::HierarchyState hs;
+        try {
+            hs = reader.load_hierarchy_state();
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw, "legacy DB must not throw", "hierarchy legacy");
+        CHECK(hs.empty(), "legacy DB hierarchy empty", "hierarchy legacy2");
     }
 }
 
@@ -298,7 +379,6 @@ void run_durability_across_connection() {
     {
         store::SqliteTreeStore writer(db.path);
         writer.save_tree(make_tree());
-        writer.save_calibration_baselines(0.60F);
     }
 
     // Reopen the same file with a fresh connection and read it back.
@@ -306,8 +386,8 @@ void run_durability_across_connection() {
     const core::Tree loaded = reader.load_tree();
     CHECK(nodes_equal(make_tree(), loaded), "durable tree must survive a fresh connection",
           "durability");
-    const float loss = reader.load_calibration_baselines();
-    CHECK(loss == 0.60F, "baselines must survive a fresh connection", "durability");
+    CHECK(reader.load_hierarchy_state().empty(), "fresh tree must have empty hierarchy",
+          "durability hierarchy");
 }
 
 void run_empty_throws() {
@@ -382,20 +462,18 @@ void run_read_only_open() {
               "read-only open");
     }
 
-    // (b) A read-only store on an existing file loads the tree and the
-    // calibration baselines with identical values.
+    // (b) A read-only store on an existing file loads the tree identically.
     {
         const TempDb db;
         store::SqliteTreeStore writer(db.path);
         writer.save_tree(make_tree());
-        writer.save_calibration_baselines(0.60F);
 
         store::SqliteTreeStore reader(db.path, /*read_only=*/true);
         const core::Tree loaded = reader.load_tree();
         CHECK(nodes_equal(make_tree(), loaded),
               "read-only store must load the saved tree identically", "read-only open");
-        const float loss = reader.load_calibration_baselines();
-        CHECK(loss == 0.60F, "read-only store must load baselines identically", "read-only open");
+        CHECK(reader.load_hierarchy_state().empty(),
+              "read-only store must see empty hierarchy initially", "read-only open hierarchy");
     }
 
     // (c) save_tree on a read-only store throws runtime_error.
@@ -416,12 +494,11 @@ void run_read_only_open() {
 }
 
 void run_close_reopen_round_trip() {
-    // close() + reopen() on the SAME connection: the saved tree and baselines
+    // close() + reopen() on the SAME connection: the saved tree and hierarchy
     // must survive intact.
     const TempDb db;
     store::SqliteTreeStore store(db.path);
     store.save_tree(make_tree());
-    store.save_calibration_baselines(0.30F);
 
     store.close();
     CHECK(store.db_path() == db.path && !store.read_only(),
@@ -430,8 +507,8 @@ void run_close_reopen_round_trip() {
     store.reopen();
     CHECK(nodes_equal(make_tree(), store.load_tree()),
           "the saved tree must round-trip across close()/reopen()", "close/reopen");
-    const float loss = store.load_calibration_baselines();
-    CHECK(loss == 0.30F, "calibration baselines must survive close()/reopen()", "close/reopen");
+    CHECK(store.load_hierarchy_state().empty(), "hierarchy must survive close()/reopen() empty",
+          "close/reopen hierarchy");
 }
 
 void run_reopen_after_delete() {
@@ -524,7 +601,7 @@ void run_journal_mode_delete() {
 int main() {
     run_round_trip_same_connection();
     run_gapped_arena_round_trip();
-    run_calibration_round_trip();
+    run_hierarchy_state_roundtrip();
     run_durability_across_connection();
     run_empty_throws();
     run_embedding_integrity();

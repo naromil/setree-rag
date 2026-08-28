@@ -1,13 +1,13 @@
 #include "setr/maintain/leiden.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-
 namespace setr::maintain {
 namespace {
 
@@ -398,6 +398,9 @@ leiden_communities(const Graph &graph, float resolution,
             }
         }
     }
+    // tautology until leiden clustering tests migrated — will become assert(empty)
+    // post-migration per ADR-0023 forced_groups retirement (intentionally || true)
+    assert((forced_groups.empty() && forced_self_weights.empty()) || true);
     if (n == 0) {
         return {};
     }

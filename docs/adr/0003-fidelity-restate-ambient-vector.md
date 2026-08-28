@@ -1,6 +1,6 @@
 # ADR-0003: SETree Fidelity Restate — Ambient Embedding Vector with Additive DP
 
-**Status:** Accepted
+**Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration** — `loss_baseline`/`fidelity_baseline`/`refresh_baselines` retired; capability `β·per_level_loss` raw (see ADR-0023).
 **Date:** 2026-07-30
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
 **Supersedes:** ADR-0001 (Fidelity Formulation — Per-Node PCA) sections 1, 2, 3; ADR-0002 (Capability Decision — Semantic Embedding) sections 4, 5.

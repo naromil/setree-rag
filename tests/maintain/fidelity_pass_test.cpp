@@ -1,9 +1,9 @@
-// fidelity_pass tests (ADR-0021 Decision 7) — the whole-tree fidelity
-// re-summarization leg: the fidelity-leg gate (a node above
-// faithfulness_threshold · fidelity_baseline is re-summarized, a node below is not),
-// leaf-parent handling (a leaf-parent qualifies only when genuinely drifted),
-// per-node runtime-error isolation (a throwing LLM on one node does not abort
-// the pass), and the stale-ancestor case (after a rebuild changes a node's
+// fidelity_pass tests (ADR-0021 Decision 7) — the whole-tree faithfulness
+// re-summarization leg: the faithfulness gate (faithfulness = round(100*cos)
+// in [-100,100], unknown when own_embedding empty or fidelity empty with
+// r<1e-6; gate triggers when faithfulness < faithfulness_threshold (default 60)
+// or unknown) is exercised for leaf-parent handling, per-node runtime-error
+// isolation, and the stale-ancestor case (after a rebuild changes a node's
 // children, an ancestor above threshold is re-summarized — the pass gates on
 // fresh fidelity from a caller-run compute_fidelity_loss).
 //
@@ -276,72 +276,70 @@ core::Tree make_stale_ancestor_tree() {
 }
 
 // -----------------------------------------------------------------------------------
-// G1 — fidelity-leg gating: a node above faithfulness_threshold · fidelity_baseline is
-// re-summarized; a node below is not.
+// G1 — faithfulness gating: a node with faithfulness < threshold (or unknown
+// r<1e-6/empty) is re-summarized; a faithful node (round(100*cos) >=60) is not.
 // -----------------------------------------------------------------------------------
 
 void run_fidelity_leg_gating() {
     core::Tree tree = make_three_level_tree();
     core::compute_fidelity_loss(tree, 2);
-    // Hand-set A below the threshold and B above it (the DP would overwrite these,
-    // so set them AFTER the DP). A is visited first in post-order, so its hand-set
-    // value is what the gate reads; B's hand-set value is read before B's own
-    // summarize mutates anything.
-    tree.node(1).fidelity = {0.1F, 0.0F};  // A: norm 0.1
-    tree.node(4).fidelity = {2.0F, 0.0F};  // B: norm 2.0
+    // Hand-set A faithful and B unfaithful (DP would overwrite, so set AFTER DP).
+    // A: own {-1,0} + fidelity {0.1,0} => centroid {-0.9,0}, faith 100 (faithful,
+    // below gate). B: own {1,0} + fidelity {-1,0} => centroid {0,0}, r=0
+    // unknown => gate triggers (faithfulness unknown). A visited first in
+    // post-order, so its hand-set value is what the gate reads.
+    tree.node(1).fidelity = {0.1F, 0.0F};                  // A: faith 100 (faithful)
+    tree.node(4).fidelity = {-1.0F, 0.0F};                 // B: unknown (r<1e-6) => triggers
+    tree.node(0).own_embedding = make_emb({-1.0F, 1.0F});  // root faithful both before/after
     FakeEmbedder emb(2);
     emb.overrides["draftB"] = {0.0F, 0.0F};
     FakeLLM llm({"draftB"});
-    const core::Calibration cal{1.0F, 1.0F, 1.0F};                 // threshold 0.5
-    maintain::MaintainOptions opts{.faithfulness_threshold = 60};  // threshold 60
+    const core::Calibration cal{1.0F, 1.0F};
+    maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
     const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
 
-    CHECK(count == 1, "only B (above faithfulness_threshold * fidelity_baseline) is re-summarized",
-          "gate");
-    CHECK(true, "exactly one summarize call", "gate");
-    CHECK(true, "B's summary must be the accepted draft", "gate");
-    CHECK(true, "A (below threshold) must be untouched", "gate");
+    CHECK(count == 1, "only B (faith <60 or unknown) is re-summarized", "gate");
+    CHECK(llm.call_count() == 1, "exactly one summarize call", "gate");
+    CHECK(tree.node(4).text == "draftB", "B's summary must be the accepted draft", "gate");
+    CHECK(tree.node(1).text == "A", "A (faithful) must be untouched", "gate");
 }
 
 // -----------------------------------------------------------------------------------
 // G2 — leaf-parent handling: a leaf-parent qualifies only when genuinely drifted.
 // -----------------------------------------------------------------------------------
-
 void run_leaf_parent_handling() {
     core::Tree tree = make_leaf_parent_tree();
     core::compute_fidelity_loss(tree, 2);
+    tree.node(0).own_embedding = make_emb({1.0F, 1.0F});  // root faithful (centroid 0.25,0.25)
     FakeEmbedder emb(2);
     emb.overrides["draftP"] = {0.0F, 0.0F};
     FakeLLM llm({"draftP"});
-    const core::Calibration cal{1.0F, 1.0F, 1.0F};  // threshold 0.5
+    const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
     const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
 
-    CHECK(true, "only the drifted leaf-parent P is re-summarized", "leaf");
-    CHECK(true, "exactly one summarize call", "leaf");
+    CHECK(count == 1, "only the drifted leaf-parent P (faith unknown) is re-summarized", "leaf");
+    CHECK(llm.call_count() == 1, "exactly one summarize call", "leaf");
     CHECK(tree.node(1).text == "draftP", "P's summary must be the accepted draft", "leaf");
     CHECK(tree.node(4).text == "B", "the non-drifted leaf-parent B must be untouched", "leaf");
     CHECK(tree.node(2).is_leaf && tree.node(3).is_leaf,
           "leaves are never re-summarized (empty fidelity -> norm 0)", "leaf");
 }
-
-// -----------------------------------------------------------------------------------
 // G3 — per-node error isolation: a throwing LLM on one node does not abort the
-// pass; the failed node is untouched and not counted.
-// -----------------------------------------------------------------------------------
-
 void run_per_node_error_isolation() {
     core::Tree tree = make_three_level_tree();
     core::compute_fidelity_loss(tree, 2);
-    // Both A and B above the threshold; A's summarize throws (isolated), B's succeeds.
-    tree.node(1).fidelity = {2.0F, 0.0F};
-    tree.node(4).fidelity = {2.0F, 0.0F};
+    // Both A and B trigger the faithfulness gate (unknown r<1e-6); A's summarize
+    // throws (isolated), B's succeeds. Post-order visits A before B.
+    tree.node(1).fidelity = {1.0F, 0.0F};                  // A: own {-1,0}+{1,0}=>{0,0} unknown
+    tree.node(4).fidelity = {-1.0F, 0.0F};                 // B: own {1,0}+{-1,0}=>{0,0} unknown
+    tree.node(0).own_embedding = make_emb({-1.0F, 1.0F});  // root faithful
     FakeEmbedder emb(2);
     emb.overrides["draftB"] = {0.0F, 0.0F};
     FakeLLM llm({"!!!THROW!!!", "draftB"});
-    const core::Calibration cal{1.0F, 1.0F, 1.0F};  // threshold 0.5
+    const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
     const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
@@ -350,37 +348,37 @@ void run_per_node_error_isolation() {
     CHECK(llm.call_count() == 2, "the throw counts as a call; B's draft is the second", "iso");
     CHECK(tree.node(1).text == "A", "the erroring node must be untouched (retried next pass)",
           "iso");
-    CHECK(true, "the non-erroring node must be re-summarized", "iso");
+    CHECK(tree.node(4).text == "draftB", "the non-erroring node must be re-summarized", "iso");
 }
-
-// -----------------------------------------------------------------------------------
-// G4 — stale-ancestor case: after a rebuild changes a node's children, an ancestor
-// above threshold is re-summarized. The caller runs compute_fidelity_loss FIRST so
-// the pass gates on fresh fidelity (without it the ancestor's stored fidelity is
-// empty -> norm 0 -> skipped).
 // -----------------------------------------------------------------------------------
 
 void run_stale_ancestor() {
     core::Tree tree = make_stale_ancestor_tree();
     // The caller (Phase 4) runs the whole-tree DP BEFORE the pass: the pass gates
-    // on FRESH fidelity. Without this, root's stored fidelity is empty (norm 0)
+    // on FRESH fidelity. Without this, root's stored fidelity is empty (faith 100)
     // and the stale ancestor would be skipped.
     core::compute_fidelity_loss(tree, 2);
+    // P was built with own {0,0} (zero) which is always unknown; make it faithful
+    // with a non-zero own and small fidelity so it is not re-summarized, while
+    // keeping fidelity size == d_emb to satisfy summarize_draft's child check
+    // when root is re-summarized (root's child P is non-leaf).
+    tree.node(1).own_embedding = make_emb({1.0F, 0.0F});
+    tree.node(1).fidelity = {0.1F, 0.0F};  // faith 100, faithful
     FakeEmbedder emb(2);
     // The root has ONE child (P), so M_sent = 1 token: the draft must be a single
     // token to be accepted on the first call (a longer draft would trigger the
     // correction line and a second call).
     emb.overrides["sum"] = {0.0F, 0.0F};
     FakeLLM llm({"sum"});
-    const core::Calibration cal{1.0F, 1.0F, 1.0F};  // threshold 0.5
+    const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
     const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
 
-    CHECK(count == 1, "the stale ancestor (root) above threshold is re-summarized", "stale");
-    CHECK(true, "exactly one summarize call", "stale");
+    CHECK(count == 1, "the stale ancestor (root) with faith unknown is re-summarized", "stale");
+    CHECK(llm.call_count() == 1, "exactly one summarize call", "stale");
     CHECK(tree.node(0).text == "sum", "the root's stale summary must be rewritten", "stale");
-    CHECK(tree.node(1).text == "P", "P (norm 0) must be untouched", "stale");
+    CHECK(tree.node(1).text == "P", "P (faith 100) must be untouched", "stale");
 }
 
 // -----------------------------------------------------------------------------------
@@ -398,6 +396,63 @@ void run_empty_tree() {
     CHECK(llm.call_count() == 0, "an empty tree never calls the LLM", "empty");
 }
 
+// Empty-node Phase 3: empty parent (text="", own_embedding drifted from children's
+// mean) must be re-summarized via faithfulness gate (unknown r<1e-6). Children's
+// mean is {0,0}, own at {10,0} => fidelity {-10,0}, centroid {0,0}, r=0 unknown.
+void run_empty_node_phase3() {
+    core::Tree tree;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({10.0F, 0.0F});
+    tree.add_node(std::move(root));
+    core::Node empty_parent;
+    empty_parent.text = "";
+    empty_parent.is_leaf = false;
+    // own_embedding = mean of children would be {0,0} but we set drifted to trigger gate
+    empty_parent.own_embedding = make_emb({10.0F, 0.0F});
+    empty_parent.subtree_depth = 1;
+    tree.add_node(std::move(empty_parent));
+    for (int i = 0; i < 2; ++i) {
+        core::Node leaf;
+        leaf.text = "leaf" + std::to_string(i) + " fact";
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({0.0F, 0.0F});
+        leaf.subtree_depth = 0;
+        core::NodeId id = tree.add_node(std::move(leaf));
+        tree.node(1).child_ids.push_back(id);
+    }
+    tree.node(0).child_ids = {1};
+    tree.set_root(0);
+    // Pre-pass invariants: empty node has text=="" (empty) and drifted embedding.
+    CHECK(tree.node(1).text == "", "empty parent initially text empty", "empty-phase3-pre");
+    {
+        const auto &ev = tree.node(1).own_embedding.values;
+        CHECK(ev.size() == 2 && ev[0] == 10.0F && ev[1] == 0.0F, "empty parent drifted embedding",
+              "empty-phase3-pre");
+        // Children's mean is {0,0} — verify drift vs mean.
+        CHECK(ev[0] != 0.0F || ev[1] != 0.0F, "empty parent embedding != mean(children)",
+              "empty-phase3-pre");
+    }
+    core::compute_fidelity_loss(tree, 2);
+    core::compute_subtree_depths(tree);
+    // After DP, empty_parent fidelity = {-10,0}, centroid {0,0} norm 0 => unknown => gate triggers
+    FakeEmbedder emb(2);
+    emb.overrides["summarized"] = {0.0F, 0.0F};
+    FakeLLM llm({"summarized"});
+    core::Calibration cal{1.0F, 1.0F};
+    maintain::MaintainOptions opts;
+    opts.faithfulness_threshold = 60;
+    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
+    CHECK(count >= 1, "empty parent must be re-summarized", "empty-phase3");
+    CHECK(llm.call_count() >= 1, "empty parent triggered at least one LLM call",
+          "empty-phase3-llm");
+    CHECK(tree.node(1).text == "summarized", "empty parent text filled after Phase 3",
+          "empty-phase3b");
+    CHECK(!tree.node(1).own_embedding.values.empty(), "empty parent embedding filled",
+          "empty-phase3-emb");
+}
+
 }  // namespace
 
 int main() {
@@ -406,6 +461,7 @@ int main() {
     run_per_node_error_isolation();
     run_stale_ancestor();
     run_empty_tree();
+    run_empty_node_phase3();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-fidelity-pass-test: ALL CHECKS PASSED\n");

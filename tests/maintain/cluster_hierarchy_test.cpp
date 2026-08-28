@@ -131,8 +131,6 @@ class NoopTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float) override {}
-    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // -----------------------------------------------------------------------------------

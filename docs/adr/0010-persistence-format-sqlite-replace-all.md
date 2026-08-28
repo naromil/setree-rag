@@ -1,6 +1,6 @@
 # ADR-0010: Persistence Format — SQLite with Replace-All Transactional Save and Little-Endian BLOB Serialization
 
-**Status:** Accepted
+**Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration & HierarchyState** — `loss_baseline`/`save_calibration_baselines`/calibration table retired; `HierarchyState` (per-level `CommunityState` + kNN adjacency) persisted atomically with `save_tree` (see ADR-0023).
 **Date:** 2026-08-06
 **Source:** V0 implementation session (ses_05a7 continuation) — slice-grilling + implementation records
 **Resolves:** ADR-0007 Decision 5's open question (what the SQLite storage looks like on disk).

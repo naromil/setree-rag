@@ -1,9 +1,9 @@
 # ADR-0004: Leaf Granularity, Tree Construction, and Maintenance Triggers
 
-**Status:** Accepted
+**Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration** — `loss_baseline`/`fidelity_baseline`/`refresh_baselines`/`save_calibration_baselines`/`needs_maintenance`/`due_for_maintenance` retired; `HierarchyState` persisted atomically (see ADR-0023).
 **Date:** 2026-07-30
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
-**Amended by:** ADR-0007 (§1b conflict-resolution responsibility), ADR-0017 (§2b arity cap removed), ADR-0019 (§2a build pipeline — centroid clustering, deferred summarization), ADR-0020 (singleton carry-forward in the build), ADR-0021 (maintenance trigger model and RC4 re-cluster authority).
+**Amended by:** ADR-0007 (§1b conflict-resolution responsibility), ADR-0017 (§2b arity cap removed), ADR-0019 (§2a build pipeline — centroid clustering, deferred summarization), ADR-0020 (singleton carry-forward in the build), ADR-0021 (maintenance trigger model and RC4 re-cluster authority), **ADR-0023 (baseline calibration & HierarchyState)**.
 
 ## Context
 

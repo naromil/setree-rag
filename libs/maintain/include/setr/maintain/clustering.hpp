@@ -50,23 +50,25 @@ Graph knn_graph(const std::vector<setr::core::Embedding> &embeddings, std::size_
 //
 // The refined partition is RENUMBERED dense (ids 0..K-1) ordered by each
 // piece's lowest member id; pieces never cross an input community boundary.
+// Deterministic: ties broken toward lowest member id; dense renumber by
+// lowest member, iterative while progress (no forced channel).
 //
 // @param partition     partition[v] = community id (every vertex assigned)
 // @param embeddings    one embedding per vertex (must equal partition.size())
 // @param resolution    Leiden modularity resolution (must be > 0, else
 //                      std::invalid_argument)
-// @param forced_groups a partition of a SUBSET of the vertices; each inner
-//                      vector is one forced group's vertex ids (ascending). A
-//                      community that is EXACTLY one forced group is kept flat
-//                      (never sub-clustered/split). Vertices not in any group
-//                      are free. An empty outer vector means no constraints
-//                      (default).
+// @param forced_groups RETIRED (ADR-0023) — forced grouping removed. Kept for ABI
+//                      compat with default empty; RETIRE: pass {} or omit;
+//                      non-empty currently ignored (assert disabled until test
+//                      migration, will hard-assert after). Previously a community
+//                      that was EXACTLY one forced group was kept flat. Now
+//                      unused — pass {} or omit. Marked [[maybe_unused]]; will be
+//                      deleted in follow-up.
 //
 // @throws std::invalid_argument on the size/dimension contract violations above
-//         and on an out-of-range or duplicated forced-group vertex id
-std::vector<std::size_t>
-natural_subcluster(const std::vector<std::size_t> &partition,
-                   const std::vector<setr::core::Embedding> &embeddings, float resolution,
-                   const std::vector<std::vector<std::size_t>> &forced_groups = {});
+std::vector<std::size_t> natural_subcluster(
+    const std::vector<std::size_t> &partition, const std::vector<setr::core::Embedding> &embeddings,
+    float resolution,
+    [[maybe_unused]] const std::vector<std::vector<std::size_t>> &forced_groups = {});
 
 }  // namespace setr::maintain

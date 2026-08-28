@@ -41,7 +41,7 @@ namespace setr::core {
 //                   `retrieve` embeds `prompt` with it and reads its ambient `dim()` to
 //                   validate the prompt embedding at the boundary. It constructs no
 //                   concrete embedder — the caller injects one (host/MCP wiring)
-// @param cal        the calibration (beta/tau/loss_baseline) driving capability
+// @param cal        the calibration (beta/tau) driving capability
 // @param prompt     the incoming user prompt, embedded once at the start of the query
 // @param max_tokens the Context Budget for THIS call (ADR-0007 Decision 7), bounding the
 //                   returned cover. Per-call: a host adapts the token window per request.

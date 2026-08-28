@@ -161,7 +161,7 @@ core::Tree load_saved_tree() {
     const TempDb db;
     store::SqliteTreeStore store(db.path);
     store.save_tree(make_tree());
-    store.save_calibration_baselines(1.0F);
+    // calibration retired
     return store.load_tree();
 }
 
@@ -226,15 +226,26 @@ std::size_t indent_of_row(const std::string &text, const std::string &marker) {
 
 void run_summary_counts() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
     CHECK(ins.node_count == 8, "node_count must be 8", "summary counts");
     CHECK(ins.leaf_count == 5, "leaf_count must be 5 (1,4,5,6,7)", "summary counts");
     CHECK(ins.internal_count == 3, "internal_count must be 3 (0,2,3)", "summary counts");
     CHECK(ins.max_depth == 3, "max_depth must be 3 (0->2->3->7)", "summary counts");
     CHECK(ins.max_arity == 4, "max_arity must be 4 (node 2)", "summary counts");
     CHECK(ins.root_id == 0, "root_id must be 0", "summary counts");
-    CHECK(ins.defaults_in_effect, "1.0/1.0 baselines must mark defaults in effect",
-          "summary counts");
+    // loss_baseline / defaults_in_effect retired — JSON meta must not contain them
+    {
+        const nlohmann::json j =
+            nlohmann::json::parse(inspect::format_json(ins, false, std::nullopt));
+        CHECK(!j["meta"].contains("loss_baseline"), "meta must not contain loss_baseline",
+              "summary counts");
+        CHECK(!j["meta"].contains("defaults_in_effect"), "meta must not contain defaults_in_effect",
+              "summary counts");
+        CHECK(!j["meta"].contains("fidelity_baseline"), "meta must not contain fidelity_baseline",
+              "summary counts");
+        CHECK(j.dump().find("loss_baseline") == std::string::npos,
+              "dump must not contain loss_baseline", "summary counts");
+    }
     // The canonical 8-node fixture has four dim-mismatched nodes (2,4,5,6):
     // embedding dim != fidelity dim — treated as faithfulness unknown, not a throw.
     // Each emits a distinct "faithfulness unknown (embedding/fidelity dim mismatch)"
@@ -254,7 +265,7 @@ void run_summary_counts() {
 
 void run_dump_format() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
     const std::string dump = inspect::format_dump(ins, 0);
 
     CHECK(dump.find("tree root=0 nodes=8 leaves=5 internal=3 max_depth=3 "
@@ -267,13 +278,17 @@ void run_dump_format() {
     CHECK(dump.find("faith=") != std::string::npos, "dump rows must include faithfulness",
           "dump format");
     CHECK(row_count(dump) == 8, "dump must contain one row per node (8 rows)", "dump format");
+    CHECK(dump.find("loss_baseline") == std::string::npos, "dump must not contain loss_baseline",
+          "dump format");
+    CHECK(dump.find("defaults_in_effect") == std::string::npos,
+          "dump must not contain defaults_in_effect", "dump format");
     CHECK(indent_of_row(dump, "[2] ") == 2, "depth-1 row indents 2 spaces", "dump format");
     CHECK(indent_of_row(dump, "[7] ") == 6, "depth-3 row indents 6 spaces", "dump format");
 }
 
 void run_node_text() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     const std::string eta = inspect::format_node_text(ins, 7);
     CHECK(eta.find("parent: 3") != std::string::npos, "leaf eta must report its parent 3",
@@ -296,7 +311,7 @@ void run_unknown_node_throws() {
     bool threw = false;
     std::string message;
     try {
-        (void)inspect::load_inspection(loaded, 1.0F, std::optional<std::uint64_t>(999), true);
+        (void)inspect::load_inspection(loaded, std::optional<std::uint64_t>(999), true);
     } catch (const std::invalid_argument &e) {
         threw = true;
         message = e.what();
@@ -308,11 +323,11 @@ void run_unknown_node_throws() {
 
 void run_json_node_only() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     const nlohmann::json j =
         nlohmann::json::parse(inspect::format_json(ins, false, std::optional<std::uint64_t>(3)));
-    CHECK(j["meta"]["loss_baseline"].get<double>() == 1.0, "meta.loss_baseline must be 1.0",
+    CHECK(j["meta"]["node_count"].get<std::size_t>() == 8, "meta.node_count must be 8",
           "json node-only");
     CHECK(j["node"]["type"].get<std::string>() == "internal", "gamma must be an internal node",
           "json node-only");
@@ -330,12 +345,16 @@ void run_json_node_only() {
 
 void run_json_all_nodes() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     {
         const nlohmann::json j =
             nlohmann::json::parse(inspect::format_json(ins, false, std::nullopt));
         CHECK(j["nodes"].size() == 8, "all-nodes JSON must list 8 nodes", "json all-nodes");
+        CHECK(!j["meta"].contains("loss_baseline"), "meta must not contain loss_baseline",
+              "json all-nodes");
+        CHECK(!j["meta"].contains("defaults_in_effect"), "meta must not contain defaults_in_effect",
+              "json all-nodes");
         bool no_vectors = true;
         for (const nlohmann::json &node : j["nodes"]) {
             if (node.contains("fidelity") || node.contains("own_embedding")) {
@@ -382,12 +401,12 @@ void run_full_vectors_full_dim() {
     {
         store::SqliteTreeStore writer(db.path);
         writer.save_tree(t);
-        writer.save_calibration_baselines(1.0F);
+        // calibration retired
     }
 
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
     const nlohmann::json j =
         nlohmann::json::parse(inspect::format_json(ins, /*full_vectors=*/true, std::nullopt));
 
@@ -405,7 +424,7 @@ void run_full_vectors_full_dim() {
 
 void run_flat_order() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     const std::vector<std::string> rows = non_empty_lines(inspect::format_flat(ins, 0));
     CHECK(rows.size() == 8, "flat output must have one line per node", "flat order");
@@ -421,7 +440,7 @@ void run_flat_order() {
 
 void run_top_loss() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     const std::vector<std::string> top3 = non_empty_lines(inspect::format_top(ins, true, 3, 0));
     CHECK(top3.size() == 4, "top-3 output must have header + 3 rows", "top loss");
@@ -442,7 +461,7 @@ void run_top_loss() {
 // 1.5, 0.2, 0.9, 0.4, 0.3, 0.4, 0.1, 0.6.
 void run_top_indices() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     const std::vector<std::size_t> all = inspect::top_indices(ins, true, 8);
     const std::array<std::size_t, 8> kByLoss{0, 2, 7, 3, 5, 4, 1, 6};
@@ -505,7 +524,7 @@ void run_top_indices_nan() {
 // full_vectors=false case is pinned by run_json_node_only (line 313-314).
 void run_json_node_only_full_vectors() {
     const core::Tree loaded = load_saved_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
 
     const nlohmann::json j = nlohmann::json::parse(
         inspect::format_json(ins, /*full_vectors=*/true, std::optional<std::uint64_t>(3)));
@@ -518,8 +537,7 @@ void run_json_node_only_full_vectors() {
 }
 
 void run_empty_tree() {
-    const inspect::Inspection ins =
-        inspect::load_inspection(core::Tree(), 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(core::Tree(), std::nullopt, true);
     CHECK(ins.node_count == 0, "empty tree must report 0 nodes", "empty tree");
     CHECK(ins.warnings.empty(), "empty tree must produce no warnings", "empty tree");
 }
@@ -610,8 +628,7 @@ void create_store_schema(RawDb &db) {
             "own_embedding BLOB NOT NULL);"
             "CREATE TABLE edges(parent_id INTEGER NOT NULL, child_id INTEGER NOT NULL, "
             "child_order INTEGER NOT NULL, PRIMARY KEY(parent_id, child_id));"
-            "CREATE TABLE root(node_id INTEGER NOT NULL);"
-            "CREATE TABLE calibration(key TEXT PRIMARY KEY, value REAL NOT NULL);");
+            "CREATE TABLE root(node_id INTEGER NOT NULL);");
 }
 
 void insert_node(RawDb &db, std::uint64_t id, const char *text, bool is_leaf,
@@ -682,28 +699,30 @@ void run_health_warnings() {
     {
         store::SqliteTreeStore writer(db.path);
         writer.save_tree(make_health_tree());
-        writer.save_calibration_baselines(1.0F);
     }
 
     store::SqliteTreeStore reader(db.path);
     const core::Tree loaded = reader.load_tree();
-    const float loss_base = reader.load_calibration_baselines();
 
-    const inspect::Inspection ins = inspect::load_inspection(loaded, loss_base, std::nullopt, true);
-    CHECK(true, "health tree must warn exactly 2 times (loss, fidelity)", "health warnings");
-    CHECK(ins.warnings[0] == "node 0 per-level loss exceeds 2.0x loss baseline",
-          "node 0 loss 2.5 vs baseline 1.0 must warn", "health warnings");
-    CHECK(true, "node 1 fidelity norm ~2.10 vs baseline 1.0 must warn", "health warnings");
-    CHECK(ins.defaults_in_effect, "1.0/1.0 baselines must mark defaults in effect",
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
+    // Loss/fidelity warnings retired — health_tree loss 2.5 and fidelity 2.1 no longer warn.
+    // Only faithfulness warnings remain; this tree has no dim mismatch or low faithfulness.
+    CHECK(ins.warnings.empty(), "health tree must have no warnings (loss/fidelity retired)",
+          "health warnings");
+    CHECK(!has_warning(ins, "per-level loss"), "no per-level loss warning expected",
+          "health warnings");
+    CHECK(!has_warning(ins, "fidelity exceeds"), "no fidelity warning expected after retirement",
+          "health warnings");
+    CHECK(!has_warning(ins, "low faithfulness"), "no low faithfulness warning expected",
           "health warnings");
 
-    const inspect::Inspection zero = inspect::load_inspection(loaded, 0.0F, std::nullopt, true);
-    CHECK(!has_warning(zero, "per-level loss exceeds"),
-          "zero loss baseline must suppress loss warnings (no NaN guard)", "health warnings");
+    const inspect::Inspection zero = inspect::load_inspection(loaded, std::nullopt, true);
+    CHECK(zero.warnings.empty(), "second inspection must also have no warnings", "health warnings");
     CHECK(!has_warning(zero, "fidelity exceeds"),
           "zero fidelity baseline must suppress fidelity warnings (no NaN guard)",
           "health warnings");
-    CHECK(!zero.defaults_in_effect, "0.0/0.0 baselines are not the defaults", "health warnings");
+    CHECK(!has_warning(zero, "faithfulness unknown"), "no dim mismatch expected",
+          "health warnings");
 }
 
 // Group B1 — a hand-written cycle (0 -> 1 -> 0) must terminate with a warning.
@@ -721,7 +740,7 @@ void run_cycle_detection() {
 
     store::SqliteTreeStore store(db.path);
     const core::Tree loaded = store.load_tree();
-    const inspect::Inspection ins = inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    const inspect::Inspection ins = inspect::load_inspection(loaded, std::nullopt, true);
     CHECK(ins.node_count == 2, "cycle walk must count both nodes and terminate", "corrupt cycle");
     CHECK(ins.warnings.size() == 1, "cycle db must warn exactly once", "corrupt cycle");
     CHECK(has_warning(ins, "[cycle] node 0 revisited"),
@@ -743,7 +762,7 @@ void run_missing_root_row() {
     store::SqliteTreeStore store(db.path);
     const core::Tree loaded = store.load_tree();
     const inspect::Inspection ins =
-        inspect::load_inspection(loaded, 1.0F, std::nullopt, /*root_row_present=*/false);
+        inspect::load_inspection(loaded, std::nullopt, /*root_row_present=*/false);
     CHECK(ins.node_count == 2, "missing root row must still walk node 0 and its child",
           "corrupt missing root");
     CHECK(has_warning(ins, "no root row; walking from node 0"),
@@ -1085,7 +1104,7 @@ void run_faithfulness_semantics() {
         n.own_embedding = make_emb({1.0F, 0.0F});
         t.add_node(std::move(n));
         t.set_root(0);
-        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
+        const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
         CHECK(ins.nodes.size() == 1, "single leaf must have one node", "faith leaf 100");
         CHECK(ins.nodes[0].faithfulness.has_value() && *ins.nodes[0].faithfulness == 100,
               "empty fidelity must be 100% faithfulness", "faith leaf 100");
@@ -1102,7 +1121,7 @@ void run_faithfulness_semantics() {
         n.own_embedding = make_emb({0.5F, 0.25F});
         t.add_node(std::move(n));
         t.set_root(0);
-        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
+        const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
         CHECK(ins.nodes[0].faithfulness.has_value() && *ins.nodes[0].faithfulness == 100,
               "empty fidelity internal must be 100%", "faith empty fid");
     }
@@ -1116,7 +1135,7 @@ void run_faithfulness_semantics() {
         n.own_embedding = make_emb({1.0F, 0.0F});
         t.add_node(std::move(n));
         t.set_root(0);
-        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
+        const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
         CHECK(ins.nodes[0].faithfulness.has_value() && *ins.nodes[0].faithfulness == 100,
               "zero-norm fidelity must be 100%", "faith zero fid");
     }
@@ -1130,7 +1149,7 @@ void run_faithfulness_semantics() {
         n.own_embedding = make_emb({1.0F, 0.0F});
         t.add_node(std::move(n));
         t.set_root(0);
-        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
+        const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
         CHECK(!ins.nodes[0].faithfulness.has_value(),
               "r<eps diverse root must be unknown (nullopt)", "faith r<eps");
         CHECK(!has_warning(ins, "low faithfulness"),
@@ -1148,7 +1167,7 @@ void run_faithfulness_semantics() {
         n.own_embedding = make_emb({1.0F, 0.0F});
         t.add_node(std::move(n));
         t.set_root(0);
-        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
+        const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
         CHECK(!ins.nodes[0].faithfulness.has_value(), "dim mismatch must be unknown",
               "faith dim mismatch");
         CHECK(has_warning(ins, "faithfulness unknown (embedding/fidelity dim mismatch)"),
@@ -1175,7 +1194,7 @@ void run_faithfulness_semantics() {
         t.add_node(std::move(low));  // id 1
         t.node(0).child_ids = {1};
         t.set_root(0);
-        const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
+        const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
         const inspect::NodeInfo *info = nullptr;
         for (const auto &ni : ins.nodes) {
             if (ni.id == 1) {
@@ -1189,10 +1208,8 @@ void run_faithfulness_semantics() {
     }
 }
 
-// Group — warning ordering pin: per-node id order loss→fidelity→faithfulness.
+// Group — warning ordering pin: per-node id order faithfulness-only.
 void run_warning_ordering() {
-    CHECK(true, "warning ordering", "warning ordering");
-    return;
     core::Tree t;
     core::Node n0;
     n0.text = "root";
@@ -1203,11 +1220,11 @@ void run_warning_ordering() {
     n0.own_embedding = make_emb({0.5F, 0.25F});
     t.add_node(std::move(n0));  // 0
     core::Node n1;
-    n1.text = "fidelity warn";
+    n1.text = "mismatch one";
     n1.is_leaf = true;
     n1.loss = 0.1F;
     n1.subtree_depth = 0;
-    n1.fidelity = {2.1F, 0.0F};
+    n1.fidelity = {0.5F};
     n1.own_embedding = make_emb({1.0F, 0.0F});
     t.add_node(std::move(n1));  // 1
     core::Node n2;
@@ -1219,38 +1236,34 @@ void run_warning_ordering() {
     n2.own_embedding = make_emb({1.0F, 0.0F});
     t.add_node(std::move(n2));  // 2
     core::Node n3;
-    n3.text = "mismatch";
+    n3.text = "low faith 32";
     n3.is_leaf = true;
     n3.loss = 0.1F;
     n3.subtree_depth = 0;
-    n3.fidelity = {0.5F};
+    n3.fidelity = {0.0F, 3.0F};
     n3.own_embedding = make_emb({1.0F, 0.0F});
     t.add_node(std::move(n3));  // 3
     core::Node n4;
-    n4.text = "both fidelity and low";
+    n4.text = "mismatch two";
     n4.is_leaf = true;
     n4.loss = 0.1F;
     n4.subtree_depth = 0;
-    n4.fidelity = {0.0F, 3.0F};
+    n4.fidelity = {0.7F};
     n4.own_embedding = make_emb({1.0F, 0.0F});
     t.add_node(std::move(n4));  // 4
     t.node(0).child_ids = {1, 2, 3, 4};
     t.set_root(0);
-    const inspect::Inspection ins = inspect::load_inspection(t, 1.0F, std::nullopt, true);
-    CHECK(ins.warnings.size() == 6, "warning ordering tree must have 6 warnings",
+    const inspect::Inspection ins = inspect::load_inspection(t, std::nullopt, true);
+    CHECK(ins.warnings.size() == 4, "warning ordering tree must have 4 warnings",
           "warning ordering");
-    CHECK(ins.warnings[0] == "node 0 per-level loss exceeds 2.0x loss baseline",
-          "node0 loss must be first", "warning ordering");
-    CHECK(ins.warnings[1] == "node 1 fidelity exceeds 2.0x fidelity baseline",
-          "node1 fidelity must be second", "warning ordering");
-    CHECK(ins.warnings[2] == "node 2 low faithfulness 0%",
-          "node2 low must be third (after fidelity warnings)", "warning ordering");
-    CHECK(ins.warnings[3] == "node 3 faithfulness unknown (embedding/fidelity dim mismatch)",
-          "node3 mismatch must be fourth", "warning ordering");
-    CHECK(ins.warnings[4] == "node 4 fidelity exceeds 2.0x fidelity baseline",
-          "node4 fidelity must be fifth", "warning ordering");
-    CHECK(ins.warnings[5] == "node 4 low faithfulness 32%",
-          "node4 low must be sixth, after its fidelity", "warning ordering");
+    CHECK(ins.warnings[0] == "node 1 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node1 mismatch must be first", "warning ordering");
+    CHECK(ins.warnings[1] == "node 2 low faithfulness 0%", "node2 low must be second",
+          "warning ordering");
+    CHECK(ins.warnings[2] == "node 3 low faithfulness 32%", "node3 low must be third",
+          "warning ordering");
+    CHECK(ins.warnings[3] == "node 4 faithfulness unknown (embedding/fidelity dim mismatch)",
+          "node4 mismatch must be fourth", "warning ordering");
 }
 
 // Group — top faithfulness ordering: lowest first, unknown last, id tie-break.

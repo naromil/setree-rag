@@ -7,10 +7,10 @@
 // dimension-mismatch fail-fast, the carry model, tie-break order, overlap, and the
 // optional quality floor.
 //
-// Capability is driven entirely through `Node.loss` (fidelity = zeros(kDim), own
-// embeddings empty for every node): with beta=1, loss_baseline=1 the per-child score
-// equals `loss(parent)`, so all children of the same parent have EQUAL scores and the
-// heap tie-breaks by child_id ASCENDING (ADR-0017 §10).
+// Capability is driven through `Node.loss` and `subtree_depth` (fidelity = zeros(kDim), own
+// embeddings empty for every node): with beta=1 the per-child score equals the depth-normalized
+// loss term, so all children of the same parent have EQUAL scores and the heap tie-breaks by
+// child_id ASCENDING (ADR-0017 §10). loss_baseline retired (ADR-0023).
 //
 // Token cost = max(1, text.size()/4); use exactly 4*N 'x' chars for N tokens.
 
@@ -214,7 +214,7 @@ void run_aggregate_overflow_repro() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
+    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/0.5F};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 12);
     assert_valid_within_budget(b.tree, cover, 12, "aggregate-overflow repro");
@@ -250,7 +250,7 @@ void run_frame_collapse_to_x_continues_sibling() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 12);
     assert_valid_within_budget(b.tree, cover, 12, "frame collapse to X");
@@ -291,7 +291,7 @@ void run_original_counterexample() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 50);
     assert_valid_within_budget(b.tree, cover, 50, "original counterexample");
@@ -311,7 +311,7 @@ void run_original_counterexample() {
 void run_budget_spread() {
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     // --- wide: root -> 10 internal children, each -> 5 leaves. ---
     for (std::size_t budget : kBudgets) {
@@ -390,7 +390,7 @@ void run_zero_budget() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 0);
     CHECK(cover.nodes.empty(), "max_tokens==0 must yield an empty cover", "zero budget");
     CHECK(cover.token_count == 0, "empty cover token_count must be 0", "zero budget");
@@ -403,7 +403,7 @@ void run_zero_budget() {
 void run_exact_fit_allowed() {
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     // root is internal; a single 10-token leaf with max=10 must be selected (10==10).
     // Selecting the leaf carries the root (its only child), so the cover is {leaf10}.
@@ -440,12 +440,12 @@ void run_exact_fit_allowed() {
 }
 
 // -----------------------------------------------------------------------------------
-// (g) loss_baseline == 0 must not produce NaN/inf capability (ADR-0006 §1 guard):
-//     the loss term degrades to 0 and every per-child score stays finite.
+// (g) loss_baseline retired must not produce NaN/inf capability (ADR-0006 §1 guard):
+//     the loss term stays finite and every per-child score stays finite (baseline=2.0 hard-coded).
 // -----------------------------------------------------------------------------------
-void run_loss_baseline_zero() {
+void run_zero_loss_baseline() {
     Builder b;
-    const core::NodeId root = b.internal(5, 1.0F);  // loss > 0, but baseline is 0
+    const core::NodeId root = b.internal(5, 1.0F);
     const core::NodeId l1 = b.leaf(5);
     const core::NodeId l2 = b.leaf(5);
     b.link(root, {l1, l2});
@@ -453,19 +453,18 @@ void run_loss_baseline_zero() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/std::nullopt, /*loss_baseline=*/0.0F};
+    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/std::nullopt};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 50);
-    CHECK(is_valid_cover(b.tree, cover), "cover must remain valid with loss_baseline==0",
-          "loss_baseline zero");
-    // Every per-child capability score must stay finite when loss_baseline==0.
+    CHECK(is_valid_cover(b.tree, cover), "cover must remain valid (loss_baseline retired)",
+          "zero loss baseline");
+    // Every per-child capability score must stay finite (no baseline division).
     std::function<void(core::NodeId)> check_edges = [&](core::NodeId id) {
         const core::Node &parent = b.tree.node(id);
         for (core::NodeId child : b.tree.children(id)) {
             const float score = core::capability_score(parent, b.tree.node(child), q_unit, cal);
-            CHECK(std::isfinite(score),
-                  "capability_score must be finite when loss_baseline==0 (no inf/NaN)",
-                  "loss_baseline zero");
+            CHECK(std::isfinite(score), "capability_score must be finite (no inf/NaN)",
+                  "zero loss baseline");
             check_edges(child);
         }
     };
@@ -484,7 +483,7 @@ void run_loss_baseline_zero() {
 void run_per_level_loss_term() {
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/std::nullopt, /*loss_baseline=*/2.0F};
+    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/std::nullopt};
 
     core::Node shallow;  // raw loss 4.0 at subtree_depth 1 -> per-level 2.0
     shallow.loss = 4.0F;
@@ -494,26 +493,23 @@ void run_per_level_loss_term() {
     deep.subtree_depth = 3;
     core::Node child;  // empty embedding/fidelity: no directional contribution
 
-    const float shallow_term =
-        core::capability_score(shallow, child, q_unit, cal);  // 1.0 · (4/2)/2 = 1.0
-    const float deep_term =
-        core::capability_score(deep, child, q_unit, cal);  // 1.0 · (4/4)/2 = 0.5
-    CHECK(shallow_term == 1.0F,
-          "loss 4 at depth 1: per-level 2.0 / baseline 2.0 must be a term of 1.0",
+    const float shallow_term = core::capability_score(
+        shallow, child, q_unit, cal);  // beta=1 * per_level_loss 2.0 (=4/(1+1)) => 2.0
+    const float deep_term = core::capability_score(
+        deep, child, q_unit, cal);  // beta=1 * per_level_loss 1.0 (=4/(3+1)) => 1.0
+    CHECK(shallow_term == 2.0F, "loss 4 at depth 1: per-level 2.0 must be term 2.0",
           "per-level loss");
-    CHECK(deep_term == 0.5F,
-          "loss 4 at depth 3: per-level 1.0 / baseline 2.0 must be a term of 0.5",
-          "per-level loss");
+    CHECK(deep_term == 1.0F, "loss 4 at depth 3: per-level 1.0 must be term 1.0", "per-level loss");
     CHECK(shallow_term != deep_term,
           "the same raw loss at different depths must produce different loss terms",
           "per-level loss");
 
-    // Zero-baseline guard with normalization in place: loss_baseline == 0 still
-    // yields a zero loss term (no NaN/inf) even for a deep parent.
-    const core::Calibration zero{/*beta=*/1.0F, /*tau=*/std::nullopt, /*loss_baseline=*/0.0F};
+    // Zero-baseline guard with normalization in place: no baseline division, so
+    // per_level_loss 1.0 (=4/(3+1)) must remain finite even for a deep parent.
+    const core::Calibration zero{/*beta=*/1.0F, /*tau=*/std::nullopt};
     const float zero_score = core::capability_score(deep, child, q_unit, zero);
-    CHECK(std::isfinite(zero_score) && zero_score == 0.0F,
-          "loss_baseline==0 must yield a zero loss term with normalization (no inf/NaN)",
+    CHECK(std::isfinite(zero_score) && zero_score == 1.0F,
+          "must yield per_level_loss 1.0 (no baseline division) with normalization (no inf/NaN)",
           "per-level loss zero");
 }
 
@@ -531,7 +527,7 @@ void run_dimension_mismatch_throws() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     bool threw = false;
     try {
@@ -551,7 +547,7 @@ void run_empty_tree() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     bool threw = false;
     core::TreeCover cover;
@@ -579,7 +575,7 @@ void run_root_over_budget() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
     const std::size_t max_tokens = 50;
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, max_tokens);
@@ -617,7 +613,7 @@ void run_retrieve_end_to_end() {
     b.tree.set_root(root);
 
     CountingEmbedder emb;
-    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
+    const core::Calibration cal{/*beta=*/1.0F, /*tau=*/0.5F};
 
     const core::TreeCover cover =
         core::retrieve(b.tree, emb, cal, "the user's developer tooling?", 100);
@@ -670,7 +666,7 @@ void run_retrieve_budget_respected() {
     b.link(root, {A, B});
     b.tree.set_root(root);
 
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
     const core::TreeCover cover = core::retrieve(b.tree, CountingEmbedder{}, cal, "prompt", 2);
 
     CHECK(is_valid_cover(b.tree, cover), "retrieve(budget=2) cover must remain a valid cover",
@@ -695,7 +691,7 @@ void run_retrieve_dimension_mismatch_throws() {
     const core::NodeId root = b.add("root!", false, 1.0F);
     b.link(root, {b.add("a1", true, 0.0F), b.add("a2", true, 0.0F)});
     b.tree.set_root(root);
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
 
     {
         WrongDimEmbedder emb;  // embed() returns kDim but dim() == kDim+1
@@ -730,7 +726,7 @@ void run_retrieve_zero_budget() {
     b.link(root, {b.add("a1", true, 0.0F), b.add("a2", true, 0.0F)});
     b.tree.set_root(root);
 
-    const core::Calibration cal{1.0F, 0.5F, 1.0F};
+    const core::Calibration cal{1.0F, 0.5F};
     const core::TreeCover cover = core::retrieve(b.tree, CountingEmbedder{}, cal, "prompt", 0);
     CHECK(cover.nodes.empty(), "retrieve(max_tokens=0) must yield an empty cover", "retrieve zero");
     CHECK(cover.token_count == 0, "retrieve(max_tokens=0) token_count must be 0", "retrieve zero");
@@ -919,7 +915,7 @@ void run_carry_model() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, std::nullopt, 1.0F};  // no quality floor
+    const core::Calibration cal{1.0F, std::nullopt};  // no quality floor
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 10);
     assert_valid_within_budget(b.tree, cover, 10, "carry model");
@@ -946,7 +942,7 @@ void run_tie_break() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, std::nullopt, 1.0F};
+    const core::Calibration cal{1.0F, std::nullopt};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 10);
     assert_valid_within_budget(b.tree, cover, 10, "tie-break");
@@ -974,7 +970,7 @@ void run_overlap() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, std::nullopt, 1.0F};
+    const core::Calibration cal{1.0F, std::nullopt};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 15);
     assert_valid_within_budget(b.tree, cover, 15, "overlap");
@@ -1011,7 +1007,7 @@ void run_carry_delta_smaller_child() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, std::nullopt, 1.0F};  // no quality floor
+    const core::Calibration cal{1.0F, std::nullopt};  // no quality floor
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 50);
     assert_valid_within_budget(b.tree, cover, 50, "carry delta smaller child");
@@ -1047,7 +1043,7 @@ void run_quality_floor() {
 
     TestEmbedder emb;
     const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
-    const core::Calibration cal{1.0F, /*tau=*/0.5F, 1.0F};
+    const core::Calibration cal{1.0F, /*tau=*/0.5F};
 
     const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 100);
     assert_valid_within_budget(b.tree, cover, 100, "quality floor");
@@ -1356,7 +1352,7 @@ int main() {
     run_budget_spread();
     run_zero_budget();
     run_exact_fit_allowed();
-    run_loss_baseline_zero();
+    run_zero_loss_baseline();
     run_per_level_loss_term();
     run_dimension_mismatch_throws();
     run_empty_tree();

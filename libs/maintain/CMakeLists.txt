@@ -39,7 +39,7 @@ add_library(setr_maintain STATIC
     src/leiden.cpp
     src/clustering.cpp
     src/cluster_hierarchy.cpp
-    src/component_rebuild.cpp
+    src/incremental_rebuild.cpp
     src/build_tree.cpp
     src/openai_compatible_llm.cpp
     src/summarize_draft.cpp
@@ -51,13 +51,10 @@ target_include_directories(setr_maintain PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# Links core (ADR-0007 §3 requires maintain -> core). The concrete store/embedder stay
-# OUT of maintain's link line on purpose: insert_leaf works against core's abstract
-# Embedder/TreeStore interfaces, and the caller injects the concrete SqliteTreeStore
-# (setr_store) — so maintain remains free of libsqlite3/ONNX while the offline
-# seam stays linker-enforced.
+# ADR-0023 Decision 3: maintain now depends on setr_store for HierarchyState atomic save via SqliteTreeStore (header-only, no circular link: store header -> maintain via filesystem path, maintain -> store via target). This breaks ADR-0007 §3 seam intentionally for atomic hierarchy persist.
 target_link_libraries(setr_maintain PUBLIC
     setr_core
+    setr_store
     PkgConfig::CURL
     PkgConfig::NLOHMANN_JSON
     Threads::Threads

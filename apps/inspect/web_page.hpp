@@ -819,8 +819,6 @@ function parseStats(raw) {
     max_depth: num(s.max_depth),
     max_arity: num(s.max_arity),
     root_id: num(s.root_id),
-    loss_baseline: num(s.loss_baseline),
-    defaults_in_effect: !!s.defaults_in_effect,
     warnings: Array.isArray(s.warnings) ? s.warnings.filter((w) => typeof w === "string") : [],
   };
 }
@@ -989,17 +987,7 @@ function renderOverview(stats) {
   grid.appendChild(statCard("max depth", stats.max_depth));
   grid.appendChild(statCard("max arity", stats.max_arity));
   grid.appendChild(statCard("root id", stats.root_id));
-  grid.appendChild(statCard("loss baseline", fmtValue(stats.loss_baseline)));
   body.appendChild(grid);
-
-  const badgeRow = el("div", "badge-row");
-  badgeRow.appendChild(
-    badge(
-      stats.defaults_in_effect ? "defaults in effect" : "calibrated",
-      stats.defaults_in_effect ? "warn" : "ok",
-    ),
-  );
-  body.appendChild(badgeRow);
 
   const ratioCard = el("div", "ratio-card");
   ratioCard.appendChild(el("div", "card-label", "Leaf / Internal Split"));

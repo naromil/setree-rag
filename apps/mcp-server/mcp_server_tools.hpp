@@ -46,8 +46,9 @@ class MaintenanceWorker;
 //     (worker->request_maintain()) and returns the ack "maintenance requested".
 //     Without a worker (test seam), runs maintain::trigger_maintain (one
 //     maintenance pass gated on the calibration passed in — no pre-refresh)
-//     against `tree`/`embedder`/`store`, then RELOADS the baselines the store
-//     holds (persisted only by builds and component rebuilds) into `calib`.
+//     against `tree`/`embedder`/`store`, then persists hierarchy atomically
+//     (triggers incremental rebuild with hierarchy persistence via
+//     save_tree_with_hierarchy; ADR-0023).
 //     Requires the Target
 //     LLM: `llm` is the abstract maintain::TargetLLM (never the concrete
 //     OpenAiCompatibleLlm — the seam stays interface-typed); when the optional
@@ -60,8 +61,8 @@ class MaintenanceWorker;
 //     (worker->enqueue_insert) and returns the ack "insert queued"; the worker
 //     applies it asynchronously. Without a worker (test seam), performs the
 //     deterministic, no-LLM leaf insertion (maintain::insert_leaf; persists
-//     inside) synchronously. The handler owns the boundary rejects as isError
-//     results in BOTH paths: a blank assertion, and a tree whose root is a leaf
+//     hierarchy atomically) synchronously. The handler owns the boundary rejects
+//     as isError results in BOTH paths: a blank assertion, and a tree whose root is a leaf
 //     (the single-leaf build shape — insert_leaf would otherwise throw a raw
 //     logic_error at the descent). The leaf-root check is best-effort under
 //     tree_mutex_ (the worker re-checks at apply time). The synchronous path
@@ -87,17 +88,17 @@ class MaintenanceWorker;
 //     BuildOptions with summarize.epsilon = epsilon (absolute) and
 //     faithfulness_threshold from the server config (default 60) plus
 //     max_concurrency from the server config (0 = auto = up to 256 in-flight
-//     calls per level, 1 = serial, >= 2 = explicit cap; ADR-0015 §1); on success
-//     the built arena replaces `tree` via a plain value move (ids stable, so
-//     result.root stays valid; build_tree builds a local arena, so on throw
-//     neither `tree` nor `store` is touched).
+//     calls per level, 1 = serial, >= 2 = explicit cap; ADR-0015 §1) and
+//     resolution/k_neighbors from the server config (defaults 1.0 / 32,
+//     file-only); on success the built arena replaces `tree` via a plain value
+//     move (ids stable, so result.root stays valid; build_tree builds a local
+//     arena and persists hierarchy atomically via save_tree_with_hierarchy, so on
+//     throw neither `tree` nor `store` is touched).
 //
-//   * stats() -> structural + calibration summary
+//   * stats() -> structural summary
 //     Read-only. Reports the arena's node/leaf/internal counts, root id, root
 //     subtree_depth, root text (the birth root from insert_leaf carries an EMPTY
-//     text — tolerated), max arity, and the store's calibration baseline
-//     (load_calibration_baselines never throws: unsaved baselines read as the
-//     1.0 default, reported gracefully).
+//     text — tolerated), and max arity.
 //
 // The handlers capture `tree`, `embedder`, `store`, `calib`, and `llm` by
 // reference — all must outlive `server`. `worker` is an optional pointer to the
@@ -107,19 +108,34 @@ class MaintenanceWorker;
 // path so existing tests keep working. `worker` must outlive `server` when given.
 //
 // The maintenance pass runs under MaintainOptions{.epsilon = epsilon,
-// faithfulness_threshold} plus the locked v0 knobs (k_anchor=3,
-// λ_loss=2.0, resolution=1.0, min_component_size=5): the pass gates
-// (the maintenance gate) run on the calibration passed in — trigger_maintain no
-// longer refreshes internally — while ε and threshold carry the in-memory
-// config at handler entry (see mcp_server_tools.cpp). build wires the same ε
-// into SummarizeOptions.epsilon at its handler entry.
+// faithfulness_threshold, resolution, k_neighbors} plus the locked v0 knobs
+// (k_anchor=3, λ_loss=2.0, min_component_size=5): the pass gates (the
+// maintenance gate) run on the calibration passed in — trigger_maintain no longer
+// refreshes internally — while ε, threshold, resolution, k_neighbors carry the
+// in-memory config at handler entry (see mcp_server_tools.cpp). build wires the
+// same ε/resolution/k_neighbors into BuildOptions at its handler entry. resolution
+// and k_neighbors are file-only (calibration.resolution / k_neighbors) and default
+// to MaintainOptions/BuildOptions ship defaults (1.0 / 32); existing tests rely on
+// the defaults (TODO: update tests/mcp/maintenance_worker_test.cpp if wiring changes).
 void register_default_tools(
     setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,
     setr::core::TreeStore &store,
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
     setr::core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex,
     float epsilon = 1.0F, int faithfulness_threshold = 60, std::size_t max_concurrency = 0,
-    MaintenanceWorker *worker = nullptr);
+    float resolution = 1.0F, std::size_t k_neighbors = 32, MaintenanceWorker *worker = nullptr);
+// Legacy overload for existing tests that pass worker as the 11th positional arg
+// (pre-resolution wiring). Forwards with ship defaults for resolution/k_neighbors.
+inline void register_default_tools(
+    setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,
+    setr::core::TreeStore &store,
+    const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
+    setr::core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex,
+    float epsilon, int faithfulness_threshold, std::size_t max_concurrency,
+    MaintenanceWorker *worker) {
+    register_default_tools(server, tree, embedder, store, llm, calib, default_budget, tree_mutex,
+                           epsilon, faithfulness_threshold, max_concurrency, 1.0F, 32, worker);
+}
 // Registers the two dev-facing ADMIN tools — the SIXTH and SEVENTH tools,
 // complementing the locked v0 five. Registration order is retrieve,
 // trigger_maintain, insert, build, stats, reset, setr_switch (main.cpp calls
@@ -135,8 +151,8 @@ void register_default_tools(
 //     ack "reset queued"; the worker performs the destructive sequence
 //     asynchronously (close, delete the db file with sidecars `-wal`/`-shm`/
 //     `-journal` FIRST and the db LAST, reopen a fresh empty store, replace the
-//     in-memory `tree` with an empty arena, reload the (1.0, 1.0) baseline
-//     defaults; beta/tau untouched). NOTE: the pre-reset snapshot tallies the
+//     in-memory `tree` with an empty arena and reset hierarchy state
+//     (HierarchyState cleared; baseline reload retired per ADR-0023). NOTE: the
 //     synchronous path reported are LOST in the async model — the worker logs
 //     instead. Without a worker (test seam), the handler performs the whole
 //     reset synchronously and reports the pre-reset tallies. The handler owns
@@ -195,12 +211,13 @@ void register_default_tools(
 //     NOTHING destroyed and the store still open (a leftover `.switch-tmp` is
 //     intentionally tolerated — overwrite_existing makes the next attempt
 //     succeed). Post-failure recovery: after close(), the sidecars are removed
-//     FIRST and the temp is renamed over the db LAST, so a mid-sequence failure
+//     FIRST and the temp is renamed over the db LAST, so any real failure
 //     leaves the old db intact and reopens it (the tree is NOT replaced); if the
 //     reopen itself fails, the store stays closed and the server MUST be
 //     restarted. On success the in-memory `tree` is replaced by the pre-flight-
-//     loaded source tree and the calibration baselines are reloaded from the
-//     switched db (beta/tau untouched). Handler exceptions match the other tools
+//     loaded source tree and hierarchy state is reloaded from the switched db
+//     (via worker->reload_hierarchy(); baseline reload retired per ADR-0023).
+//     Handler exceptions match the other tools
 //     (runtime_error and friends -> isError via the dispatch allowlist).
 void register_dev_tools(setr::mcp::McpServer &server, setr::core::Tree &tree,
                         setr::store::SqliteTreeStore &store, setr::core::Calibration &calib,

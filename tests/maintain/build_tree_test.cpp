@@ -233,8 +233,6 @@ class NoopTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float) override {}
-    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // A TreeStore that FAILS LOUDLY on save — the Phase 3 failure-atomicity spy: a
@@ -249,8 +247,6 @@ class SaveFailTreeStore : public core::TreeStore {
     core::Tree load_tree() const override {
         throw std::runtime_error("SaveFailTreeStore: load_tree unsupported in this test");
     }
-    void save_calibration_baselines(float) override {}
-    float load_calibration_baselines() const override { return 1.0F; }
 };
 
 // The number of "Child N: " summary lines in a summarizer user message — the
@@ -702,6 +698,14 @@ void run_two_clusters_multi_level() {
               "the canonical DP must not throw over the built arena", "clusters");
         CHECK(res.tree.node(root).subtree_depth == 2,
               "the root's subtree depth must be 2 (root -> level-1 -> leaves)", "clusters");
+        // ADR-0023: HierarchyState persisted
+        {
+            auto hs = store.load_hierarchy_state();
+            CHECK(!hs.empty(), "hierarchy must be non-empty after build", "clusters-hs");
+            CHECK(hs.levels.size() >= 1, "hierarchy at least one level", "clusters-hs2");
+            CHECK(hs.levels[0].community_assignment.size() == 12,
+                  "L0 assignment size == leaf count", "clusters-hs3");
+        }
     }
 
     store::SqliteTreeStore reader(db.path);
@@ -1351,39 +1355,6 @@ void run_carried_internal_singleton() {
     CHECK(node_count(loaded) == 20, "the 20-node build must round-trip", "carried");
 }
 
-// -----------------------------------------------------------------------------------
-// (12) Mutation-driven calibration (ADR-0006 §1/§2a): build_tree ends with a
-// baseline refresh — after a build into a REAL store, load_calibration_baselines
-// returns the built tree's medians (not the (1.0, 1.0) defaults).
-// -----------------------------------------------------------------------------------
-void run_build_refreshes_baselines() {
-    const TempDb db;
-    {
-        store::SqliteTreeStore store(db.path);
-        FakeEmbedder emb(2);
-        for (const char *t : {"L1", "L2", "L3"}) {
-            emb.overrides[t] = {1.0F, 0.0F};
-        }
-        emb.overrides["root draft"] = {1.0F, 0.0F};
-        FakeLLM llm({"root draft"});
-
-        const maintain::BuildResult res = maintain::build_tree(
-            {maintain::LeafInput{"L1"}, maintain::LeafInput{"L2"}, maintain::LeafInput{"L3"}}, emb,
-            llm, store, maintain::BuildOptions{});
-
-        CHECK(node_count(res.tree) == 4, "the 4-node build must succeed first", "calib-build");
-
-        // The built tree has ONE internal node (the root over three identical
-        // leaves): its fidelity/loss are 0, so the refreshed medians are (0, 0) —
-        // the tree's medians, NOT the (1.0, 1.0) defaults.
-        const auto stored = store.load_calibration_baselines();
-        CHECK(std::fabs(static_cast<double>(stored)) <= kTol &&
-                  std::fabs(static_cast<double>(stored)) <= kTol,
-              "the build's end-of-pass refresh must persist the tree's medians (0, 0)",
-              "calib-build");
-    }
-}
-
 }  // namespace
 
 int main() {
@@ -1404,7 +1375,6 @@ int main() {
     run_all_singleton_root();
     run_singleton_carry_multilevel();
     run_carried_internal_singleton();
-    run_build_refreshes_baselines();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-build-tree-test: ALL CHECKS PASSED\n");

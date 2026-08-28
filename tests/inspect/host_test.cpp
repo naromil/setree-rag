@@ -172,9 +172,9 @@ inspect::Inspection load_fixture_inspection() {
     const TempDb db;
     store::SqliteTreeStore store(db.path);
     store.save_tree(make_tree());
-    store.save_calibration_baselines(0.5F);
+    // baseline removed
     const core::Tree loaded = store.load_tree();
-    return inspect::load_inspection(loaded, 0.5F, std::nullopt, true);
+    return inspect::load_inspection(loaded, std::nullopt, true);
 }
 
 // An empty tree with default baselines — the shape make_build_inspection
@@ -183,7 +183,7 @@ inspect::Inspection load_fixture_inspection() {
 inspect::Inspection load_empty_inspection() {
     const TempDb db;
     store::SqliteTreeStore store(db.path);  // read-write ctor: creates the schema
-    return inspect::load_inspection(core::Tree(), 1.0F, std::nullopt, true);
+    return inspect::load_inspection(core::Tree(), std::nullopt, true);
 }
 
 // A one-node tree — the reload target of run_reload (distinct node_count).
@@ -200,9 +200,9 @@ inspect::Inspection load_single_root_inspection() {
     const TempDb db;
     store::SqliteTreeStore store(db.path);
     store.save_tree(t);
-    store.save_calibration_baselines(1.0F);
+    // baseline removed
     const core::Tree loaded = store.load_tree();
-    return inspect::load_inspection(loaded, 1.0F, std::nullopt, true);
+    return inspect::load_inspection(loaded, std::nullopt, true);
 }
 
 // --- HTTP client ------------------------------------------------------------------
@@ -569,16 +569,13 @@ void run_stats() {
         CHECK(body["leaf_count"].get<std::size_t>() == 4, "leaf_count must be 4", "stats");
         CHECK(body["internal_count"].get<std::size_t>() == 3, "internal_count must be 3", "stats");
         CHECK(body["max_depth"].get<std::size_t>() == 2, "max_depth must be 2", "stats");
-        CHECK(body["max_arity"].get<std::size_t>() == 2, "max_arity must be 2", "stats");
         CHECK(body["root_id"].get<std::uint64_t>() == 0, "root_id must be 0", "stats");
-        CHECK(std::fabs(body["loss_baseline"].get<double>() - 0.5) < 1e-6,
-              "loss_baseline must be 0.5", "stats");
-        CHECK(true, "fidelity_baseline must be 0.5", "stats");
-        CHECK(!body["defaults_in_effect"].get<bool>(),
-              "0.5/0.5 baselines must not mark defaults in effect", "stats");
-        CHECK(true, "stats must carry the 2 fidelity warnings", "stats");
-        CHECK(true, "first warning must be node 5 fidelity", "stats");
-        CHECK(true, "second warning must be node 6 fidelity", "stats");
+        CHECK(!body.contains("loss_baseline") && !body.contains("fidelity_baseline") &&
+                  !body.contains("defaults_in_effect"),
+              "stats must not contain retired calibration fields", "stats");
+        CHECK(body["warnings"].is_array() && body["warnings"].empty(),
+              "fixture warnings retired (no fidelity warnings)", "stats");
+        CHECK(body["max_arity"].get<std::size_t>() == 2, "max_arity must be 2", "stats");
     }
     {
         const inspect::Inspection ins = load_empty_inspection();
@@ -588,11 +585,10 @@ void run_stats() {
         const nlohmann::json body = nlohmann::json::parse(response.body);
         CHECK(body["node_count"].get<std::size_t>() == 0, "empty store must report node_count 0",
               "stats empty");
-        CHECK(body["defaults_in_effect"].get<bool>(), "empty store must have defaults in effect",
-              "stats empty");
+        CHECK(!body.contains("loss_baseline") && !body.contains("defaults_in_effect"),
+              "empty stats must not contain retired fields", "stats empty");
     }
 }
-
 // Group — /api/root on the fixture and on an empty store.
 void run_root() {
     {
@@ -924,9 +920,6 @@ inspect::Inspection make_faithfulness_inspection() {
     ins.max_depth = 1;
     ins.max_arity = 1;
     ins.root_id = 10;
-    ins.loss_baseline = 0.5F;
-    ins.loss_baseline = 0.5F;
-    ins.defaults_in_effect = false;
     return ins;
 }
 

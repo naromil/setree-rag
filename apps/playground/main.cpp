@@ -197,7 +197,7 @@ int main() {
     // ========================================================================
     // Query path: pick a cut, assemble context, time it.
     // ========================================================================
-    core::Calibration calib{/*beta=*/1.0F, /*tau=*/0.5F, /*loss_baseline=*/1.0F};
+    core::Calibration calib{/*beta=*/1.0F, /*tau=*/0.5F};
     constexpr std::size_t kMaxTokens = 4096;
 
     std::cout << "\n=== Query path: select_tree_cover + assemble_context (direct) ===\n";
@@ -210,7 +210,7 @@ int main() {
     if (calib.tau.has_value()) {
         std::cout << " tau=" << *calib.tau;
     }
-    std::cout << " loss_baseline=" << calib.loss_baseline << '\n';
+    std::cout << '\n';
     std::cout << "max_tokens=" << kMaxTokens << " selected=" << cut.nodes.size()
               << " token_count=" << cut.token_count << '\n';
     std::cout << "query path (embed+traverse+assemble): " << timer << '\n';
