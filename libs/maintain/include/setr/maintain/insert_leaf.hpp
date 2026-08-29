@@ -19,16 +19,27 @@ struct InsertResult {
 };
 
 // Insertion knobs of the deterministic leaf-insertion path (intake-α, ADR-0007 §9).
-// Currently empty: the hard arity cap was removed (ADR-0017 §7) and the insertion
-// rule needs no threshold — the placement is a global max-cos over leaves.
-struct InsertOptions {};
+// `descent` (experimental, default false): greedy centroid descent placement for
+// the ANN scale-up benchmark — each step follows the child whose centroid
+// (own_embedding + fidelity, ADR-0003 §3) is most similar to the new leaf's
+// embedding (tie → lowest child id) until the accepting parent is a leaf-parent.
+// Default false = the global max-cos leaf scan (ADR-0023 Decision 2). Descent
+// placement is NOT yet an ADR-supported combination with the ADR-0023 persisted
+// HIT oracle (oracle-driven maintenance assumes the global rule).
+struct InsertOptions {
+    bool descent{false};
+};
 
 // Deterministic leaf insertion — the synchronous, no-LLM part of maintenance. It
 // embeds the assertion once, places the leaf globally as a sibling of the most
 // similar leaf: scan every leaf for max cosine(new_emb, leaf.own_embedding)
 // (tie → lowest leaf NodeId), find P = parent(best_leaf), and attach the new leaf
 // under P. This is NOT level-by-level descent — it is a whole-tree leaf scan
-// (O(N_leaves·d_emb), negligible offline; ANN is the scale-up contract). The
+// (O(N_leaves·d_emb), negligible offline; ANN is the scale-up contract).
+// InsertOptions::descent (experimental, default false) switches placement to
+// greedy centroid descent for that scale-up benchmark; it is NOT yet an
+// ADR-supported combination with the ADR-0023 persisted HIT oracle
+// (oracle-driven maintenance assumes the global rule). The
 // operation DP-propagates fidelity/loss to the root (PD1, via the canonical
 // Subtree-scope `core::compute_subtree_fidelity_loss` along the affected path
 // [accepting_parent..root]), recomputes `compute_subtree_depths`, and persists the

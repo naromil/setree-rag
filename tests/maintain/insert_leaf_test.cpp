@@ -216,6 +216,42 @@ bool all_leaves_reachable(const core::Tree &t, std::size_t leaf_count) {
     return leaves_seen == leaf_count;
 }
 
+// node -> parent for every node reachable from the root (used to compare the two
+// placement rules' outcomes; in a well-formed tree every node except the root has
+// exactly one parent).
+std::map<core::NodeId, core::NodeId> build_parent_map(const core::Tree &t) {
+    std::map<core::NodeId, core::NodeId> parent_of;
+    std::vector<core::NodeId> stack{t.root()};
+    while (!stack.empty()) {
+        const core::NodeId id = stack.back();
+        stack.pop_back();
+        for (const core::NodeId cid : t.node(id).child_ids) {
+            parent_of.emplace(cid, id);
+            stack.push_back(cid);
+        }
+    }
+    return parent_of;
+}
+
+// Structural + numeric equality of two trees, node-by-node. Valid when both trees
+// were produced by the same insert sequence, so arena ids align.
+bool trees_identical(const core::Tree &a, const core::Tree &b) {
+    if (a.size() != b.size() || a.root() != b.root()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const core::Node &na = a.node(static_cast<core::NodeId>(i));
+        const core::Node &nb = b.node(static_cast<core::NodeId>(i));
+        if (na.is_leaf != nb.is_leaf || na.text != nb.text || na.child_ids != nb.child_ids ||
+            na.subtree_depth != nb.subtree_depth ||
+            !emb_approx(na.own_embedding, nb.own_embedding) ||
+            !floats_approx(na.fidelity, nb.fidelity) || std::fabs(na.loss - nb.loss) > kTol) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // -----------------------------------------------------------------------------------
 // Test fixtures
 // -----------------------------------------------------------------------------------
@@ -318,6 +354,55 @@ core::Tree make_cohesive_branch_tree() {
     t.node(0).child_ids = {1, 3};
     t.node(1).child_ids = {2};
     t.node(3).child_ids = {4};
+
+    t.set_root(0);
+    return t;
+}
+
+// A canonical 6-node two-group tree (run compute_fidelity_loss to fill
+// fidelity/loss): two well-separated semantic groups, each under its own
+// leaf-parent:
+//   root(0, {0,0}) -> PA(1, {-10,0}) -> A1(2, {-9,0}), A2(3, {-11,0})
+//                      PB(4, {10,0})  -> B1(5, {9,0})
+// The descent rule must route A-like facts into PA and B-like facts into PB.
+core::Tree make_two_group_tree() {
+    core::Tree t;
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.0F, 0.0F});
+    t.add_node(std::move(root));
+
+    core::Node pa;
+    pa.text = "PA";
+    pa.is_leaf = false;
+    pa.own_embedding = make_emb({-10.0F, 0.0F});
+    t.add_node(std::move(pa));
+    core::Node a1;
+    a1.text = "A1";
+    a1.is_leaf = true;
+    a1.own_embedding = make_emb({-9.0F, 0.0F});
+    t.add_node(std::move(a1));
+    core::Node a2;
+    a2.text = "A2";
+    a2.is_leaf = true;
+    a2.own_embedding = make_emb({-11.0F, 0.0F});
+    t.add_node(std::move(a2));
+
+    core::Node pb;
+    pb.text = "PB";
+    pb.is_leaf = false;
+    pb.own_embedding = make_emb({10.0F, 0.0F});
+    t.add_node(std::move(pb));
+    core::Node b1;
+    b1.text = "B1";
+    b1.is_leaf = true;
+    b1.own_embedding = make_emb({9.0F, 0.0F});
+    t.add_node(std::move(b1));
+
+    t.node(0).child_ids = {1, 4};
+    t.node(1).child_ids = {2, 3};
+    t.node(4).child_ids = {5};
 
     t.set_root(0);
     return t;
@@ -1121,6 +1206,206 @@ void run_insert_no_split() {
     CHECK(tree.node(root).subtree_depth == 1, "root's subtree depth must be 1", "no-split");
 }
 
+// -----------------------------------------------------------------------------------
+// (8) Descent mode, star equivalence: inserting into a fresh tree always leaves a
+// star (root + leaf children — insert never creates internal nodes), so the
+// descent rule scans every leaf at the root and must coincide with the global
+// rule. 40 inserts across two well-separated clusters under `descent` must
+// produce a tree identical to the same inserts under the default global scan
+// (every leaf's accepting parent is the root in both).
+// -----------------------------------------------------------------------------------
+void run_descent_star_equivalence() {
+    const int kInsertCount = 40;
+    std::vector<std::string> texts;
+    std::map<std::string, std::vector<float>> coords;
+    for (int i = 0; i < kInsertCount; ++i) {
+        const std::string key = (i < 20) ? "A-" + std::to_string(i) : "B-" + std::to_string(i);
+        const float x = (i < 20) ? -10.0F - static_cast<float>(i) : 10.0F + static_cast<float>(i);
+        texts.push_back(key);
+        coords.emplace(key, std::vector<float>{x, 0.0F});
+    }
+
+    core::Tree descent_tree;
+    FakeEmbedder descent_emb(2);
+    descent_emb.overrides = coords;
+    NoopTreeStore descent_store;
+    maintain::InsertOptions descent_opts;
+    descent_opts.descent = true;
+    for (const std::string &text : texts) {
+        (void)maintain::insert_leaf(descent_tree, descent_emb, descent_store, text, descent_opts);
+    }
+
+    core::Tree global_tree;
+    FakeEmbedder global_emb(2);
+    global_emb.overrides = coords;
+    NoopTreeStore global_store;
+    for (const std::string &text : texts) {
+        (void)maintain::insert_leaf(global_tree, global_emb, global_store, text);
+    }
+
+    CHECK(node_count(descent_tree) == 41 && node_count(global_tree) == 41,
+          "star equivalence must hold 40 leaves + root in both trees", "descent-star");
+    CHECK(trees_identical(descent_tree, global_tree),
+          "descent on a star tree must produce the same tree as the global scan", "descent-star");
+    const std::map<core::NodeId, core::NodeId> descent_parents = build_parent_map(descent_tree);
+    const std::map<core::NodeId, core::NodeId> global_parents = build_parent_map(global_tree);
+    CHECK(descent_parents == global_parents,
+          "descent and global parent maps must coincide on a star tree", "descent-star");
+    const core::NodeId root = descent_tree.root();
+    for (const auto &entry : descent_parents) {
+        CHECK(entry.second == root, "every leaf's parent must be the root on a star tree",
+              "descent-star");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// (8b) Descent mode, bushy branch: a fact near the A-cluster ({-9.5, 0}) descends
+// root -> PA (the leaf-parent whose centroid {-10, 0} is the best-aligned child
+// centroid; PB's {9, 0} is anti-aligned) and attaches under PA. PA's children stay
+// all leaves (Layer Invariant). A B-side insert must land under PB, proving the
+// two semantic groups are routed separately.
+// -----------------------------------------------------------------------------------
+void run_descent_bushy_branch() {
+    core::Tree tree = make_two_group_tree();
+    core::compute_fidelity_loss(tree, 2);
+    FakeEmbedder emb(2);
+    emb.overrides["A3"] = {-9.5F, 0.0F};
+    NoopTreeStore store;
+    maintain::InsertOptions opts;
+    opts.descent = true;
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "A3", opts);
+
+    const core::NodeId root = tree.root();
+    const core::NodeId PA = 1;
+    const core::NodeId PB = 4;
+    const core::NodeId leaf = res.new_node;
+    CHECK(node_count(tree) == 7, "a descent insert must add exactly one node", "descent-bushy");
+    CHECK(tree.node(leaf).is_leaf, "the descent insert must create a leaf", "descent-bushy");
+    CHECK(contains_id(tree.node(PA).child_ids, leaf),
+          "a fact near the A-cluster must descend into the leaf-parent PA", "descent-bushy");
+    CHECK(!contains_id(tree.node(PB).child_ids, leaf),
+          "the A-cluster fact must not attach under the B-cluster parent", "descent-bushy");
+    CHECK(tree.node(PA).child_ids.size() == 3, "PA must hold A1, A2 and the new A3 leaf",
+          "descent-bushy");
+    CHECK(res.affected_path.size() == 2 && res.affected_path[0] == PA &&
+              res.affected_path[1] == root,
+          "descent affected_path must be {PA, root}", "descent-bushy");
+    // Layer Invariant: the accepting parent's children are all leaves.
+    bool all_leaves = true;
+    for (const core::NodeId cid : tree.node(PA).child_ids) {
+        if (!tree.node(cid).is_leaf) {
+            all_leaves = false;
+        }
+    }
+    CHECK(all_leaves, "PA must remain a leaf-parent (all children leaves)", "descent-bushy");
+
+    // A B-side fact must be routed into PB, not PA.
+    emb.overrides["B2"] = {9.5F, 0.0F};
+    const maintain::InsertResult res_b = maintain::insert_leaf(tree, emb, store, "B2", opts);
+    CHECK(node_count(tree) == 8, "the second descent insert must add exactly one node",
+          "descent-bushy");
+    CHECK(contains_id(tree.node(PB).child_ids, res_b.new_node),
+          "a fact near the B-cluster must descend into the leaf-parent PB", "descent-bushy");
+    CHECK(!contains_id(tree.node(PA).child_ids, res_b.new_node),
+          "the B-cluster fact must not attach under PA", "descent-bushy");
+    CHECK(res_b.affected_path.size() == 2 && res_b.affected_path[0] == PB &&
+              res_b.affected_path[1] == root,
+          "B-side descent affected_path must be {PB, root}", "descent-bushy");
+}
+
+// -----------------------------------------------------------------------------------
+// (8c) Descent mode, determinism: the same descent insert sequence run twice on
+// fresh copies of the same tree must produce identical trees and identical
+// affected_paths. The sequence includes an exact cosine tie ({0, 1} against the
+// two child centroids), pinning the hard determinism contract (tie → lowest
+// child id) for the descent rule.
+// -----------------------------------------------------------------------------------
+void run_descent_determinism() {
+    core::Tree first = make_two_group_tree();
+    core::compute_fidelity_loss(first, 2);
+    FakeEmbedder first_emb(2);
+    first_emb.overrides["A3"] = {-9.5F, 0.0F};
+    first_emb.overrides["B2"] = {9.5F, 0.0F};
+    first_emb.overrides["mid"] = {0.0F, 1.0F};
+    NoopTreeStore first_store;
+    maintain::InsertOptions opts;
+    opts.descent = true;
+    const maintain::InsertResult first_a =
+        maintain::insert_leaf(first, first_emb, first_store, "A3", opts);
+    const maintain::InsertResult first_b =
+        maintain::insert_leaf(first, first_emb, first_store, "B2", opts);
+    const maintain::InsertResult first_c =
+        maintain::insert_leaf(first, first_emb, first_store, "mid", opts);
+
+    core::Tree second = make_two_group_tree();
+    core::compute_fidelity_loss(second, 2);
+    FakeEmbedder second_emb(2);
+    second_emb.overrides["A3"] = {-9.5F, 0.0F};
+    second_emb.overrides["B2"] = {9.5F, 0.0F};
+    second_emb.overrides["mid"] = {0.0F, 1.0F};
+    NoopTreeStore second_store;
+    const maintain::InsertResult second_a =
+        maintain::insert_leaf(second, second_emb, second_store, "A3", opts);
+    const maintain::InsertResult second_b =
+        maintain::insert_leaf(second, second_emb, second_store, "B2", opts);
+    const maintain::InsertResult second_c =
+        maintain::insert_leaf(second, second_emb, second_store, "mid", opts);
+
+    CHECK(trees_identical(first, second), "the same descent sequence must produce identical trees",
+          "descent-det");
+    CHECK(first_a.affected_path == second_a.affected_path &&
+              first_b.affected_path == second_b.affected_path &&
+              first_c.affected_path == second_c.affected_path,
+          "descent affected_paths must be identical across runs", "descent-det");
+    CHECK(first_a.affected_path == std::vector<core::NodeId>({1, 0}) &&
+              first_b.affected_path == std::vector<core::NodeId>({4, 0}),
+          "A3 must descend to PA and B2 to PB", "descent-det");
+    // The {0, 1} fact ties both child centroids at the root (cos 0.0 exactly):
+    // the tie must descend into the lowest-id child PA, whose lowest-id leaf A1
+    // then accepts.
+    CHECK(first_c.affected_path == std::vector<core::NodeId>({1, 0}),
+          "an exact cosine tie must descend into the lowest-id child (PA)", "descent-det");
+    CHECK(contains_id(first.node(1).child_ids, first_c.new_node),
+          "the tied fact must attach under PA", "descent-det");
+}
+
+// -----------------------------------------------------------------------------------
+// (8d) Descent mode, empty-tree first insert: identical to the global rule — the
+// first insert creates the internal root (birth embedding = the leaf's) and
+// attaches the leaf below it; affected_path {root}.
+// -----------------------------------------------------------------------------------
+void run_descent_empty_tree_first_insert() {
+    core::Tree tree;
+    FakeEmbedder emb(3);
+    emb.overrides["alice fact"] = {1.0F, 2.0F, 3.0F};
+    NoopTreeStore store;
+    maintain::InsertOptions opts;
+    opts.descent = true;
+
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "alice fact", opts);
+
+    CHECK(!tree.empty(), "descent first insert must leave a non-empty tree", "descent-empty");
+    CHECK(node_count(tree) == 2, "descent first insert must produce root + one leaf",
+          "descent-empty");
+    const core::NodeId root = tree.root();
+    CHECK(!tree.node(root).is_leaf, "descent first insert must create an internal root",
+          "descent-empty");
+    CHECK(tree.node(root).child_ids.size() == 1 && tree.node(root).child_ids[0] == res.new_node,
+          "the root must have exactly one leaf child", "descent-empty");
+    CHECK(res.affected_path.size() == 1 && res.affected_path[0] == root,
+          "descent first-insert affected_path must be {root}", "descent-empty");
+
+    // Identical to the global rule: rebuild with the default options and compare.
+    core::Tree global_tree;
+    FakeEmbedder global_emb(3);
+    global_emb.overrides["alice fact"] = {1.0F, 2.0F, 3.0F};
+    NoopTreeStore global_store;
+    (void)maintain::insert_leaf(global_tree, global_emb, global_store, "alice fact");
+    CHECK(trees_identical(tree, global_tree),
+          "descent first insert must be identical to the global first insert", "descent-empty");
+}
+
 }  // namespace
 
 int main() {
@@ -1139,6 +1424,10 @@ int main() {
     run_fail_fast();
     run_corrupted_leaf_child_fail_fast();
     run_insert_no_split();
+    run_descent_star_equivalence();
+    run_descent_bushy_branch();
+    run_descent_determinism();
+    run_descent_empty_tree_first_insert();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-insert-leaf-test: ALL CHECKS PASSED\n");

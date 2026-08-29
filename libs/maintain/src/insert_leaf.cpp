@@ -43,11 +43,37 @@ void require_own_embedding(const setr::core::Node &node, std::size_t d_emb, cons
     }
 }
 
+// Shared per-node validation for every internal node on the placement path
+// [accepting_parent..root] — both placement rules check the same contract on
+// their ancestor chain: a d_emb-dimension own_embedding and a computed
+// d_emb-dimension fidelity (the ADR-0003 DP must have run).
+void require_ancestor_ready(const setr::core::Node &node, std::size_t d_emb) {
+    require_own_embedding(node, d_emb, "ancestor node");
+    if (node.fidelity.size() != d_emb) {
+        malformed(std::string("insert_leaf: ancestor node id=") + std::to_string(node.id) +
+                  " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
+                  " (got " + std::to_string(node.fidelity.size()) + ")");
+    }
+}
+
+// Layer Invariant (ADR-0004 §1): the accepting parent must be a leaf-parent —
+// every child is a leaf. An internal child under an accepting parent is a
+// corrupt tree.
+void require_leaf_parent_children(const setr::core::Tree &tree, setr::core::NodeId parent_id) {
+    for (const setr::core::NodeId cid : tree.node(parent_id).child_ids) {
+        if (!tree.node(cid).is_leaf) {
+            malformed(std::string("insert_leaf: Layer Invariant violation — accepting parent id=") +
+                      std::to_string(parent_id) + " has an internal child id=" +
+                      std::to_string(cid) + "; expected a leaf-parent (all children leaves)");
+        }
+    }
+}
+
 }  // namespace
 
 InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &embedder,
                          setr::core::TreeStore &store, std::string_view assertion_text,
-                         InsertOptions /*options*/) {
+                         InsertOptions options) {
     if (is_blank(assertion_text)) {
         throw std::invalid_argument("insert_leaf: assertion_text must be non-blank");
     }
@@ -78,87 +104,127 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
             malformed("insert_leaf: non-empty tree root is a leaf; expected an internal "
                       "frame to accept the new leaf");
         }
-        const std::vector<setr::core::NodeId> ids = setr::core::collect_all_ids(tree);
-        std::unordered_map<setr::core::NodeId, setr::core::NodeId> parent_of;
-        parent_of.reserve(ids.size() * 2);
-        for (const setr::core::NodeId pid : ids) {
-            for (const setr::core::NodeId cid : tree.node(pid).child_ids) {
-                parent_of.try_emplace(cid, pid);
+        if (options.descent) {
+            // Greedy centroid descent (experimental, ANN scale-up benchmark mode):
+            // from the root, repeatedly follow the child whose centroid
+            // (own_embedding + fidelity, ADR-0003 §3) has max cosine with the new
+            // leaf's embedding (tie → lowest child id) until the accepting parent
+            // is a leaf-parent. On a star tree (single internal root) the root scan
+            // covers every leaf, so the result coincides with the global rule; on a
+            // bushy tree it visits ~depth×arity children instead of all leaves.
+            // Not yet an ADR-supported combination with the ADR-0023 persisted HIT
+            // oracle (oracle-driven maintenance assumes the global rule).
+            std::vector<setr::core::NodeId> root_first;
+            root_first.reserve(16);
+            std::unordered_set<setr::core::NodeId> seen;
+            seen.reserve(16);
+            setr::core::NodeId cur = tree.root();
+            while (true) {
+                if (!seen.insert(cur).second) {
+                    malformed("insert_leaf: cyclic child pointer — descent re-visited id=" +
+                              std::to_string(cur));
+                }
+                const setr::core::Node &cur_node = tree.node(cur);
+                require_ancestor_ready(cur_node, d_emb);
+                if (cur_node.child_ids.empty()) {
+                    malformed("insert_leaf: internal node id=" + std::to_string(cur) +
+                              " has no children (malformed tree)");
+                }
+                root_first.push_back(cur);
+                setr::core::NodeId best_child = std::numeric_limits<setr::core::NodeId>::max();
+                float best_similarity = std::numeric_limits<float>::lowest();
+                for (const setr::core::NodeId cid : cur_node.child_ids) {
+                    const setr::core::Node &child = tree.node(cid);
+                    if (child.own_embedding.values.empty()) {
+                        // Defensive: a valid tree never has a child without an
+                        // own_embedding — skip rather than fail, so a corrupt child
+                        // cannot hijack the descent.
+                        continue;
+                    }
+                    require_own_embedding(child, d_emb, "descent child node");
+                    const float s =
+                        setr::core::cosine_similarity(leaf_embedding, setr::core::centroid(child));
+                    if (s > best_similarity || (s == best_similarity && cid < best_child)) {
+                        best_similarity = s;
+                        best_child = cid;
+                    }
+                }
+                if (best_child == std::numeric_limits<setr::core::NodeId>::max()) {
+                    malformed("insert_leaf: no child with an own_embedding under internal "
+                              "node id=" +
+                              std::to_string(cur) + " (corrupt: all children lack embeddings)");
+                }
+                if (tree.node(best_child).is_leaf) {
+                    accepting_parent = cur;
+                    require_leaf_parent_children(tree, accepting_parent);
+                    break;
+                }
+                cur = best_child;
             }
-        }
-        setr::core::NodeId best_leaf = std::numeric_limits<setr::core::NodeId>::max();
-        float best_similarity = std::numeric_limits<float>::lowest();
-        for (const setr::core::NodeId id : ids) {
-            const setr::core::Node &node = tree.node(id);
-            if (!node.is_leaf) continue;
-            require_own_embedding(node, d_emb, "leaf candidate");
-            const float s = setr::core::cosine_similarity(leaf_embedding, node.own_embedding);
-            if (s > best_similarity || (s == best_similarity && id < best_leaf)) {
-                best_similarity = s;
-                best_leaf = id;
+            descent_path = std::move(root_first);
+        } else {
+            const std::vector<setr::core::NodeId> ids = setr::core::collect_all_ids(tree);
+            std::unordered_map<setr::core::NodeId, setr::core::NodeId> parent_of;
+            parent_of.reserve(ids.size() * 2);
+            for (const setr::core::NodeId pid : ids) {
+                for (const setr::core::NodeId cid : tree.node(pid).child_ids) {
+                    parent_of.try_emplace(cid, pid);
+                }
             }
-        }
-        if (best_leaf == std::numeric_limits<setr::core::NodeId>::max()) {
-            malformed("insert_leaf: no leaf found in non-empty tree (corrupt: internal-only)");
-        }
-        const auto pit = parent_of.find(best_leaf);
-        if (pit == parent_of.end()) {
-            malformed("insert_leaf: parent of leaf id=" + std::to_string(best_leaf) +
-                      " not found (corrupt tree or leaf is root)");
-        }
-        accepting_parent = pit->second;
-        const setr::core::Node &parent_node = tree.node(accepting_parent);
-        if (parent_node.is_leaf) {
-            malformed("insert_leaf: parent of leaf id=" + std::to_string(best_leaf) +
-                      " is a leaf (corrupt: leaf child of leaf)");
-        }
-        for (const setr::core::NodeId cid : parent_node.child_ids) {
-            if (!tree.node(cid).is_leaf) {
-                malformed("insert_leaf: Layer Invariant violation — accepting parent id=" +
-                          std::to_string(accepting_parent) + " has an internal child id=" +
-                          std::to_string(cid) + "; expected a leaf-parent (all children leaves)");
+            setr::core::NodeId best_leaf = std::numeric_limits<setr::core::NodeId>::max();
+            float best_similarity = std::numeric_limits<float>::lowest();
+            for (const setr::core::NodeId id : ids) {
+                const setr::core::Node &node = tree.node(id);
+                if (!node.is_leaf) continue;
+                require_own_embedding(node, d_emb, "leaf candidate");
+                const float s = setr::core::cosine_similarity(leaf_embedding, node.own_embedding);
+                if (s > best_similarity || (s == best_similarity && id < best_leaf)) {
+                    best_similarity = s;
+                    best_leaf = id;
+                }
             }
+            if (best_leaf == std::numeric_limits<setr::core::NodeId>::max()) {
+                malformed("insert_leaf: no leaf found in non-empty tree (corrupt: internal-only)");
+            }
+            const auto pit = parent_of.find(best_leaf);
+            if (pit == parent_of.end()) {
+                malformed("insert_leaf: parent of leaf id=" + std::to_string(best_leaf) +
+                          " not found (corrupt tree or leaf is root)");
+            }
+            accepting_parent = pit->second;
+            const setr::core::Node &parent_node = tree.node(accepting_parent);
+            if (parent_node.is_leaf) {
+                malformed("insert_leaf: parent of leaf id=" + std::to_string(best_leaf) +
+                          " is a leaf (corrupt: leaf child of leaf)");
+            }
+            require_leaf_parent_children(tree, accepting_parent);
+            std::vector<setr::core::NodeId> root_first;
+            root_first.reserve(16);
+            std::unordered_set<setr::core::NodeId> seen;
+            seen.reserve(16);
+            const setr::core::NodeId root = tree.root();
+            setr::core::NodeId cur = accepting_parent;
+            root_first.push_back(cur);
+            seen.insert(cur);
+            require_ancestor_ready(tree.node(cur), d_emb);
+            while (cur != root) {
+                const auto it = parent_of.find(cur);
+                if (it == parent_of.end()) {
+                    malformed("insert_leaf: parent of node id=" + std::to_string(cur) +
+                              " not found (corrupt tree or node is root)");
+                }
+                const setr::core::NodeId parent = it->second;
+                if (!seen.insert(parent).second) {
+                    malformed("insert_leaf: cyclic child pointer — ancestor walk re-visited id=" +
+                              std::to_string(parent));
+                }
+                require_ancestor_ready(tree.node(parent), d_emb);
+                root_first.push_back(parent);
+                cur = parent;
+            }
+            std::reverse(root_first.begin(), root_first.end());
+            descent_path = std::move(root_first);
         }
-        std::vector<setr::core::NodeId> root_first;
-        root_first.reserve(16);
-        std::unordered_set<setr::core::NodeId> seen;
-        seen.reserve(16);
-        const setr::core::NodeId root = tree.root();
-        setr::core::NodeId cur = accepting_parent;
-        root_first.push_back(cur);
-        seen.insert(cur);
-        {
-            const setr::core::Node &anc_node = tree.node(cur);
-            require_own_embedding(anc_node, d_emb, "ancestor node");
-            if (anc_node.fidelity.size() != d_emb) {
-                malformed(std::string("insert_leaf: ancestor node id=") + std::to_string(cur) +
-                          " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
-                          " (got " + std::to_string(anc_node.fidelity.size()) + ")");
-            }
-        }
-        while (cur != root) {
-            const auto it = parent_of.find(cur);
-            if (it == parent_of.end()) {
-                malformed("insert_leaf: parent of node id=" + std::to_string(cur) +
-                          " not found (corrupt tree or node is root)");
-            }
-            const setr::core::NodeId parent = it->second;
-            if (!seen.insert(parent).second) {
-                malformed("insert_leaf: cyclic child pointer — ancestor walk re-visited id=" +
-                          std::to_string(parent));
-            }
-            const setr::core::Node &anc_node = tree.node(parent);
-            require_own_embedding(anc_node, d_emb, "ancestor node");
-            if (anc_node.fidelity.size() != d_emb) {
-                malformed(std::string("insert_leaf: ancestor node id=") + std::to_string(parent) +
-                          " has no computed fidelity of dimension d_emb=" + std::to_string(d_emb) +
-                          " (got " + std::to_string(anc_node.fidelity.size()) + ")");
-            }
-            root_first.push_back(parent);
-            cur = parent;
-        }
-        std::reverse(root_first.begin(), root_first.end());
-        descent_path = std::move(root_first);
     }
     if (descent_path.empty()) descent_path.push_back(accepting_parent);
     setr::core::Node leaf;
