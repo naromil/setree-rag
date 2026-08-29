@@ -11,8 +11,8 @@
 
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
+#include "setr/core/hierarchy_state.hpp"
 #include "setr/core/tree.hpp"
-#include "setr/maintain/hierarchy_state.hpp"
 #include "setr/maintain/maintenance_pass.hpp"
 #include "setr/maintain/target_llm.hpp"
 #include "setr/store/sqlite_tree_store.hpp"
@@ -73,7 +73,7 @@ class MaintenanceWorker {
     bool draining_{false};
     bool stop_{false};
     std::thread worker_;
-    setr::maintain::HierarchyState hierarchy_;
+    setr::core::HierarchyState hierarchy_;
 };
 
 }  // namespace setr::app

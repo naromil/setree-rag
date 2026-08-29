@@ -1,8 +1,8 @@
 # Inspect tests: the tree-dump seam (inspect.cpp) compiled DIRECTLY into the test,
 # same documented deviation as tests/mcp (the seam is the one app code worth
 # testing). nlohmann-json comes in via PkgConfig, matching the app's own links.
-# Note: sqlite_tree_store.hpp publicly includes maintain/hierarchy_state.hpp
-# (fragile header coupling — HierarchyState ideally in core/detail, ADR-0023 debt — see tests/store/CMakeLists.txt). Inspect's store include is PRIVATE via setr_store, so it links maintain explicitly for HierarchyState headers.
+# HierarchyState now lives in setr_core, so sqlite_tree_store.hpp no longer
+# leaks a maintain include (former debt resolved).
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
 add_executable(setr_inspect_test inspect_test.cpp ../../apps/inspect/inspect.cpp ../../apps/inspect/text_utils.cpp)

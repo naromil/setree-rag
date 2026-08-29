@@ -25,7 +25,7 @@ MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &emb
         hierarchy_ = store_.load_hierarchy_state();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "MaintenanceWorker: failed to load hierarchy: %s\n", e.what());
-        hierarchy_ = maintain::HierarchyState{};
+        hierarchy_ = core::HierarchyState{};
     }
 }
 
@@ -133,7 +133,7 @@ std::size_t MaintenanceWorker::drain_once() {
                 }
                 store_.reopen();
                 tree_ = core::Tree{};
-                hierarchy_ = maintain::HierarchyState{};
+                hierarchy_ = core::HierarchyState{};
                 build_applied = false;
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "maintenance worker: reset failed: %s\n", e.what());
@@ -168,10 +168,10 @@ std::size_t MaintenanceWorker::drain_once() {
                 hierarchy_ = store_.load_hierarchy_state();
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: %s\n", e.what());
-                hierarchy_ = maintain::HierarchyState{};
+                hierarchy_ = core::HierarchyState{};
             } catch (...) {
                 std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: unknown\n");
-                hierarchy_ = maintain::HierarchyState{};
+                hierarchy_ = core::HierarchyState{};
             }
             build_applied = true;
         } catch (const std::exception &e) {
@@ -206,10 +206,10 @@ void MaintenanceWorker::reload_hierarchy() {
         hierarchy_ = store_.load_hierarchy_state();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: %s\n", e.what());
-        hierarchy_ = maintain::HierarchyState{};
+        hierarchy_ = core::HierarchyState{};
     } catch (...) {
         std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: unknown\n");
-        hierarchy_ = maintain::HierarchyState{};
+        hierarchy_ = core::HierarchyState{};
     }
 }
 

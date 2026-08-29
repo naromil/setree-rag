@@ -90,19 +90,210 @@ std::optional<int> faith_of_candidate(const Embedding &cand_emb, const Embedding
 
 }  // namespace
 
-Graph patch_knn_graph(const Graph & /*old_graph*/, const std::vector<Embedding> & /*old_centroids*/,
+Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_centroids,
                       const std::vector<Embedding> &new_centroids,
-                      const std::vector<bool> & /*is_new_or_changed*/, std::size_t k_neighbors) {
-    // ADR-0023: full recompute for v0 parity, O(n²d); future G1 patch will do
-    // O(level_size·d) eviction. Result is bit-identical to knn_graph(new_centroids).
-    return knn_graph(new_centroids, k_neighbors);
+                      const std::vector<bool> &is_new_or_changed, std::size_t k_neighbors) {
+    // G1 incremental patch: bit-identical to knn_graph(new_centroids, k_neighbors).
+    // Complexity: O((dirty + affected) * n * d) where n = level_size, d = dim.
+    // - Expected case dirty << n, affected small (eviction limited to O(k*dirty)),
+    //   total is O(level_size·d) per insertion (one dirty: n dot-products).
+    // - Worst case many dirties or new node similar to many (positive cos for many j)
+    //   affected ~ n, degrades to O(n²·d) (same as full recompute).
+    // Uses same norms (double), cosine_no_copy, epsilon, >0 clamp, comparator
+    // (sim desc, id asc), dedup via sorted edge_set, symmetric adjacency sorted asc.
+    const std::size_t n = new_centroids.size();
+    Graph graph;
+    graph.adj.assign(n, {});
+    if (n == 0 || k_neighbors == 0) {
+        return graph;
+    }
+    // Validate dimensions like knn_graph (fail fast on mismatch).
+    if (!new_centroids.empty()) {
+        const std::size_t dim = new_centroids.front().values.size();
+        if (dim == 0) {
+            throw std::invalid_argument("patch_knn_graph: empty embedding");
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (new_centroids[i].values.size() != dim) {
+                throw std::invalid_argument("patch_knn_graph: embedding dim mismatch");
+            }
+            if (new_centroids[i].values.empty()) {
+                throw std::invalid_argument("patch_knn_graph: empty embedding");
+            }
+        }
+    }
+    if (is_new_or_changed.size() != n) {
+        // Contract violation: is_new_or_changed must match new size; fallback to full
+        // recompute to preserve bit-identical correctness.
+        return knn_graph(new_centroids, k_neighbors);
+    }
+    // Complete graph path: k >= n-1 is O(n²) anyway, delegate to knn_graph for
+    // bit-identical complete handling.
+    if (k_neighbors >= n - 1) {
+        return knn_graph(new_centroids, k_neighbors);
+    }
+    // Suppress unused warning when old_centroids not needed in complete/empty paths,
+    // but keep param for signature; used below for fast eviction checks via old_graph.
+    (void)old_centroids;
+
+    // Precompute L2 norms for new_centroids (double, same as knn_graph).
+    std::vector<double> norms(n, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        norms[i] = std::sqrt(static_cast<double>(new_centroids[i].norm_squared()));
+    }
+    auto cosine_no_copy = [&](std::size_t a, std::size_t b) -> float {
+        const double denom = norms[a] * norms[b];
+        if (denom <= std::numeric_limits<float>::epsilon()) {
+            return 0.0F;
+        }
+        double dot = 0.0;
+        const auto &av = new_centroids[a].values;
+        const auto &bv = new_centroids[b].values;
+        for (std::size_t d = 0; d < av.size(); ++d) {
+            dot += static_cast<double>(av[d]) * static_cast<double>(bv[d]);
+        }
+        return static_cast<float>(dot / denom);
+    };
+
+    // Collect dirty indices.
+    std::vector<std::size_t> dirty;
+    dirty.reserve(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (is_new_or_changed[i]) dirty.push_back(i);
+    }
+    // Heuristic fallback: if many dirties, full recompute is cheaper and trivially
+    // bit-identical. Threshold > n/2 mimics worst-case O(n²) comment.
+    if (dirty.size() > n / 2) {
+        return knn_graph(new_centroids, k_neighbors);
+    }
+
+    std::vector<std::pair<std::size_t, std::size_t>> edge_set;
+    edge_set.reserve(n * std::min(k_neighbors, n - 1));
+
+    auto cmp = [](const std::pair<float, std::size_t> &a,
+                  const std::pair<float, std::size_t> &b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+
+    std::vector<std::pair<float, std::size_t>> candidates;
+    candidates.reserve(n - 1);
+
+    // (a) For each dirty i, compute its top-k over all j.
+    for (std::size_t idx = 0; idx < dirty.size(); ++idx) {
+        const std::size_t i = dirty[idx];
+        candidates.clear();
+        for (std::size_t j = 0; j < n; ++j) {
+            if (j == i) continue;
+            const float s = cosine_no_copy(i, j);
+            if (s > 0.0F) candidates.emplace_back(s, j);
+        }
+        if (candidates.empty()) continue;
+        const std::size_t take = std::min(k_neighbors, candidates.size());
+        std::sort(candidates.begin(), candidates.end(), cmp);
+        for (std::size_t t = 0; t < take; ++t) {
+            const std::size_t j = candidates[t].second;
+            edge_set.emplace_back(std::min(i, j), std::max(i, j));
+        }
+    }
+
+    // Helper to check old edge existence (old_graph adjacency sorted asc by to).
+    auto old_has_edge = [&](std::size_t u, std::size_t v) -> bool {
+        if (u >= old_graph.adj.size() || v >= old_graph.adj.size()) return false;
+        const auto &lst = old_graph.adj[u];
+        // binary search by to
+        std::size_t lo = 0, hi = lst.size();
+        while (lo < hi) {
+            std::size_t mid = (lo + hi) / 2;
+            if (lst[mid].to < v) lo = mid + 1;
+            else if (lst[mid].to > v) hi = mid;
+            else return true;
+        }
+        return false;
+    };
+
+    // (b) For each clean j, decide if recompute is needed.
+    for (std::size_t j = 0; j < n; ++j) {
+        if (is_new_or_changed[j]) continue; // already handled
+        bool needs_recompute = false;
+        // Check if any dirty has positive similarity to j (potential eviction)
+        // and check if any dirty had old edge to j (potential demotion).
+        for (std::size_t di = 0; di < dirty.size(); ++di) {
+            const std::size_t d = dirty[di];
+            const float s = cosine_no_copy(j, d);
+            if (s > 0.0F) {
+                needs_recompute = true;
+                break;
+            }
+        }
+        if (!needs_recompute) {
+            for (std::size_t di = 0; di < dirty.size(); ++di) {
+                const std::size_t d = dirty[di];
+                if (old_has_edge(j, d)) {
+                    needs_recompute = true;
+                    break;
+                }
+            }
+        }
+        if (needs_recompute) {
+            // Full scan for this j (eviction/demotion case)
+            candidates.clear();
+            for (std::size_t other = 0; other < n; ++other) {
+                if (other == j) continue;
+                const float s = cosine_no_copy(j, other);
+                if (s > 0.0F) candidates.emplace_back(s, other);
+            }
+            if (candidates.empty()) continue;
+            const std::size_t take = std::min(k_neighbors, candidates.size());
+            std::sort(candidates.begin(), candidates.end(), cmp);
+            for (std::size_t t = 0; t < take; ++t) {
+                const std::size_t other = candidates[t].second;
+                edge_set.emplace_back(std::min(j, other), std::max(j, other));
+            }
+        } else {
+            // Unaffected: carry old top-k via filtered old adjacency (O(k log k)).
+            // Old adjacency contains j's old top-k among clean nodes (since dirty
+            // irrelevant). Collect clean neighbors with positive new similarity.
+            if (j >= old_graph.adj.size()) continue;
+            candidates.clear();
+            for (const auto &e : old_graph.adj[j]) {
+                const std::size_t nb = e.to;
+                if (nb >= n) continue;
+                if (is_new_or_changed[nb]) continue; // skip dirty neighbors (none expected)
+                const float s = cosine_no_copy(j, nb);
+                if (s > 0.0F) candidates.emplace_back(s, nb);
+            }
+            if (candidates.empty()) continue;
+            // Sort by (sim desc, id asc) using new similarities (equal to old for clean-clean)
+            std::sort(candidates.begin(), candidates.end(), cmp);
+            const std::size_t take = std::min(k_neighbors, candidates.size());
+            for (std::size_t t = 0; t < take; ++t) {
+                const std::size_t nb = candidates[t].second;
+                edge_set.emplace_back(std::min(j, nb), std::max(j, nb));
+            }
+        }
+    }
+
+    std::sort(edge_set.begin(), edge_set.end());
+    edge_set.erase(std::unique(edge_set.begin(), edge_set.end()), edge_set.end());
+
+    for (const auto &edge : edge_set) {
+        const float w = cosine_no_copy(edge.first, edge.second);
+        graph.adj[edge.first].push_back(GraphEdge{edge.second, w});
+        graph.adj[edge.second].push_back(GraphEdge{edge.first, w});
+    }
+    for (auto &list : graph.adj) {
+        std::sort(list.begin(), list.end(),
+                  [](const GraphEdge &a, const GraphEdge &b) { return a.to < b.to; });
+    }
+    return graph;
 }
 
-HierarchyState build_hierarchy_state(const Tree &tree,
+setr::core::HierarchyState build_hierarchy_state(const Tree &tree,
                                      const std::vector<std::vector<NodeId>> &levels,
                                      const std::vector<Graph> &per_level_graphs,
                                      std::size_t k_neighbors, float resolution) {
-    HierarchyState hs;
+    setr::core::HierarchyState hs;
     // Infer d_emb for empty-embedding handling (aligned with centroid_of):
     // fabricate zero vector of inferred dim, least surprise. If all empty, fallback to 1.
     std::size_t inferred_d_emb = 0;
@@ -119,7 +310,7 @@ HierarchyState build_hierarchy_state(const Tree &tree,
     if (inferred_d_emb == 0) inferred_d_emb = 1;
     hs.levels.reserve(levels.size());
     for (std::size_t lvl = 0; lvl < levels.size(); ++lvl) {
-        PerLevelHierarchyState per;
+        setr::core::PerLevelHierarchyState per;
         const auto &nodes = levels[lvl];
         // Compute centroids for this level (centroid = own_embedding + fidelity)
         std::vector<Embedding> cents;
@@ -182,7 +373,7 @@ HierarchyState build_hierarchy_state(const Tree &tree,
     return hs;
 }
 
-IncrementalRebuildResult incremental_rebuild(Tree &tree, HierarchyState &hierarchy,
+IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchyState &hierarchy,
                                              const setr::core::Embedder &embedder,
                                              const MaintainOptions &opts, std::size_t d_emb) {
     IncrementalRebuildResult result;

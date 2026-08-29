@@ -401,6 +401,9 @@ void SqliteTreeStore::exec(const char *sql, const char *what) const {
 }
 
 void SqliteTreeStore::create_schema() {
+    // calibration table pruned: new DBs no longer create it (F3). Old DBs keep
+    // existing calibration rows; save_calibration_baselines creates the table
+    // lazily if missing for compat, load returns 1.0 when absent.
     const char *schema =
         "CREATE TABLE IF NOT EXISTS nodes("
         "  id INTEGER PRIMARY KEY,"
@@ -416,7 +419,6 @@ void SqliteTreeStore::create_schema() {
         "  child_order INTEGER NOT NULL,"
         "  PRIMARY KEY(parent_id, child_id));"
         "CREATE TABLE IF NOT EXISTS root(node_id INTEGER NOT NULL);"
-        "CREATE TABLE IF NOT EXISTS calibration(key TEXT PRIMARY KEY, value REAL NOT NULL);"
         "CREATE TABLE IF NOT EXISTS hierarchy_state("
         "  level INTEGER PRIMARY KEY,"
         "  community_assignment BLOB NOT NULL,"
@@ -626,7 +628,7 @@ Tree SqliteTreeStore::load_tree() const {
     return tree;
 }
 
-void SqliteTreeStore::save_hierarchy_state(const setr::maintain::HierarchyState &state) {
+void SqliteTreeStore::save_hierarchy_state(const setr::core::HierarchyState &state) {
     exec("BEGIN IMMEDIATE", "begin save_hierarchy_state transaction");
     try {
         exec("DELETE FROM hierarchy_state", "clear hierarchy_state");
@@ -656,8 +658,8 @@ void SqliteTreeStore::save_hierarchy_state(const setr::maintain::HierarchyState 
     }
 }
 
-setr::maintain::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
-    setr::maintain::HierarchyState out;
+setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
+    setr::core::HierarchyState out;
     // If the table does not exist (legacy DB) return empty rather than throwing.
     // Check via sqlite_master to avoid parsing error messages.
     try {
@@ -680,7 +682,7 @@ setr::maintain::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
         const char *select = "SELECT level, community_assignment, knn_adjacency, height FROM "
                              "hierarchy_state ORDER BY level";
         Prepared st(db_, select, "select hierarchy_state");
-        std::vector<setr::maintain::PerLevelHierarchyState> levels;
+        std::vector<setr::core::PerLevelHierarchyState> levels;
         while (true) {
             const int rc = sqlite3_step(st.get());
             if (rc == SQLITE_DONE) {
@@ -701,7 +703,7 @@ setr::maintain::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
                     "SqliteTreeStore: corrupt hierarchy_state: non-contiguous level " +
                     std::to_string(lvl));
             }
-            setr::maintain::PerLevelHierarchyState per;
+            setr::core::PerLevelHierarchyState per;
             per.community_assignment =
                 deserialize_community_assignment(ca_data, ca_len, "community_assignment blob");
             per.knn_adjacency = deserialize_knn_adjacency(knn_data, knn_len, "knn_adjacency blob");
@@ -712,7 +714,7 @@ setr::maintain::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
     } catch (const std::runtime_error &e) {
         std::string msg = e.what();
         if (msg.find("no such table") != std::string::npos) {
-            return setr::maintain::HierarchyState{};
+            return setr::core::HierarchyState{};
         }
         throw;
     }
@@ -720,7 +722,7 @@ setr::maintain::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
 }
 
 void SqliteTreeStore::save_tree_with_hierarchy(const setr::core::Tree &tree,
-                                               const setr::maintain::HierarchyState &state) {
+                                               const setr::core::HierarchyState &state) {
     exec("BEGIN IMMEDIATE", "begin save_tree_with_hierarchy transaction");
     try {
         exec("DELETE FROM nodes", "clear nodes");
@@ -792,9 +794,20 @@ void SqliteTreeStore::save_tree_with_hierarchy(const setr::core::Tree &tree,
     }
 }
 
-// legacy compat: calibration table retained for old DBs, key "loss_baseline" — not used by
-// capability path ADR-0023
+// legacy compat: calibration table no longer created in create_schema (F3).
+// New DBs have no calibration table; old DBs retain it. save creates it lazily
+// if missing so new DBs can still persist compat value; load returns 1.0 when
+// missing. Deprecated — will be pruned once β/τ placement finalized.
 void SqliteTreeStore::save_calibration_baselines(float v) {
+    // Lazily ensure table exists for new DBs (CREATE TABLE IF NOT EXISTS is
+    // idempotent and a no-op for old DBs that already have the table).
+    try {
+        exec("CREATE TABLE IF NOT EXISTS calibration(key TEXT PRIMARY KEY, value REAL NOT NULL)",
+             "create calibration table if missing");
+    } catch (...) {
+        // If creation fails (e.g., read-only), fall through to upsert which will
+        // throw with a descriptive error; don't mask the original intent.
+    }
     exec("BEGIN", "begin save_calibration_baselines transaction");
     try {
         const char *upsert = "INSERT INTO calibration(key, value) VALUES(?1, ?2) "

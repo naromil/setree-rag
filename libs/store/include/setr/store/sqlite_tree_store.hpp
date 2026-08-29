@@ -3,8 +3,8 @@
 #include <filesystem>
 #include <string>
 
+#include "setr/core/hierarchy_state.hpp"
 #include "setr/core/tree_store.hpp"
-#include "setr/maintain/hierarchy_state.hpp"
 #include "sqlite3.h"
 
 namespace setr::store {
@@ -83,13 +83,15 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     // (fresh DB or legacy DB with tree but no hierarchy rows).
     // `save_tree_with_hierarchy` atomically replaces nodes/edges/root AND
     // hierarchy_state in a single BEGIN IMMEDIATE transaction.
-    void save_hierarchy_state(const setr::maintain::HierarchyState &state);
-    setr::maintain::HierarchyState load_hierarchy_state() const;
+    void save_hierarchy_state(const setr::core::HierarchyState &state);
+    setr::core::HierarchyState load_hierarchy_state() const;
     void save_tree_with_hierarchy(const setr::core::Tree &tree,
-                                  const setr::maintain::HierarchyState &state);
+                                  const setr::core::HierarchyState &state);
     // Compat: legacy calibration — persists 1.0 for store_test, not used in capability
-    float load_calibration_baselines() const;
-    void save_calibration_baselines(float v);
+    // Deprecated: calibration table no longer created for new DBs; save creates it lazily,
+    // load returns 1.0 when missing. Will be pruned once β/τ placement finalized.
+    [[deprecated("calibration retired — use core calibration config; persists 1.0 compat only")]] float load_calibration_baselines() const;
+    [[deprecated("calibration retired — persists 1.0 compat only")]] void save_calibration_baselines(float v);
 
   private:
     void create_schema();

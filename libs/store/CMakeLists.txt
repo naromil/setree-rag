@@ -19,21 +19,7 @@ target_include_directories(setr_store PUBLIC
 
 target_link_libraries(setr_store PUBLIC setr_core PkgConfig::SQLITE3)
 
-# HierarchyState lives in libs/maintain (header-only today — ideally it would
-# live in core or a shared detail, but moving it is larger churn). The
-# store<->maintain boundary is intentionally one-way at the link level
-# (maintain -> store, store -> core), so this include must be PUBLIC because
-# sqlite_tree_store.hpp publicly includes maintain/hierarchy_state.hpp —
-# downstream consumers (e.g., apps/inspect) need the path without linking
-# maintain; maintain->store link remains one-way, store->core, so no circular
-# target link. Only sqlite_tree_store.cpp needs the header at link time, but
-# the public include propagates the include path to consumers.
-# Keeping HierarchyState in maintain keeps core dependency-free per ADR-0007,
-# but the header-only coupling is fragile and should be revisited if the
-# hierarchy types stabilize (consider moving to core or a dedicated
-# hierarchy_state library).
-target_include_directories(setr_store PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/../maintain/include
-)
+# HierarchyState now lives in setr_core (libs/core/include/setr/core/hierarchy_state.hpp).
+# Store no longer needs the maintain include path; consumers get HierarchyState via core.
 
 setr_configure_target(setr_store)
