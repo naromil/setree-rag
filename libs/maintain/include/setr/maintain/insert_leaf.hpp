@@ -43,14 +43,13 @@ struct InsertOptions {
 // operation DP-propagates fidelity/loss to the root (PD1, via the canonical
 // Subtree-scope `core::compute_subtree_fidelity_loss` along the affected path
 // [accepting_parent..root]), recomputes `compute_subtree_depths`, and persists the
-// mutated tree through `store` (R2-a). It does NOT refresh the calibration
-// baselines: the baseline stays at the last clean-state reference (a build or a
-// component rebuild). Inserting raises the gate numerators against that fixed
-// baseline — uniform degradation eventually breaches the gate everywhere, and the
-// existing component-rebuild mechanism rebuilds the whole tree and re-derives the
-// baseline (ADR-0006 §1/§2a policy). Never creates internal nodes; Layer Invariant
-// is trivially preserved (leaf attached to a leaf-parent); maintenance remains the
-// sole structure authority (Leiden re-clustering). Purely arithmetic + one embedder
+// mutated tree through `store` (R2-a). It does NOT restructure or re-summarize:
+// structure is owned by the maintenance pass, whose incremental rebuild (ADR-0023)
+// reclusters dirty Clustering Levels against the persisted HierarchyState oracle —
+// this insert dirties the leaf level and, via always-upward propagation, every
+// ancestor to the root. Never creates internal nodes; Layer Invariant is trivially
+// preserved (leaf attached to a leaf-parent); maintenance remains the sole
+// structure authority (Leiden re-clustering). Purely arithmetic + one embedder
 // call + one save: NO TargetLLM and NO conflict resolution — refuting-fact
 // reconciliation happens at maintenance time in the RC4 state-machine, never here
 // (ADR-0004 §1b amendment, ADR-0007 §9). Supersedes ADR-0018 §2 descent.

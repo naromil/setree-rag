@@ -340,12 +340,11 @@ struct ServerFixture {
 };
 
 // The ε-gate arena (slice B6) — the arena whose P is the topmost lossy node with
-// two healthy internal endpoints {A, B} (2 endpoints < min_component_size 5), so
-// the ADR-0021 pass SKIPS P's component and re-summarizes nothing (after the
-// whole-tree DP every fidelity is 0). The summarizer's ε gate itself is covered at
-// the summarize_subtree level (tests/maintain/summarize_subtree_test.cpp
-// run_epsilon_gate); this fixture exercises the component-skip path through
-// trigger_maintain:
+// two healthy internal endpoints {A, B}; after the whole-tree DP every fidelity
+// is 0, so the maintenance pass re-summarizes nothing. The summarizer's ε gate
+// itself is covered at the summarize_subtree level
+// (tests/maintain/summarize_subtree_test.cpp run_epsilon_gate); this fixture
+// exercises the all-clean pass through trigger_maintain:
 //   P(0, loss 15, ‖fid‖ 0) -> A(1, ‖fid‖ 5.0) -> L1(2), L2(3)
 //                            B(4, ‖fid‖ 5.0) -> L3(5), L4(6)
 //
@@ -472,8 +471,8 @@ bool is_tool_error(const nlohmann::json &response) {
     return response["result"].contains("isError") && response["result"]["isError"] == true;
 }
 
-const core::Calibration kRetrieveCal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss=*/1.0F};
-const core::Calibration kStaleCal{/*beta=*/1.0F, /*tau=*/0.5F, /*loss=*/100.0F};
+const core::Calibration kRetrieveCal{/*beta=*/1.0F, /*tau=*/0.5F};
+const core::Calibration kStaleCal{/*beta=*/1.0F, /*tau=*/0.5F};
 
 // -----------------------------------------------------------------------------------
 // Phase-2 harness helpers: pinned-text parsing + arena invariants
@@ -900,12 +899,6 @@ void run_trigger_maintain_engaged() {
     const std::string summary = tool_text(response);
     CHECK(summary.find("nodes_processed=") != std::string::npos,
           "summary must contain nodes_processed", "maintain engaged");
-    CHECK(summary.find("components_found=") != std::string::npos,
-          "summary must contain components_found", "maintain engaged");
-    CHECK(summary.find("components_rebuilt=") != std::string::npos,
-          "summary must contain components_rebuilt", "maintain engaged");
-    CHECK(summary.find("components_skipped=") != std::string::npos,
-          "summary must contain components_skipped", "maintain engaged");
     CHECK(summary.find("nodes_re_summarized=") != std::string::npos,
           "summary must contain nodes_re_summarized", "maintain engaged");
     CHECK(summary.find("errors=") != std::string::npos, "summary must contain errors",
@@ -960,12 +953,6 @@ void run_trigger_maintain_epsilon_gate() {
         const std::string summary = tool_text(response);
         CHECK(summary.find("nodes_processed=") != std::string::npos,
               "summary must contain nodes_processed", "maintain epsilon");
-        CHECK(summary.find("components_found=") != std::string::npos,
-              "summary must contain components_found", "maintain epsilon");
-        CHECK(summary.find("components_rebuilt=") != std::string::npos,
-              "summary must contain components_rebuilt", "maintain epsilon");
-        CHECK(summary.find("components_skipped=") != std::string::npos,
-              "summary must contain components_skipped", "maintain epsilon");
         CHECK(summary.find("nodes_re_summarized=") != std::string::npos,
               "summary must contain nodes_re_summarized", "maintain epsilon");
         CHECK(summary.find("errors=") != std::string::npos, "summary must contain errors",
@@ -1025,10 +1012,6 @@ void run_trigger_maintain_extra_arguments_ignored() {
     const std::string summary = tool_text(response);
     CHECK(summary.find("nodes_processed=") != std::string::npos,
           "extra arg pass must contain nodes_processed", "maintain extra arg");
-    CHECK(summary.find("components_found=") != std::string::npos,
-          "extra arg pass must contain components_found", "maintain extra arg");
-    CHECK(summary.find("components_rebuilt=") != std::string::npos,
-          "extra arg pass must contain components_rebuilt", "maintain extra arg");
     CHECK(summary.find("nodes_re_summarized=") != std::string::npos,
           "extra arg pass must contain nodes_re_summarized", "maintain extra arg");
     CHECK(summary.find("levels_rebuilt=") != std::string::npos,
@@ -2074,11 +2057,9 @@ void run_reset_idempotent_on_empty() {
           "the empty reset must report the pinned already-empty message", "reset empty");
 }
 
-void run_reset_reloads_baselines_keeps_beta_tau() {
-    // The reset reloads the fresh store's (1.0, 1.0) baseline defaults into
-    // calib; the in-memory beta/tau placeholders are untouched.
+void run_reset_keeps_beta_tau() {
+    // The reset must leave the in-memory beta/tau placeholders untouched.
     EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
-    fx.store.save_calibration_baselines(100.0F);
     fx.calib.beta = 2.5F;
     fx.calib.tau = 0.75F;
 
@@ -2094,7 +2075,6 @@ void run_reset_reloads_baselines_keeps_beta_tau() {
         "reset calib");
     CHECK(!response.contains("error") && !is_tool_error(response), "the reset must succeed",
           "reset calib");
-    CHECK(true, "calib retired", "maintain");
     CHECK(fx.calib.beta == 2.5F && fx.calib.tau.has_value() && floats_close(*fx.calib.tau, 0.75F),
           "beta/tau are in-memory placeholders and must survive the reset untouched",
           "reset calib");
@@ -3032,7 +3012,7 @@ int main() {
     run_reset_clears_store();
     run_reset_archive_round_trip();
     run_reset_idempotent_on_empty();
-    run_reset_reloads_baselines_keeps_beta_tau();
+    run_reset_keeps_beta_tau();
     run_reset_guard_errors_leave_store_untouched();
     run_reset_archive_copy_failure();
     run_reset_wal_archive_refused();

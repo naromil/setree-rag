@@ -297,7 +297,7 @@ void run_fidelity_leg_gating() {
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
-    const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
+    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
     CHECK(count == 1, "only B (faith <60 or unknown) is re-summarized", "gate");
     CHECK(llm.call_count() == 1, "exactly one summarize call", "gate");
@@ -318,7 +318,7 @@ void run_leaf_parent_handling() {
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
-    const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
+    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
     CHECK(count == 1, "only the drifted leaf-parent P (faith unknown) is re-summarized", "leaf");
     CHECK(llm.call_count() == 1, "exactly one summarize call", "leaf");
@@ -342,7 +342,7 @@ void run_per_node_error_isolation() {
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
-    const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
+    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
     CHECK(count == 1, "the throwing node is isolated (not counted); B succeeds", "iso");
     CHECK(llm.call_count() == 2, "the throw counts as a call; B's draft is the second", "iso");
@@ -373,7 +373,7 @@ void run_stale_ancestor() {
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
 
-    const std::size_t count = maintain::re_summarize_fidelity_pass(tree, emb, llm, opts, cal);
+    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
     CHECK(count == 1, "the stale ancestor (root) with faith unknown is re-summarized", "stale");
     CHECK(llm.call_count() == 1, "exactly one summarize call", "stale");
@@ -391,7 +391,7 @@ void run_empty_tree() {
     FakeLLM llm({});
     const core::Calibration cal;
     const std::size_t count =
-        maintain::re_summarize_fidelity_pass(tree, emb, llm, maintain::MaintainOptions{}, cal);
+        maintain::re_summarize_faithfulness_pass(tree, emb, llm, maintain::MaintainOptions{}, cal);
     CHECK(count == 0, "an empty tree re-summarizes nothing", "empty");
     CHECK(llm.call_count() == 0, "an empty tree never calls the LLM", "empty");
 }

@@ -440,8 +440,8 @@ void run_exact_fit_allowed() {
 }
 
 // -----------------------------------------------------------------------------------
-// (g) loss_baseline retired must not produce NaN/inf capability (ADR-0006 §1 guard):
-//     the loss term stays finite and every per-child score stays finite (baseline=2.0 hard-coded).
+// (g) loss_baseline retired (ADR-0023): capability must not produce NaN/inf — the
+//     loss term stays finite and every per-child score stays finite (no guard exists).
 // -----------------------------------------------------------------------------------
 void run_zero_loss_baseline() {
     Builder b;

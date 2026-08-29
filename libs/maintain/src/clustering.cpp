@@ -16,9 +16,6 @@ namespace {
 
 using setr::core::Embedding;
 
-// Sentinel for "not a member of any forced group".
-constexpr std::size_t kNoGroup = std::numeric_limits<std::size_t>::max();
-
 // Fail fast at the boundary: every embedding must be a non-empty vector and all
 // must share one dimension, so a cosine comparison is never meaningless.
 void require_same_dimensions(const std::vector<Embedding> &embeddings, const char *caller) {
@@ -57,30 +54,9 @@ pairwise_similarities(const std::vector<Embedding> &embeddings) {
 // Recursively sub-cluster one community (member vertex ids, ascending) while
 // Leiden makes progress. Final pieces are appended to `out`; each piece stays in
 // ascending vertex order, so a piece's front() is its lowest member.
-// `forced_groups`/`group_of` (group_of[v] = forced group of global vertex v,
-// kNoGroup when free) let a community that is EXACTLY one forced group stay
-// flat: a forced group must never be sub-clustered/split.
 void natural_subcluster(const std::vector<std::size_t> &members,
                         const std::vector<Embedding> &embeddings, float resolution,
-                        const std::vector<std::vector<std::size_t>> &forced_groups,
-                        const std::vector<std::size_t> &group_of,
                         std::vector<std::vector<std::size_t>> &out) {
-    // A community that is exactly one forced group is kept flat: every member
-    // shares one group id g >= 0 and that group has exactly the community's
-    // size (so the community IS the group).
-    const std::size_t g = group_of[members.front()];
-    bool same_group = g != kNoGroup;
-    for (const std::size_t m : members) {
-        if (group_of[m] != g) {
-            same_group = false;
-            break;
-        }
-    }
-    if (same_group && forced_groups[g].size() == members.size()) {
-        out.push_back(members);
-        return;
-    }
-
     // Induced kNN graph over the members' embeddings (k = member_count - 1, so
     // the complete graph on positive-sim pairs), then Leiden at `resolution`.
     std::vector<Embedding> local;
@@ -114,7 +90,7 @@ void natural_subcluster(const std::vector<std::size_t> &members,
                     sub_members.push_back(members[li]);
                 }
             }
-            natural_subcluster(sub_members, embeddings, resolution, forced_groups, group_of, out);
+            natural_subcluster(sub_members, embeddings, resolution, out);
         }
         return;
     }
@@ -217,30 +193,10 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     }
     return graph;
 }
-std::vector<std::size_t>
-natural_subcluster(const std::vector<std::size_t> &partition,
-                   const std::vector<setr::core::Embedding> &embeddings, float resolution,
-                   [[maybe_unused]] const std::vector<std::vector<std::size_t>> &forced_groups) {
+std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &partition,
+                                            const std::vector<setr::core::Embedding> &embeddings,
+                                            float resolution) {
     const std::size_t n = partition.size();
-    if (!forced_groups.empty()) {
-        std::vector<bool> seen(n, false);
-        for (const auto &group : forced_groups) {
-            for (const std::size_t v : group) {
-                if (v >= n) {
-                    throw std::invalid_argument(
-                        "natural_subcluster: forced group vertex id out of range");
-                }
-                if (seen[v]) {
-                    throw std::invalid_argument(
-                        "natural_subcluster: vertex appears in more than one forced group");
-                }
-                seen[v] = true;
-            }
-        }
-    }
-    // tautology until leiden clustering tests migrated — will become assert(empty)
-    // post-migration per ADR-0023 forced_groups retirement (intentionally || true)
-    assert((forced_groups.empty()) || true);
     if (n == 0) {
         return {};
     }
@@ -253,13 +209,6 @@ natural_subcluster(const std::vector<std::size_t> &partition,
     }
     require_same_dimensions(embeddings, "natural_subcluster");
 
-    // group_of[v] = forced group of global vertex v (kNoGroup when free).
-    std::vector<std::size_t> group_of(n, kNoGroup);
-    for (std::size_t g = 0; g < forced_groups.size(); ++g) {
-        for (const std::size_t v : forced_groups[g]) {
-            group_of[v] = g;
-        }
-    }
     std::size_t K = 0;
     for (const std::size_t c : partition) {
         K = std::max(K, c + 1);
@@ -273,7 +222,7 @@ natural_subcluster(const std::vector<std::size_t> &partition,
         if (members[c].empty()) {
             continue;
         }
-        natural_subcluster(members[c], embeddings, resolution, forced_groups, group_of, pieces);
+        natural_subcluster(members[c], embeddings, resolution, pieces);
     }
 
     // Dense renumbering ordered by each piece's lowest member id.

@@ -401,9 +401,8 @@ void SqliteTreeStore::exec(const char *sql, const char *what) const {
 }
 
 void SqliteTreeStore::create_schema() {
-    // calibration table pruned: new DBs no longer create it (F3). Old DBs keep
-    // existing calibration rows; save_calibration_baselines creates the table
-    // lazily if missing for compat, load returns 1.0 when absent.
+    // The calibration table is retired (ADR-0023): new DBs no longer create it;
+    // old DBs may still hold an unread calibration table, which is ignored.
     const char *schema = "CREATE TABLE IF NOT EXISTS nodes("
                          "  id INTEGER PRIMARY KEY,"
                          "  text TEXT NOT NULL,"
@@ -791,55 +790,6 @@ void SqliteTreeStore::save_tree_with_hierarchy(const setr::core::Tree &tree,
         exec("ROLLBACK", "rollback save_tree_with_hierarchy transaction");
         throw;
     }
-}
-
-// legacy compat: calibration table no longer created in create_schema (F3).
-// New DBs have no calibration table; old DBs retain it. save creates it lazily
-// if missing so new DBs can still persist compat value; load returns 1.0 when
-// missing. Deprecated — will be pruned once β/τ placement finalized.
-void SqliteTreeStore::save_calibration_baselines(float v) {
-    // Lazily ensure table exists for new DBs (CREATE TABLE IF NOT EXISTS is
-    // idempotent and a no-op for old DBs that already have the table).
-    try {
-        exec("CREATE TABLE IF NOT EXISTS calibration(key TEXT PRIMARY KEY, value REAL NOT NULL)",
-             "create calibration table if missing");
-    } catch (...) {
-        // If creation fails (e.g., read-only), fall through to upsert which will
-        // throw with a descriptive error; don't mask the original intent.
-    }
-    exec("BEGIN", "begin save_calibration_baselines transaction");
-    try {
-        const char *upsert = "INSERT INTO calibration(key, value) VALUES(?1, ?2) "
-                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value";
-        Prepared st(db_, upsert, "upsert calibration");
-        bind_text(st.get(), 1, "loss_baseline", "bind calibration key", db_);
-        bind_double(st.get(), 2, static_cast<double>(v), "bind calibration value", db_);
-        step_to_done(st.get(), "upsert calibration", db_);
-        exec("COMMIT", "commit save_calibration_baselines transaction");
-    } catch (...) {
-        exec("ROLLBACK", "rollback save_calibration_baselines transaction");
-        throw;
-    }
-}
-
-float SqliteTreeStore::load_calibration_baselines() const {
-    const char *select = "SELECT value FROM calibration WHERE key = ?1";
-    try {
-        Prepared st(db_, select, "select calibration");
-        bind_text(st.get(), 1, "loss_baseline", "bind calibration key", db_);
-        int rc = sqlite3_step(st.get());
-        if (rc == SQLITE_ROW) {
-            double v = sqlite3_column_double(st.get(), 0);
-            return static_cast<float>(v);
-        }
-        if (rc == SQLITE_DONE) return 1.0F;
-        throw_sqlite("select calibration", db_);
-    } catch (const std::runtime_error &e) {
-        std::string msg = e.what();
-        if (msg.find("no such table") != std::string::npos) return 1.0F;
-        throw;
-    }
-    return 1.0F;
 }
 
 }  // namespace setr::store

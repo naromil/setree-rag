@@ -16,10 +16,6 @@ struct Calibration {
 
     Calibration() = default;
     Calibration(float beta_, std::optional<float> tau_ = std::nullopt) : beta(beta_), tau(tau_) {}
-    [[deprecated("loss_baseline retired, ignored")]] Calibration(float beta_,
-                                                                 std::optional<float> tau_,
-                                                                 float /*loss_baseline*/)
-        : Calibration(beta_, tau_) {}
 };
 
 float capability_score(const Node &parent, const Node &child, const Embedding &q_unit,

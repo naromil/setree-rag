@@ -28,18 +28,10 @@ struct MaintainOptions {
         60};                 // re-summarize iff faithfulness < threshold or unknown ([-100,100])
     float resolution{1.0F};  // Leiden modularity gamma for incremental_rebuild
     std::size_t k_neighbors{32};  // exact-kNN neighborhood size for hierarchy_state
-    [[deprecated("retired ADR-0023, ignored")]] float lambda_loss{
-        2.0F};  // retired, ignored for compat — will be removed
-    [[deprecated("retired ADR-0023, ignored")]] std::size_t min_component_size{
-        5};  // retired, ignored for compat — will be removed
 };
 
 struct MaintainPassResult {
     std::size_t nodes_processed{0};  // nodes examined in the faithfulness pass
-    std::size_t components_found{
-        0};  // alias levels_rebuilt for compat; components_found==levels_rebuilt
-    std::size_t components_rebuilt{0};
-    std::size_t components_skipped{0};
     std::size_t nodes_re_summarized{0};
     std::size_t errors{0};
     std::size_t levels_rebuilt{0};  // canonical: hierarchy levels rebuilt by incremental_rebuild
@@ -86,33 +78,15 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
 // successful summarize_subtree recomputes whole-tree DP for parent gates. Per-node
 // std::runtime_error isolated (untouched, counted in errors, retried next pass); no
 // persistence; no structural action (structure owned by incremental_rebuild).
-// Faithfulness unknown when empty or r<1e-6; argmax tie -> lowest NodeId; wrapper
-// fusion for leaf children. Overload with `errors` returns isolated error count.
+// Faithfulness unknown when empty or r<1e-6; argmax tie -> lowest NodeId. Wrappers
+// are handled in the rebuild (create_wrapper copies the leaf's text+embedding; the
+// reuse loop skips 1-child leaf parents) — this pass has no wrapper branch. Overload
+// with `errors` returns isolated error count.
 std::size_t re_summarize_faithfulness_pass(core::Tree &tree, const core::Embedder &embedder,
                                            const TargetLLM &llm, const MaintainOptions &opts,
                                            const core::Calibration &cal);
 std::size_t re_summarize_faithfulness_pass(core::Tree &tree, const core::Embedder &embedder,
                                            const TargetLLM &llm, const MaintainOptions &opts,
                                            const core::Calibration &cal, std::size_t &errors);
-std::size_t re_summarize_fidelity_pass(core::Tree &tree, const core::Embedder &embedder,
-                                       const TargetLLM &llm, const MaintainOptions &opts,
-                                       const core::Calibration &cal);
-
-// Compat shims for legacy tests (ADR-0023 retired component rebuild) — move to compat.hpp
-struct [[deprecated("use incremental_rebuild")]] Component {
-    setr::core::NodeId topmost{0};
-    std::vector<setr::core::NodeId> endpoints;
-    std::size_t node_count{0};
-};
-[[deprecated("use incremental_rebuild")]] inline std::vector<Component>
-find_components(const setr::core::Tree &, const setr::core::Calibration &,
-                const MaintainOptions &) {
-    return {};
-}
-[[deprecated("use incremental_rebuild")]] inline setr::core::Calibration
-refresh_baselines(const setr::core::Tree &, const setr::core::TreeStore &,
-                  const setr::core::Calibration &c) {
-    return c;
-}
 
 }  // namespace setr::maintain

@@ -107,9 +107,8 @@ class MaintenanceWorker;
 // synchronously; when null (the test seam), they fall back to the synchronous
 // path so existing tests keep working. `worker` must outlive `server` when given.
 //
-// The maintenance pass runs under MaintainOptions{.epsilon = epsilon,
-// faithfulness_threshold, resolution, k_neighbors} plus the locked v0 knobs
-// (k_anchor=3, λ_loss=2.0, min_component_size=5): the pass gates (the
+// The maintenance pass runs under MaintainOptions{.epsilon = epsilon, k_anchor = 3,
+// faithfulness_threshold, resolution, k_neighbors}: the pass gates (the
 // maintenance gate) run on the calibration passed in — trigger_maintain no longer
 // refreshes internally — while ε, threshold, resolution, k_neighbors carry the
 // in-memory config at handler entry (see mcp_server_tools.cpp). build wires the

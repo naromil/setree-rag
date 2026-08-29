@@ -190,7 +190,7 @@ int TempDb::g_serial = 0;
 // configuration (start() is never called — drain_once() is driven directly).
 // -----------------------------------------------------------------------------------
 
-const core::Calibration kCal{/*beta=*/1.0F, /*tau=*/std::nullopt, /*loss=*/1.0F};
+const core::Calibration kCal{/*beta=*/1.0F, /*tau=*/std::nullopt};
 
 struct WorkerFixture {
     TempDb db;

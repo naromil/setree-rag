@@ -80,8 +80,6 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     result.empty_nodes = rebuild.empty_nodes;
     result.reused_nodes = rebuild.reused_nodes;
     result.dirty_levels = rebuild.dirty_levels;
-    result.components_found = rebuild.levels_rebuilt;
-    result.components_rebuilt = rebuild.levels_rebuilt > 0 ? 1 : 0;
 
     setr::core::compute_fidelity_loss(tree, d_emb);
     setr::core::compute_subtree_depths(tree);
@@ -117,8 +115,6 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     result.empty_nodes = rebuild.empty_nodes;
     result.reused_nodes = rebuild.reused_nodes;
     result.dirty_levels = rebuild.dirty_levels;
-    result.components_found = rebuild.levels_rebuilt;
-    result.components_rebuilt = rebuild.levels_rebuilt > 0 ? 1 : 0;
 
     setr::core::compute_fidelity_loss(tree, d_emb);
     setr::core::compute_subtree_depths(tree);
@@ -184,9 +180,4 @@ std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedde
     return re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal, errors);
 }
 
-std::size_t re_summarize_fidelity_pass(Tree &tree, const setr::core::Embedder &embedder,
-                                       const TargetLLM &llm, const MaintainOptions &opts,
-                                       const Calibration &cal) {
-    return re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal);
-}
 }  // namespace setr::maintain

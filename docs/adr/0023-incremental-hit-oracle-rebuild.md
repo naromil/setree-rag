@@ -18,6 +18,8 @@ _Rationale:_ baselines made the gate stable but also insensitive to single-inser
 
 Insertion dirties `Clustering Level 0` (leaf level) via the placement rule (`argmax cos` over leaf `own_embedding`). For `L ≥ 0`, level `L` is **Dirty** iff its input member set changed or any input centroid moved (any floating-point change; `mean` over embeddings). If `L` is dirty, every level `>L` up to the root is dirty. Only dirty levels are reclustered; clean levels are skipped. Level sizes shrink quickly (`level 1+` much smaller than level 0), so rebuilding all ancestors remains fast. The component concept, endpoint, dead-node, and `λ_l`/`min_component_size` floor are retired.
 
+**Implementation scope note:** the implemented dirty predicate is the level-0 member-count check (leaf count vs the stored level-0 kNN adjacency size): an unchanged count clean-skips the pass; a changed count reclusters ALL Clustering Levels (always-upward). The per-level centroid predicate above is not implemented.
+
 ### 3. Per-Clustering-Level HIT oracle (`Hierarchy State`) persisted in SQLite
 
 One `CommunityState` (the `hit-leiden` `CommunityState` — `partition_state` + `hierarchy_levels` + per-level kNN adjacency for G1 patching) per Clustering Level is persisted in SQLite atomically with `save_tree` (`nodes/edges/root/hierarchy_state`). It is _oracle only_: it computes which communities are dirty at each level (via `ΔG^p`-style member/centroid deltas), but never defines `Tree` parent `child_ids`. The ephemeral alternative (rebuild `CommunityState` from `Tree` on startup) is rejected — it would lose the delta history needed for the first post-restart insert.
@@ -27,6 +29,8 @@ One `CommunityState` (the `hit-leiden` `CommunityState` — `partition_state` + 
 _For the kNN graph of a dirty Clustering Level:_ compute cosine between each new/changed centroid and every existing centroid at that level (`O(level_size·d)` per insertion), update the new node's top-k list, and for each existing node check if the new node evicts its current k-th neighbor (G1). `level_size` is the level's member count, not the whole tree.
 
 _For `natural_subcluster`:_ after the first Leiden on the patched kNN graph, `natural_subcluster` is the second step that yields the final partition for that level. Because the subgraph per community is small, it is **fully rerun for each dirty community** (induced complete graph `k=m-1`, no incremental patch). The kNN for this substep is fully rebuilt each time it is used.
+
+**Implementation scope note:** the per-level oracle struct is `setr::core::PerLevelHierarchyState` ("CommunityState" in this ADR is the HIT-paper term). The G1 patch is wired for level 0 only, gated to `new_leaves ≤ max(1, leaves/32)` (~3%); larger batches and all higher levels rebuild kNN fully. `natural_subcluster` reruns on the whole level partition (all communities), not per dirty community.
 
 ### 5. Interval carry-forward on `Height`
 

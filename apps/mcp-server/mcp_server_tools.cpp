@@ -161,9 +161,6 @@ std::string join_ids(const std::vector<core::NodeId> &ids) {
 
 std::string describe_pass(const maintain::MaintainPassResult &pass) {
     return "maintenance pass complete: nodes_processed=" + std::to_string(pass.nodes_processed) +
-           ", components_found=" + std::to_string(pass.components_found) +
-           ", components_rebuilt=" + std::to_string(pass.components_rebuilt) +
-           ", components_skipped=" + std::to_string(pass.components_skipped) +
            ", nodes_re_summarized=" + std::to_string(pass.nodes_re_summarized) +
            ", errors=" + std::to_string(pass.errors) +
            ", levels_rebuilt=" + std::to_string(pass.levels_rebuilt) +

@@ -94,11 +94,11 @@ _Avoid_: bias-corrected summary, fid-guided summary.
 ### Maintenance (incremental, HIT-oracle)
 
 **Affected Area**:
-The set of vertices whose structural result may change due to an insertion. Determined by a per-Clustering-Level dirty check — if the input member set or any input centroid at level `L` changed, level `L` is dirty and all ancestors up to the root are dirty (always-upward). Only dirty levels are reclustered. Graph patching is `O(level_size · d_emb)` per dirty level.
+The set of vertices whose structural result may change due to an insertion. Determined by the level-0 member-count check: when the leaf-level count changed, every Clustering Level up to the root is reclustered (always-upward); an unchanged count clean-skips the pass. There is no per-level centroid predicate. Graph patching is `O(level_size · d_emb)` for level 0.
 _Avoid_: relevant part (vague), impacted region.
 
 **Dirty Level**:
-A Clustering Level whose input member set changed or whose input centroid moved beyond equality (any floating-point change counts; centroids are means, so any sibling addition dirties). Once level `L` is dirty, every level `>L` up to the root is dirty.
+Implemented as a level-0 member-count change only: level 0 is dirty iff its member count differs from the leaf count. When level 0 is dirty, every Clustering Level up to the root is reclustered (always-upward). No per-level centroid predicate exists.
 _Avoid_: dirty community, changed level.
 
 **Clustering Level**:
@@ -106,15 +106,15 @@ One iteration of the incremental rebuild loop (level 0 = leaf members, level 1 =
 _Avoid_: level (ambiguous), tree depth when you mean clustering iteration.
 
 **Height**:
-`Node::subtree_depth` — longest edge distance from this node to any leaf in its subtree. Used to define interval participation and to cap the rebuild (`max_height + 16`). Updated dynamically when a new parent is created and via the whole-tree depth pass.
+`Node::subtree_depth` — longest edge distance from this node to any leaf in its subtree. Used to define interval participation and to cap the rebuild (`max_height + 16`). Updated by the whole-tree `compute_subtree_depths` pass after each rebuild, not at parent creation.
 _Avoid_: depth alone, level.
 
 **Hierarchy State**:
-Per-Clustering-Level HIT oracle state (`CommunityState` + per-level kNN adjacency for G1 patching) persisted in SQLite alongside `nodes/edges/root`. Used only to compute which communities are dirty at each Clustering Level; Leiden native aggregation hierarchy never defines `Tree` parent `child_ids`. Stored atomically with `save_tree`; reconstructed on load. Ephemeral alternative (rebuilt from `Tree` on startup) is rejected.
+Per-Clustering-Level HIT oracle state (`setr::core::PerLevelHierarchyState`; "CommunityState" is the HIT-paper term) persisted in SQLite alongside `nodes/edges/root`. Used for the level-0 clean-skip (member-count check) and as the level-0 G1 graph seed — it does not compute per-community dirty sets, and the Leiden native aggregation hierarchy never defines `Tree` parent `child_ids`. Stored atomically with `save_tree_with_hierarchy`, reconstructed on load; the ephemeral alternative (rebuilt from `Tree` on startup) is rejected.
 _Avoid_: graph (use per-level kNN graph), community cache.
 
 **Natural Subcluster**:
-Recursive Leiden post-step after the first Leiden per Clustering Level, run on the induced complete graph (`k=m-1`) of each community's members while Leiden makes progress (`≥2 pieces` and largest `< original`). Provides the final community partition for that Clustering Level. In the incremental path it is rerun fully for each dirty community (graph small; kNN for this substep fully rebuilt, no incremental patch).
+Recursive Leiden post-step after the first Leiden per Clustering Level, run on the induced complete graph (`k=m-1`) of each community's members while Leiden makes progress (`≥2 pieces` and largest `< original`). Provides the final community partition for that Clustering Level. In the incremental path it is rerun on the whole level partition — all communities, not per dirty community (graph small; kNN for this substep fully rebuilt, no incremental patch).
 _Avoid_: sub-community split, forced split.
 
 **Empty Node**:
@@ -126,7 +126,7 @@ Historical maintenance term for the connected region of lossy nodes rebuilt toge
 _Avoid_: use Affected Area.
 
 **Endpoint** (superseded):
-Historical term for leaf or healthy ≥2-child internal where the component traversal stopped (ADR-0021/0022). Superseded; endpoints are no longer a concept — the rebuild works over the dirty community's member set directly.
+Historical term for leaf or healthy ≥2-child internal where the component traversal stopped (ADR-0021/0022). Superseded; endpoints are no longer a concept — the rebuild works over the whole level partition's members directly.
 _Avoid_: use Dirty Level members.
 
 **Dead Node** (superseded):
@@ -134,7 +134,7 @@ Historical term for an unreferenced node in the append-only arena after a P-as-r
 _Avoid_: orphan, garbage node.
 
 **Drain Loop**:
-The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one incremental maintenance pass (structural dirty-level rebuild → `compute_fidelity_loss` → faithfulness-gated resummarization → single `save_tree` with Hierarchy State), repeating until empty. It coalesces bursts; the worker is the sole writer; the server thread only enqueues.
+The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one incremental maintenance pass (structural rebuild → `compute_fidelity_loss` → faithfulness-gated resummarization → single atomic `save_tree_with_hierarchy`), repeating until empty. It coalesces bursts; the worker is the sole writer; the server thread only enqueues.
 _Avoid_: debouncer (a role description, not the term).
 
 **Staleness Check**:
@@ -188,4 +188,4 @@ _Avoid_: HTTP transport, TCP socket, pipes (the transport term is "stdio").
 ### Diagnostics
 
 **setr-inspect**:
-A read-only diagnostics app that dumps tree shape, per-node properties, calibration baselines, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store. The `host` subcommand (`setr-inspect --db <path> host`) serves the same data as an interactive web UI over a loopback-only HTTP server (default port 8123; ADR-0016); Reload re-reads the DB into a fresh in-memory snapshot, and the store stays read-only throughout.
+A read-only diagnostics app that dumps tree shape, per-node properties, faithfulness, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store. The `host` subcommand (`setr-inspect --db <path> host`) serves the same data as an interactive web UI over a loopback-only HTTP server (default port 8123; ADR-0016); Reload re-reads the DB into a fresh in-memory snapshot, and the store stays read-only throughout.

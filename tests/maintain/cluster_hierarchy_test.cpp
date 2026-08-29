@@ -261,7 +261,7 @@ void run_root_unchanged() {
 }
 
 // -----------------------------------------------------------------------------------
-// Endpoint-aware helpers (Phase 7.3, ADR-0022)
+// Arena-building helpers
 // -----------------------------------------------------------------------------------
 
 // Append a leaf node with the given text and embedding (zero fidelity).
@@ -285,69 +285,19 @@ core::NodeId add_internal(core::Tree &tree, std::string text, std::vector<core::
     return tree.add_node(std::move(n));
 }
 
-// Find the reproduced copy of `original` in the arena: a non-leaf node with the
-// same text as `original` but a different id (the original becomes a dead,
-// unreferenced node). Returns 0 when not found.
-core::NodeId find_reproduced(const core::Tree &tree, core::NodeId original) {
-    const core::Node &orig = tree.node(original);
-    for (core::NodeId id = 0; id < tree.size(); ++id) {
-        if (id == original) {
-            continue;
-        }
-        const core::Node &n = tree.node(id);
-        if (!n.is_leaf && n.text == orig.text) {
-            return id;
-        }
-    }
-    return core::NodeId{0};
-}
-
-// member_centroids for the endpoint-aware path: only the dimension matters (the
-// loop recomputes every leaf's centroid from the tree). Build a same-size vector
-// of zero embeddings of the given dimension.
+// member_centroids: only the dimension matters (the loop recomputes every
+// leaf's centroid from the tree). Build a same-size vector of zero embeddings
+// of the given dimension.
 std::vector<core::Embedding> dummy_centroids(std::size_t n, std::size_t dim) {
     return std::vector<core::Embedding>(n, make_emb(std::vector<float>(dim, 0.0F)));
 }
 
 // -----------------------------------------------------------------------------------
-// G3 — endpoint-aware primitive (ADR-0022): internal members are dissolved to
-// their leaves and their subtrees reproduced via Leiden must-link forced groups.
+// G3 — input contract: input members must all be leaves.
 // -----------------------------------------------------------------------------------
 
-// Subtree endpoints stay atomic: each endpoint root's subtree is reproduced
-// exactly (same child set, inherited text + fidelity) and reproduced_count counts
-// every endpoint-subtree internal node.
-void run_endpoint_subtrees_stay_atomic() {
-    core::Tree tree;
-    const core::NodeId a1 = add_leaf(tree, "a1", {1.0F, 0.0F});
-    const core::NodeId a2 = add_leaf(tree, "a2", {1.0F, 0.0F});
-    const core::NodeId b1 = add_leaf(tree, "b1", {0.0F, 1.0F});
-    const core::NodeId b2 = add_leaf(tree, "b2", {0.0F, 1.0F});
-    const core::NodeId A = add_internal(tree, "A summary", {a1, a2}, {0.1F, 0.2F});
-    const core::NodeId B = add_internal(tree, "B summary", {b1, b2}, {0.3F, 0.4F});
-
-    const maintain::ClusterHierarchyResult ch =
-        maintain::cluster_hierarchy(tree, {A, B}, dummy_centroids(2, 2), 1.0F, 32, 2);
-
-    CHECK(ch.reproduced_count == 2, "two endpoint-subtree internal nodes reproduced", "atomic");
-
-    const core::NodeId A2 = find_reproduced(tree, A);
-    const core::NodeId B2 = find_reproduced(tree, B);
-    CHECK(A2 != 0 && B2 != 0, "both endpoint roots have a reproduced copy", "atomic");
-    CHECK(tree.node(A2).child_ids == tree.node(A).child_ids,
-          "reproduced A keeps the original child set", "atomic");
-    CHECK(tree.node(A2).text == tree.node(A).text, "reproduced A inherits the summary", "atomic");
-    CHECK(tree.node(A2).fidelity == tree.node(A).fidelity, "reproduced A inherits the fidelity",
-          "atomic");
-    CHECK(tree.node(B2).child_ids == tree.node(B).child_ids,
-          "reproduced B keeps the original child set", "atomic");
-    CHECK(tree.node(B2).text == tree.node(B).text, "reproduced B inherits the summary", "atomic");
-    CHECK(tree.node(B2).fidelity == tree.node(B).fidelity, "reproduced B inherits the fidelity",
-          "atomic");
-}
-
-// All-leaf degenerate case == old behavior: reproduced_count stays 0 and
-// levels[0] is the input member list (the flat loop is unchanged).
+// All-leaf degenerate case: levels[0] is the input member list (the flat loop is
+// unchanged).
 void run_all_leaf_degenerate_matches_old() {
     core::Tree tree;
     std::vector<core::NodeId> members;
@@ -362,161 +312,24 @@ void run_all_leaf_degenerate_matches_old() {
     const maintain::ClusterHierarchyResult ch =
         maintain::cluster_hierarchy(tree, members, centroids, 1.0F, 32, 2);
 
-    CHECK(ch.reproduced_count == 0, "all-leaf path leaves reproduced_count at 0", "degenerate");
     CHECK(!ch.levels.empty() && ch.levels[0] == members,
           "levels[0] is the input member list on the all-leaf path", "degenerate");
 }
 
-// Forced grouping reproduces an unbalanced endpoint subtree exactly: the
-// reproduced structure is isomorphic to the original and the endpoint root
-// emerges as the root at its natural level.
-void run_forced_grouping_reproduces_unbalanced_subtree() {
+// Guard: an internal input member throws std::invalid_argument — the input
+// members must all be leaves.
+void run_internal_input_member_throws() {
     core::Tree tree;
     const core::NodeId l1 = add_leaf(tree, "l1", {1.0F, 0.0F});
     const core::NodeId l2 = add_leaf(tree, "l2", {0.0F, 1.0F});
-    const core::NodeId l3 = add_leaf(tree, "l3", {0.0F, 1.0F});
-    const core::NodeId M = add_internal(tree, "M summary", {l2, l3}, {0.2F, 0.2F});
-    const core::NodeId R = add_internal(tree, "R summary", {l1, M}, {0.5F, 0.5F});
-
-    const maintain::ClusterHierarchyResult ch =
-        maintain::cluster_hierarchy(tree, {R}, dummy_centroids(1, 2), 1.0F, 32, 2);
-
-    CHECK(ch.reproduced_count == 2, "both M and R reproduced (unbalanced subtree)", "unbalanced");
-    CHECK(ch.root != R, "the reproduced root is a new arena node", "unbalanced");
-    CHECK(canonical_shape(tree, R) == canonical_shape(tree, ch.root),
-          "reproduced subtree is isomorphic to the original", "unbalanced");
-}
-
-// Self-weight stickiness: a heavy cohesive endpoint carries its accumulated
-// cohesion and resists merging into a nearby light cluster — it stays a separate
-// atomic child of the final root instead of being absorbed.
-void run_self_weight_stickiness() {
-    core::Tree tree;
-    std::vector<core::NodeId> h_leaves;
-    for (int i = 0; i < 8; ++i) {
-        h_leaves.push_back(add_leaf(tree, "h" + std::to_string(i), {1.0F, 0.0F}));
-    }
-    const core::NodeId H = add_internal(tree, "H summary", h_leaves, {0.0F, 0.0F});
-    // A small light cluster of free leaves close enough that, without the heavy
-    // endpoint's carried self-weight, it would be absorbed.
-    const core::NodeId f1 = add_leaf(tree, "f1", {0.9F, 0.1F});
-    const core::NodeId f2 = add_leaf(tree, "f2", {0.9F, 0.1F});
-    // A third free node far from both H and F. With cohesion working, H stays
-    // separate from F (close but cohesive) and G is far, so at level 1 there are
-    // three separate communities {H2}, {F}, {G} -> no_progress -> the root has
-    // THREE children. If the cohesion bookkeeping (carried_self_w) were deleted,
-    // H2 would merge with F into one community and the root would have only TWO
-    // children {P(H2F), G} — so asserting 3 children proves the test is
-    // non-vacuous (it fails when the bookkeeping is removed).
-    const core::NodeId g = add_leaf(tree, "g", {-1.0F, -1.0F});
-
-    const maintain::ClusterHierarchyResult ch =
-        maintain::cluster_hierarchy(tree, {H, f1, f2, g}, dummy_centroids(4, 2), 1.0F, 32, 2);
-
-    CHECK(ch.reproduced_count == 1, "only the heavy endpoint is reproduced", "stickiness");
-    const core::NodeId H2 = find_reproduced(tree, H);
-    CHECK(H2 != 0, "heavy endpoint has a reproduced copy", "stickiness");
-    const core::Node &root = tree.node(ch.root);
-    CHECK(std::find(root.child_ids.begin(), root.child_ids.end(), H2) != root.child_ids.end(),
-          "heavy endpoint remains a separate atomic child of the root", "stickiness");
-    CHECK(root.child_ids.size() == 3,
-          "root has exactly three children: the heavy endpoint, the light cluster, "
-          "and the far node — H2 did NOT merge with F despite closeness (cohesion "
-          "bookkeeping works)",
-          "stickiness");
-}
-
-// Wrapper edge case: a 1-member forced group (a 1-child wrapper) must NOT trigger
-// the degenerate no_progress guard prematurely — the endpoint subtree is still
-// fully reproduced.
-void run_wrapper_one_child_no_premature_stop() {
-    core::Tree tree;
-    const core::NodeId l1 = add_leaf(tree, "l1", {1.0F, 0.0F});
-    const core::NodeId l2 = add_leaf(tree, "l2", {0.0F, 1.0F});
-    const core::NodeId W = add_internal(tree, "W summary", {l1}, {0.1F, 0.1F});  // 1-child wrapper
-    const core::NodeId R = add_internal(tree, "R summary", {W, l2}, {0.5F, 0.5F});
-
-    const maintain::ClusterHierarchyResult ch =
-        maintain::cluster_hierarchy(tree, {R}, dummy_centroids(1, 2), 1.0F, 32, 2);
-
-    CHECK(ch.reproduced_count == 2, "wrapper and root both reproduced (no premature stop)",
-          "wrapper");
-    CHECK(ch.root != R, "reproduced root is a new arena node", "wrapper");
-    CHECK(canonical_shape(tree, R) == canonical_shape(tree, ch.root),
-          "wrapper subtree reproduced exactly", "wrapper");
-}
-
-// Multi-level endpoint reproduction with a free node interleaved below the
-// endpoint root (regression pin for the community_count==1 break gate): R
-// (height 3) -> {X (height 2, chain to P1/P2), W (height 1)}. At level 2, W's
-// reproduction is a FREE node sitting next to X's forced reproduction group —
-// the exact configuration where a premature `community_count == 1` break (or
-// a forced-group merge) would end the loop below max_height and drop R's
-// summary + fidelity. The endpoint root must be reproduced at its natural
-// level with its inherited text, and the subtree must survive exactly.
-void run_multilevel_endpoint_reproduction_with_free_interleave() {
-    core::Tree tree;
-    const core::NodeId l1 = add_leaf(tree, "l1", {1.0F, 0.0F});
-    const core::NodeId l2 = add_leaf(tree, "l2", {0.0F, 1.0F});
-    const core::NodeId l3 = add_leaf(tree, "l3", {1.0F, 0.0F});
-    const core::NodeId l4 = add_leaf(tree, "l4", {0.0F, 1.0F});
-    const core::NodeId w1 = add_leaf(tree, "w1", {0.5F, 0.5F});
-    const core::NodeId w2 = add_leaf(tree, "w2", {0.5F, 0.5F});
-    const core::NodeId P1 = add_internal(tree, "P1 summary", {l1, l2}, {0.1F, 0.2F});
-    const core::NodeId P2 = add_internal(tree, "P2 summary", {l3, l4}, {0.3F, 0.4F});
-    const core::NodeId X = add_internal(tree, "X summary", {P1, P2}, {0.5F, 0.6F});
-    const core::NodeId W = add_internal(tree, "W summary", {w1, w2}, {0.7F, 0.8F});
-    const core::NodeId R = add_internal(tree, "R summary", {X, W}, {0.9F, 0.9F});
-    // Heights: l*/w* = 0, P1/P2/W = 1, X = 2, R = 3 -> max_height 3.
-
-    const maintain::ClusterHierarchyResult ch =
-        maintain::cluster_hierarchy(tree, {R}, dummy_centroids(1, 2), 1.0F, 32, 2);
-
-    CHECK(ch.reproduced_count == 5, "P1, P2, X, W and R must all be reproduced", "multi-level");
-    const core::NodeId R2 = find_reproduced(tree, R);
-    CHECK(R2 != 0 && ch.root == R2, "the endpoint root must be reproduced and BE the returned root",
-          "multi-level");
-    CHECK(canonical_shape(tree, R) == canonical_shape(tree, ch.root),
-          "the multi-level subtree must be reproduced exactly", "multi-level");
-}
-
-// Extraction correctness through the public API: with mixed leaf + internal
-// members, levels[0] is the ascending dissolved leaf set and reproduced_count
-// matches the number of endpoint-subtree internal nodes.
-void run_extraction_through_public_api() {
-    core::Tree tree;
-    const core::NodeId a1 = add_leaf(tree, "a1", {1.0F, 0.0F});
-    const core::NodeId a2 = add_leaf(tree, "a2", {1.0F, 0.0F});
-    const core::NodeId b1 = add_leaf(tree, "b1", {0.0F, 1.0F});
-    const core::NodeId b2 = add_leaf(tree, "b2", {0.0F, 1.0F});
-    const core::NodeId f = add_leaf(tree, "f", {0.5F, 0.5F});
-    const core::NodeId A = add_internal(tree, "A summary", {a1, a2}, {0.1F, 0.1F});
-    const core::NodeId B = add_internal(tree, "B summary", {b1, b2}, {0.2F, 0.2F});
-
-    const maintain::ClusterHierarchyResult ch =
-        maintain::cluster_hierarchy(tree, {A, B, f}, dummy_centroids(3, 2), 1.0F, 32, 2);
-
-    const std::vector<core::NodeId> expected_leaves = {a1, a2, b1, b2, f};
-    CHECK(!ch.levels.empty() && ch.levels[0] == expected_leaves,
-          "levels[0] is the ascending dissolved leaf set", "extraction");
-    CHECK(ch.reproduced_count == 2, "both endpoint subtrees reproduced", "extraction");
-}
-
-// Guard gap closure: a LEAF member that is a descendant of an internal member
-// must throw std::logic_error (pairwise non-ancestor contract), even when the
-// leaf has a LOWER arena id than its ancestor internal member (the ordering that
-// previously slipped through the guard).
-void run_leaf_descendant_of_internal_throws() {
-    core::Tree tree;
-    const core::NodeId l1 = add_leaf(tree, "l1", {1.0F, 0.0F});
-    const core::NodeId A = add_internal(tree, "A summary", {l1}, {0.1F, 0.1F});
+    const core::NodeId A = add_internal(tree, "A summary", {l1, l2}, {0.1F, 0.1F});
     bool threw = false;
     try {
         maintain::cluster_hierarchy(tree, {l1, A}, dummy_centroids(2, 2), 1.0F, 32, 2);
-    } catch (const std::logic_error &) {
+    } catch (const std::invalid_argument &) {
         threw = true;
     }
-    CHECK(threw, "leaf member that is a descendant of an internal member must throw", "leaf-desc");
+    CHECK(threw, "an internal input member must throw std::invalid_argument", "internal-throws");
 }
 
 // G4 — seed equivalence (ADR-0023 Decision 4): cluster_hierarchy seeded with
@@ -572,8 +385,6 @@ void run_seed_equivalence() {
 
     CHECK(seeded.root == unseeded.root, "seeded root identical to unseeded", "seed-root");
     CHECK(seeded.levels == unseeded.levels, "seeded levels identical to unseeded", "seed-levels");
-    CHECK(seeded.reproduced_count == unseeded.reproduced_count,
-          "seeded reproduced_count identical to unseeded", "seed-repro");
     CHECK(seeded.per_level_graphs.size() == unseeded.per_level_graphs.size(),
           "seeded per-level graph count identical", "seed-graph-count");
     CHECK(seeded.per_level_partitions == unseeded.per_level_partitions,
@@ -584,8 +395,7 @@ void run_seed_equivalence() {
     }
 }
 
-// Determinism: identical inputs produce identical results (root, levels,
-// reproduced_count).
+// Determinism: identical inputs produce identical results (root, levels).
 void run_determinism() {
     const auto build = []() {
         core::Tree tree;
@@ -593,17 +403,18 @@ void run_determinism() {
         const core::NodeId a2 = add_leaf(tree, "a2", {1.0F, 0.0F});
         const core::NodeId b1 = add_leaf(tree, "b1", {0.0F, 1.0F});
         const core::NodeId b2 = add_leaf(tree, "b2", {0.0F, 1.0F});
-        const core::NodeId A = add_internal(tree, "A summary", {a1, a2}, {0.1F, 0.1F});
-        const core::NodeId B = add_internal(tree, "B summary", {b1, b2}, {0.2F, 0.2F});
-        return maintain::cluster_hierarchy(tree, {A, B}, dummy_centroids(2, 2), 1.0F, 32, 2);
+        std::vector<core::NodeId> members = {a1, a2, b1, b2};
+        std::vector<core::Embedding> centroids;
+        for (const core::NodeId id : members) {
+            centroids.push_back(tree.node(id).own_embedding);
+        }
+        return maintain::cluster_hierarchy(tree, members, centroids, 1.0F, 32, 2);
     };
     const maintain::ClusterHierarchyResult first = build();
     const maintain::ClusterHierarchyResult second = build();
 
     CHECK(first.root == second.root, "deterministic root id", "determinism");
     CHECK(first.levels == second.levels, "deterministic levels", "determinism");
-    CHECK(first.reproduced_count == second.reproduced_count, "deterministic reproduced_count",
-          "determinism");
 }
 
 }  // namespace
@@ -611,14 +422,8 @@ void run_determinism() {
 int main() {
     run_shape_matches_build_tree();
     run_root_unchanged();
-    run_endpoint_subtrees_stay_atomic();
     run_all_leaf_degenerate_matches_old();
-    run_forced_grouping_reproduces_unbalanced_subtree();
-    run_self_weight_stickiness();
-    run_wrapper_one_child_no_premature_stop();
-    run_multilevel_endpoint_reproduction_with_free_interleave();
-    run_extraction_through_public_api();
-    run_leaf_descendant_of_internal_throws();
+    run_internal_input_member_throws();
     run_seed_equivalence();
     run_determinism();
 
