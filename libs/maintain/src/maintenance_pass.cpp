@@ -36,7 +36,9 @@ void faithfulness_pass_from(Tree &tree, const setr::core::Embedder &embedder, co
     }
     const Node &cur = tree.node(P);
     bool should_resummarize = false;
-    if (cur.own_embedding.values.empty()) {
+    if (cur.text.empty()) {
+        should_resummarize = true;
+    } else if (cur.own_embedding.values.empty()) {
         should_resummarize = true;
     } else {
         const std::optional<int> faith =
