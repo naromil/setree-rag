@@ -102,13 +102,14 @@ struct BuildResult {
 // After the pass: compute_subtree_depths(tree), then HierarchyState persist:
 //   * 0 leaves -> empty HierarchyState, no per_level_graphs.
 //   * 1 leaf -> one PerLevel with {0}, knn size 1 height 0.
-//   * N>1 -> per_level_graphs via knn_graph on centroids (own+fidelity) per recorded
-//     level -> build_hierarchy_state(..., per_level_graphs, k_neighbors, resolution) ->
+//   * N>1 -> the clustering-time per-level graphs + final dense partitions recorded
+//     by cluster_hierarchy (ADR-0023 D4: the oracle exactly matches the clustering
+//     input, pure centroids) ->
+//     build_hierarchy_state(..., per_level_graphs, k_neighbors, resolution,
+//     per_level_partitions) ->
 //     dynamic_cast<SqliteTreeStore*>(&store) ? save_tree_with_hierarchy (single BEGIN
 //     IMMEDIATE txn for nodes/edges/root + hierarchy_state) : save_tree (leaves hierarchy
 //     stale by design per sqlite_tree_store.hpp:69-73) (ADR-0023 D3).
-// Stored community may diverge from clustering partition (post-summarization recompute
-// via same knn+Leiden on summarized centroids) — intentional for G1 oracle.
 //
 // Deterministic: all clustering primitives tie-break toward the lowest id, the
 // summarize step runs at temperature 0.0, and the arena order is fixed by input

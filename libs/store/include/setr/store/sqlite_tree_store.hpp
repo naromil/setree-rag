@@ -90,8 +90,11 @@ class SqliteTreeStore final : public setr::core::TreeStore {
     // Compat: legacy calibration — persists 1.0 for store_test, not used in capability
     // Deprecated: calibration table no longer created for new DBs; save creates it lazily,
     // load returns 1.0 when missing. Will be pruned once β/τ placement finalized.
-    [[deprecated("calibration retired — use core calibration config; persists 1.0 compat only")]] float load_calibration_baselines() const;
-    [[deprecated("calibration retired — persists 1.0 compat only")]] void save_calibration_baselines(float v);
+    [[deprecated(
+        "calibration retired — use core calibration config; persists 1.0 compat only")]] float
+    load_calibration_baselines() const;
+    [[deprecated("calibration retired — persists 1.0 compat only")]] void
+    save_calibration_baselines(float v);
 
   private:
     void create_schema();

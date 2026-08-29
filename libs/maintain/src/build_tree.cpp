@@ -154,30 +154,17 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
 
     setr::core::compute_subtree_depths(tree);
 
-    // Populate HierarchyState from freshly built levels
+    // Populate HierarchyState from freshly built levels. The per-level kNN graphs
+    // and final dense partitions recorded by cluster_hierarchy ARE the
+    // clustering-time oracle (ADR-0023 Decision 4); the tree structure was
+    // clustered over pure centroids (own_embeddings), so the persisted oracle now
+    // matches the clustering input exactly — an intentional consistency fix
+    // (previously the oracle was recomputed post-summarization over
+    // own_embedding + fidelity, diverging from the clustering input).
     if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-        // Build per-level graphs via knn_graph on centroids derived from tree
-        std::vector<Graph> per_level_graphs;
-        per_level_graphs.reserve(levels.size());
-        for (auto &lvl_nodes : levels) {
-            std::vector<Embedding> cents;
-            cents.reserve(lvl_nodes.size());
-            for (NodeId nid : lvl_nodes) {
-                const Node &nd = tree.node(nid);
-                if (nd.fidelity.empty())
-                    cents.push_back(nd.own_embedding);
-                else {
-                    Embedding c;
-                    c.values.resize(d_emb);
-                    for (std::size_t i = 0; i < d_emb; ++i)
-                        c.values[i] = nd.own_embedding.values[i] + nd.fidelity[i];
-                    cents.push_back(std::move(c));
-                }
-            }
-            per_level_graphs.push_back(knn_graph(cents, opts.k_neighbors));
-        }
-        HierarchyState hs = build_hierarchy_state(tree, levels, per_level_graphs, opts.k_neighbors,
-                                                  opts.resolution);
+        HierarchyState hs =
+            build_hierarchy_state(tree, levels, result.per_level_graphs, opts.k_neighbors,
+                                  opts.resolution, result.per_level_partitions);
         sqlite->save_tree_with_hierarchy(tree, hs);
     } else {
         store.save_tree(tree);

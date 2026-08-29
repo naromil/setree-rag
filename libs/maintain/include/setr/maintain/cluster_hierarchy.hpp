@@ -6,6 +6,7 @@
 #include "setr/core/embedding.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
+#include "setr/maintain/leiden.hpp"
 
 namespace setr::maintain {
 
@@ -18,11 +19,26 @@ namespace setr::maintain {
 // from `levels` (they keep their inherited summaries); `reproduced_count` is
 // the number of endpoint-subtree internal nodes the loop REPRODUCED as new
 // arena nodes. The all-leaf flat path leaves `reproduced_count` at 0.
+//
+// `per_level_graphs` and `per_level_partitions` record, one entry per level in
+// `levels`, the exact kNN graph used at that loop level (after any level-0
+// seed substitution) and the final dense partition after natural_subcluster
+// (the partition that materialized the level's parents). The final root level
+// (a single node) has an empty graph entry and the trivial {0} partition (or
+// {} for an empty final level in the endpoint path). These let
+// build_hierarchy_state reuse the clustering-time oracle instead of rerunning
+// the deterministic Leiden + natural_subcluster (ADR-0023 Decision 4).
+// NOTE: in the endpoint-aware path a levels[i] entry (i >= 1) records only the
+// FREE parents while the loop clustered reproduced + free + carried members,
+// so the partition entry may be larger than its levels entry — consumers
+// size-check and fall back to a recompute.
 struct ClusterHierarchyResult {
     setr::core::NodeId root = 0;
     std::vector<std::vector<setr::core::NodeId>> levels;
     std::size_t reproduced_count{0};  // endpoint-subtree internal nodes reproduced
                                       // (endpoint-aware path only; 0 for all-leaf)
+    std::vector<Graph> per_level_graphs;
+    std::vector<std::vector<std::size_t>> per_level_partitions;
 };
 
 // The deterministic multi-level clustering loop of the build recipe (ADR-0004
@@ -49,6 +65,16 @@ struct ClusterHierarchyResult {
 // root over ALL current nodes, wrapping leaf children iff the current nodes mix
 // leaves and internals, then stop.
 //
+// `seed_graphs` (ADR-0023 Decision 4, G1 patch wiring): on the ALL-LEAF path
+// only, an optional single level-0 kNN graph that REPLACES the exact-kNN
+// computation at loop level 0 (the caller has already patched the old graph
+// incrementally). seed_graphs.size() must be 0 or 1 (else std::invalid_argument)
+// and, when present, seed_graphs[0].adj.size() must equal the level-0 member
+// count (else std::logic_error, fail fast before any tree mutation). The
+// endpoint-aware path rejects a non-empty seed_graphs with
+// std::invalid_argument (unsupported — incremental_rebuild only ever passes
+// all-leaf members).
+//
 // The primitive does NOT mutate the arena's root: it builds the hierarchy and
 // returns the root id in ClusterHierarchyResult.root; the caller re-roots at
 // convergence (tree.set_root(result.root)). The arena needs no root during the
@@ -66,10 +92,16 @@ struct ClusterHierarchyResult {
 //   * every member centroid non-empty and agreeing in dimension (else
 //     std::logic_error).
 //   * d_emb > 0 (else std::logic_error).
+//   * seed_graphs.size() <= 1 (else std::invalid_argument).
+//   * seed_graphs[0].adj.size() == members.size() on the all-leaf path (else
+//     std::logic_error).
+//   * non-empty seed_graphs on the endpoint-aware path (else
+//     std::invalid_argument).
 ClusterHierarchyResult cluster_hierarchy(setr::core::Tree &tree,
                                          std::vector<setr::core::NodeId> members,
                                          std::vector<setr::core::Embedding> member_centroids,
                                          float resolution, std::size_t k_neighbors,
-                                         std::size_t d_emb);
+                                         std::size_t d_emb,
+                                         const std::vector<Graph> &seed_graphs = {});
 
 }  // namespace setr::maintain

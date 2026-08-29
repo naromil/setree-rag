@@ -17,9 +17,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,10 +35,12 @@
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
+#include "setr/core/tree_walk.hpp"
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/clustering.hpp"
 #include "setr/maintain/hierarchy_state.hpp"
 #include "setr/maintain/incremental_rebuild.hpp"
+#include "setr/maintain/insert_leaf.hpp"
 #include "setr/maintain/leiden.hpp"
 #include "setr/maintain/maintenance_pass.hpp"
 #include "setr/maintain/target_llm.hpp"
@@ -578,6 +582,293 @@ void run_hierarchy_roundtrip() {
     }
 }
 
+// -----------------------------------------------------------------------------------
+// G7 multi-dirty patch bit-identity: patch_knn_graph must equal knn_graph for
+// several dirty sets at n = 50, 120, k = 8 (deterministic random normalized
+// embeddings). .to lists identical, weights within 1e-5.
+// -----------------------------------------------------------------------------------
+bool graphs_match_within_tol(const maintain::Graph &a, const maintain::Graph &b) {
+    if (a.adj.size() != b.adj.size()) return false;
+    for (std::size_t i = 0; i < a.adj.size(); ++i) {
+        if (a.adj[i].size() != b.adj[i].size()) return false;
+        for (std::size_t j = 0; j < a.adj[i].size(); ++j) {
+            if (a.adj[i][j].to != b.adj[i][j].to) return false;
+            if (std::fabs(a.adj[i][j].weight - b.adj[i][j].weight) > 1e-5F) return false;
+        }
+    }
+    return true;
+}
+
+void run_multi_dirty_patch_identity() {
+    constexpr std::size_t kDim = 384;
+    constexpr std::size_t k = 8;
+    for (const std::size_t n : {std::size_t{50}, std::size_t{120}}) {
+        // Deterministic random L2-normalized embeddings (fixed mt19937 seed).
+        std::mt19937 rng(static_cast<std::uint32_t>(12345 + n));
+        std::normal_distribution<double> dist(0.0, 1.0);
+        std::vector<core::Embedding> full(n);
+        for (auto &e : full) {
+            e.values.resize(kDim);
+            double sum = 0.0;
+            for (float &v : e.values) {
+                const double x = dist(rng);
+                v = static_cast<float>(x);
+                sum += x * x;
+            }
+            const double norm = std::sqrt(sum);
+            for (float &v : e.values)
+                v = static_cast<float>(v / norm);
+        }
+        // (a) suffix append: dirty = {n-3, n-2, n-1} (the last three are new).
+        {
+            std::vector<core::Embedding> old_cents(full.begin(), full.end() - 3);
+            std::vector<bool> dirty(n, false);
+            for (std::size_t i = n - 3; i < n; ++i)
+                dirty[i] = true;
+            const maintain::Graph old_g = maintain::knn_graph(old_cents, k);
+            const maintain::Graph patched =
+                maintain::patch_knn_graph(old_g, old_cents, full, dirty, k);
+            const maintain::Graph full_g = maintain::knn_graph(full, k);
+            CHECK(graphs_match_within_tol(patched, full_g),
+                  "suffix dirty set patch must equal full knn_graph", "g7-multi-suffix");
+        }
+        // (b) spread: dirty = {1, n/2, n-1} — two CHANGED vertices plus one new
+        // vertex at the end.
+        {
+            std::vector<core::Embedding> old_cents(full.begin(), full.end() - 1);
+            auto perturb = [](core::Embedding e) {
+                std::reverse(e.values.begin(), e.values.end());
+                double sum = 0.0;
+                for (float v : e.values)
+                    sum += static_cast<double>(v) * v;
+                const double norm = std::sqrt(sum);
+                for (float &v : e.values)
+                    v = static_cast<float>(v / norm);
+                return e;
+            };
+            old_cents[1] = perturb(old_cents[1]);
+            old_cents[n / 2] = perturb(old_cents[n / 2]);
+            std::vector<bool> dirty(n, false);
+            dirty[1] = true;
+            dirty[n / 2] = true;
+            dirty[n - 1] = true;
+            const maintain::Graph old_g = maintain::knn_graph(old_cents, k);
+            const maintain::Graph patched =
+                maintain::patch_knn_graph(old_g, old_cents, full, dirty, k);
+            const maintain::Graph full_g = maintain::knn_graph(full, k);
+            CHECK(graphs_match_within_tol(patched, full_g),
+                  "spread dirty set patch must equal full knn_graph", "g7-multi-spread");
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// G8 patch-through-rebuild equivalence: inserting leaves through the incremental
+// path (insert_leaf -> full rebuild -> 3 more inserts -> seeded rebuild) must
+// produce the same reachable structure (per-node text + child_ids, canonicalized
+// by text since arena ids differ) as a fresh tree with all leaves inserted and a
+// single full rebuild.
+//
+// K = 100 (deviation from the 25-40 suggestion, see below): the ADR-0023 D4 seed
+// gate only fires when new_leaves <= max(1, leaves/32); with 3 inserts that needs
+// leaves.size() >= 96, so K = 100 makes the second rebuild genuinely seeded.
+// Leaf "p0" is placed on the unit x-axis and every other leaf in the orthogonal
+// 7-dim subspace, so the reuse gate's candidates (root 0 emb = p0's embedding,
+// and later the first rebuild's parents, all of whose centroids stay in the
+// subspace) have cosine 0 vs every parent centroid — nothing is ever reused and
+// every internal text is "" in both arms, making the text-canonicalized
+// comparison exact.
+// -----------------------------------------------------------------------------------
+core::Embedding unit_axis_emb(std::size_t dim, std::size_t axis) {
+    core::Embedding e;
+    e.values.assign(dim, 0.0F);
+    e.values[axis] = 1.0F;
+    return e;
+}
+
+// Deterministic unit vector in the 7-dim subspace orthogonal to axis 0.
+core::Embedding subspace_emb(std::uint64_t seed, std::size_t dim) {
+    core::Embedding e;
+    e.values.assign(dim, 0.0F);
+    std::uint64_t h = 1469598103934665603ULL ^ seed;
+    double sum = 0.0;
+    for (std::size_t d = 1; d < dim; ++d) {
+        h = h * 1099511628211ULL;
+        h ^= (h >> 33);
+        const std::uint64_t lane = (h >> 33) % 2000;
+        const float v = static_cast<float>(static_cast<int>(lane) - 1000) / 1000.0F;
+        e.values[d] = v;
+        sum += static_cast<double>(v) * v;
+    }
+    const double norm = std::sqrt(sum);
+    if (norm > 0.0) {
+        for (std::size_t d = 1; d < dim; ++d) {
+            e.values[d] = static_cast<float>(e.values[d] / norm);
+        }
+    }
+    return e;
+}
+
+std::string canonical_text_tree(const core::Tree &tree) {
+    std::function<std::string(core::NodeId)> visit = [&](core::NodeId id) -> std::string {
+        const core::Node &n = tree.node(id);
+        if (n.is_leaf) {
+            return "L:" + n.text;
+        }
+        std::vector<std::string> kids;
+        for (const core::NodeId c : n.child_ids) {
+            kids.push_back(visit(c));
+        }
+        std::sort(kids.begin(), kids.end());
+        std::string s = "I:" + n.text + ":{";
+        for (const std::string &kid : kids) {
+            s += kid + ",";
+        }
+        s += "}";
+        return s;
+    };
+    return visit(tree.root());
+}
+
+void run_patch_through_rebuild_equivalence() {
+    constexpr std::size_t kDim = 8;
+    constexpr std::size_t kBase = 100;  // >= 96 so the 3% seed gate fires with 3 inserts
+    constexpr std::size_t kExtra = 3;
+    constexpr std::size_t kK = 8;
+
+    const auto add_override = [](FakeEmbedder &emb, const std::string &t, std::size_t index) {
+        emb.overrides[t] = (index == 0)
+                               ? unit_axis_emb(kDim, 0).values
+                               : subspace_emb(static_cast<std::uint64_t>(index), kDim).values;
+    };
+
+    // (i) incremental arm: insert K (full rebuild) -> insert 3 (seeded rebuild).
+    std::string inc_canon;
+    {
+        const TempDb db;
+        store::SqliteTreeStore sql_store(db.path);
+        FakeEmbedder emb(kDim);
+        core::Tree tree;
+        core::HierarchyState hs;
+        maintain::MaintainOptions mopts;
+        mopts.k_neighbors = kK;
+        mopts.resolution = 1.0F;
+        mopts.faithfulness_threshold = 60;
+        for (std::size_t i = 0; i < kBase; ++i) {
+            const std::string t = (i == 0) ? "p0" : "p" + std::to_string(i);
+            add_override(emb, t, i);
+            (void)maintain::insert_leaf(tree, emb, sql_store, t, maintain::InsertOptions{});
+        }
+        const maintain::IncrementalRebuildResult r1 =
+            maintain::incremental_rebuild(tree, hs, emb, mopts, kDim);
+        CHECK(r1.levels_rebuilt >= 1, "first rebuild (empty hierarchy -> full) runs", "g8-r1");
+        core::compute_fidelity_loss(tree, kDim);
+        core::compute_subtree_depths(tree);
+        CHECK(hs.levels[0].knn_adjacency.size() == kBase, "hierarchy level-0 covers the K leaves",
+              "g8-hs0");
+        for (std::size_t i = 0; i < kExtra; ++i) {
+            const std::string t = "x" + std::to_string(i);
+            add_override(emb, t, kBase + i);
+            (void)maintain::insert_leaf(tree, emb, sql_store, t, maintain::InsertOptions{});
+        }
+        // Seed gate: old_count = kBase, new_leaves = 3 <= max(1, 103/32 = 3).
+        const maintain::IncrementalRebuildResult r2 =
+            maintain::incremental_rebuild(tree, hs, emb, mopts, kDim);
+        CHECK(r2.levels_rebuilt >= 1, "second rebuild runs (seeded path)", "g8-r2");
+        CHECK(hs.levels[0].knn_adjacency.size() == kBase + kExtra,
+              "hierarchy level-0 covers all leaves after the seeded rebuild", "g8-hs1");
+        core::compute_fidelity_loss(tree, kDim);
+        core::compute_subtree_depths(tree);
+        inc_canon = canonical_text_tree(tree);
+    }
+
+    // (ii) control arm: same leaf sequence, single full rebuild from an empty
+    // hierarchy (no seed).
+    {
+        const TempDb db2;
+        store::SqliteTreeStore sql_store2(db2.path);
+        FakeEmbedder emb2(kDim);
+        core::Tree tree2;
+        core::HierarchyState hs2;
+        maintain::MaintainOptions mopts2;
+        mopts2.k_neighbors = kK;
+        mopts2.resolution = 1.0F;
+        mopts2.faithfulness_threshold = 60;
+        for (std::size_t i = 0; i < kBase + kExtra; ++i) {
+            const std::string t = (i < kBase) ? ((i == 0) ? "p0" : "p" + std::to_string(i))
+                                              : "x" + std::to_string(i - kBase);
+            add_override(emb2, t, i);
+            (void)maintain::insert_leaf(tree2, emb2, sql_store2, t, maintain::InsertOptions{});
+        }
+        const maintain::IncrementalRebuildResult rc =
+            maintain::incremental_rebuild(tree2, hs2, emb2, mopts2, kDim);
+        CHECK(rc.levels_rebuilt >= 1, "control single rebuild runs", "g8-ctrl");
+        core::compute_fidelity_loss(tree2, kDim);
+        core::compute_subtree_depths(tree2);
+        CHECK(canonical_text_tree(tree2) == inc_canon,
+              "seeded incremental rebuild == full rebuild (identical reachable structure)",
+              "g8-struct");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// G9 clean skip (ADR-0023 Decision 2): a second incremental_rebuild with an
+// unchanged tree + hierarchy must return immediately (levels_rebuilt == 0, empty
+// dirty_levels) WITHOUT mutating the tree or the hierarchy.
+// -----------------------------------------------------------------------------------
+std::string snapshot_tree(const core::Tree &tree) {
+    std::vector<core::NodeId> ids = core::collect_all_ids(tree);
+    std::sort(ids.begin(), ids.end());
+    std::string out;
+    for (const core::NodeId id : ids) {
+        const core::Node &n = tree.node(id);
+        out += std::to_string(id) + ":" + (n.is_leaf ? "L" : "I") + ":" + n.text + ":[";
+        for (const core::NodeId c : n.child_ids) {
+            out += std::to_string(c) + ",";
+        }
+        out += "];";
+    }
+    return out;
+}
+
+void run_clean_skip() {
+    const TempDb db;
+    store::SqliteTreeStore sql_store(db.path);
+    FakeEmbedder emb(2);
+    std::vector<maintain::LeafInput> leaves;
+    for (int i = 0; i < 4; ++i) {
+        const std::string t = "sk" + std::to_string(i);
+        emb.overrides[t] = {1.0F, 0.0F};
+        leaves.push_back(maintain::LeafInput{t});
+    }
+    for (int i = 0; i < 4; ++i) {
+        const std::string t = "skB" + std::to_string(i);
+        emb.overrides[t] = {0.0F, 1.0F};
+        leaves.push_back(maintain::LeafInput{t});
+    }
+    emb.overrides["ok"] = {0.5F, 0.5F};
+    FakeLLM llm({"ok", "ok", "ok"});
+    maintain::BuildOptions bopts;
+    bopts.k_neighbors = 32;
+    bopts.resolution = 1.0F;
+    auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
+    core::Tree tree = built.tree;
+    maintain::HierarchyState hs = sql_store.load_hierarchy_state();
+    CHECK(hs.levels[0].knn_adjacency.size() == 8, "built hierarchy level-0 has 8 members",
+          "g9-hs0");
+    const std::string before = snapshot_tree(tree);
+    maintain::MaintainOptions mopts;
+    mopts.k_neighbors = 32;
+    mopts.resolution = 1.0F;
+    const maintain::IncrementalRebuildResult res =
+        maintain::incremental_rebuild(tree, hs, emb, mopts, 2);
+    CHECK(res.levels_rebuilt == 0, "clean tree + unchanged hierarchy -> no rebuild", "g9-skip");
+    CHECK(res.dirty_levels.empty(), "clean skip leaves dirty_levels empty", "g9-skip2");
+    CHECK(snapshot_tree(tree) == before, "clean skip must not mutate the tree", "g9-skip3");
+    CHECK(hs.levels[0].knn_adjacency.size() == 8, "clean skip must not touch the hierarchy",
+          "g9-skip4");
+}
+
 void run_error_contracts() {
     core::Tree t;
     core::Node n;
@@ -615,6 +906,9 @@ int main() {
     run_natural_subcluster();
     run_faithfulness_reuse();
     run_hierarchy_roundtrip();
+    run_multi_dirty_patch_identity();
+    run_patch_through_rebuild_equivalence();
+    run_clean_skip();
     run_error_contracts();
 
     if (g_failures == 0) {

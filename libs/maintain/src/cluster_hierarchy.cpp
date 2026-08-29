@@ -362,7 +362,8 @@ EndpointStructure extract_endpoint_structure(const Tree &tree, const std::vector
 
 ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members,
                                          std::vector<Embedding> member_centroids, float resolution,
-                                         std::size_t k_neighbors, std::size_t d_emb) {
+                                         std::size_t k_neighbors, std::size_t d_emb,
+                                         const std::vector<Graph> &seed_graphs) {
     // Guard clauses, before any tree mutation.
     if (resolution <= 0.0F) {
         throw std::invalid_argument("cluster_hierarchy: resolution must be > 0");
@@ -379,6 +380,10 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
     }
     if (d_emb == 0) {
         throw std::logic_error("cluster_hierarchy: d_emb must be positive");
+    }
+    if (seed_graphs.size() > 1) {
+        throw std::invalid_argument(
+            "cluster_hierarchy: seed_graphs must be empty or a single level-0 graph");
     }
     const std::size_t dim = member_centroids.front().values.size();
     if (dim == 0) {
@@ -404,6 +409,14 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         }
     }
 
+    if (any_internal && !seed_graphs.empty()) {
+        // ADR-0023 Decision 4: the G1 seed is only wired on the all-leaf path
+        // (incremental_rebuild only ever passes all-leaf members); endpoint
+        // reproduction has no incremental patch.
+        throw std::invalid_argument(
+            "cluster_hierarchy: seed_graphs unsupported on the endpoint-aware path");
+    }
+
     if (!any_internal) {
         // The current level's nodes and their centroids; levels[0] = the input
         // members. `levels` records every level of the hierarchy for the caller's
@@ -414,6 +427,23 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         std::vector<std::vector<NodeId>> levels;
         levels.reserve(kMaxLevels + 1);
         levels.push_back(current);
+        // Per-level clustering oracle (ADR-0023 Decision 4): the exact kNN graph
+        // used at each loop level (after any level-0 seed substitution) and the
+        // final dense partition after natural_subcluster. levels[i] is clustered
+        // at loop iteration i, so the i-th record aligns with levels[i]; the final
+        // root level (a single node) gets an empty graph and the trivial {0}
+        // partition.
+        std::vector<Graph> per_level_graphs;
+        std::vector<std::vector<std::size_t>> per_level_partitions;
+        per_level_graphs.reserve(kMaxLevels + 1);
+        per_level_partitions.reserve(kMaxLevels + 1);
+        if (!seed_graphs.empty() && seed_graphs[0].adj.size() != current.size()) {
+            // Fail fast, before any tree mutation: the seed must cover exactly the
+            // level-0 members.
+            throw std::logic_error("cluster_hierarchy: seed_graphs[0] adjacency size " +
+                                   std::to_string(seed_graphs[0].adj.size()) +
+                                   " != level-0 member count " + std::to_string(current.size()));
+        }
 
         // Cluster loop, hard-capped at 16 levels. Clustering runs over the LLM-free
         // centroids; NO summarization happens here — every internal node is created
@@ -424,13 +454,17 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         for (std::size_t level = 0; level < kMaxLevels; ++level) {
             const std::size_t node_count = current.size();
 
-            // a. Exact-kNN + Leiden + natural sub-clustering over the level's
-            // centroids.
-            const Graph graph = knn_graph(centroids, k_neighbors);
+            // a. Exact-kNN (+ level-0 G1 seed substitution) + Leiden + natural
+            // sub-clustering over the level's centroids.
+            const Graph graph = (level == 0 && !seed_graphs.empty())
+                                    ? seed_graphs[0]
+                                    : knn_graph(centroids, k_neighbors);
             std::vector<std::size_t> part = leiden_communities(graph, resolution);
             part = natural_subcluster(part, centroids, resolution);
             const std::size_t community_count =
                 part.empty() ? 0 : *std::max_element(part.begin(), part.end()) + 1;
+            per_level_graphs.push_back(graph);
+            per_level_partitions.push_back(part);
 
             // e. Degenerate guard: no progress (the community count did not decrease
             // vs the previous level's node count) OR the level cap is reached — a
@@ -454,6 +488,10 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                     create_parent(tree, std::move(root_children), root_child_centroids);
                 root = parent.id;
                 levels.push_back({parent.id});
+                // The final root level is a single node: one community, no
+                // kNN graph was computed for it.
+                per_level_graphs.push_back({});
+                per_level_partitions.push_back({0});
                 built = true;
                 break;
             }
@@ -507,6 +545,10 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
             // singletons, so == 1 means no singletons were carried).
             if (community_count == 1) {
                 root = new_nodes.front();
+                // The final root level (the single root node) is one
+                // community; no kNN graph was computed for it.
+                per_level_graphs.push_back({});
+                per_level_partitions.push_back({0});
                 built = true;
                 break;
             }
@@ -521,7 +563,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         // The loop always breaks (convergence, the degenerate guard, or the cap
         // guard); failing to do so is unreachable — cap_reached guarantees built.
         assert(built && "cluster_hierarchy: clustering loop exhausted its level cap");
-        return ClusterHierarchyResult{root, std::move(levels)};
+        return ClusterHierarchyResult{root, std::move(levels), 0, std::move(per_level_graphs),
+                                      std::move(per_level_partitions)};
     }
 
     // === Endpoint-aware loop (ADR-0022) ===
@@ -545,6 +588,16 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
     std::vector<std::vector<NodeId>> levels;
     levels.reserve(cap + 1);
     levels.push_back(current);  // levels[0] = dissolved leaves
+    // Per-level clustering oracle (ADR-0023 Decision 4), one push per
+    // loop iteration aligned by iteration with the members clustered at
+    // that level (`current`). NOTE: a levels[i] entry (i >= 1) records
+    // only the FREE parents, so these partitions may be larger than their
+    // levels entry (reproduced nodes are excluded from `levels`) —
+    // consumers size-check and fall back to a recompute.
+    std::vector<Graph> per_level_graphs;
+    std::vector<std::vector<std::size_t>> per_level_partitions;
+    per_level_graphs.reserve(cap + 1);
+    per_level_partitions.reserve(cap + 1);
 
     // Carried internal cohesion per node id (ADR-0022): the self-loop weight a
     // reproduced endpoint-subtree node carries into the next level's Leiden
@@ -640,6 +693,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         part = natural_subcluster(part, centroids, resolution, forced_groups);
         const std::size_t community_count =
             part.empty() ? 0 : *std::max_element(part.begin(), part.end()) + 1;
+        per_level_graphs.push_back(graph);
+        per_level_partitions.push_back(part);
 
         // Degenerate guard: fire the final-root branch only when reproduction is
         // done (level >= max_height) or the cap is reached. The level >= max_height
@@ -660,6 +715,10 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                 create_parent(tree, std::move(root_children), root_child_centroids);
             root = parent.id;
             levels.push_back({parent.id});
+            // The final root level is a single node: one community, no
+            // kNN graph was computed for it.
+            per_level_graphs.push_back({});
+            per_level_partitions.push_back({0});
             built = true;
             break;
         }
@@ -760,6 +819,12 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         // level >= max_height gate.
         if (community_count == 1 && lvl >= max_height) {
             root = single_root;
+            // Final level: {root} when a free parent materialized, {} for
+            // a reproduced root (excluded from `levels`); the partition
+            // mirrors the level's node count, no kNN graph was computed.
+            per_level_graphs.push_back({});
+            per_level_partitions.push_back(level_nodes.empty() ? std::vector<std::size_t>{}
+                                                               : std::vector<std::size_t>{0});
             built = true;
             break;
         }
@@ -774,7 +839,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
     // The loop always breaks (convergence, the degenerate guard, or the cap
     // guard); failing to do so is unreachable — cap_reached guarantees built.
     assert(built && "cluster_hierarchy: clustering loop exhausted its level cap");
-    return ClusterHierarchyResult{root, std::move(levels), reproduced_count};
+    return ClusterHierarchyResult{root, std::move(levels), reproduced_count,
+                                  std::move(per_level_graphs), std::move(per_level_partitions)};
 }
 
 }  // namespace setr::maintain

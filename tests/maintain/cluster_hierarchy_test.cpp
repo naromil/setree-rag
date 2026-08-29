@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,7 @@
 #include "setr/core/tree_store.hpp"
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/cluster_hierarchy.hpp"
+#include "setr/maintain/clustering.hpp"
 #include "setr/maintain/target_llm.hpp"
 
 namespace core = setr::core;
@@ -517,6 +519,71 @@ void run_leaf_descendant_of_internal_throws() {
     CHECK(threw, "leaf member that is a descendant of an internal member must throw", "leaf-desc");
 }
 
+// G4 — seed equivalence (ADR-0023 Decision 4): cluster_hierarchy seeded with
+// seed_graphs = {knn_graph(centroids, k)} must produce a bit-identical result
+// (root, levels, per-level graphs, per-level partitions) to the unseeded call
+// over the same all-leaf arena.
+// -----------------------------------------------------------------------------------
+
+bool graph_equal(const maintain::Graph &a, const maintain::Graph &b) {
+    if (a.adj.size() != b.adj.size()) return false;
+    for (std::size_t i = 0; i < a.adj.size(); ++i) {
+        if (a.adj[i].size() != b.adj[i].size()) return false;
+        for (std::size_t j = 0; j < a.adj[i].size(); ++j) {
+            if (a.adj[i][j].to != b.adj[i][j].to) return false;
+            if (std::bit_cast<std::uint32_t>(a.adj[i][j].weight) !=
+                std::bit_cast<std::uint32_t>(b.adj[i][j].weight))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Build a fresh all-leaf arena: 8 leaves, 4 at [1,0] and 4 at [0,1], ids 0..7.
+struct LeafArena {
+    core::Tree tree;
+    std::vector<core::NodeId> members;
+    std::vector<core::Embedding> centroids;
+};
+
+LeafArena make_leaf_arena() {
+    LeafArena a;
+    for (std::size_t i = 0; i < 8; ++i) {
+        core::Node leaf;
+        leaf.text = "S" + std::to_string(i);
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({i < 4 ? 1.0F : 0.0F, i < 4 ? 0.0F : 1.0F});
+        leaf.fidelity = {0.0F, 0.0F};
+        const core::NodeId id = a.tree.add_node(std::move(leaf));
+        a.members.push_back(id);
+        a.centroids.push_back(a.tree.node(id).own_embedding);
+    }
+    return a;
+}
+
+void run_seed_equivalence() {
+    LeafArena unseeded_arena = make_leaf_arena();
+    const maintain::ClusterHierarchyResult unseeded = maintain::cluster_hierarchy(
+        unseeded_arena.tree, unseeded_arena.members, unseeded_arena.centroids, 1.0F, 32, 2);
+    LeafArena seeded_arena = make_leaf_arena();
+    const maintain::Graph seed = maintain::knn_graph(seeded_arena.centroids, 32);
+    const maintain::ClusterHierarchyResult seeded = maintain::cluster_hierarchy(
+        seeded_arena.tree, seeded_arena.members, seeded_arena.centroids, 1.0F, 32, 2, {seed});
+
+    CHECK(seeded.root == unseeded.root, "seeded root identical to unseeded", "seed-root");
+    CHECK(seeded.levels == unseeded.levels, "seeded levels identical to unseeded", "seed-levels");
+    CHECK(seeded.reproduced_count == unseeded.reproduced_count,
+          "seeded reproduced_count identical to unseeded", "seed-repro");
+    CHECK(seeded.per_level_graphs.size() == unseeded.per_level_graphs.size(),
+          "seeded per-level graph count identical", "seed-graph-count");
+    CHECK(seeded.per_level_partitions == unseeded.per_level_partitions,
+          "seeded per-level partitions identical to unseeded", "seed-parts");
+    for (std::size_t i = 0; i < unseeded.per_level_graphs.size(); ++i) {
+        CHECK(graph_equal(seeded.per_level_graphs[i], unseeded.per_level_graphs[i]),
+              "seeded per-level graphs bit-identical to unseeded", "seed-graphs");
+    }
+}
+
 // Determinism: identical inputs produce identical results (root, levels,
 // reproduced_count).
 void run_determinism() {
@@ -552,6 +619,7 @@ int main() {
     run_multilevel_endpoint_reproduction_with_free_interleave();
     run_extraction_through_public_api();
     run_leaf_descendant_of_internal_throws();
+    run_seed_equivalence();
     run_determinism();
 
     if (g_failures == 0) {

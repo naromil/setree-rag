@@ -404,26 +404,25 @@ void SqliteTreeStore::create_schema() {
     // calibration table pruned: new DBs no longer create it (F3). Old DBs keep
     // existing calibration rows; save_calibration_baselines creates the table
     // lazily if missing for compat, load returns 1.0 when absent.
-    const char *schema =
-        "CREATE TABLE IF NOT EXISTS nodes("
-        "  id INTEGER PRIMARY KEY,"
-        "  text TEXT NOT NULL,"
-        "  is_leaf INTEGER NOT NULL,"
-        "  fidelity BLOB NOT NULL,"
-        "  loss REAL NOT NULL,"
-        "  subtree_depth INTEGER NOT NULL,"
-        "  own_embedding BLOB NOT NULL);"
-        "CREATE TABLE IF NOT EXISTS edges("
-        "  parent_id INTEGER NOT NULL,"
-        "  child_id INTEGER NOT NULL,"
-        "  child_order INTEGER NOT NULL,"
-        "  PRIMARY KEY(parent_id, child_id));"
-        "CREATE TABLE IF NOT EXISTS root(node_id INTEGER NOT NULL);"
-        "CREATE TABLE IF NOT EXISTS hierarchy_state("
-        "  level INTEGER PRIMARY KEY,"
-        "  community_assignment BLOB NOT NULL,"
-        "  knn_adjacency BLOB NOT NULL,"
-        "  height INTEGER NOT NULL);";
+    const char *schema = "CREATE TABLE IF NOT EXISTS nodes("
+                         "  id INTEGER PRIMARY KEY,"
+                         "  text TEXT NOT NULL,"
+                         "  is_leaf INTEGER NOT NULL,"
+                         "  fidelity BLOB NOT NULL,"
+                         "  loss REAL NOT NULL,"
+                         "  subtree_depth INTEGER NOT NULL,"
+                         "  own_embedding BLOB NOT NULL);"
+                         "CREATE TABLE IF NOT EXISTS edges("
+                         "  parent_id INTEGER NOT NULL,"
+                         "  child_id INTEGER NOT NULL,"
+                         "  child_order INTEGER NOT NULL,"
+                         "  PRIMARY KEY(parent_id, child_id));"
+                         "CREATE TABLE IF NOT EXISTS root(node_id INTEGER NOT NULL);"
+                         "CREATE TABLE IF NOT EXISTS hierarchy_state("
+                         "  level INTEGER PRIMARY KEY,"
+                         "  community_assignment BLOB NOT NULL,"
+                         "  knn_adjacency BLOB NOT NULL,"
+                         "  height INTEGER NOT NULL);";
     exec(schema, "create schema");
 }
 

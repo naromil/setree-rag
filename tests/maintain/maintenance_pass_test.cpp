@@ -284,12 +284,17 @@ void run_burst_coalescing() {
     core::Tree tree = sql_store.load_tree();
     maintain::HierarchyState hs = sql_store.load_hierarchy_state();
     std::size_t before = tree.size();
+    // A burst of two inserts: the leaves must be REACHABLE (attached under the
+    // root) for the ADR-0023 Decision 2 clean skip to see them — a leaf appended
+    // to the arena but never attached is invisible to collect_all_ids, so the
+    // rebuild would (correctly) no-op.
     for (int i = 0; i < 2; ++i) {
         core::Node nl;
         nl.text = "burst" + std::to_string(i);
         nl.is_leaf = true;
         nl.own_embedding = make_emb({1.0F, 0.0F});
-        tree.add_node(std::move(nl));
+        const core::NodeId id = tree.add_node(std::move(nl));
+        tree.node(tree.root()).child_ids.push_back(id);
     }
     FakeLLM llm({"b1", "b2", "b3"});
     core::Calibration cal{1.0F, 1.0F};

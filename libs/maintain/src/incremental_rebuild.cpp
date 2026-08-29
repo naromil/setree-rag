@@ -170,8 +170,7 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
     std::vector<std::pair<std::size_t, std::size_t>> edge_set;
     edge_set.reserve(n * std::min(k_neighbors, n - 1));
 
-    auto cmp = [](const std::pair<float, std::size_t> &a,
-                  const std::pair<float, std::size_t> &b) {
+    auto cmp = [](const std::pair<float, std::size_t> &a, const std::pair<float, std::size_t> &b) {
         if (a.first != b.first) return a.first > b.first;
         return a.second < b.second;
     };
@@ -205,16 +204,19 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
         std::size_t lo = 0, hi = lst.size();
         while (lo < hi) {
             std::size_t mid = (lo + hi) / 2;
-            if (lst[mid].to < v) lo = mid + 1;
-            else if (lst[mid].to > v) hi = mid;
-            else return true;
+            if (lst[mid].to < v)
+                lo = mid + 1;
+            else if (lst[mid].to > v)
+                hi = mid;
+            else
+                return true;
         }
         return false;
     };
 
     // (b) For each clean j, decide if recompute is needed.
     for (std::size_t j = 0; j < n; ++j) {
-        if (is_new_or_changed[j]) continue; // already handled
+        if (is_new_or_changed[j]) continue;  // already handled
         bool needs_recompute = false;
         // Check if any dirty has positive similarity to j (potential eviction)
         // and check if any dirty had old edge to j (potential demotion).
@@ -259,7 +261,7 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
             for (const auto &e : old_graph.adj[j]) {
                 const std::size_t nb = e.to;
                 if (nb >= n) continue;
-                if (is_new_or_changed[nb]) continue; // skip dirty neighbors (none expected)
+                if (is_new_or_changed[nb]) continue;  // skip dirty neighbors (none expected)
                 const float s = cosine_no_copy(j, nb);
                 if (s > 0.0F) candidates.emplace_back(s, nb);
             }
@@ -289,10 +291,11 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
     return graph;
 }
 
-setr::core::HierarchyState build_hierarchy_state(const Tree &tree,
-                                     const std::vector<std::vector<NodeId>> &levels,
-                                     const std::vector<Graph> &per_level_graphs,
-                                     std::size_t k_neighbors, float resolution) {
+setr::core::HierarchyState
+build_hierarchy_state(const Tree &tree, const std::vector<std::vector<NodeId>> &levels,
+                      const std::vector<Graph> &per_level_graphs, std::size_t k_neighbors,
+                      float resolution,
+                      const std::vector<std::vector<std::size_t>> &precomputed_partitions) {
     setr::core::HierarchyState hs;
     // Infer d_emb for empty-embedding handling (aligned with centroid_of):
     // fabricate zero vector of inferred dim, least surprise. If all empty, fallback to 1.
@@ -308,6 +311,20 @@ setr::core::HierarchyState build_hierarchy_state(const Tree &tree,
         if (inferred_d_emb != 0) break;
     }
     if (inferred_d_emb == 0) inferred_d_emb = 1;
+    // ADR-0023 Decision 4: when the caller supplies a partition for every
+    // level (each sized to its level's node count), reuse them verbatim —
+    // Leiden + natural_subcluster are deterministic, so rerunning them on
+    // the same centroids is redundant. Otherwise recompute exactly as
+    // before (external callers without precomputed input).
+    bool use_precomputed = precomputed_partitions.size() == levels.size();
+    if (use_precomputed) {
+        for (std::size_t lvl = 0; lvl < levels.size(); ++lvl) {
+            if (precomputed_partitions[lvl].size() != levels[lvl].size()) {
+                use_precomputed = false;
+                break;
+            }
+        }
+    }
     hs.levels.reserve(levels.size());
     for (std::size_t lvl = 0; lvl < levels.size(); ++lvl) {
         setr::core::PerLevelHierarchyState per;
@@ -343,9 +360,12 @@ setr::core::HierarchyState build_hierarchy_state(const Tree &tree,
                 g.adj.assign(nodes.size(), {});
             }
         }
-        // Real dense partition via Leiden -> natural_subcluster
+        // Real dense partition via Leiden -> natural_subcluster (or the caller's
+        // clustering-time partition when it covers this level exactly).
         std::vector<std::size_t> part;
-        if (!cents.empty() && g.vertex_count() == cents.size()) {
+        if (use_precomputed) {
+            part = precomputed_partitions[lvl];
+        } else if (!cents.empty() && g.vertex_count() == cents.size()) {
             part = leiden_communities(g, resolution);
             part = natural_subcluster(part, cents, resolution);
         } else {
@@ -392,33 +412,8 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
     }
     (void)embedder;  // embedder dim already via d_emb; HierarchyState dirty does not need embedder
 
-    // Snapshot old internal candidates for reuse gate (before structural mutation)
-    std::vector<NodeId> old_internals;
-    std::unordered_map<NodeId, std::string> old_text;
-    std::unordered_map<NodeId, Embedding> old_emb;
-    try {
-        for (NodeId id : setr::core::collect_all_ids(tree)) {
-            const Node &n = tree.node(id);
-            if (!n.is_leaf) {
-                old_internals.push_back(id);
-                old_text[id] = n.text;
-                old_emb[id] = n.own_embedding;
-            }
-        }
-    } catch (...) {
-        // snapshot failure: treat as no reuse candidates (corrupt tree will be rebuilt)
-        // Intentionally swallowed: fidelity pass will still throw on true corruption;
-        // incremental path degrades to all-Empty rebuild when snapshot unavailable.
-        old_internals.clear();
-        old_text.clear();
-        old_emb.clear();
-    }
-    // De-duplicate and sort for deterministic tie break
-    std::sort(old_internals.begin(), old_internals.end());
-    old_internals.erase(std::unique(old_internals.begin(), old_internals.end()),
-                        old_internals.end());
-
-    // Collect leaf members (always the leaf level members)
+    // Collect leaf members (always the leaf level members) — needed before the
+    // level-0 clean-skip check.
     std::vector<NodeId> leaves;
     for (NodeId id : setr::core::collect_all_ids(tree)) {
         if (tree.node(id).is_leaf) leaves.push_back(id);
@@ -428,6 +423,50 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
         throw std::logic_error("incremental_rebuild: no leaves in non-empty tree");
     }
 
+    // ADR-0023 Decision 2 (implementable part): level-0 clean skip. With no new
+    // leaves the level-0 member set and every centroid are unchanged (leaf
+    // centroids = own_embeddings, immutable between rebuilds — compute_fidelity_loss
+    // clears leaf fidelity), so by always-upward propagation EVERY level is clean:
+    // return immediately WITHOUT mutating the tree (levels_rebuilt stays 0,
+    // dirty_levels stays empty). Fires when maintenance drains with no inserts in
+    // between.
+    if (!hierarchy.levels.empty() && hierarchy.levels[0].knn_adjacency.size() == leaves.size()) {
+        return result;
+    }
+
+    // Snapshot old internal candidates for reuse gate (before structural mutation).
+    // Also builds old_parent_of (child id -> parent id, from reachable internals'
+    // child_ids) for the ADR-0023 Decision 6 restricted candidate set.
+    std::vector<NodeId> old_internals;
+    std::unordered_map<NodeId, std::string> old_text;
+    std::unordered_map<NodeId, Embedding> old_emb;
+    std::unordered_map<NodeId, NodeId> old_parent_of;
+    try {
+        for (NodeId id : setr::core::collect_all_ids(tree)) {
+            const Node &n = tree.node(id);
+            if (!n.is_leaf) {
+                old_internals.push_back(id);
+                old_text[id] = n.text;
+                old_emb[id] = n.own_embedding;
+                for (const NodeId cid : n.child_ids) {
+                    old_parent_of[cid] = id;
+                }
+            }
+        }
+    } catch (...) {
+        // snapshot failure: treat as no reuse candidates (corrupt tree will be rebuilt)
+        // Intentionally swallowed: fidelity pass will still throw on true corruption;
+        // incremental path degrades to all-Empty rebuild when snapshot unavailable.
+        old_internals.clear();
+        old_text.clear();
+        old_emb.clear();
+        old_parent_of.clear();
+    }
+    // De-duplicate and sort for deterministic tie break
+    std::sort(old_internals.begin(), old_internals.end());
+    old_internals.erase(std::unique(old_internals.begin(), old_internals.end()),
+                        old_internals.end());
+
     // Compute leaf centroids
     std::vector<Embedding> leaf_centroids;
     leaf_centroids.reserve(leaves.size());
@@ -435,11 +474,14 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
         leaf_centroids.push_back(centroid_of(tree.node(id), d_emb));
     }
 
-    // If hierarchy empty -> full build path via cluster_hierarchy
-    // Else -> also full rebuild for now (always-upward = all levels dirty)
     // Capture pre-rebuild max id to identify new nodes after cluster_hierarchy.
-    // Tree ids are append-only arena ids 0..n-1, never reused; new nodes are those
-    // with id > max_before. Assert monotonic append-only.
+    // Orphan policy: arena ids are append-only and NEVER reused (leaf ids are
+    // externally referenced), so a rebuild leaves its superseded internals in the
+    // arena as unreachable orphans. collect_all_ids walks reachable-from-root
+    // only, every DP walk is reachable-rooted, and save_tree persists
+    // reachable-only — orphans are skipped everywhere and dropped on the next
+    // save. In-memory arena growth is bounded and acceptable: do NOT implement
+    // arena compaction.
     NodeId max_before = 0;
     {
         auto ids = setr::core::collect_all_ids(tree);
@@ -447,9 +489,56 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
             max_before = std::max(max_before, id);
     }
 
+    // ADR-0023 Decision 4 (G1 patch wiring, level 0): seed the level-0 kNN graph
+    // with a G1 patch of the previous hierarchy's level-0 graph when the dirty set
+    // is a small suffix of the leaf level. Old leaves are the PREFIX of the sorted
+    // leaf list (arena ids monotonic append-only; new leaves are the suffix), and
+    // level-0 vertex i of the previous hierarchy == old leaf i (level 0 = input
+    // members in order), so alignment is exact. old_count is the previous
+    // hierarchy's level-0 member count — the leaf level grows only by appends, so
+    // that is exactly the number of old leaves (every leaf with an id the old
+    // hierarchy could know).
+    std::vector<Graph> seed_graphs;
+    const std::size_t old_count =
+        hierarchy.levels.empty() ? 0 : hierarchy.levels[0].knn_adjacency.size();
+    const std::size_t new_leaves = leaves.size() - std::min(old_count, leaves.size());
+    // Patch only pays off when the dirty set is ~<=3% of the level (measured:
+    // ~1.37x at 1 dirty, ~1x at 10%; the affected set is ~n/2 because ~50% of
+    // normalized 384-d pairs have positive cosine).
+    if (!hierarchy.levels.empty() && old_count > 0 && new_leaves > 0 &&
+        new_leaves <= std::max<std::size_t>(1, leaves.size() / 32)) {
+        // Old leaf centroids = own_embeddings (fidelity cleared), immutable.
+        std::vector<Embedding> old_cents(leaf_centroids.begin(),
+                                         leaf_centroids.begin() +
+                                             static_cast<std::ptrdiff_t>(old_count));
+        // Convert the persisted level-0 adjacency (vector<vector<pair<to,weight>>>,
+        // already sorted by ascending `to` as knn_graph returns) into the Graph the
+        // patch consumes.
+        Graph old_graph;
+        old_graph.adj.reserve(old_count);
+        for (const auto &lst : hierarchy.levels[0].knn_adjacency) {
+            std::vector<GraphEdge> adj;
+            adj.reserve(lst.size());
+            for (const auto &[to, weight] : lst) {
+                adj.push_back(GraphEdge{to, weight});
+            }
+            old_graph.adj.push_back(std::move(adj));
+        }
+        std::vector<bool> is_new_or_changed(leaves.size(), false);
+        for (std::size_t i = old_count; i < leaves.size(); ++i) {
+            is_new_or_changed[i] = true;
+        }
+        Graph seed = patch_knn_graph(old_graph, old_cents, leaf_centroids, is_new_or_changed,
+                                     opts.k_neighbors);
+        seed_graphs.push_back(std::move(seed));
+    }
+
+    // If hierarchy empty -> full build path via cluster_hierarchy; else the same
+    // recipe with the (possibly seeded) level-0 graph (always-upward = all levels
+    // dirty below the clean level-0 skip above).
     ClusterHierarchyResult ch =
         cluster_hierarchy(tree, std::move(leaves), std::move(leaf_centroids), opts.resolution,
-                          opts.k_neighbors, d_emb);
+                          opts.k_neighbors, d_emb, seed_graphs);
     tree.set_root(ch.root);
 
     // Identify new internal nodes created (ids > max_before). Invariant: arena ids are
@@ -487,10 +576,18 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
         }
         Embedding centroid_new = mean_of_centroids(child_cents);
 
-        // Candidate set = all old_internals (over-approximation of former parents of
-        // actual children, faithfulness gate mitigates). Spec ideal is former parents
-        // only, but v0 intentionally over-approximates for simplicity.
-        std::vector<NodeId> candidates = old_internals;
+        // Candidate set (ADR-0023 Decision 6): the union of the former parents of
+        // the new parent's ACTUAL children (old_parent_of), sorted + dedup'd —
+        // restricted, replacing the v0 all-old-internals over-approximation. The
+        // identical-children fast-path candidate is added below (still gated).
+        std::vector<NodeId> candidates;
+        candidates.reserve(parent.child_ids.size());
+        for (const NodeId cid : parent.child_ids) {
+            const auto pit = old_parent_of.find(cid);
+            if (pit != old_parent_of.end()) {
+                candidates.push_back(pit->second);
+            }
+        }
         std::sort(candidates.begin(), candidates.end());
         candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
         // Identical children fast-path: if all children have identical text, add shared
@@ -560,21 +657,15 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
             }
         }
     }
-    // Update hierarchy from newly built levels
-    // ch.levels contains all levels including leaves (0) and each internal layer + root
-    // Build graphs per level via knn_graph on centroids derived from tree
-    std::vector<Graph> per_level_graphs;
-    per_level_graphs.reserve(ch.levels.size());
-    for (auto &lvl_nodes : ch.levels) {
-        std::vector<Embedding> cents;
-        cents.reserve(lvl_nodes.size());
-        for (NodeId nid : lvl_nodes)
-            cents.push_back(centroid_of(tree.node(nid), d_emb));
-        per_level_graphs.push_back(knn_graph(cents, opts.k_neighbors));
-    }
+    // Update hierarchy from newly built levels. ch.levels contains all levels
+    // including leaves (0) and each internal layer + root; the per-level kNN
+    // graphs and final dense partitions recorded by cluster_hierarchy ARE the
+    // clustering-time oracle (ADR-0023 Decision 4) — rerunning knn_graph and
+    // Leiden + natural_subcluster here would be redundant (deterministic
+    // primitives).
     setr::core::compute_subtree_depths(tree);
-    hierarchy =
-        build_hierarchy_state(tree, ch.levels, per_level_graphs, opts.k_neighbors, opts.resolution);
+    hierarchy = build_hierarchy_state(tree, ch.levels, ch.per_level_graphs, opts.k_neighbors,
+                                      opts.resolution, ch.per_level_partitions);
     // Compute result stats
     result.levels_rebuilt = ch.levels.size() > 0 ? ch.levels.size() - 1 : 0;
     // Parents_created: number of new internal non-wrapper parents
@@ -587,8 +678,8 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
     result.parents_created = new_internals.size() > wrappers ? new_internals.size() - wrappers : 0;
     result.empty_nodes = empty_cnt;
     result.reused_nodes = reused_cnt;
-    // dirty_levels: one entry per rebuilt level, list of NodeIds that were dirty (for now all
-    // levels)
+    // dirty_levels: one entry per rebuilt level (always-upward, ADR-0023 Decision
+    // 2 — any insert dirties level 0, hence every level up to the root).
     result.dirty_levels = ch.levels;
 
     return result;

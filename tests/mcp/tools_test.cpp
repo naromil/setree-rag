@@ -934,8 +934,12 @@ void run_trigger_maintain_engaged() {
         CHECK(en + rn <= pc + wc, "empty+reused bounded by parents+wrappers", "maintain engaged");
     }
 
-    CHECK(fx.llm.has_value() && fx.llm->call_count() == 0, "no gated node -> no LLM call",
-          "maintain engaged");
+    // ADR-0023 Decision 6 restricted candidates: the rebuilt root's children are
+    // NEW nodes (no former parent), so the root is an Empty node re-summarized in
+    // Phase 3 — exactly one LLM call (the leaf-parents reuse their former
+    // parent's faithful summary and are not re-summarized).
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
+          "exactly one LLM call: the Empty root is re-summarized in Phase 3", "maintain engaged");
 
     store::SqliteTreeStore reader(fx.db.path);
     const core::Tree loaded = reader.load_tree();
@@ -981,8 +985,11 @@ void run_trigger_maintain_epsilon_gate() {
                 parse_number_field(summary, "wrappers_created", "maintain epsilon");
             CHECK(en + rn <= pc + wc, "epsilon: empty+reused bounded", "maintain epsilon");
         }
-        CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
-              "nothing is re-summarized, so the LLM is never called", "maintain epsilon");
+        // The rebuilt root is an Empty node (children are new) -> exactly one
+        // Phase-3 re-summarization; the ε-gated subtree nodes are untouched.
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
+              "exactly one LLM call: the Empty root is re-summarized, ε-gated nodes are not",
+              "maintain epsilon");
     }
 
     {
@@ -1001,8 +1008,9 @@ void run_trigger_maintain_epsilon_gate() {
               "summary must contain levels_rebuilt", "maintain epsilon stale");
         CHECK(summary.find("parents_created=") != std::string::npos,
               "summary must contain parents_created", "maintain epsilon stale");
-        CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
-              "nothing is re-summarized under the stale ε too", "maintain epsilon stale");
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
+              "exactly one LLM call under the stale ε too (the Empty root)",
+              "maintain epsilon stale");
     }
 }
 
