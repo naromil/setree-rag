@@ -94,11 +94,11 @@ _Avoid_: bias-corrected summary, fid-guided summary.
 ### Maintenance (incremental, HIT-oracle)
 
 **Affected Area**:
-The set of vertices whose structural result may change due to an insertion. Determined by the level-0 member-count check: when the leaf-level count changed, every Clustering Level up to the root is reclustered (always-upward); an unchanged count clean-skips the pass. There is no per-level centroid predicate. Graph patching is `O(level_size · d_emb)` for level 0.
+The set of members of a Clustering Level whose structural result may change on the next pass: a member with no old record position (a newly inserted leaf, a newly created parent, or a newly carried singleton) or whose clustering centroid differs component-wise from the persisted record (exact `!=`). Level 0's members are the leaves, whose centroids are immutable, so there the member-id comparison alone decides. Graph patching is `O(level_size · d_emb)` per affected level.
 _Avoid_: relevant part (vague), impacted region.
 
 **Dirty Level**:
-Implemented as a level-0 member-count change only: level 0 is dirty iff its member count differs from the leaf count. When level 0 is dirty, every Clustering Level up to the root is reclustered (always-upward). No per-level centroid predicate exists.
+A Clustering Level is dirty iff its member set changed or any member's clustering centroid differs component-wise from the persisted record (exact `!=`); level 0 is dirty iff its `member_ids` differ from the sorted leaves. A clean level 0 skips the pass entirely; otherwise the per-level loop stops at the first clean level, copying the old oracle records at and above it.
 _Avoid_: dirty community, changed level.
 
 **Clustering Level**:
@@ -106,15 +106,15 @@ One iteration of the incremental rebuild loop (level 0 = leaf members, level 1 =
 _Avoid_: level (ambiguous), tree depth when you mean clustering iteration.
 
 **Height**:
-`Node::subtree_depth` — longest edge distance from this node to any leaf in its subtree. Used to define interval participation and to cap the rebuild (`max_height + 16`). Updated by the whole-tree `compute_subtree_depths` pass after each rebuild, not at parent creation.
+`Node::subtree_depth` — longest edge distance from this node to any leaf in its subtree. Set at node creation (1 + max child depth; wrappers and the born root of an empty-tree insert are 1); no whole-tree depth pass runs in the maintenance path. Used to define interval participation and to cap the rebuild (`max_height + 16`).
 _Avoid_: depth alone, level.
 
 **Hierarchy State**:
-Per-Clustering-Level HIT oracle state (`setr::core::PerLevelHierarchyState`; "CommunityState" is the HIT-paper term) persisted in SQLite alongside `nodes/edges/root`. Used for the level-0 clean-skip (member-count check) and as the level-0 G1 graph seed — it does not compute per-community dirty sets, and the Leiden native aggregation hierarchy never defines `Tree` parent `child_ids`. Stored atomically with `save_tree_with_hierarchy`, reconstructed on load; the ephemeral alternative (rebuilt from `Tree` on startup) is rejected.
+Per-Clustering-Level HIT oracle state (`setr::core::PerLevelHierarchyState`) persisted in SQLite alongside `nodes/edges/root`. Each level records its `member_ids` (the level's members — the dirty test's input), `member_centroids` (levels ≥ 1 — the clustering centroids the kNN/Leiden ran on), `parent_ids` (the node representing each final community — the next level's members), the pre-`natural_subcluster` `leiden_assignment`, the final `community_assignment`, the kNN adjacency, and `height`; it drives the per-level dirty test and affected-community recomputation, but never defines `Tree` parent `child_ids`. Stored atomically with `save_tree_with_hierarchy`; a legacy record (missing `member_ids`) loads as empty, so the next pass full-rebuilds.
 _Avoid_: graph (use per-level kNN graph), community cache.
 
 **Natural Subcluster**:
-Recursive Leiden post-step after the first Leiden per Clustering Level, run on the induced complete graph (`k=m-1`) of each community's members while Leiden makes progress (`≥2 pieces` and largest `< original`). Provides the final community partition for that Clustering Level. In the incremental path it is rerun on the whole level partition — all communities, not per dirty community (graph small; kNN for this substep fully rebuilt, no incremental patch).
+Recursive Leiden post-step after the first Leiden per Clustering Level, run on the induced complete graph (`k=m-1`) of each community's members while Leiden makes progress (`≥2 pieces` and largest `< original`). Provides the final community partition for that Clustering Level. In the incremental path it reruns per affected community: a community whose member set, old Leiden community, and affected status are all unchanged reuses its old final groups; a changed community reruns via the exact internal recursion.
 _Avoid_: sub-community split, forced split.
 
 **Empty Node**:
@@ -130,11 +130,11 @@ Historical term for leaf or healthy ≥2-child internal where the component trav
 _Avoid_: use Dirty Level members.
 
 **Dead Node** (superseded):
-Historical term for an unreferenced node in the append-only arena after a P-as-root rebuild (ADR-0021). The incremental rebuild still leaves old lossy-region nodes unreferenced, but they are simply unreferenced nodes, not a maintained glossary concept.
+Historical term for an unreferenced node in the append-only arena after a P-as-root rebuild (ADR-0021). The incremental rebuild still leaves its superseded internal nodes unreferenced in the append-only arena (ids are never reused; unreachable orphans are skipped by every walk and dropped on the next save), but they are simply unreferenced nodes, not a maintained glossary concept.
 _Avoid_: orphan, garbage node.
 
 **Drain Loop**:
-The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one incremental maintenance pass (structural rebuild → `compute_fidelity_loss` → faithfulness-gated resummarization → single atomic `save_tree_with_hierarchy`), repeating until empty. It coalesces bursts; the worker is the sole writer; the server thread only enqueues.
+The worker's run-until-empty loop: the in-process maintenance worker thread fully clears the mutation queue, then runs one maintenance pass (per-level structural rebuild via `incremental_rebuild` — the fidelity DP runs inside it — → `re_summarize_faithfulness_pass` → single atomic `save_tree_with_hierarchy`), repeating until empty. It coalesces bursts; the worker is the sole writer; the server thread only enqueues.
 _Avoid_: debouncer (a role description, not the term).
 
 **Staleness Check**:

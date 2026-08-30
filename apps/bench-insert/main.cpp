@@ -395,9 +395,9 @@ int main(int argc, char *argv[]) {
                 auto r0 = Clock::now();
                 maintain::IncrementalRebuildResult r =
                     maintain::incremental_rebuild(tree, hierarchy, embedder, mopts, d_emb);
-                // Mirror maintenance_pass DP after rebuild
-                core::compute_fidelity_loss(tree, d_emb);
-                core::compute_subtree_depths(tree);
+                // incremental_rebuild recomputes fidelity internally and sets
+                // subtree_depth at parent creation — no separate DP/depth pass
+                // in the timed region (ADR-0023 structural-gap closure).
                 auto r1 = Clock::now();
                 rebuild_ms = ms_between(r0, r1);
                 total_rebuild_s += s_between(r0, r1);
@@ -450,8 +450,6 @@ int main(int argc, char *argv[]) {
         if (opts.rebuild_interval == 0) {
             auto r0 = Clock::now();
             final_res = maintain::incremental_rebuild(tree, hierarchy, embedder, mopts, d_emb);
-            core::compute_fidelity_loss(tree, d_emb);
-            core::compute_subtree_depths(tree);
             auto r1 = Clock::now();
             final_rebuild_ms = ms_between(r0, r1);
             total_rebuild_s += s_between(r0, r1);
@@ -630,8 +628,6 @@ int main(int argc, char *argv[]) {
                     if (!oc.back().values.empty()) oc.back().values[0] += 0.01f;
                     // re-normalize? Not needed, knn uses cosine with norm.
                     old_g = maintain::knn_graph(oc, opts.k_neighbors);
-                    std::vector<bool> is_dirty(n, false);
-                    is_dirty[n - 1] = true;
                     std::vector<core::Embedding> oc2 =
                         oc;  // need old_centroids vector for patch signature
                     // patch needs old_centroids (for eviction check) and new_centroids
@@ -640,8 +636,13 @@ int main(int argc, char *argv[]) {
                     auto t_full1 = Clock::now();
                     double full_ms = ms_between(t_full0, t_full1);
                     auto t_patch0 = Clock::now();
-                    maintain::Graph patched = maintain::patch_knn_graph(old_g, oc2, new_cents,
-                                                                        is_dirty, opts.k_neighbors);
+                    // Identity old->new mapping: the last vertex is the single dirty
+                    // (its old centroid was perturbed above).
+                    std::vector<std::size_t> old_pos(n);
+                    for (std::size_t i = 0; i < n; ++i)
+                        old_pos[i] = i;
+                    maintain::Graph patched =
+                        maintain::patch_knn_graph(old_g, oc2, new_cents, old_pos, opts.k_neighbors);
                     auto t_patch1 = Clock::now();
                     double patch_ms = ms_between(t_patch0, t_patch1);
                     bool ok = (patched.adj.size() == full.adj.size());

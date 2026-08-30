@@ -15,17 +15,30 @@ namespace setr::maintain {
 // members) for the caller's deferred summarization pass.
 //
 // `per_level_graphs` and `per_level_partitions` record, one entry per level in
-// `levels`, the exact kNN graph used at that loop level (after any level-0
-// seed substitution) and the final dense partition after natural_subcluster
-// (the partition that materialized the level's parents). The final root level
-// (a single node) has an empty graph entry and the trivial {0} partition.
+// `levels`, the exact kNN graph used at that loop level and the final dense
+// partition after natural_subcluster (the partition that materialized the
+// level's parents). `per_level_leiden` records the pre-natural_subcluster
+// Leiden partition (needed for exact unchanged-community matching),
+// `per_level_members` the current member list of each loop iteration (the
+// parents plus the carried singletons — the full clustering input, aligning
+// with per_level_graphs/per_level_partitions), `per_level_parents` the parents
+// materialized at the level (new_nodes, ascending community id order), and
+// `per_level_centroids` the clustering centroids of the level's members. The
+// final root level (a single node) has an empty graph entry, the trivial {0}
+// partitions, member list {root}, parents {root}, and the root's centroid.
 // These let build_hierarchy_state reuse the clustering-time oracle instead of
-// rerunning the deterministic Leiden + natural_subcluster (ADR-0023 Decision 4).
+// rerunning the deterministic Leiden + natural_subcluster (ADR-0023 Decision 4;
+// structural-gap closure extends the oracle with the per-level incremental
+// fields).
 struct ClusterHierarchyResult {
     setr::core::NodeId root = 0;
     std::vector<std::vector<setr::core::NodeId>> levels;
     std::vector<Graph> per_level_graphs;
     std::vector<std::vector<std::size_t>> per_level_partitions;
+    std::vector<std::vector<std::size_t>> per_level_leiden;
+    std::vector<std::vector<setr::core::NodeId>> per_level_members;
+    std::vector<std::vector<setr::core::NodeId>> per_level_parents;
+    std::vector<std::vector<setr::core::Embedding>> per_level_centroids;
 };
 
 // The deterministic multi-level clustering loop of the build recipe (ADR-0004
@@ -41,22 +54,19 @@ struct ClusterHierarchyResult {
 // community's member nodes (ascending), whose birth own_embedding is the mean
 // of the members' own_embeddings (dimension validated), and whose centroid is
 // the mean of the members' centroids. Text is "" — NO summarization happens
-// here. Singleton communities create NO parent: the member is CARRIED forward
-// to the next level's Leiden. A carried singleton LEAF is wrapped (a 1-child
-// internal node carrying the leaf's text and embedding, zero fidelity, NO LLM
-// call) only when it becomes a child of a branch-parent, so the parent's
-// children stay homogeneous (Layer Invariant, ADR-0018 §1). 1 community -> that
-// node is the root. Degenerate guard (no progress — the community count did not
-// decrease vs the previous level's node count — OR the 16-level cap): a final
-// root over ALL current nodes, wrapping leaf children iff the current nodes mix
-// leaves and internals, then stop.
-//
-// `seed_graphs` (ADR-0023 Decision 4, G1 patch wiring): an optional single
-// level-0 kNN graph that REPLACES the exact-kNN computation at loop level 0
-// (the caller has already patched the old graph incrementally).
-// seed_graphs.size() must be 0 or 1 (else std::invalid_argument) and, when
-// present, seed_graphs[0].adj.size() must equal the level-0 member count (else
-// std::logic_error, fail fast before any tree mutation).
+// here. Each created node's subtree_depth is set at creation (1 + max child
+// depth; wrappers 1 + the leaf's 0), so no whole-tree compute_subtree_depths
+// pass is needed after this primitive. Singleton communities create NO parent:
+// the member is CARRIED forward to the next level's Leiden. A carried
+// singleton LEAF is wrapped (a 1-child internal node carrying the leaf's text
+// and embedding, zero fidelity, NO LLM call) only when it becomes a child of a
+// branch-parent, so the parent's children stay homogeneous (Layer Invariant,
+// ADR-0018 §1). 1 community -> that node is the root. Degenerate guard (no
+// progress — the community count did not decrease vs the previous level's node
+// count — OR the 16-level cap): a final root over ALL current nodes, wrapping
+// leaf children iff the current nodes mix leaves and internals, then stop.
+// G1 kNN patching is NOT this primitive's job: the incremental path owns it
+// (ADR-0023 structural-gap closure), so this primitive is always unseeded.
 //
 // The primitive does NOT mutate the arena's root: it builds the hierarchy and
 // returns the root id in ClusterHierarchyResult.root; the caller re-roots at
@@ -77,13 +87,10 @@ struct ClusterHierarchyResult {
 //   * every member centroid non-empty and agreeing in dimension (else
 //     std::logic_error).
 //   * d_emb > 0 (else std::logic_error).
-//   * seed_graphs.size() <= 1 (else std::invalid_argument).
-//   * seed_graphs[0].adj.size() == members.size() (else std::logic_error).
 ClusterHierarchyResult cluster_hierarchy(setr::core::Tree &tree,
                                          std::vector<setr::core::NodeId> members,
                                          std::vector<setr::core::Embedding> member_centroids,
                                          float resolution, std::size_t k_neighbors,
-                                         std::size_t d_emb,
-                                         const std::vector<Graph> &seed_graphs = {});
+                                         std::size_t d_emb);
 
 }  // namespace setr::maintain

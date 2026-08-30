@@ -81,8 +81,11 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     result.reused_nodes = rebuild.reused_nodes;
     result.dirty_levels = rebuild.dirty_levels;
 
-    setr::core::compute_fidelity_loss(tree, d_emb);
-    setr::core::compute_subtree_depths(tree);
+    // incremental_rebuild recomputed fidelity internally before recording the
+    // oracle (and set subtree_depth at parent creation), so no separate
+    // compute_fidelity_loss / compute_subtree_depths pass runs here
+    // (ADR-0023 structural-gap closure). The empty-tree and clean-skip paths
+    // leave fidelity fresh: nothing structural changed.
 
     std::size_t faith_errors = 0;
     result.nodes_re_summarized =
@@ -116,8 +119,10 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
     result.reused_nodes = rebuild.reused_nodes;
     result.dirty_levels = rebuild.dirty_levels;
 
-    setr::core::compute_fidelity_loss(tree, d_emb);
-    setr::core::compute_subtree_depths(tree);
+    // incremental_rebuild recomputed fidelity internally before recording the
+    // oracle (and set subtree_depth at parent creation), so no separate
+    // compute_fidelity_loss / compute_subtree_depths pass runs here
+    // (ADR-0023 structural-gap closure).
     std::size_t faith_errors = 0;
     result.nodes_re_summarized =
         re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal, faith_errors);

@@ -15,11 +15,16 @@ namespace setr::store {
 class SqliteTreeStore;
 }
 
-// Two-phase drain (ADR-0023): incremental_rebuild (dirty always-upward, G1 patch, interval carry
-// via subtree_depth) -> compute_fidelity_loss -> compute_subtree_depths ->
-// re_summarize_faithfulness_pass (faithfulness = round(100·cos) ∈ [-100,100],
-// unknown when empty or r<1e-6, gate faithfulness < threshold (default 60) or unknown,
-// argmax tie lowest NodeId, wrapper fusion) -> atomic save_tree_with_hierarchy.
+// Two-phase drain (ADR-0023 structural-gap closure): incremental_rebuild
+// (per-level dirty evaluation against the persisted oracle, G1 kNN patch at
+// every dirty level, affected-community recomputation with parent preservation,
+// interval carry via subtree_depth set at parent creation) recomputes fidelity
+// internally before recording the oracle -> re_summarize_faithfulness_pass
+// (faithfulness = round(100·cos) ∈ [-100,100], unknown when empty or r<1e-6,
+// gate faithfulness < threshold (default 60) or unknown, argmax tie lowest
+// NodeId, wrapper fusion) -> atomic save_tree_with_hierarchy. No separate
+// compute_fidelity_loss / compute_subtree_depths pass runs in the maintenance
+// path.
 namespace setr::maintain {
 struct MaintainOptions {
     float epsilon{0.0F};      // summarizer ε — absolute per-child fidelity floor
@@ -42,8 +47,9 @@ struct MaintainPassResult {
     std::vector<std::vector<setr::core::NodeId>> dirty_levels;
 };
 // Maintenance pass — three overloads kept (do not refactor to single canonical).
-// Two-phase drain: incremental_rebuild -> compute_fidelity_loss -> compute_subtree_depths ->
-// re_summarize_faithfulness_pass -> atomic persist.
+// Two-phase drain: incremental_rebuild (per-level dirty + G1 patch + parent
+// preservation, fidelity recomputed internally) -> re_summarize_faithfulness_pass
+// -> atomic persist.
 // Contracts: per-node std::runtime_error isolated (LLM failure: node untouched, counted in
 // errors, retried next pass; std::logic_error/out_of_range fail fast); DP precondition:
 // compute_fidelity_loss must have run before faithfulness gate so centroid = emb+fid is

@@ -332,67 +332,65 @@ void run_internal_input_member_throws() {
     CHECK(threw, "an internal input member must throw std::invalid_argument", "internal-throws");
 }
 
-// G4 — seed equivalence (ADR-0023 Decision 4): cluster_hierarchy seeded with
-// seed_graphs = {knn_graph(centroids, k)} must produce a bit-identical result
-// (root, levels, per-level graphs, per-level partitions) to the unseeded call
-// over the same all-leaf arena.
+// G4 — subtree_depth at creation (ADR-0023 structural-gap closure): every node
+// created by cluster_hierarchy carries its correct subtree_depth WITHOUT any
+// whole-tree compute_subtree_depths pass — leaves 0, wrappers 1, parents
+// 1 + max(child depth). Also verifies the extended oracle records align (one
+// member/parent/leiden/centroid entry per recorded level).
 // -----------------------------------------------------------------------------------
-
-bool graph_equal(const maintain::Graph &a, const maintain::Graph &b) {
-    if (a.adj.size() != b.adj.size()) return false;
-    for (std::size_t i = 0; i < a.adj.size(); ++i) {
-        if (a.adj[i].size() != b.adj[i].size()) return false;
-        for (std::size_t j = 0; j < a.adj[i].size(); ++j) {
-            if (a.adj[i][j].to != b.adj[i][j].to) return false;
-            if (std::bit_cast<std::uint32_t>(a.adj[i][j].weight) !=
-                std::bit_cast<std::uint32_t>(b.adj[i][j].weight))
-                return false;
-        }
-    }
-    return true;
-}
-
-// Build a fresh all-leaf arena: 8 leaves, 4 at [1,0] and 4 at [0,1], ids 0..7.
-struct LeafArena {
+void run_depths_set_at_creation() {
     core::Tree tree;
     std::vector<core::NodeId> members;
     std::vector<core::Embedding> centroids;
-};
-
-LeafArena make_leaf_arena() {
-    LeafArena a;
-    for (std::size_t i = 0; i < 8; ++i) {
-        core::Node leaf;
-        leaf.text = "S" + std::to_string(i);
-        leaf.is_leaf = true;
-        leaf.own_embedding = make_emb({i < 4 ? 1.0F : 0.0F, i < 4 ? 0.0F : 1.0F});
-        leaf.fidelity = {0.0F, 0.0F};
-        const core::NodeId id = a.tree.add_node(std::move(leaf));
-        a.members.push_back(id);
-        a.centroids.push_back(a.tree.node(id).own_embedding);
+    // 2 orthogonal clusters of 4 leaves plus one isolated leaf: level-1 parents,
+    // then a degenerate root (the isolated leaf is wrapped).
+    for (int i = 0; i < 4; ++i) {
+        const core::NodeId id = add_leaf(tree, "A" + std::to_string(i), {1.0F, 0.0F});
+        members.push_back(id);
+        centroids.push_back(tree.node(id).own_embedding);
     }
-    return a;
-}
-
-void run_seed_equivalence() {
-    LeafArena unseeded_arena = make_leaf_arena();
-    const maintain::ClusterHierarchyResult unseeded = maintain::cluster_hierarchy(
-        unseeded_arena.tree, unseeded_arena.members, unseeded_arena.centroids, 1.0F, 32, 2);
-    LeafArena seeded_arena = make_leaf_arena();
-    const maintain::Graph seed = maintain::knn_graph(seeded_arena.centroids, 32);
-    const maintain::ClusterHierarchyResult seeded = maintain::cluster_hierarchy(
-        seeded_arena.tree, seeded_arena.members, seeded_arena.centroids, 1.0F, 32, 2, {seed});
-
-    CHECK(seeded.root == unseeded.root, "seeded root identical to unseeded", "seed-root");
-    CHECK(seeded.levels == unseeded.levels, "seeded levels identical to unseeded", "seed-levels");
-    CHECK(seeded.per_level_graphs.size() == unseeded.per_level_graphs.size(),
-          "seeded per-level graph count identical", "seed-graph-count");
-    CHECK(seeded.per_level_partitions == unseeded.per_level_partitions,
-          "seeded per-level partitions identical to unseeded", "seed-parts");
-    for (std::size_t i = 0; i < unseeded.per_level_graphs.size(); ++i) {
-        CHECK(graph_equal(seeded.per_level_graphs[i], unseeded.per_level_graphs[i]),
-              "seeded per-level graphs bit-identical to unseeded", "seed-graphs");
+    for (int i = 0; i < 4; ++i) {
+        const core::NodeId id = add_leaf(tree, "B" + std::to_string(i), {0.0F, 1.0F});
+        members.push_back(id);
+        centroids.push_back(tree.node(id).own_embedding);
     }
+    const core::NodeId s1 = add_leaf(tree, "s1", {-1.0F, 0.0F});
+    members.push_back(s1);
+    centroids.push_back(tree.node(s1).own_embedding);
+
+    const maintain::ClusterHierarchyResult ch =
+        maintain::cluster_hierarchy(tree, members, centroids, 1.0F, 32, 2);
+
+    // Every node's subtree_depth is correct without any depth pass.
+    bool ok = true;
+    std::function<std::uint32_t(core::NodeId)> check_depth = [&](core::NodeId id) -> std::uint32_t {
+        const core::Node &n = tree.node(id);
+        if (n.is_leaf) {
+            if (n.subtree_depth != 0) ok = false;
+            return 0;
+        }
+        std::uint32_t max_child = 0;
+        for (const core::NodeId cid : n.child_ids) {
+            max_child = std::max(max_child, check_depth(cid));
+        }
+        if (n.subtree_depth != max_child + 1) ok = false;
+        return n.subtree_depth;
+    };
+    check_depth(ch.root);
+    CHECK(ok, "subtree_depth correct at creation (no whole-tree pass)", "depth-creation");
+
+    // The extended oracle records align with the recorded levels.
+    CHECK(ch.per_level_members.size() == ch.levels.size(), "per_level_members aligns with levels",
+          "oracle-align");
+    CHECK(ch.per_level_parents.size() == ch.levels.size(), "per_level_parents aligns with levels",
+          "oracle-align2");
+    CHECK(ch.per_level_leiden.size() == ch.levels.size(), "per_level_leiden aligns with levels",
+          "oracle-align3");
+    CHECK(ch.per_level_centroids.size() == ch.levels.size(),
+          "per_level_centroids aligns with levels", "oracle-align4");
+    // The final root-level record is the single root node.
+    CHECK(ch.per_level_members.back().size() == 1 && ch.per_level_members.back()[0] == ch.root,
+          "final member record is {root}", "oracle-root");
 }
 
 // Determinism: identical inputs produce identical results (root, levels).
@@ -424,7 +422,7 @@ int main() {
     run_root_unchanged();
     run_all_leaf_degenerate_matches_old();
     run_internal_input_member_throws();
-    run_seed_equivalence();
+    run_depths_set_at_creation();
     run_determinism();
 
     if (g_failures == 0) {

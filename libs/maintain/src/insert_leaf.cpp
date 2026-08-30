@@ -93,6 +93,10 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
         root.text = std::string(assertion_text);
         root.is_leaf = false;
         root.own_embedding = leaf_embedding;
+        // The born root is a leaf-parent holding the first leaf: its depth is 1
+        // once the leaf attaches below (ADR-0023 structural-gap closure — depths
+        // are set at creation, no whole-tree pass runs in insert_leaf).
+        root.subtree_depth = 1;
         const setr::core::NodeId root_id = tree.add_node(std::move(root));
         tree.set_root(root_id);
     }
@@ -237,7 +241,10 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     tree.node(accepting_parent).child_ids.push_back(leaf_id);
     std::vector<setr::core::NodeId> affected_path(descent_path.rbegin(), descent_path.rend());
     setr::core::compute_fidelity_loss(tree, d_emb);
-    setr::core::compute_subtree_depths(tree);
+    // subtree_depth is NOT recomputed here: inserts add leaves only (depth 0 by
+    // default), and existing nodes' depths are unchanged — a new leaf child never
+    // exceeds the parent's max child depth. The maintenance rebuild sets depths
+    // at parent creation (ADR-0023 structural-gap closure).
     store.save_tree(tree);
     return InsertResult{leaf_id, std::move(affected_path)};
 }

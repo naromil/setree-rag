@@ -292,10 +292,19 @@ void run_hierarchy_state_roundtrip() {
         l0.knn_adjacency[5] = {};
         l0.knn_adjacency[6] = {};
         l0.height = 2;
+        // Per-level incremental oracle fields (ADR-0023 structural-gap closure).
+        l0.member_ids = {0, 1, 2, 3, 4, 5, 6};
+        l0.parent_ids = {7, 8};  // the level-1 members
+        l0.leiden_assignment = {0, 0, 1, 1, 0, 1, 0};
+        // Level 0's member_centroids stay empty (derived from the tree).
         maintain::PerLevelHierarchyState l1;
         l1.community_assignment = {0, 1};
         l1.knn_adjacency = {{{1, 0.5F}}, {{0, 0.5F}}};
         l1.height = 1;
+        l1.member_ids = {7, 8};
+        l1.parent_ids = {0};  // the final root level = {root}
+        l1.leiden_assignment = {0, 1};
+        l1.member_centroids = {make_emb({0.1F, 0.2F}), make_emb({0.3F, 0.4F})};
         hs.levels.push_back(std::move(l0));
         hs.levels.push_back(std::move(l1));
         sql_store.save_hierarchy_state(hs);
@@ -305,6 +314,21 @@ void run_hierarchy_state_roundtrip() {
               "community_assignment bit-exact", "hierarchy comm");
         CHECK(loaded.levels[1].community_assignment == hs.levels[1].community_assignment,
               "community_assignment level1", "hierarchy comm1");
+        CHECK(loaded.levels[0].member_ids == hs.levels[0].member_ids, "member_ids bit-exact",
+              "hierarchy mids");
+        CHECK(loaded.levels[0].parent_ids == hs.levels[0].parent_ids, "parent_ids bit-exact",
+              "hierarchy pids");
+        CHECK(loaded.levels[0].leiden_assignment == hs.levels[0].leiden_assignment,
+              "leiden_assignment bit-exact", "hierarchy leiden");
+        CHECK(loaded.levels[0].member_centroids.empty(), "level-0 centroids empty",
+              "hierarchy mc0");
+        CHECK(loaded.levels[1].member_centroids.size() == 2, "level-1 centroid count",
+              "hierarchy mc1");
+        for (std::size_t i = 0; i < 2; ++i) {
+            CHECK(embeddings_approx(loaded.levels[1].member_centroids[i],
+                                    hs.levels[1].member_centroids[i]),
+                  "level-1 centroids round-trip", "hierarchy mc1b");
+        }
         // knn adjacency bit-exact (weights via bit_cast)
         for (std::size_t lvl = 0; lvl < 2; ++lvl) {
             CHECK(loaded.levels[lvl].knn_adjacency.size() == hs.levels[lvl].knn_adjacency.size(),
@@ -369,6 +393,84 @@ void run_hierarchy_state_roundtrip() {
         }
         CHECK(!threw, "legacy DB must not throw", "hierarchy legacy");
         CHECK(hs.empty(), "legacy DB hierarchy empty", "hierarchy legacy2");
+    }
+}
+
+// NEW: schema migration — an old-format hierarchy_state table (the pre-gap 3
+// columns + one row) is ALTERed in place by load_hierarchy_state; the legacy
+// row (NULL member_ids) makes it return an EMPTY HierarchyState; a subsequent
+// save_tree_with_hierarchy rewrites the new 8-column format and a second load
+// round-trips.
+void run_hierarchy_state_migration() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore sql_store(db.path);
+        // Replace the new-format table with the OLD 3-column format + one row,
+        // via a raw sqlite3 connection on the same file.
+        sqlite3 *raw = nullptr;
+        CHECK(sqlite3_open(db.path.c_str(), &raw) == SQLITE_OK, "open raw connection", "mig-open");
+        CHECK(sqlite3_exec(raw, "DROP TABLE hierarchy_state", nullptr, nullptr, nullptr) ==
+                  SQLITE_OK,
+              "drop hierarchy_state", "mig-drop");
+        const char *old_ddl =
+            "CREATE TABLE hierarchy_state(level INTEGER PRIMARY KEY, community_assignment BLOB "
+            "NOT NULL, knn_adjacency BLOB NOT NULL, height INTEGER NOT NULL)";
+        CHECK(sqlite3_exec(raw, old_ddl, nullptr, nullptr, nullptr) == SQLITE_OK,
+              "create old-format table", "mig-ddl");
+        const char *ins =
+            "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height) "
+            "VALUES(0, x'0000000000000000', x'0000000000000000', 0)";
+        CHECK(sqlite3_exec(raw, ins, nullptr, nullptr, nullptr) == SQLITE_OK,
+              "insert old-format row", "mig-row");
+        sqlite3_close(raw);
+
+        // load: ALTER applied + EMPTY state returned (legacy-row sentinel).
+        auto hs = sql_store.load_hierarchy_state();
+        CHECK(hs.empty(), "legacy rows yield empty hierarchy", "mig-empty");
+
+        // Verify ALTER added the four new columns.
+        sqlite3 *raw2 = nullptr;
+        CHECK(sqlite3_open(db.path.c_str(), &raw2) == SQLITE_OK, "open raw connection 2",
+              "mig-open2");
+        int new_cols = 0;
+        sqlite3_stmt *st = nullptr;
+        CHECK(sqlite3_prepare_v2(raw2, "PRAGMA table_info(hierarchy_state)", -1, &st, nullptr) ==
+                  SQLITE_OK,
+              "prepare pragma", "mig-pragma");
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const auto *name = sqlite3_column_text(st, 1);
+            if (name != nullptr) {
+                const std::string col(reinterpret_cast<const char *>(name));
+                if (col == "member_ids" || col == "member_centroids" || col == "parent_ids" ||
+                    col == "leiden_assignment") {
+                    ++new_cols;
+                }
+            }
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(raw2);
+        CHECK(new_cols == 4, "ALTER added the four new columns", "mig-alter");
+
+        // save_tree_with_hierarchy rewrites the new format; a second load
+        // round-trips (the store's own connection sees the migrated schema).
+        maintain::HierarchyState hs2;
+        maintain::PerLevelHierarchyState l0;
+        l0.community_assignment = {0, 0};
+        l0.knn_adjacency = {{{1, 0.5F}}, {{0, 0.5F}}};
+        l0.height = 1;
+        l0.member_ids = {0, 1};
+        l0.parent_ids = {2};
+        l0.leiden_assignment = {0, 0};
+        hs2.levels.push_back(std::move(l0));
+        sql_store.save_tree_with_hierarchy(make_tree(), hs2);
+        auto loaded = sql_store.load_hierarchy_state();
+        CHECK(loaded.levels.size() == 1, "new format persisted", "mig-roundtrip");
+        CHECK(loaded.levels[0].member_ids == hs2.levels[0].member_ids, "member_ids round-trip",
+              "mig-mids");
+        CHECK(loaded.levels[0].parent_ids == hs2.levels[0].parent_ids, "parent_ids round-trip",
+              "mig-pids");
+        CHECK(loaded.levels[0].leiden_assignment == hs2.levels[0].leiden_assignment,
+              "leiden_assignment round-trip", "mig-leiden");
     }
 }
 
@@ -602,6 +704,7 @@ int main() {
     run_round_trip_same_connection();
     run_gapped_arena_round_trip();
     run_hierarchy_state_roundtrip();
+    run_hierarchy_state_migration();
     run_durability_across_connection();
     run_empty_throws();
     run_embedding_integrity();

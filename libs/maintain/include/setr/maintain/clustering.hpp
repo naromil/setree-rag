@@ -57,5 +57,25 @@ Graph knn_graph(const std::vector<setr::core::Embedding> &embeddings, std::size_
 std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &partition,
                                             const std::vector<setr::core::Embedding> &embeddings,
                                             float resolution);
+//
+// Per-community natural sub-clustering (ADR-0017 §7 / ADR-0023 structural-gap
+// closure): runs the EXACT internal recursion of natural_subcluster on one
+// community given as an index subset, without a surrounding partition.
+//
+// @param member_indices the community's members as global indices into
+//                       `embeddings` (ascending); the induced kNN graph uses
+//                       k = member_count - 1 (complete graph on positive-sim
+//                       pairs) and Leiden recurses while it makes progress —
+//                       exactly what the internal recursion does
+// @param embeddings     the level's embeddings, indexed by `member_indices`
+// @param resolution     the Leiden modularity resolution parameter
+// @return the final pieces as ascending index groups (each piece's front() is
+//         its lowest member); the pieces are NOT renumbered — the caller merges
+//         them with the other communities' pieces and renumbers dense
+// @throws std::invalid_argument on the size/dimension contract violations above
+std::vector<std::vector<std::size_t>>
+natural_subcluster_community(const std::vector<std::size_t> &member_indices,
+                             const std::vector<setr::core::Embedding> &embeddings,
+                             float resolution);
 
 }  // namespace setr::maintain

@@ -1,6 +1,9 @@
-// incremental_rebuild tests (ADR-0023) — G1 patch parity, dirty propagation,
-// interval carry-forward, natural_subcluster, faithfulness reuse, and
-// save_tree_with_hierarchy round-trip.
+// incremental_rebuild tests (ADR-0023) — G1 patch parity (generalized
+// add/remove/replace), dirty propagation with parent preservation, interval
+// carry-forward via per-level member_ids, natural_subcluster unchanged-community
+// reuse, faithfulness reuse, oracle round-trip, patch-through-rebuild
+// equivalence, clean skip, error contracts, preservation after a single insert,
+// and incremental determinism.
 //
 // Zero-dependency harness: CHECK + g_failures + main returning failure.
 // FakeEmbedder (map overrides + FNV fallback), FakeLLM sentinel, TempDb,
@@ -134,6 +137,15 @@ struct TempDb {
 };
 int TempDb::g_serial = 0;
 
+// Bit-exact float-vector comparison (element-wise bit_cast).
+bool bit_exact_floats(const std::vector<float> &a, const std::vector<float> &b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::bit_cast<std::uint32_t>(a[i]) != std::bit_cast<std::uint32_t>(b[i])) return false;
+    }
+    return true;
+}
+
 bool graph_equal(const maintain::Graph &a, const maintain::Graph &b) {
     if (a.adj.size() != b.adj.size()) return false;
     for (std::size_t i = 0; i < a.adj.size(); ++i) {
@@ -175,24 +187,90 @@ void run_patch_parity() {
     const std::size_t k = 2;
     maintain::Graph old_g = maintain::knn_graph(old_cents, k);
 
+    // (1) add one vertex: identity-prefix mapping, last vertex new (npos)
     std::vector<core::Embedding> new_cents = old_cents;
     new_cents.push_back(make_emb({0.5F, 0.5F}));
-    std::vector<bool> changed(new_cents.size(), false);
-    changed.back() = true;
+    std::vector<std::size_t> old_pos(new_cents.size(), std::numeric_limits<std::size_t>::max());
+    for (std::size_t i = 0; i < old_cents.size(); ++i)
+        old_pos[i] = i;
 
-    maintain::Graph patched = maintain::patch_knn_graph(old_g, old_cents, new_cents, changed, k);
+    maintain::Graph patched = maintain::patch_knn_graph(old_g, old_cents, new_cents, old_pos, k);
     maintain::Graph full = maintain::knn_graph(new_cents, k);
+    CHECK(graph_equal(patched, full), "add-vertex patch must equal full recompute", "g1-add");
 
-    CHECK(graph_equal(patched, full), "patched must equal full recompute", "g1-insert");
-
-    // Second variant: one centroid changed, no new vertex
+    // (2) one centroid changed, no new vertex: identity mapping, dirty via
+    // old-centroid != new-centroid (exact float)
     std::vector<core::Embedding> mutated = old_cents;
     mutated[2] = make_emb({0.2F, 0.9F});
-    std::vector<bool> changed2(mutated.size(), false);
-    changed2[2] = true;
-    maintain::Graph patched2 = maintain::patch_knn_graph(old_g, old_cents, mutated, changed2, k);
+    std::vector<std::size_t> old_pos2(mutated.size());
+    for (std::size_t i = 0; i < mutated.size(); ++i)
+        old_pos2[i] = i;
+    maintain::Graph patched2 = maintain::patch_knn_graph(old_g, old_cents, mutated, old_pos2, k);
     maintain::Graph full2 = maintain::knn_graph(mutated, k);
     CHECK(graph_equal(patched2, full2), "mutated centroid patch must equal full", "g1-mutate");
+
+    // (3) remove one vertex: the old member is absent from the new list
+    std::vector<core::Embedding> removed = {old_cents[0], old_cents[1], old_cents[3], old_cents[4]};
+    std::vector<std::size_t> old_pos3 = {0, 1, 3, 4};
+    maintain::Graph patched3 = maintain::patch_knn_graph(old_g, old_cents, removed, old_pos3, k);
+    maintain::Graph full3 = maintain::knn_graph(removed, k);
+    CHECK(graph_equal(patched3, full3), "removal patch must equal full recompute", "g1-remove");
+
+    // (4) unchanged input: identity mapping, no dirty (carry path only)
+    std::vector<std::size_t> old_pos4(old_cents.size());
+    for (std::size_t i = 0; i < old_cents.size(); ++i)
+        old_pos4[i] = i;
+    maintain::Graph patched4 = maintain::patch_knn_graph(old_g, old_cents, old_cents, old_pos4, k);
+    maintain::Graph full4 = maintain::knn_graph(old_cents, k);
+    CHECK(graph_equal(patched4, full4), "unchanged patch must equal full recompute",
+          "g1-unchanged");
+
+    // (5) deterministic random cases: additions + removals + replacements +
+    // unchanged members mixed together (fixed seed)
+    constexpr std::size_t kDim = 8;
+    std::mt19937 rng(20260829u);
+    std::normal_distribution<double> dist(0.0, 1.0);
+    auto random_emb = [&](std::size_t dim) {
+        core::Embedding e;
+        e.values.resize(dim);
+        double sum = 0.0;
+        for (float &v : e.values) {
+            const double x = dist(rng);
+            v = static_cast<float>(x);
+            sum += x * x;
+        }
+        const double norm = std::sqrt(sum);
+        if (norm > 0.0) {
+            for (float &v : e.values)
+                v = static_cast<float>(v / norm);
+        }
+        return e;
+    };
+    for (std::size_t trial = 0; trial < 40; ++trial) {
+        const std::size_t m = 8 + (rng() % 20);
+        std::vector<core::Embedding> oc;
+        for (std::size_t i = 0; i < m; ++i)
+            oc.push_back(random_emb(kDim));
+        const maintain::Graph og = maintain::knn_graph(oc, k);
+        std::vector<core::Embedding> nc;
+        std::vector<std::size_t> op;
+        for (std::size_t i = 0; i < m; ++i) {
+            if (rng() % 3 == 0) continue;  // removed
+            core::Embedding e = oc[i];
+            if (rng() % 4 == 0) e = random_emb(kDim);  // replaced
+            nc.push_back(std::move(e));
+            op.push_back(i);
+        }
+        const std::size_t adds = rng() % 4;
+        for (std::size_t a = 0; a < adds; ++a) {
+            nc.push_back(random_emb(kDim));
+            op.push_back(std::numeric_limits<std::size_t>::max());
+        }
+        const maintain::Graph patched_r = maintain::patch_knn_graph(og, oc, nc, op, k);
+        const maintain::Graph full_r = maintain::knn_graph(nc, k);
+        CHECK(graph_equal(patched_r, full_r), "random add/remove/replace patch == full",
+              "g1-random");
+    }
 
     // Verify symmetry and sorted dest
     for (auto &lst : full.adj) {
@@ -208,22 +286,7 @@ void run_dirty_propagation() {
     const TempDb db;
     store::SqliteTreeStore sql_store(db.path);
     FakeEmbedder emb(2);
-    // Build a 3-level tree via build_tree (8*5 leaves)
     std::vector<maintain::LeafInput> leaves;
-    const std::vector<std::pair<float, float>> pts = {{1.0F, 0.0F}, {0.707F, 0.707F}};
-    for (int j = 0; j < 4; ++j) {
-        for (int l = 0; l < 2; ++l) {
-            std::string t = "g2_" + std::to_string(j) + "_" + std::to_string(l);
-            emb.overrides[t] = {pts[j % 2].first, pts[j % 2].second};
-            leaves.push_back(maintain::LeafInput{t});
-        }
-        // distinct cluster for others
-        std::string t2 = "g2b_" + std::to_string(j);
-        emb.overrides[t2] = {pts[j % 2].first, pts[j % 2].second};
-        leaves.push_back(maintain::LeafInput{t2});
-    }
-    // Need 12 leaves for some depth; simplify to 8 leaves two clusters
-    leaves.clear();
     for (int i = 0; i < 4; ++i) {
         std::string a = "a" + std::to_string(i);
         emb.overrides[a] = {1.0F, 0.0F};
@@ -235,7 +298,7 @@ void run_dirty_propagation() {
         leaves.push_back(maintain::LeafInput{b});
     }
     emb.overrides["ok"] = {0.5F, 0.5F};
-    FakeLLM llm({"ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok"});
+    FakeLLM llm({"ok", "ok", "ok"});
     maintain::BuildOptions bopts;
     bopts.k_neighbors = 4;
     bopts.resolution = 1.0F;
@@ -247,35 +310,65 @@ void run_dirty_propagation() {
     CHECK(hs.levels.size() >= 1, "at least one level", "g2-levels");
     CHECK(hs.levels[0].community_assignment.size() == 8, "L0 assignment size == leaf count",
           "g2-size");
+    CHECK(hs.levels[0].member_ids.size() == 8, "L0 member_ids == leaf count", "g2-mids");
 
-    // Insert a new leaf under existing cluster via incremental_rebuild
-    // Add leaf directly to tree (simulates insert_leaf mutation)
+    // The b-cluster parent at level 1: the parent whose children are the b
+    // leaves. With preservation it must keep its arena id, text and child_ids.
+    core::NodeId p_b = std::numeric_limits<core::NodeId>::max();
+    for (const core::NodeId id : hs.levels[1].member_ids) {
+        const core::Node &n = tree.node(id);
+        if (!n.is_leaf && n.child_ids.size() == 4 &&
+            tree.node(n.child_ids.front()).text.rfind("b", 0) == 0) {
+            p_b = id;
+        }
+    }
+    CHECK(p_b != std::numeric_limits<core::NodeId>::max(), "found the b-cluster parent", "g2-pb");
+    const std::string p_b_text = tree.node(p_b).text;
+    const std::vector<core::NodeId> p_b_children = tree.node(p_b).child_ids;
+
+    // Insert a new leaf under the a-cluster (reachable via the root).
     core::Node nl;
     nl.text = "new_leaf_g2";
     nl.is_leaf = true;
     nl.own_embedding = make_emb({1.0F, 0.0F});
     core::NodeId new_id = tree.add_node(std::move(nl));
-    // Attach to root so collect_all_ids (DFS from root) finds it — rebuild uses reachable
-    // leaf set, not arena size.
     tree.node(tree.root()).child_ids.push_back(new_id);
+    const std::size_t size_before = tree.size();
 
     maintain::MaintainOptions mopts;
     mopts.k_neighbors = 4;
     mopts.resolution = 1.0F;
     mopts.faithfulness_threshold = 60;
     auto res = maintain::incremental_rebuild(tree, hs, emb, mopts, 2);
-    CHECK(res.levels_rebuilt >= 1, "Level 0 dirty propagates -> at least 1 level rebuilt",
+    // Always-upward cascade: level 0 dirty -> every level down to the root is
+    // reclustered (levels_rebuilt == hierarchy level count - 1, excluding the
+    // recorded root level).
+    CHECK(res.levels_rebuilt == hs.levels.size() - 1, "Level 0 dirty propagates to every level",
           "g2-dirty");
-    CHECK(!res.dirty_levels.empty(), "dirty_levels non-empty when rebuilt", "g2-dirty2");
+    CHECK(res.dirty_levels.size() == res.levels_rebuilt,
+          "dirty_levels has one member list per reclustered level", "g2-dirty2");
     CHECK(!res.dirty_levels.empty() && !res.dirty_levels[0].empty(), "dirty includes L0",
           "g2-dirty-l0");
-    if (hs.levels.size() > 1) {
-        CHECK(res.dirty_levels.size() > 1 && !res.dirty_levels[1].empty(), "dirty includes L1",
-              "g2-dirty-l1");
+    if (res.dirty_levels.size() > 1) {
+        CHECK(!res.dirty_levels[1].empty(), "dirty includes L1", "g2-dirty-l1");
     }
     CHECK(hs.levels[0].community_assignment.size() == 9, "L0 size ==9 after insert", "g2-grew");
     CHECK(hs.levels[0].knn_adjacency.size() == hs.levels[0].community_assignment.size(),
           "knn_adjacency tracks member count", "g2-adj");
+    CHECK(hs.levels[0].member_ids.size() == 9, "L0 member_ids == 9", "g2-mids2");
+
+    // Preservation: the untouched b-cluster parent keeps its arena id, text and
+    // child_ids; only the affected a-cluster produces a new parent (plus the
+    // new root from the degenerate guard).
+    CHECK(std::find(hs.levels[1].member_ids.begin(), hs.levels[1].member_ids.end(), p_b) !=
+              hs.levels[1].member_ids.end(),
+          "unchanged community's parent preserved (same arena id)", "g2-pres-id");
+    CHECK(tree.node(p_b).text == p_b_text, "preserved parent text unchanged", "g2-pres-text");
+    CHECK(tree.node(p_b).child_ids == p_b_children, "preserved parent children unchanged",
+          "g2-pres-children");
+    CHECK(res.parents_created + res.wrappers_created <= 2,
+          "single insert: at most 2 new parents across all levels", "g2-new-parents");
+    CHECK(tree.size() == size_before + 2, "one new level-0 parent + one new root", "g2-growth");
 }
 
 // -----------------------------------------------------------------------------------
@@ -329,6 +422,30 @@ void run_interval_carry() {
     CHECK(hs.levels.size() >= 2, "multilevel hierarchy at least 2 levels", "g3-hs");
     // Height 0 singleton s1 should be present at L0 and carried; verify L0 has 21 members
     CHECK(hs.levels[0].community_assignment.size() == 21, "L0 size 21 leaves", "g3-l0");
+    CHECK(hs.levels[0].member_ids.size() == 21, "L0 member_ids == 21 leaves", "g3-l0m");
+    // Interval carry-forward: the carried singleton s1 appears in the member_ids
+    // of consecutive levels (0..last real level) and is ABSENT from the final
+    // root level's member_ids (= {root}) — it joined the degenerate root's
+    // plural community there (wrapped, so it is no longer a level member).
+    core::NodeId s1_id = std::numeric_limits<core::NodeId>::max();
+    for (const core::NodeId id : hs.levels[0].member_ids) {
+        if (res.tree.node(id).text == "s1") s1_id = id;
+    }
+    CHECK(s1_id != std::numeric_limits<core::NodeId>::max(), "found s1 in level-0 member_ids",
+          "g3-s1id");
+    std::size_t carry_levels = 0;
+    for (std::size_t lvl = 0; lvl < hs.levels.size(); ++lvl) {
+        const auto &mids = hs.levels[lvl].member_ids;
+        const bool present = std::find(mids.begin(), mids.end(), s1_id) != mids.end();
+        if (lvl + 1 < hs.levels.size()) {
+            CHECK(present, "carried singleton present in consecutive level member_ids", "g3-carry");
+            if (present) ++carry_levels;
+        } else {
+            CHECK(!present, "carried singleton absent from the root level member_ids",
+                  "g3-carry-root");
+        }
+    }
+    CHECK(carry_levels >= 2, "carried through at least two consecutive levels", "g3-carry2");
     // Verify wrapper exists and height bookkeeping
     bool has_wrapper = false;
     for (std::size_t i = 0; i < res.tree.size(); ++i) {
@@ -394,6 +511,95 @@ void run_natural_subcluster() {
     auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
     // Two clusters -> two level-1 parents + root
     CHECK(built.tree.size() == 9, "6 leaves + 2 parents + root == 9", "g4-build");
+
+    // natural_subcluster_community: the public per-community helper runs the
+    // EXACT internal recursion on an index subset — flat for a coherent
+    // community, split for a mixed one.
+    {
+        std::vector<core::Embedding> comm_cents;
+        for (int i = 0; i < 3; ++i)
+            comm_cents.push_back(make_emb({1.0F, 0.0F}));
+        for (int i = 0; i < 3; ++i)
+            comm_cents.push_back(make_emb({0.0F, 1.0F}));
+        auto flat = maintain::natural_subcluster_community({0, 1, 2}, comm_cents, 1.0F);
+        CHECK(flat.size() == 1 && flat[0] == (std::vector<std::size_t>{0, 1, 2}),
+              "per-community helper keeps a coherent community flat", "g4-community");
+        auto split = maintain::natural_subcluster_community({0, 1, 2, 3, 4, 5}, comm_cents, 1.0F);
+        CHECK(split.size() == 2 && split[0] == (std::vector<std::size_t>{0, 1, 2}) &&
+                  split[1] == (std::vector<std::size_t>{3, 4, 5}),
+              "per-community helper splits an orthogonal pair", "g4-community2");
+    }
+
+    // Unchanged-community reuse through incremental_rebuild: insert one leaf
+    // into the a-cluster; the untouched b-cluster members keep their EXACT old
+    // final-partition values (identical assignment on the untouched community)
+    // and their parent arena node.
+    {
+        const TempDb db2;
+        store::SqliteTreeStore sql_store2(db2.path);
+        FakeEmbedder emb2(2);
+        std::vector<maintain::LeafInput> leaves2;
+        for (int i = 0; i < 6; ++i) {
+            std::string t = "ra" + std::to_string(i);
+            emb2.overrides[t] = {1.0F, 0.0F};
+            leaves2.push_back(maintain::LeafInput{t});
+        }
+        for (int i = 0; i < 6; ++i) {
+            std::string t = "rb" + std::to_string(i);
+            emb2.overrides[t] = {0.0F, 1.0F};
+            leaves2.push_back(maintain::LeafInput{t});
+        }
+        emb2.overrides["ok"] = {0.5F, 0.5F};
+        FakeLLM llm2({"ok", "ok", "ok"});
+        maintain::BuildOptions bopts2;
+        bopts2.k_neighbors = 6;
+        bopts2.resolution = 1.0F;
+        bopts2.max_concurrency = 1;
+        auto built2 = maintain::build_tree(leaves2, emb2, llm2, sql_store2, bopts2);
+        core::Tree tree2 = built2.tree;
+        maintain::HierarchyState hs2 = sql_store2.load_hierarchy_state();
+        const maintain::HierarchyState old_hs = hs2;
+        // Level-1 members = [P_A, P_B]; find P_B (the b-cluster parent).
+        core::NodeId p_b2 = std::numeric_limits<core::NodeId>::max();
+        for (const core::NodeId id : old_hs.levels[1].member_ids) {
+            if (!tree2.node(id).is_leaf && tree2.node(id).child_ids.size() == 6 &&
+                tree2.node(tree2.node(id).child_ids.front()).text.rfind("rb", 0) == 0) {
+                p_b2 = id;
+            }
+        }
+        CHECK(p_b2 != std::numeric_limits<core::NodeId>::max(), "found b-cluster parent", "g4-pb");
+        // Insert one a-cluster leaf.
+        core::Node nl2;
+        nl2.text = "ra_new";
+        nl2.is_leaf = true;
+        nl2.own_embedding = make_emb({1.0F, 0.0F});
+        tree2.add_node(std::move(nl2));
+        tree2.node(tree2.root()).child_ids.push_back(tree2.size() - 1);
+        maintain::MaintainOptions mopts2;
+        mopts2.k_neighbors = 6;
+        mopts2.resolution = 1.0F;
+        (void)maintain::incremental_rebuild(tree2, hs2, emb2, mopts2, 2);
+        // The untouched community's final_part values are identical to before.
+        const std::vector<std::size_t> &old_comm = old_hs.levels[0].community_assignment;
+        const std::vector<std::size_t> &new_comm = hs2.levels[0].community_assignment;
+        const std::vector<core::NodeId> &old_mids = old_hs.levels[0].member_ids;
+        const std::vector<core::NodeId> &new_mids = hs2.levels[0].member_ids;
+        bool b_unchanged = true;
+        for (std::size_t p = 0; p < old_mids.size(); ++p) {
+            if (tree2.node(old_mids[p]).text.rfind("rb", 0) != 0) continue;
+            const auto it = std::find(new_mids.begin(), new_mids.end(), old_mids[p]);
+            if (it == new_mids.end()) {
+                b_unchanged = false;
+                break;
+            }
+            const std::size_t q = static_cast<std::size_t>(it - new_mids.begin());
+            if (old_comm[p] != new_comm[q]) b_unchanged = false;
+        }
+        CHECK(b_unchanged, "untouched community's final_part identical", "g4-reuse");
+        CHECK(std::find(hs2.levels[1].member_ids.begin(), hs2.levels[1].member_ids.end(), p_b2) !=
+                  hs2.levels[1].member_ids.end(),
+              "untouched community's parent arena node preserved", "g4-reuse-parent");
+    }
 }
 
 // -----------------------------------------------------------------------------------
@@ -473,8 +679,11 @@ void run_faithfulness_reuse() {
           "parents+wrappers coherent with tree size", "g5-coherent");
     CHECK(res.reused_nodes + res.empty_nodes <= res.parents_created,
           "reused+empty <= parents_created", "g5-counts");
-    // At threshold 60, some parents likely Empty or reused depending on faith; ensure counts
-    // non-negative
+    // Every NEW non-wrapper parent goes through the faithfulness gate exactly
+    // once: reused + empty == parents_created. Preserved parents are NOT new,
+    // so they are not counted in either stat (nor in parents_created).
+    CHECK(res.reused_nodes + res.empty_nodes == res.parents_created,
+          "every new parent is reused or empty (preserved parents uncounted)", "g5-gate-cover");
     CHECK(res.empty_nodes + res.reused_nodes <= res.parents_created + res.wrappers_created,
           "empty+reused bounded", "g5-bounded");
     CHECK(res.reused_nodes >= 1 || res.empty_nodes >= 1,
@@ -514,10 +723,19 @@ void run_hierarchy_roundtrip() {
         l0.community_assignment = {0, 0, 1, 1};
         l0.knn_adjacency = {{{1, 0.9F}}, {{0, 0.9F}}, {{3, 0.8F}}, {{2, 0.8F}}};
         l0.height = 0;
+        // New per-level incremental fields (ADR-0023 structural-gap closure):
+        // level 0's member_centroids stay EMPTY (derived from the tree).
+        l0.member_ids = {1, 2, 3, 4};
+        l0.parent_ids = {5, 6};  // the level-1 members
+        l0.leiden_assignment = {0, 0, 1, 1};
         maintain::PerLevelHierarchyState l1;
         l1.community_assignment = {0, 0};
         l1.knn_adjacency = {{{1, 0.5F}}, {{0, 0.5F}}};
         l1.height = 1;
+        l1.member_ids = {5, 6};
+        l1.parent_ids = {0};  // the final root level = {root}
+        l1.leiden_assignment = {0, 0};
+        l1.member_centroids = {make_emb({0.3F, 0.1F}), make_emb({0.2F, 0.4F})};
         hs.levels.push_back(std::move(l0));
         hs.levels.push_back(std::move(l1));
 
@@ -527,6 +745,21 @@ void run_hierarchy_roundtrip() {
         CHECK(loaded_hs.levels.size() == 2, "roundtrip levels size 2", "g6-size");
         CHECK(loaded_hs.levels[0].community_assignment == hs.levels[0].community_assignment,
               "community_assignment bit-exact", "g6-comm");
+        CHECK(loaded_hs.levels[0].member_ids == hs.levels[0].member_ids, "member_ids bit-exact",
+              "g6-mids");
+        CHECK(loaded_hs.levels[0].parent_ids == hs.levels[0].parent_ids, "parent_ids bit-exact",
+              "g6-pids");
+        CHECK(loaded_hs.levels[0].leiden_assignment == hs.levels[0].leiden_assignment,
+              "leiden_assignment bit-exact", "g6-leiden");
+        CHECK(loaded_hs.levels[0].member_centroids.empty(), "level-0 member_centroids stay empty",
+              "g6-mc0");
+        CHECK(loaded_hs.levels[1].member_centroids.size() == hs.levels[1].member_centroids.size(),
+              "level-1 member_centroids size", "g6-mc1");
+        for (std::size_t i = 0; i < hs.levels[1].member_centroids.size(); ++i) {
+            CHECK(bit_exact_floats(loaded_hs.levels[1].member_centroids[i].values,
+                                   hs.levels[1].member_centroids[i].values),
+                  "level-1 member_centroids bit-exact", "g6-mc1b");
+        }
         CHECK(loaded_hs.levels[0].knn_adjacency.size() == hs.levels[0].knn_adjacency.size(),
               "adj size", "g6-adj");
         for (std::size_t i = 0; i < hs.levels[0].knn_adjacency.size(); ++i) {
@@ -622,12 +855,12 @@ void run_multi_dirty_patch_identity() {
         // (a) suffix append: dirty = {n-3, n-2, n-1} (the last three are new).
         {
             std::vector<core::Embedding> old_cents(full.begin(), full.end() - 3);
-            std::vector<bool> dirty(n, false);
-            for (std::size_t i = n - 3; i < n; ++i)
-                dirty[i] = true;
+            std::vector<std::size_t> old_pos(n, std::numeric_limits<std::size_t>::max());
+            for (std::size_t i = 0; i < n - 3; ++i)
+                old_pos[i] = i;
             const maintain::Graph old_g = maintain::knn_graph(old_cents, k);
             const maintain::Graph patched =
-                maintain::patch_knn_graph(old_g, old_cents, full, dirty, k);
+                maintain::patch_knn_graph(old_g, old_cents, full, old_pos, k);
             const maintain::Graph full_g = maintain::knn_graph(full, k);
             CHECK(graphs_match_within_tol(patched, full_g),
                   "suffix dirty set patch must equal full knn_graph", "g7-multi-suffix");
@@ -648,36 +881,66 @@ void run_multi_dirty_patch_identity() {
             };
             old_cents[1] = perturb(old_cents[1]);
             old_cents[n / 2] = perturb(old_cents[n / 2]);
-            std::vector<bool> dirty(n, false);
-            dirty[1] = true;
-            dirty[n / 2] = true;
-            dirty[n - 1] = true;
+            std::vector<std::size_t> old_pos(n);
+            for (std::size_t i = 0; i < n; ++i)
+                old_pos[i] = i;
+            old_pos[n - 1] = std::numeric_limits<std::size_t>::max();
             const maintain::Graph old_g = maintain::knn_graph(old_cents, k);
             const maintain::Graph patched =
-                maintain::patch_knn_graph(old_g, old_cents, full, dirty, k);
+                maintain::patch_knn_graph(old_g, old_cents, full, old_pos, k);
             const maintain::Graph full_g = maintain::knn_graph(full, k);
             CHECK(graphs_match_within_tol(patched, full_g),
                   "spread dirty set patch must equal full knn_graph", "g7-multi-spread");
+        }
+        // (c) removal: two old vertices absent from the new list (their old
+        // neighbors must be recomputed via the removed-neighbor rule).
+        {
+            std::vector<core::Embedding> removed;
+            std::vector<std::size_t> old_pos;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i == 2 || i == n / 2) continue;
+                removed.push_back(full[i]);
+                old_pos.push_back(i);
+            }
+            const maintain::Graph old_g = maintain::knn_graph(full, k);
+            const maintain::Graph patched =
+                maintain::patch_knn_graph(old_g, full, removed, old_pos, k);
+            const maintain::Graph full_g = maintain::knn_graph(removed, k);
+            CHECK(graphs_match_within_tol(patched, full_g),
+                  "removal patch must equal full knn_graph", "g7-multi-remove");
+        }
+        // (d) unchanged: identity mapping, no dirty at all (carry path only).
+        {
+            std::vector<std::size_t> old_pos(n);
+            for (std::size_t i = 0; i < n; ++i)
+                old_pos[i] = i;
+            const maintain::Graph old_g = maintain::knn_graph(full, k);
+            const maintain::Graph patched =
+                maintain::patch_knn_graph(old_g, full, full, old_pos, k);
+            const maintain::Graph full_g = maintain::knn_graph(full, k);
+            CHECK(graphs_match_within_tol(patched, full_g),
+                  "unchanged patch must equal full knn_graph", "g7-multi-unchanged");
         }
     }
 }
 
 // -----------------------------------------------------------------------------------
 // G8 patch-through-rebuild equivalence: inserting leaves through the incremental
-// path (insert_leaf -> full rebuild -> 3 more inserts -> seeded rebuild) must
-// produce the same reachable structure (per-node text + child_ids, canonicalized
-// by text since arena ids differ) as a fresh tree with all leaves inserted and a
-// single full rebuild.
+// path (insert_leaf -> full rebuild with EMPTY oracle -> 3 more inserts -> G1
+// patched per-level rebuild) must produce the same reachable structure (per-node
+// text + child_ids, canonicalized by text since arena ids differ) as a fresh tree
+// with all leaves inserted and a single full rebuild — i.e. incremental_rebuild
+// with an EMPTY oracle is bit-identical to the full cluster_hierarchy path, and
+// the patched incremental path reproduces it exactly.
 //
-// K = 100 (deviation from the 25-40 suggestion, see below): the ADR-0023 D4 seed
-// gate only fires when new_leaves <= max(1, leaves/32); with 3 inserts that needs
-// leaves.size() >= 96, so K = 100 makes the second rebuild genuinely seeded.
-// Leaf "p0" is placed on the unit x-axis and every other leaf in the orthogonal
-// 7-dim subspace, so the reuse gate's candidates (root 0 emb = p0's embedding,
-// and later the first rebuild's parents, all of whose centroids stay in the
-// subspace) have cosine 0 vs every parent centroid — nothing is ever reused and
-// every internal text is "" in both arms, making the text-canonicalized
-// comparison exact.
+// K = 100: the G1 patch gate only fires when affected_count <= max(1, leaves/32);
+// with 3 inserts that needs leaves.size() >= 96, so K = 100 makes the second
+// rebuild genuinely patched. Leaf "p0" is placed on the unit x-axis and every
+// other leaf in the orthogonal 7-dim subspace, so the reuse gate's candidates
+// (root 0 emb = p0's embedding, and later the first rebuild's parents, all of
+// whose centroids stay in the subspace) have cosine 0 vs every parent centroid —
+// nothing is ever reused and every internal text is "" in both arms, making the
+// text-canonicalized comparison exact.
 // -----------------------------------------------------------------------------------
 core::Embedding unit_axis_emb(std::size_t dim, std::size_t axis) {
     core::Embedding e;
@@ -762,8 +1025,6 @@ void run_patch_through_rebuild_equivalence() {
         const maintain::IncrementalRebuildResult r1 =
             maintain::incremental_rebuild(tree, hs, emb, mopts, kDim);
         CHECK(r1.levels_rebuilt >= 1, "first rebuild (empty hierarchy -> full) runs", "g8-r1");
-        core::compute_fidelity_loss(tree, kDim);
-        core::compute_subtree_depths(tree);
         CHECK(hs.levels[0].knn_adjacency.size() == kBase, "hierarchy level-0 covers the K leaves",
               "g8-hs0");
         for (std::size_t i = 0; i < kExtra; ++i) {
@@ -771,14 +1032,13 @@ void run_patch_through_rebuild_equivalence() {
             add_override(emb, t, kBase + i);
             (void)maintain::insert_leaf(tree, emb, sql_store, t, maintain::InsertOptions{});
         }
-        // Seed gate: old_count = kBase, new_leaves = 3 <= max(1, 103/32 = 3).
+        // G1 patch gate: affected_count = 3 <= max(1, 103/32 = 3), so level 0
+        // (and, per-level, every dirty level above) is patched incrementally.
         const maintain::IncrementalRebuildResult r2 =
             maintain::incremental_rebuild(tree, hs, emb, mopts, kDim);
-        CHECK(r2.levels_rebuilt >= 1, "second rebuild runs (seeded path)", "g8-r2");
+        CHECK(r2.levels_rebuilt >= 1, "second rebuild runs (patched path)", "g8-r2");
         CHECK(hs.levels[0].knn_adjacency.size() == kBase + kExtra,
-              "hierarchy level-0 covers all leaves after the seeded rebuild", "g8-hs1");
-        core::compute_fidelity_loss(tree, kDim);
-        core::compute_subtree_depths(tree);
+              "hierarchy level-0 covers all leaves after the patched rebuild", "g8-hs1");
         inc_canon = canonical_text_tree(tree);
     }
 
@@ -803,10 +1063,8 @@ void run_patch_through_rebuild_equivalence() {
         const maintain::IncrementalRebuildResult rc =
             maintain::incremental_rebuild(tree2, hs2, emb2, mopts2, kDim);
         CHECK(rc.levels_rebuilt >= 1, "control single rebuild runs", "g8-ctrl");
-        core::compute_fidelity_loss(tree2, kDim);
-        core::compute_subtree_depths(tree2);
         CHECK(canonical_text_tree(tree2) == inc_canon,
-              "seeded incremental rebuild == full rebuild (identical reachable structure)",
+              "patched incremental rebuild == full rebuild (identical reachable structure)",
               "g8-struct");
     }
 }
@@ -895,6 +1153,237 @@ void run_error_contracts() {
         threw = true;
     }
     CHECK(threw, "resolution 0 must throw invalid_argument", "err-res");
+
+    // patch_knn_graph: old_pos_of_new size mismatch falls back to a full
+    // recompute (contract violation handled without a throw, bit-identical).
+    {
+        std::vector<core::Embedding> cents = {make_emb({1.0F, 0.0F}), make_emb({0.0F, 1.0F}),
+                                              make_emb({0.5F, 0.5F})};
+        const maintain::Graph og = maintain::knn_graph({cents[0], cents[1]}, 2);
+        std::vector<std::size_t> bad = {0, 1};  // wrong size vs 3 new vertices
+        bool threw2 = false;
+        maintain::Graph g;
+        try {
+            g = maintain::patch_knn_graph(og, {cents[0], cents[1]}, cents, bad, 2);
+        } catch (...) {
+            threw2 = true;
+        }
+        CHECK(!threw2 && graph_equal(g, maintain::knn_graph(cents, 2)),
+              "old_pos size mismatch falls back to full knn_graph", "err-patch-size");
+    }
+
+    // incremental_rebuild with an INVALID old oracle record (member_ids set but
+    // community_assignment misaligned) must not crash: the record is treated as
+    // absent and the level is fully reclustered.
+    {
+        const TempDb db;
+        store::SqliteTreeStore sql_store(db.path);
+        FakeEmbedder emb3(2);
+        for (int i = 0; i < 4; ++i) {
+            std::string t2 = "ea" + std::to_string(i);
+            emb3.overrides[t2] = {1.0F, 0.0F};
+        }
+        for (int i = 0; i < 4; ++i) {
+            std::string t2 = "eb" + std::to_string(i);
+            emb3.overrides[t2] = {0.0F, 1.0F};
+        }
+        emb3.overrides["ok"] = {0.5F, 0.5F};
+        FakeLLM llm3({"ok", "ok", "ok"});
+        maintain::BuildOptions bopts3;
+        bopts3.k_neighbors = 4;
+        auto built3 = maintain::build_tree(
+            std::vector<maintain::LeafInput>{
+                {"ea0"}, {"ea1"}, {"ea2"}, {"ea3"}, {"eb0"}, {"eb1"}, {"eb2"}, {"eb3"}},
+            emb3, llm3, sql_store, bopts3);
+        core::Tree tree3 = built3.tree;
+        maintain::HierarchyState hs3 = sql_store.load_hierarchy_state();
+        // Corrupt the record: member_ids unchanged but assignment misaligned.
+        hs3.levels[0].community_assignment.resize(3);
+        // The member set differs from the old member_ids only if a leaf changed;
+        // a stale hierarchy next to a grown tree exercises the invalid-record
+        // path (valid_record rejects the misaligned assignment).
+        core::Node extra;
+        extra.text = "extra";
+        extra.is_leaf = true;
+        extra.own_embedding = make_emb({1.0F, 0.0F});
+        tree3.add_node(std::move(extra));
+        tree3.node(tree3.root()).child_ids.push_back(tree3.size() - 1);
+        maintain::MaintainOptions mopts3;
+        mopts3.k_neighbors = 4;
+        bool threw3 = false;
+        maintain::IncrementalRebuildResult res3;
+        try {
+            res3 = maintain::incremental_rebuild(tree3, hs3, emb3, mopts3, 2);
+        } catch (...) {
+            threw3 = true;
+        }
+        CHECK(!threw3 && res3.levels_rebuilt >= 1,
+              "invalid old record -> full recluster without a crash", "err-old-invalid");
+    }
+}
+
+// -----------------------------------------------------------------------------------
+// G11 preservation after a single insert (ADR-0023 structural-gap closure): one
+// new leaf into the a-cluster preserves the untouched b-cluster's parent arena
+// node (id, text, child_ids) and creates exactly one new level-0 parent plus
+// the new root.
+// -----------------------------------------------------------------------------------
+void run_preservation_after_single_insert() {
+    const TempDb db;
+    store::SqliteTreeStore sql_store(db.path);
+    FakeEmbedder emb(2);
+    std::vector<maintain::LeafInput> leaves;
+    for (int i = 0; i < 4; ++i) {
+        std::string t = "pa" + std::to_string(i);
+        emb.overrides[t] = {1.0F, 0.0F};
+        leaves.push_back(maintain::LeafInput{t});
+    }
+    for (int i = 0; i < 4; ++i) {
+        std::string t = "pb" + std::to_string(i);
+        emb.overrides[t] = {0.0F, 1.0F};
+        leaves.push_back(maintain::LeafInput{t});
+    }
+    emb.overrides["ok"] = {0.5F, 0.5F};
+    FakeLLM llm({"ok", "ok", "ok"});
+    maintain::BuildOptions bopts;
+    bopts.k_neighbors = 4;
+    bopts.resolution = 1.0F;
+    bopts.max_concurrency = 1;
+    auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
+    core::Tree tree = built.tree;
+    maintain::HierarchyState hs = sql_store.load_hierarchy_state();
+    const maintain::HierarchyState old_hs = hs;
+    // Level-1 members = [P_A, P_B]; identify P_B (children are the b leaves).
+    core::NodeId p_b = std::numeric_limits<core::NodeId>::max();
+    for (const core::NodeId id : old_hs.levels[1].member_ids) {
+        const core::Node &n = tree.node(id);
+        if (!n.is_leaf && n.child_ids.size() == 4 &&
+            tree.node(n.child_ids.front()).text.rfind("pb", 0) == 0) {
+            p_b = id;
+        }
+    }
+    CHECK(p_b != std::numeric_limits<core::NodeId>::max(), "found the b-cluster parent", "pres-pb");
+    const std::string p_b_text = tree.node(p_b).text;
+    const std::vector<core::NodeId> p_b_children = tree.node(p_b).child_ids;
+    // Insert one a-cluster leaf.
+    core::Node nl;
+    nl.text = "pa_new";
+    nl.is_leaf = true;
+    nl.own_embedding = make_emb({1.0F, 0.0F});
+    tree.add_node(std::move(nl));
+    tree.node(tree.root()).child_ids.push_back(tree.size() - 1);
+    const std::size_t size_before = tree.size();
+    maintain::MaintainOptions mopts;
+    mopts.k_neighbors = 4;
+    mopts.resolution = 1.0F;
+    mopts.faithfulness_threshold = 60;
+    auto res = maintain::incremental_rebuild(tree, hs, emb, mopts, 2);
+    // The untouched community's parent is preserved: same arena id, same text,
+    // same child_ids — no recreation, no LLM work.
+    CHECK(std::find(hs.levels[1].member_ids.begin(), hs.levels[1].member_ids.end(), p_b) !=
+              hs.levels[1].member_ids.end(),
+          "preserved parent keeps its arena id", "pres-id");
+    CHECK(tree.node(p_b).text == p_b_text, "preserved parent text unchanged", "pres-text");
+    CHECK(tree.node(p_b).child_ids == p_b_children, "preserved parent children unchanged",
+          "pres-children");
+    // Exactly one new level-0 parent (the grown a-cluster) + one new root.
+    CHECK(res.parents_created + res.wrappers_created == 2,
+          "single insert creates one new parent + one new root", "pres-new");
+    CHECK(tree.size() == size_before + 2, "arena grows by exactly 2", "pres-size");
+    // The untouched community's final partition values are identical.
+    bool b_unchanged = true;
+    for (std::size_t p = 0; p < old_hs.levels[0].member_ids.size(); ++p) {
+        if (tree.node(old_hs.levels[0].member_ids[p]).text.rfind("pb", 0) != 0) continue;
+        const auto it = std::find(hs.levels[0].member_ids.begin(), hs.levels[0].member_ids.end(),
+                                  old_hs.levels[0].member_ids[p]);
+        if (it == hs.levels[0].member_ids.end()) {
+            b_unchanged = false;
+            break;
+        }
+        const std::size_t q = static_cast<std::size_t>(it - hs.levels[0].member_ids.begin());
+        if (old_hs.levels[0].community_assignment[p] != hs.levels[0].community_assignment[q]) {
+            b_unchanged = false;
+        }
+    }
+    CHECK(b_unchanged, "untouched community's final_part identical", "pres-assign");
+    // Preserved parents are not new: they are absent from the new-internal stats.
+    CHECK(res.reused_nodes + res.empty_nodes == res.parents_created,
+          "reuse gate covers only the newly created parents", "pres-gate");
+}
+
+// -----------------------------------------------------------------------------------
+// G12 determinism of the incremental path: running incremental_rebuild twice on
+// identical (tree, oracle) inputs produces identical trees AND identical oracles
+// (member lists, assignments, parents, Leiden, centroids, adjacency, heights).
+// -----------------------------------------------------------------------------------
+void run_determinism_incremental() {
+    const auto build_base = []() {
+        const TempDb db;
+        store::SqliteTreeStore sql_store(db.path);
+        FakeEmbedder emb(2);
+        for (int i = 0; i < 4; ++i) {
+            std::string t = "da" + std::to_string(i);
+            emb.overrides[t] = {1.0F, 0.0F};
+        }
+        for (int i = 0; i < 4; ++i) {
+            std::string t = "db" + std::to_string(i);
+            emb.overrides[t] = {0.0F, 1.0F};
+        }
+        emb.overrides["ok"] = {0.5F, 0.5F};
+        FakeLLM llm({"ok", "ok", "ok"});
+        maintain::BuildOptions bopts;
+        bopts.k_neighbors = 4;
+        bopts.resolution = 1.0F;
+        bopts.max_concurrency = 1;
+        auto built = maintain::build_tree(
+            std::vector<maintain::LeafInput>{
+                {"da0"}, {"da1"}, {"da2"}, {"da3"}, {"db0"}, {"db1"}, {"db2"}, {"db3"}},
+            emb, llm, sql_store, bopts);
+        return std::make_pair(built.tree, sql_store.load_hierarchy_state());
+    };
+    const auto [tree_a0, hs_a0] = build_base();
+    const auto [tree_b0, hs_b0] = build_base();
+    // Copyable, identical inputs (same arena ids, same oracle).
+    core::Tree tree_a = tree_a0;
+    core::Tree tree_b = tree_b0;
+    maintain::HierarchyState hs_a = hs_a0;
+    maintain::HierarchyState hs_b = hs_b0;
+    const auto insert = [](core::Tree &tree) {
+        core::Node nl;
+        nl.text = "d_new";
+        nl.is_leaf = true;
+        nl.own_embedding = make_emb({1.0F, 0.0F});
+        tree.add_node(std::move(nl));
+        tree.node(tree.root()).child_ids.push_back(tree.size() - 1);
+    };
+    insert(tree_a);
+    insert(tree_b);
+    FakeEmbedder emb(2);
+    maintain::MaintainOptions mopts;
+    mopts.k_neighbors = 4;
+    mopts.resolution = 1.0F;
+    mopts.faithfulness_threshold = 60;
+    (void)maintain::incremental_rebuild(tree_a, hs_a, emb, mopts, 2);
+    (void)maintain::incremental_rebuild(tree_b, hs_b, emb, mopts, 2);
+    CHECK(snapshot_tree(tree_a) == snapshot_tree(tree_b), "deterministic tree", "det-tree");
+    CHECK(hs_a.levels.size() == hs_b.levels.size(), "deterministic level count", "det-levels");
+    for (std::size_t lvl = 0; lvl < hs_a.levels.size(); ++lvl) {
+        const auto &a = hs_a.levels[lvl];
+        const auto &b = hs_b.levels[lvl];
+        CHECK(a.member_ids == b.member_ids, "deterministic member_ids", "det-mids");
+        CHECK(a.parent_ids == b.parent_ids, "deterministic parent_ids", "det-pids");
+        CHECK(a.community_assignment == b.community_assignment, "deterministic assignment",
+              "det-comm");
+        CHECK(a.leiden_assignment == b.leiden_assignment, "deterministic leiden", "det-leiden");
+        CHECK(a.height == b.height, "deterministic height", "det-height");
+        CHECK(a.member_centroids.size() == b.member_centroids.size(),
+              "deterministic centroid count", "det-mc");
+        for (std::size_t i = 0; i < a.member_centroids.size(); ++i) {
+            CHECK(bit_exact_floats(a.member_centroids[i].values, b.member_centroids[i].values),
+                  "deterministic member_centroids", "det-mcb");
+        }
+        CHECK(a.knn_adjacency == b.knn_adjacency, "deterministic knn_adjacency", "det-adj");
+    }
 }
 
 }  // namespace
@@ -910,6 +1399,8 @@ int main() {
     run_patch_through_rebuild_equivalence();
     run_clean_skip();
     run_error_contracts();
+    run_preservation_after_single_insert();
+    run_determinism_incremental();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-incremental-rebuild-test: ALL CHECKS PASSED\n");

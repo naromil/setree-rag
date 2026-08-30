@@ -42,8 +42,11 @@ struct InsertOptions {
 // (oracle-driven maintenance assumes the global rule). The
 // operation DP-propagates fidelity/loss to the root (PD1, via the canonical
 // Subtree-scope `core::compute_subtree_fidelity_loss` along the affected path
-// [accepting_parent..root]), recomputes `compute_subtree_depths`, and persists the
-// mutated tree through `store` (R2-a). It does NOT restructure or re-summarize:
+// [accepting_parent..root]), and persists the mutated tree through `store`
+// (R2-a). subtree_depth is NOT recomputed: inserts add leaves only (depth 0 by
+// default), so existing nodes' depths are unchanged (ADR-0023 structural-gap
+// closure — depths are set at creation everywhere). It does NOT restructure or
+// re-summarize:
 // structure is owned by the maintenance pass, whose incremental rebuild (ADR-0023)
 // reclusters dirty Clustering Levels against the persisted HierarchyState oracle —
 // this insert dirties the leaf level and, via always-upward propagation, every

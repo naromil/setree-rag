@@ -241,4 +241,32 @@ std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &part
     return out;
 }
 
+std::vector<std::vector<std::size_t>>
+natural_subcluster_community(const std::vector<std::size_t> &member_indices,
+                             const std::vector<setr::core::Embedding> &embeddings,
+                             float resolution) {
+    if (member_indices.size() > embeddings.size()) {
+        throw std::invalid_argument("natural_subcluster_community: member_indices must index "
+                                    "into embeddings");
+    }
+    if (resolution <= 0.0F) {
+        throw std::invalid_argument("natural_subcluster_community: resolution must be > 0");
+    }
+    require_same_dimensions(embeddings, "natural_subcluster_community");
+    for (const std::size_t m : member_indices) {
+        if (m >= embeddings.size()) {
+            throw std::invalid_argument("natural_subcluster_community: member index " +
+                                        std::to_string(m) + " out of range");
+        }
+    }
+    std::vector<std::vector<std::size_t>> out;
+    if (!member_indices.empty()) {
+        // The EXACT internal recursion (k = m-1 induced graph, Leiden while
+        // progress); the public natural_subcluster's renumbering is the caller's
+        // job (pieces are merged across communities and renumbered dense).
+        natural_subcluster(member_indices, embeddings, resolution, out);
+    }
+    return out;
+}
+
 }  // namespace setr::maintain

@@ -85,15 +85,20 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         tree.add_node(std::move(leaf_node));
         tree.set_root(0);
         setr::core::compute_fidelity_loss(tree, d_emb);
-        setr::core::compute_subtree_depths(tree);
         if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
             HierarchyState hs;
-            // Single leaf has one level
+            // Single leaf has one level (the leaf is its own root): the
+            // per-level incremental format records the member list and parent
+            // list explicitly.
             hs.levels.push_back(PerLevelHierarchyState{});
             hs.levels.back().community_assignment = {0};
             hs.levels.back().knn_adjacency =
                 std::vector<std::vector<std::pair<std::size_t, float>>>(1);
             hs.levels.back().height = 0;
+            hs.levels.back().member_ids = {0};
+            hs.levels.back().parent_ids = {0};
+            hs.levels.back().leiden_assignment = {0};
+            // member_centroids stays empty: level 0 is derived from the tree.
             sqlite->save_tree_with_hierarchy(tree, hs);
         } else {
             store.save_tree(tree);
@@ -152,19 +157,20 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         }
     }
 
-    setr::core::compute_subtree_depths(tree);
+    // The fidelity DP is fresh here (the root's commit_summarize(Subtree) IS the
+    // canonical whole-tree DP; an explicit pass keeps the recording self-contained
+    // and bit-stable). Subtree depths are set at creation by
+    // create_parent/create_wrapper — no whole-tree depth pass runs.
+    setr::core::compute_fidelity_loss(tree, d_emb);
 
-    // Populate HierarchyState from freshly built levels. The per-level kNN graphs
-    // and final dense partitions recorded by cluster_hierarchy ARE the
-    // clustering-time oracle (ADR-0023 Decision 4); the tree structure was
-    // clustered over pure centroids (own_embeddings), so the persisted oracle now
-    // matches the clustering input exactly — an intentional consistency fix
-    // (previously the oracle was recomputed post-summarization over
-    // own_embedding + fidelity, diverging from the clustering input).
+    // Populate HierarchyState from freshly built levels. The per-level kNN graphs,
+    // final dense partitions, member lists, Leiden partitions, parent lists and
+    // clustering centroids recorded by cluster_hierarchy ARE the clustering-time
+    // oracle (ADR-0023 Decision 4 / structural-gap closure); the tree structure
+    // was clustered over pure centroids (own_embeddings), so the persisted oracle
+    // now matches the clustering input exactly.
     if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-        HierarchyState hs =
-            build_hierarchy_state(tree, levels, result.per_level_graphs, opts.k_neighbors,
-                                  opts.resolution, result.per_level_partitions);
+        HierarchyState hs = build_hierarchy_state(tree, result, opts.k_neighbors, opts.resolution);
         sqlite->save_tree_with_hierarchy(tree, hs);
     } else {
         store.save_tree(tree);

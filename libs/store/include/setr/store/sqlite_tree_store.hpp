@@ -28,10 +28,11 @@ inline constexpr const char *kEmptyStoreMessage =
 //   * edges(parent_id, child_id, child_order)   — sibling order preserved.
 //   * root(node_id)                             — single row, or empty when no tree.
 //   * calibration(key, value)                   — legacy, ignored (no longer read).
-//   * hierarchy_state(level INTEGER PRIMARY KEY, community_assignment BLOB NOT NULL,
-//   *                   knn_adjacency BLOB NOT NULL, height INTEGER NOT NULL)
-//       — one row per Clustering Level (ADR-0023 Decision 3), persisted alongside
-//       nodes/edges/root via save_tree_with_hierarchy / save_hierarchy_state.
+//       The per-level incremental rebuild (ADR-0023 structural-gap closure) adds
+//       four nullable oracle columns — member_ids, member_centroids, parent_ids,
+//       leiden_assignment — migrated in via ALTER TABLE when missing; any row
+//       without member_ids (legacy format) makes load_hierarchy_state return an
+//       EMPTY state (the next pass full-rebuilds and rewrites the new format).
 class SqliteTreeStore final : public setr::core::TreeStore {
   public:
     // Opens the SQLite database at `db_path`. In read-write mode (the default)

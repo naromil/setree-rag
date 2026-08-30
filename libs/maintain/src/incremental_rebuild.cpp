@@ -5,10 +5,12 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "setr/core/embedding.hpp"
@@ -26,7 +28,14 @@ namespace {
 using setr::core::Embedding;
 using setr::core::Node;
 using setr::core::NodeId;
+using setr::core::PerLevelHierarchyState;
 using setr::core::Tree;
+
+// The hard level cap of the clustering loop (mirrors cluster_hierarchy).
+constexpr std::size_t kMaxLevels = 16;
+// Sentinel: "no position in the old record" (a new vertex for the patch, a
+// missing member for the materialization/subcluster reuse checks).
+constexpr std::size_t kNoPos = std::numeric_limits<std::size_t>::max();
 
 // Compute centroid = own_embedding + fidelity (if fidelity empty -> own_embedding).
 // If own_embedding is empty, fabricate zero vector of d_emb (least surprise, aligned
@@ -88,17 +97,507 @@ std::optional<int> faith_of_candidate(const Embedding &cand_emb, const Embedding
     return setr::core::compute_faithfulness(cand_emb, fid);
 }
 
+// The outcome of creating one internal node: its arena id plus its LLM-free
+// centroid (the mean of its children's centroids), which seeds the next level's
+// clustering. Mirrors cluster_hierarchy's create_parent exactly, INCLUDING the
+// subtree_depth set at creation (1 + max child depth) — depths are set at
+// creation everywhere in the maintenance path (ADR-0023 structural-gap
+// closure), never by a whole-tree pass.
+struct ParentResult {
+    NodeId id;
+    Embedding centroid;
+};
+
+ParentResult create_parent(Tree &tree, std::vector<NodeId> child_ids,
+                           const std::vector<Embedding> &child_centroids) {
+    std::vector<Embedding> child_embs;
+    child_embs.reserve(child_ids.size());
+    std::uint32_t max_child_depth = 0;
+    for (const NodeId child_id : child_ids) {
+        child_embs.push_back(tree.node(child_id).own_embedding);
+        max_child_depth = std::max(max_child_depth, tree.node(child_id).subtree_depth);
+    }
+    Node parent;
+    parent.text = "";
+    parent.is_leaf = false;
+    parent.own_embedding = setr::core::mean_embedding(child_embs);
+    parent.child_ids = std::move(child_ids);
+    parent.subtree_depth = max_child_depth + 1;
+    const NodeId parent_id = tree.add_node(std::move(parent));
+    return ParentResult{parent_id, setr::core::mean_embedding(child_centroids)};
+}
+
+NodeId create_wrapper(Tree &tree, NodeId leaf_id, std::size_t d_emb) {
+    const Node &leaf = tree.node(leaf_id);
+    Node wrapper;
+    wrapper.text = leaf.text;
+    wrapper.is_leaf = false;
+    wrapper.own_embedding = leaf.own_embedding;
+    wrapper.fidelity = std::vector<float>(d_emb, 0.0F);
+    wrapper.child_ids = {leaf_id};
+    wrapper.subtree_depth = leaf.subtree_depth + 1;
+    return tree.add_node(std::move(wrapper));
+}
+
+bool mixes_leaves_and_internals(const Tree &tree, const std::vector<NodeId> &ids) {
+    bool has_leaf = false;
+    bool has_internal = false;
+    for (const NodeId id : ids) {
+        if (tree.node(id).is_leaf) {
+            has_leaf = true;
+        } else {
+            has_internal = true;
+        }
+    }
+    return has_leaf && has_internal;
+}
+
+std::pair<std::vector<NodeId>, std::vector<Embedding>>
+wrap_leaf_members(Tree &tree, const std::vector<NodeId> &ids,
+                  const std::vector<Embedding> &member_centroids, std::size_t d_emb) {
+    if (ids.size() != member_centroids.size()) {
+        throw std::logic_error("incremental_rebuild: wrap_leaf_members ids/centroids mismatch");
+    }
+    std::vector<NodeId> wrapped;
+    std::vector<Embedding> wrapped_centroids;
+    wrapped.reserve(ids.size());
+    wrapped_centroids.reserve(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (tree.node(ids[i]).is_leaf) {
+            wrapped.push_back(create_wrapper(tree, ids[i], d_emb));
+        } else {
+            wrapped.push_back(ids[i]);
+        }
+        wrapped_centroids.push_back(member_centroids[i]);
+    }
+    return {std::move(wrapped), std::move(wrapped_centroids)};
+}
+
+// Persist a Graph as the PerLevelHierarchyState adjacency (sorted by `to`).
+std::vector<std::vector<std::pair<std::size_t, float>>> persist_graph(const Graph &g) {
+    std::vector<std::vector<std::pair<std::size_t, float>>> adj;
+    adj.reserve(g.adj.size());
+    for (const auto &lst : g.adj) {
+        std::vector<std::pair<std::size_t, float>> v;
+        v.reserve(lst.size());
+        for (const GraphEdge &e : lst) {
+            v.emplace_back(e.to, e.weight);
+        }
+        adj.push_back(std::move(v));
+    }
+    return adj;
+}
+
+Graph graph_from_adjacency(const std::vector<std::vector<std::pair<std::size_t, float>>> &adj) {
+    Graph g;
+    g.adj.reserve(adj.size());
+    for (const auto &lst : adj) {
+        std::vector<GraphEdge> v;
+        v.reserve(lst.size());
+        for (const auto &[to, weight] : lst) {
+            v.push_back(GraphEdge{to, weight});
+        }
+        g.adj.push_back(std::move(v));
+    }
+    return g;
+}
+
+// A level record is usable as the incremental oracle iff it carries the full
+// per-level format: member_ids, aligned community_assignment and
+// leiden_assignment, non-empty parent_ids, and (for levels >= 1) aligned
+// member_centroids. Level 0's member_centroids are deliberately empty (derived
+// from the tree), so the size check is skipped there.
+bool valid_record(const PerLevelHierarchyState &per, std::size_t level) {
+    if (per.member_ids.empty()) {
+        return false;
+    }
+    if (per.community_assignment.size() != per.member_ids.size()) {
+        return false;
+    }
+    if (per.leiden_assignment.size() != per.member_ids.size()) {
+        return false;
+    }
+    if (per.parent_ids.empty()) {
+        return false;
+    }
+    if (level != 0 && per.member_centroids.size() != per.member_ids.size()) {
+        return false;
+    }
+    return true;
+}
+
+// Per-community natural sub-clustering with exact unchanged-community reuse
+// (ADR-0023 structural-gap closure): for each new Leiden community C, if every
+// member has an old position, all its old leiden_assignment values are the same
+// community L, the old count of leiden == L equals C's size, and no member of C
+// is affected, C is EXACTLY the old Leiden community L, so its final pieces are
+// the old final groups within C (grouped by old community_assignment at the old
+// position). Otherwise the community is rerun via natural_subcluster_community
+// (the existing internal recursion). Pieces are merged and renumbered dense by
+// lowest member — the public natural_subcluster convention. With no old record
+// this is bit-identical to natural_subcluster(leiden_part, centroids,
+// resolution).
+std::vector<std::size_t> natural_subcluster_incremental(
+    const std::vector<std::size_t> &leiden_part, const std::vector<Embedding> &centroids,
+    float resolution, const std::vector<NodeId> &member_ids, const PerLevelHierarchyState *old,
+    const std::vector<std::size_t> &old_pos, const std::vector<bool> &affected) {
+    (void)member_ids;
+    if (old == nullptr) {
+        return natural_subcluster(leiden_part, centroids, resolution);
+    }
+    const std::size_t n = leiden_part.size();
+    std::size_t K = 0;
+    for (const std::size_t c : leiden_part) {
+        K = std::max(K, c + 1);
+    }
+    std::vector<std::vector<std::size_t>> communities(K);
+    for (std::size_t i = 0; i < n; ++i) {
+        communities[leiden_part[i]].push_back(i);
+    }
+    std::vector<std::vector<std::size_t>> pieces;
+    for (std::size_t c = 0; c < K; ++c) {
+        const std::vector<std::size_t> &C = communities[c];
+        bool unchanged = true;
+        std::size_t L = 0;
+        for (const std::size_t i : C) {
+            if (old_pos[i] == kNoPos) {
+                unchanged = false;
+                break;
+            }
+        }
+        if (unchanged) {
+            L = old->leiden_assignment[old_pos[C.front()]];
+            for (const std::size_t i : C) {
+                if (old->leiden_assignment[old_pos[i]] != L) {
+                    unchanged = false;
+                    break;
+                }
+            }
+        }
+        if (unchanged) {
+            std::size_t count = 0;
+            for (const std::size_t l : old->leiden_assignment) {
+                if (l == L) {
+                    ++count;
+                }
+            }
+            if (count != C.size()) {
+                unchanged = false;
+            }
+        }
+        if (unchanged) {
+            for (const std::size_t i : C) {
+                if (affected[i]) {
+                    unchanged = false;
+                    break;
+                }
+            }
+        }
+        if (unchanged) {
+            // C == the old Leiden community L, unchanged: its final pieces are
+            // the old final groups within C. C is ascending and natural_subcluster
+            // never crosses a Leiden community boundary, so grouping C's members
+            // by their old final community id yields exactly the old pieces
+            // (each group ascending).
+            std::map<std::size_t, std::vector<std::size_t>> groups;
+            for (const std::size_t i : C) {
+                groups[old->community_assignment[old_pos[i]]].push_back(i);
+            }
+            for (auto &kv : groups) {
+                pieces.push_back(std::move(kv.second));
+            }
+        } else {
+            std::vector<std::vector<std::size_t>> sub =
+                natural_subcluster_community(C, centroids, resolution);
+            pieces.insert(pieces.end(), sub.begin(), sub.end());
+        }
+    }
+    // Merge, order by each piece's lowest member, renumber dense.
+    std::vector<std::size_t> order(pieces.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(),
+              [&](std::size_t a, std::size_t b) { return pieces[a].front() < pieces[b].front(); });
+    std::vector<std::size_t> out(n);
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        for (const std::size_t v : pieces[order[i]]) {
+            out[v] = i;
+        }
+    }
+    return out;
+}
+
+// The outcome of materializing one level (ADR-0023 structural-gap closure):
+// the parents (ascending final-community order — the parent_ids record), their
+// centroids (the next level's clustering centroids), the carried singletons
+// (ascending community order) with their input centroids, and the newly created
+// internal nodes (parents + wrappers, id > max_before) for the reuse gate.
+// `preserved` counts communities whose old parent arena node was reused as-is.
+struct MaterializedLevel {
+    std::vector<NodeId> parents;
+    std::vector<Embedding> parent_centroids;
+    std::vector<NodeId> carried;
+    std::vector<Embedding> carried_centroids;
+    std::vector<NodeId> new_internals;
+    std::size_t preserved{0};
+};
+
+// Materialize the final partition of one level. For each final community
+// (ascending): a singleton is carried; a plural community is either PRESERVED
+// (its members are exactly an unchanged old community — same old final id, same
+// old community count, no affected member — and old.parent_ids[L] is a valid
+// arena node that is not a leaf with child_ids == the piece member ids) or
+// recreated by mirroring cluster_hierarchy's materialization exactly (wrapping
+// leaf members iff the piece mixes leaves and internals). Preserved-parent
+// centroids are the mean of the unchanged children's centroids — the value the
+// previous clustering used — so the next level's clustering is bit-identical to
+// a full rebuild of the same members.
+MaterializedLevel materialize_level(Tree &tree, const std::vector<NodeId> &members,
+                                    const std::vector<Embedding> &centroids,
+                                    const std::vector<std::size_t> &final_part, std::size_t d_emb,
+                                    const PerLevelHierarchyState *old,
+                                    const std::vector<std::size_t> &old_pos,
+                                    const std::vector<bool> &affected) {
+    MaterializedLevel ml;
+    const std::size_t n = members.size();
+    std::size_t K = 0;
+    for (const std::size_t c : final_part) {
+        K = std::max(K, c + 1);
+    }
+    // Old per-community member counts, for the exact-community match (the piece
+    // must cover the WHOLE old community L, not a subset).
+    std::vector<std::size_t> old_community_count;
+    if (old != nullptr) {
+        std::size_t max_old = 0;
+        for (const std::size_t c : old->community_assignment) {
+            max_old = std::max(max_old, c + 1);
+        }
+        old_community_count.assign(max_old, 0);
+        for (const std::size_t c : old->community_assignment) {
+            ++old_community_count[c];
+        }
+    }
+    for (std::size_t c = 0; c < K; ++c) {
+        std::vector<std::size_t> idx;
+        std::vector<NodeId> child_ids;
+        std::vector<Embedding> child_centroids;
+        idx.reserve(n);
+        child_ids.reserve(n);
+        child_centroids.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (final_part[i] == c) {
+                idx.push_back(i);
+                child_ids.push_back(members[i]);
+                child_centroids.push_back(centroids[i]);
+            }
+        }
+        if (child_ids.size() == 1) {
+            ml.carried.push_back(child_ids.front());
+            ml.carried_centroids.push_back(child_centroids.front());
+            continue;
+        }
+        // Preservation: the piece matches old community L iff every member has an
+        // old position, all share the same old final id L, the old count of L
+        // equals the piece size, and no member of the piece is affected.
+        bool matched = (old != nullptr);
+        std::size_t L = 0;
+        if (matched) {
+            for (const std::size_t i : idx) {
+                if (old_pos[i] == kNoPos) {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if (matched) {
+            L = old->community_assignment[old_pos[idx.front()]];
+            for (const std::size_t i : idx) {
+                if (old->community_assignment[old_pos[i]] != L) {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if (matched && (L >= old_community_count.size() || old_community_count[L] != idx.size())) {
+            matched = false;
+        }
+        if (matched) {
+            for (const std::size_t i : idx) {
+                if (affected[i]) {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if (matched) {
+            // Sanity-check the preserved parent: a valid arena id, not a leaf,
+            // and its child_ids == the piece member ids (else no match).
+            if (L >= old->parent_ids.size()) {
+                matched = false;
+            } else {
+                const NodeId old_parent = old->parent_ids[L];
+                if (old_parent >= tree.size()) {
+                    matched = false;
+                } else {
+                    const Node &op = tree.node(old_parent);
+                    if (op.is_leaf || op.child_ids != child_ids) {
+                        matched = false;
+                    }
+                }
+            }
+        }
+        if (matched) {
+            const NodeId old_parent = old->parent_ids[L];
+            ml.parents.push_back(old_parent);
+            ml.parent_centroids.push_back(mean_of_centroids(child_centroids));
+            ++ml.preserved;
+            continue;
+        }
+        // New parent: mirror cluster_hierarchy's materialization exactly (wrap
+        // leaf members iff the piece mixes leaves and internals — wrappers go to
+        // new_internals; the parent's depth is set at creation).
+        if (mixes_leaves_and_internals(tree, child_ids)) {
+            auto [wrapped, wrapped_centroids] =
+                wrap_leaf_members(tree, child_ids, child_centroids, d_emb);
+            child_ids = std::move(wrapped);
+            child_centroids = std::move(wrapped_centroids);
+        }
+        ParentResult pr = create_parent(tree, std::move(child_ids), child_centroids);
+        ml.parents.push_back(pr.id);
+        ml.parent_centroids.push_back(pr.centroid);
+        ml.new_internals.push_back(pr.id);
+    }
+    return ml;
+}
+
+// Faithfulness-gated reuse for every new internal node (ADR-0023 Decision 6):
+// candidate set = the union of the former parents of the new parent's ACTUAL
+// children (old_parent_of), plus the identical-children fast-path candidate
+// (the shared child, still gated); argmax faithfulness (tie -> lowest NodeId),
+// gate faithfulness < threshold or unknown -> Empty (text="", embedding stays
+// the birth mean). Wrappers (single leaf child) are excluded.
+void run_reuse_gate(Tree &tree, const std::vector<NodeId> &new_internals,
+                    const std::unordered_map<NodeId, std::string> &old_text,
+                    const std::unordered_map<NodeId, Embedding> &old_emb,
+                    const std::unordered_map<NodeId, NodeId> &old_parent_of, std::size_t d_emb,
+                    int faithfulness_threshold, std::size_t &empty_cnt, std::size_t &reused_cnt) {
+    for (NodeId pid : new_internals) {
+        Node &parent = tree.node(pid);
+        // Wrapper fusion: single leaf child wrapper reuses leaf text/embedding
+        // verbatim (create_wrapper already copied the leaf's text + embedding);
+        // not part of the reuse gate.
+        if (parent.child_ids.size() == 1 && tree.node(parent.child_ids[0]).is_leaf) {
+            continue;
+        }
+        // Build centroid_new = mean(child centroids)
+        std::vector<Embedding> child_cents;
+        child_cents.reserve(parent.child_ids.size());
+        for (NodeId cid : parent.child_ids) {
+            child_cents.push_back(centroid_of(tree.node(cid), d_emb));
+        }
+        Embedding centroid_new = mean_of_centroids(child_cents);
+
+        // Candidate set (ADR-0023 Decision 6): the union of the former parents of
+        // the new parent's ACTUAL children (old_parent_of), sorted + dedup'd —
+        // restricted, replacing the v0 all-old-internals over-approximation. The
+        // identical-children fast-path candidate is added below (still gated).
+        std::vector<NodeId> candidates;
+        candidates.reserve(parent.child_ids.size());
+        for (const NodeId cid : parent.child_ids) {
+            const auto pit = old_parent_of.find(cid);
+            if (pit != old_parent_of.end()) {
+                candidates.push_back(pit->second);
+            }
+        }
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+        // Identical children fast-path: if all children have identical text, add shared
+        // text node as extra candidate (still faithfulness-gated).
+        bool all_same = true;
+        if (!parent.child_ids.empty()) {
+            const std::string &first = tree.node(parent.child_ids[0]).text;
+            for (NodeId cid : parent.child_ids) {
+                if (tree.node(cid).text != first) {
+                    all_same = false;
+                    break;
+                }
+            }
+        }
+
+        // Evaluate candidates
+        std::optional<int> best_faith;
+        NodeId best_id = std::numeric_limits<NodeId>::max();
+        std::string best_text;
+        Embedding best_emb;
+        for (NodeId cid : candidates) {
+            auto it = old_emb.find(cid);
+            if (it == old_emb.end()) continue;
+            const Embedding &cand_emb = it->second;
+            if (cand_emb.values.empty()) continue;
+            auto faith = faith_of_candidate(cand_emb, centroid_new);
+            if (!faith.has_value()) continue;
+            if (*faith < faithfulness_threshold) continue;
+            if (!best_faith.has_value() || *faith > *best_faith ||
+                (*faith == *best_faith && cid < best_id)) {
+                best_faith = faith;
+                best_id = cid;
+                best_text = old_text.at(cid);
+                best_emb = cand_emb;
+            }
+        }
+        // Identical children extra candidate: evaluate leaf's embedding as candidate
+        if (all_same && !parent.child_ids.empty()) {
+            const Node &leaf = tree.node(parent.child_ids[0]);
+            auto faith = faith_of_candidate(leaf.own_embedding, centroid_new);
+            if (faith.has_value() && *faith >= faithfulness_threshold) {
+                if (!best_faith.has_value() || *faith > *best_faith ||
+                    (*faith == *best_faith && parent.child_ids[0] < best_id)) {
+                    best_faith = faith;
+                    best_id = parent.child_ids[0];
+                    best_text = leaf.text;
+                    best_emb = leaf.own_embedding;
+                }
+            }
+        }
+
+        if (best_faith.has_value()) {
+            parent.text = best_text;
+            parent.own_embedding = best_emb;
+            ++reused_cnt;
+        } else {
+            // Empty node contract: text="" and embedding is mean(child own_embeddings).
+            // Mean already preserved via create_parent; reuse failure just ensures
+            // text is empty (embedding left as mean).
+            if (parent.text.empty()) {
+                ++empty_cnt;
+            } else {
+                parent.text = "";
+                ++empty_cnt;
+            }
+        }
+    }
+}
+
 }  // namespace
 
 Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_centroids,
                       const std::vector<Embedding> &new_centroids,
-                      const std::vector<bool> &is_new_or_changed, std::size_t k_neighbors) {
-    // G1 incremental patch: bit-identical to knn_graph(new_centroids, k_neighbors).
+                      const std::vector<std::size_t> &old_pos_of_new, std::size_t k_neighbors) {
+    // G1 incremental patch (generalized, ADR-0023 structural-gap closure):
+    // bit-identical to knn_graph(new_centroids, k_neighbors).
     // Complexity: O((dirty + affected) * n * d) where n = level_size, d = dim.
     // - Expected case dirty << n, affected small (eviction limited to O(k*dirty)),
     //   total is O(level_size·d) per insertion (one dirty: n dot-products).
     // - Worst case many dirties or new node similar to many (positive cos for many j)
     //   affected ~ n, degrades to O(n²·d) (same as full recompute).
+    // old_pos_of_new[j] = the position of new vertex j in the OLD member list
+    // (old_centroids / old_graph), or the npos sentinel when j is a NEW vertex.
+    // dirty = {j : old_pos_of_new[j] == npos OR old_centroids[old_pos_of_new[j]] !=
+    //          new_centroids[j] component-wise (exact !=)}. Old members absent
+    // from new (no new position) are REMOVED vertices: any clean j with an old
+    // edge to a removed or dirty vertex is recomputed. Carry path re-scores the
+    // old row's clean neighbors with the new similarities.
     // Uses same norms (double), cosine_no_copy, epsilon, >0 clamp, comparator
     // (sim desc, id asc), dedup via sorted edge_set, symmetric adjacency sorted asc.
     const std::size_t n = new_centroids.size();
@@ -122,9 +621,9 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
             }
         }
     }
-    if (is_new_or_changed.size() != n) {
-        // Contract violation: is_new_or_changed must match new size; fallback to full
-        // recompute to preserve bit-identical correctness.
+    if (old_pos_of_new.size() != n) {
+        // Contract violation: old_pos_of_new must map one entry per new vertex;
+        // fallback to a full recompute to preserve bit-identical correctness.
         return knn_graph(new_centroids, k_neighbors);
     }
     // Complete graph path: k >= n-1 is O(n²) anyway, delegate to knn_graph for
@@ -132,9 +631,6 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
     if (k_neighbors >= n - 1) {
         return knn_graph(new_centroids, k_neighbors);
     }
-    // Suppress unused warning when old_centroids not needed in complete/empty paths,
-    // but keep param for signature; used below for fast eviction checks via old_graph.
-    (void)old_centroids;
 
     // Precompute L2 norms for new_centroids (double, same as knn_graph).
     std::vector<double> norms(n, 0.0);
@@ -155,16 +651,50 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
         return static_cast<float>(dot / denom);
     };
 
-    // Collect dirty indices.
+    // Collect dirty indices (new vertices or changed centroids).
     std::vector<std::size_t> dirty;
     dirty.reserve(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        if (is_new_or_changed[i]) dirty.push_back(i);
+    for (std::size_t j = 0; j < n; ++j) {
+        const std::size_t p = old_pos_of_new[j];
+        if (p == kNoPos || p >= old_centroids.size()) {
+            dirty.push_back(j);
+            continue;
+        }
+        const std::vector<float> &a = old_centroids[p].values;
+        const std::vector<float> &b = new_centroids[j].values;
+        if (a.size() != b.size()) {
+            dirty.push_back(j);
+            continue;
+        }
+        bool changed = false;
+        for (std::size_t d = 0; d < a.size(); ++d) {
+            if (a[d] != b[d]) {
+                changed = true;
+                break;
+            }
+        }
+        if (changed) {
+            dirty.push_back(j);
+        }
     }
     // Heuristic fallback: if many dirties, full recompute is cheaper and trivially
     // bit-identical. Threshold > n/2 mimics worst-case O(n²) comment.
     if (dirty.size() > n / 2) {
         return knn_graph(new_centroids, k_neighbors);
+    }
+
+    // new_pos_of_old: old position -> new position (first occurrence wins; old
+    // members absent from new keep the sentinel = removed).
+    std::vector<std::size_t> new_pos_of_old(old_centroids.size(), kNoPos);
+    for (std::size_t j = 0; j < n; ++j) {
+        const std::size_t p = old_pos_of_new[j];
+        if (p != kNoPos && p < new_pos_of_old.size() && new_pos_of_old[p] == kNoPos) {
+            new_pos_of_old[p] = j;
+        }
+    }
+    std::vector<bool> is_dirty(n, false);
+    for (const std::size_t j : dirty) {
+        is_dirty[j] = true;
     }
 
     std::vector<std::pair<std::size_t, std::size_t>> edge_set;
@@ -179,8 +709,7 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
     candidates.reserve(n - 1);
 
     // (a) For each dirty i, compute its top-k over all j.
-    for (std::size_t idx = 0; idx < dirty.size(); ++idx) {
-        const std::size_t i = dirty[idx];
+    for (const std::size_t i : dirty) {
         candidates.clear();
         for (std::size_t j = 0; j < n; ++j) {
             if (j == i) continue;
@@ -196,42 +725,26 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
         }
     }
 
-    // Helper to check old edge existence (old_graph adjacency sorted asc by to).
-    auto old_has_edge = [&](std::size_t u, std::size_t v) -> bool {
-        if (u >= old_graph.adj.size() || v >= old_graph.adj.size()) return false;
-        const auto &lst = old_graph.adj[u];
-        // binary search by to
-        std::size_t lo = 0, hi = lst.size();
-        while (lo < hi) {
-            std::size_t mid = (lo + hi) / 2;
-            if (lst[mid].to < v)
-                lo = mid + 1;
-            else if (lst[mid].to > v)
-                hi = mid;
-            else
-                return true;
-        }
-        return false;
-    };
-
     // (b) For each clean j, decide if recompute is needed.
     for (std::size_t j = 0; j < n; ++j) {
-        if (is_new_or_changed[j]) continue;  // already handled
+        if (is_dirty[j]) continue;  // already handled
+        const std::size_t p = old_pos_of_new[j];
         bool needs_recompute = false;
-        // Check if any dirty has positive similarity to j (potential eviction)
-        // and check if any dirty had old edge to j (potential demotion).
-        for (std::size_t di = 0; di < dirty.size(); ++di) {
-            const std::size_t d = dirty[di];
+        // Check if any dirty has positive similarity to j (potential eviction).
+        for (const std::size_t d : dirty) {
             const float s = cosine_no_copy(j, d);
             if (s > 0.0F) {
                 needs_recompute = true;
                 break;
             }
         }
-        if (!needs_recompute) {
-            for (std::size_t di = 0; di < dirty.size(); ++di) {
-                const std::size_t d = dirty[di];
-                if (old_has_edge(j, d)) {
+        if (!needs_recompute && p < old_graph.adj.size()) {
+            // Check if any old neighbor of j's old row was REMOVED (no new
+            // position) or is DIRTY (potential demotion).
+            for (const GraphEdge &e : old_graph.adj[p]) {
+                const std::size_t q =
+                    (e.to < new_pos_of_old.size()) ? new_pos_of_old[e.to] : kNoPos;
+                if (q == kNoPos || is_dirty[q]) {
                     needs_recompute = true;
                     break;
                 }
@@ -254,16 +767,16 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
             }
         } else {
             // Unaffected: carry old top-k via filtered old adjacency (O(k log k)).
-            // Old adjacency contains j's old top-k among clean nodes (since dirty
-            // irrelevant). Collect clean neighbors with positive new similarity.
-            if (j >= old_graph.adj.size()) continue;
+            // Take the old row's neighbors that survive as CLEAN new vertices,
+            // re-scored with the new similarities (equal to old for clean-clean).
+            if (p >= old_graph.adj.size()) continue;
             candidates.clear();
-            for (const auto &e : old_graph.adj[j]) {
-                const std::size_t nb = e.to;
-                if (nb >= n) continue;
-                if (is_new_or_changed[nb]) continue;  // skip dirty neighbors (none expected)
-                const float s = cosine_no_copy(j, nb);
-                if (s > 0.0F) candidates.emplace_back(s, nb);
+            for (const GraphEdge &e : old_graph.adj[p]) {
+                const std::size_t q =
+                    (e.to < new_pos_of_old.size()) ? new_pos_of_old[e.to] : kNoPos;
+                if (q == kNoPos || is_dirty[q]) continue;  // removed or dirty neighbor
+                const float s = cosine_no_copy(j, q);
+                if (s > 0.0F) candidates.emplace_back(s, q);
             }
             if (candidates.empty()) continue;
             // Sort by (sim desc, id asc) using new similarities (equal to old for clean-clean)
@@ -291,16 +804,42 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
     return graph;
 }
 
-setr::core::HierarchyState
-build_hierarchy_state(const Tree &tree, const std::vector<std::vector<NodeId>> &levels,
-                      const std::vector<Graph> &per_level_graphs, std::size_t k_neighbors,
-                      float resolution,
-                      const std::vector<std::vector<std::size_t>> &precomputed_partitions) {
+// Derive per-member centroids from the tree (centroid_of; empty own_embeddings
+// fabricate a zero vector of `inferred_d_emb`). Used only as a defensive
+// fallback when a ClusterHierarchyResult lacks recorded centroids.
+std::vector<Embedding> derive_centroids(const Tree &tree, const std::vector<NodeId> &nodes,
+                                        std::size_t inferred_d_emb) {
+    std::vector<Embedding> cents;
+    cents.reserve(nodes.size());
+    for (const NodeId nid : nodes) {
+        cents.push_back(centroid_of(tree.node(nid), inferred_d_emb));
+    }
+    return cents;
+}
+
+setr::core::HierarchyState build_hierarchy_state(const Tree &tree,
+                                                 const ClusterHierarchyResult &result,
+                                                 std::size_t k_neighbors, float resolution) {
+    // Consume the clustering-time oracle recorded by cluster_hierarchy
+    // (ADR-0023 Decision 4 / structural-gap closure): per-level member lists
+    // (parents + carried singletons — the FULL clustering input), the exact kNN
+    // graphs, the final dense partitions, the pre-natural_subcluster Leiden
+    // partitions, the per-level parent lists, and the clustering centroids.
+    // member_centroids are the level's clustering centroids (level 0 stays
+    // empty); parent_ids == the next level's member_ids (or {root} per
+    // community for a guard-fired level whose next level is the root).
     setr::core::HierarchyState hs;
-    // Infer d_emb for empty-embedding handling (aligned with centroid_of):
+    const std::size_t level_count = result.levels.size();
+    const bool members_aligned = result.per_level_members.size() == level_count;
+    const bool graphs_aligned = result.per_level_graphs.size() == level_count;
+    const bool partitions_aligned = result.per_level_partitions.size() == level_count;
+    const bool leiden_aligned = result.per_level_leiden.size() == level_count;
+    const bool centroids_aligned = result.per_level_centroids.size() == level_count;
+
+    // Infer d_emb for the empty-embedding fallback (aligned with centroid_of):
     // fabricate zero vector of inferred dim, least surprise. If all empty, fallback to 1.
     std::size_t inferred_d_emb = 0;
-    for (const auto &lvl_nodes : levels) {
+    for (const auto &lvl_nodes : result.levels) {
         for (NodeId nid : lvl_nodes) {
             const auto &ev = tree.node(nid).own_embedding.values;
             if (!ev.empty()) {
@@ -311,78 +850,88 @@ build_hierarchy_state(const Tree &tree, const std::vector<std::vector<NodeId>> &
         if (inferred_d_emb != 0) break;
     }
     if (inferred_d_emb == 0) inferred_d_emb = 1;
-    // ADR-0023 Decision 4: when the caller supplies a partition for every
-    // level (each sized to its level's node count), reuse them verbatim —
-    // Leiden + natural_subcluster are deterministic, so rerunning them on
-    // the same centroids is redundant. Otherwise recompute exactly as
-    // before (external callers without precomputed input).
-    bool use_precomputed = precomputed_partitions.size() == levels.size();
-    if (use_precomputed) {
-        for (std::size_t lvl = 0; lvl < levels.size(); ++lvl) {
-            if (precomputed_partitions[lvl].size() != levels[lvl].size()) {
-                use_precomputed = false;
-                break;
-            }
-        }
-    }
-    hs.levels.reserve(levels.size());
-    for (std::size_t lvl = 0; lvl < levels.size(); ++lvl) {
+
+    hs.levels.reserve(level_count);
+    for (std::size_t lvl = 0; lvl < level_count; ++lvl) {
         setr::core::PerLevelHierarchyState per;
-        const auto &nodes = levels[lvl];
-        // Compute centroids for this level (centroid = own_embedding + fidelity)
+        const std::vector<NodeId> &nodes =
+            members_aligned ? result.per_level_members[lvl] : result.levels[lvl];
+        per.member_ids = nodes;
+        const std::size_t node_count = nodes.size();
+
+        // Centroids for this level (clustering centroids; defensive fallback to
+        // the tree-derived centroid_of when the result lacks them).
         std::vector<Embedding> cents;
-        cents.reserve(nodes.size());
-        for (NodeId nid : nodes) {
-            const Node &nd = tree.node(nid);
-            if (nd.own_embedding.values.empty()) {
-                // empty own_embedding: fabricate zero vector of inferred_d_emb
-                // (consistent with centroid_of handling, least surprise)
-                Embedding z;
-                z.values.assign(inferred_d_emb, 0.0f);
-                cents.push_back(std::move(z));
-            } else if (nd.fidelity.empty()) {
-                cents.push_back(nd.own_embedding);
-            } else {
-                Embedding c;
-                c.values.resize(nd.own_embedding.values.size());
-                for (std::size_t i = 0; i < c.values.size(); ++i)
-                    c.values[i] = nd.own_embedding.values[i] + nd.fidelity[i];
-                cents.push_back(std::move(c));
-            }
+        if (centroids_aligned && result.per_level_centroids[lvl].size() == node_count) {
+            cents = result.per_level_centroids[lvl];
+        } else {
+            cents = derive_centroids(tree, nodes, inferred_d_emb);
         }
+
+        // kNN graph: the recorded clustering-time graph, else recomputed.
         Graph g;
-        if (lvl < per_level_graphs.size() && per_level_graphs[lvl].adj.size() == nodes.size()) {
-            g = per_level_graphs[lvl];
+        if (graphs_aligned && result.per_level_graphs[lvl].adj.size() == node_count) {
+            g = result.per_level_graphs[lvl];
+        } else if (!cents.empty() && !cents.front().values.empty()) {
+            g = knn_graph(cents, k_neighbors);
         } else {
-            if (!cents.empty() && !cents.front().values.empty()) {
-                g = knn_graph(cents, k_neighbors);
-            } else {
-                g.adj.assign(nodes.size(), {});
-            }
+            g.adj.assign(node_count, {});
         }
-        // Real dense partition via Leiden -> natural_subcluster (or the caller's
-        // clustering-time partition when it covers this level exactly).
-        std::vector<std::size_t> part;
-        if (use_precomputed) {
-            part = precomputed_partitions[lvl];
-        } else if (!cents.empty() && g.vertex_count() == cents.size()) {
-            part = leiden_communities(g, resolution);
-            part = natural_subcluster(part, cents, resolution);
-        } else {
-            part.assign(nodes.size(), 0);
-        }
-        // Ensure dense renumber already done by natural_subcluster; if levels size mismatched,
-        // fallback
-        if (part.size() != nodes.size()) part.assign(nodes.size(), 0);
-        per.community_assignment = std::move(part);
         per.knn_adjacency.reserve(g.adj.size());
         for (auto &lst : g.adj) {
             std::vector<std::pair<std::size_t, float>> v;
             v.reserve(lst.size());
-            for (auto &e : lst)
+            for (auto &e : lst) {
                 v.emplace_back(e.to, e.weight);
+            }
             per.knn_adjacency.push_back(std::move(v));
         }
+
+        // Final dense partition (Leiden -> natural_subcluster) / Leiden record.
+        if (partitions_aligned && result.per_level_partitions[lvl].size() == node_count) {
+            per.community_assignment = result.per_level_partitions[lvl];
+        } else if (node_count > 0 && g.vertex_count() == node_count && !cents.empty() &&
+                   !cents.front().values.empty()) {
+            auto part = leiden_communities(g, resolution);
+            part = natural_subcluster(part, cents, resolution);
+            per.community_assignment = std::move(part);
+        } else {
+            per.community_assignment.assign(node_count, 0);
+        }
+        if (leiden_aligned && result.per_level_leiden[lvl].size() == node_count) {
+            per.leiden_assignment = result.per_level_leiden[lvl];
+        } else {
+            per.leiden_assignment = per.community_assignment;
+        }
+
+        // Member centroids: level 0 stays EMPTY (derived from the tree).
+        if (lvl > 0) {
+            if (centroids_aligned && result.per_level_centroids[lvl].size() == node_count) {
+                per.member_centroids = result.per_level_centroids[lvl];
+            } else {
+                per.member_centroids = std::move(cents);
+            }
+        }
+
+        // parent_ids: the next level's member list (the node representing each
+        // final community at the next level); the final root level = {root}.
+        if (members_aligned && lvl + 1 < level_count) {
+            const std::vector<NodeId> &next = result.per_level_members[lvl + 1];
+            if (next.size() == 1) {
+                // Guard-fired level (or a single-community level): the root is
+                // the parent of every community.
+                std::size_t K = 0;
+                for (const std::size_t c : per.community_assignment) {
+                    K = std::max(K, c + 1);
+                }
+                per.parent_ids.assign(K, next.front());
+            } else {
+                per.parent_ids = next;
+            }
+        } else if (!per.member_ids.empty()) {
+            per.parent_ids = {per.member_ids.front()};
+        }
+
         std::uint32_t h = 0;
         for (NodeId nid : nodes) {
             h = std::max(h, static_cast<std::uint32_t>(tree.node(nid).subtree_depth));
@@ -391,6 +940,21 @@ build_hierarchy_state(const Tree &tree, const std::vector<std::vector<NodeId>> &
         hs.levels.push_back(std::move(per));
     }
     return hs;
+}
+
+// Build the final root-level oracle record: member list {root}, parent_ids
+// {root}, trivial {0} partitions, empty graph, the root's clustering centroid
+// and subtree_depth.
+PerLevelHierarchyState make_root_level(const Tree &tree, NodeId root, const Embedding &centroid) {
+    PerLevelHierarchyState per;
+    per.member_ids = {root};
+    per.parent_ids = {root};
+    per.community_assignment = {0};
+    per.leiden_assignment = {0};
+    // Empty graph: no kNN graph is computed for the root level.
+    per.member_centroids = {centroid};
+    per.height = tree.node(root).subtree_depth;
+    return per;
 }
 
 IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchyState &hierarchy,
@@ -423,14 +987,15 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
         throw std::logic_error("incremental_rebuild: no leaves in non-empty tree");
     }
 
-    // ADR-0023 Decision 2 (implementable part): level-0 clean skip. With no new
-    // leaves the level-0 member set and every centroid are unchanged (leaf
-    // centroids = own_embeddings, immutable between rebuilds — compute_fidelity_loss
-    // clears leaf fidelity), so by always-upward propagation EVERY level is clean:
-    // return immediately WITHOUT mutating the tree (levels_rebuilt stays 0,
-    // dirty_levels stays empty). Fires when maintenance drains with no inserts in
-    // between.
-    if (!hierarchy.levels.empty() && hierarchy.levels[0].knn_adjacency.size() == leaves.size()) {
+    // ADR-0023 Decision 2 (structural-gap closure): level-0 clean skip by exact
+    // member-id comparison. Leaf centroids are immutable (compute_fidelity_loss
+    // clears leaf fidelity), so member-id equality at level 0 means level 0 is
+    // clean and, by always-upward propagation, EVERY level is clean: return
+    // immediately WITHOUT mutating the tree (levels_rebuilt stays 0,
+    // dirty_levels stays empty). Fires when maintenance drains with no inserts
+    // in between.
+    if (!hierarchy.levels.empty() && !hierarchy.levels[0].member_ids.empty() &&
+        hierarchy.levels[0].member_ids == leaves) {
         return result;
     }
 
@@ -489,186 +1054,243 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
             max_before = std::max(max_before, id);
     }
 
-    // ADR-0023 Decision 4 (G1 patch wiring, level 0): seed the level-0 kNN graph
-    // with a G1 patch of the previous hierarchy's level-0 graph when the dirty set
-    // is a small suffix of the leaf level. Old leaves are the PREFIX of the sorted
-    // leaf list (arena ids monotonic append-only; new leaves are the suffix), and
-    // level-0 vertex i of the previous hierarchy == old leaf i (level 0 = input
-    // members in order), so alignment is exact. old_count is the previous
-    // hierarchy's level-0 member count — the leaf level grows only by appends, so
-    // that is exactly the number of old leaves (every leaf with an id the old
-    // hierarchy could know).
-    std::vector<Graph> seed_graphs;
-    const std::size_t old_count =
-        hierarchy.levels.empty() ? 0 : hierarchy.levels[0].knn_adjacency.size();
-    const std::size_t new_leaves = leaves.size() - std::min(old_count, leaves.size());
-    // Patch only pays off when the dirty set is ~<=3% of the level (measured:
-    // ~1.37x at 1 dirty, ~1x at 10%; the affected set is ~n/2 because ~50% of
-    // normalized 384-d pairs have positive cosine).
-    if (!hierarchy.levels.empty() && old_count > 0 && new_leaves > 0 &&
-        new_leaves <= std::max<std::size_t>(1, leaves.size() / 32)) {
-        // Old leaf centroids = own_embeddings (fidelity cleared), immutable.
-        std::vector<Embedding> old_cents(leaf_centroids.begin(),
-                                         leaf_centroids.begin() +
-                                             static_cast<std::ptrdiff_t>(old_count));
-        // Convert the persisted level-0 adjacency (vector<vector<pair<to,weight>>>,
-        // already sorted by ascending `to` as knn_graph returns) into the Graph the
-        // patch consumes.
-        Graph old_graph;
-        old_graph.adj.reserve(old_count);
-        for (const auto &lst : hierarchy.levels[0].knn_adjacency) {
-            std::vector<GraphEdge> adj;
-            adj.reserve(lst.size());
-            for (const auto &[to, weight] : lst) {
-                adj.push_back(GraphEdge{to, weight});
+    // Delegate path: no usable oracle (fresh DB, reset, or migrated legacy
+    // table) -> the current FULL rebuild via cluster_hierarchy (unseeded — the
+    // incremental path owns G1 patching), then the reuse gate, the fidelity DP,
+    // and the oracle recording. This path produces a tree bit-identical to
+    // today's full rebuild (subtree_depth is set at creation by
+    // create_parent/create_wrapper, so no whole-tree depth pass is needed).
+    if (hierarchy.levels.empty() || hierarchy.levels[0].member_ids.empty()) {
+        ClusterHierarchyResult ch =
+            cluster_hierarchy(tree, std::move(leaves), std::move(leaf_centroids), opts.resolution,
+                              opts.k_neighbors, d_emb);
+        tree.set_root(ch.root);
+
+        // Identify new internal nodes created (ids > max_before). Invariant: arena
+        // ids are monotonic append-only, never reused, so new nodes are exactly
+        // id > max_before.
+        std::vector<NodeId> new_internals;
+        for (NodeId id : setr::core::collect_all_ids(tree)) {
+            if (id > max_before) {
+                const Node &n = tree.node(id);
+                if (!n.is_leaf) new_internals.push_back(id);
             }
-            old_graph.adj.push_back(std::move(adj));
         }
-        std::vector<bool> is_new_or_changed(leaves.size(), false);
-        for (std::size_t i = old_count; i < leaves.size(); ++i) {
-            is_new_or_changed[i] = true;
-        }
-        Graph seed = patch_knn_graph(old_graph, old_cents, leaf_centroids, is_new_or_changed,
-                                     opts.k_neighbors);
-        seed_graphs.push_back(std::move(seed));
-    }
+        std::sort(new_internals.begin(), new_internals.end());
+        assert(new_internals.empty() || new_internals.front() > max_before);
 
-    // If hierarchy empty -> full build path via cluster_hierarchy; else the same
-    // recipe with the (possibly seeded) level-0 graph (always-upward = all levels
-    // dirty below the clean level-0 skip above).
-    ClusterHierarchyResult ch =
-        cluster_hierarchy(tree, std::move(leaves), std::move(leaf_centroids), opts.resolution,
-                          opts.k_neighbors, d_emb, seed_graphs);
-    tree.set_root(ch.root);
+        std::size_t empty_cnt = 0;
+        std::size_t reused_cnt = 0;
+        run_reuse_gate(tree, new_internals, old_text, old_emb, old_parent_of, d_emb,
+                       opts.faithfulness_threshold, empty_cnt, reused_cnt);
 
-    // Identify new internal nodes created (ids > max_before). Invariant: arena ids are
-    // monotonic append-only, never reused, so new nodes are exactly id > max_before.
-    std::vector<NodeId> new_internals;
-    for (NodeId id : setr::core::collect_all_ids(tree)) {
-        if (id > max_before) {
+        // The fidelity DP runs INSIDE the rebuild now (moved from
+        // maintenance_pass): the recorded member_centroids are the clustering
+        // centroids (level 0 empty), and the faithfulness pass downstream reads
+        // fresh fidelity.
+        setr::core::compute_fidelity_loss(tree, d_emb);
+        hierarchy = build_hierarchy_state(tree, ch, opts.k_neighbors, opts.resolution);
+
+        result.levels_rebuilt = ch.levels.size() > 0 ? ch.levels.size() - 1 : 0;
+        std::size_t wrappers = 0;
+        for (NodeId id : new_internals) {
             const Node &n = tree.node(id);
-            if (!n.is_leaf) new_internals.push_back(id);
+            if (n.child_ids.size() == 1 && tree.node(n.child_ids[0]).is_leaf) ++wrappers;
         }
+        result.wrappers_created = wrappers;
+        result.parents_created =
+            new_internals.size() > wrappers ? new_internals.size() - wrappers : 0;
+        result.empty_nodes = empty_cnt;
+        result.reused_nodes = reused_cnt;
+        result.dirty_levels = ch.levels;
+        return result;
     }
-    std::sort(new_internals.begin(), new_internals.end());
-    assert(new_internals.empty() || new_internals.front() > max_before);
 
-    // Faithfulness-gated reuse for each new parent
-    // Need child centroids for each new parent
+    // ---------------------------------------------------------------------
+    // Incremental per-level loop (ADR-0023 structural-gap closure): per-level
+    // dirty evaluation against the persisted oracle, G1 patch at every dirty
+    // level, affected-community recomputation with parent preservation, and
+    // early clean stop (a clean level reuses everything at and above it).
+    // ---------------------------------------------------------------------
+    std::vector<PerLevelHierarchyState> new_levels;
+    std::vector<NodeId> members = std::move(leaves);
+    std::vector<Embedding> centroids = std::move(leaf_centroids);
+    std::vector<NodeId> new_internals;
+    std::size_t levels_rebuilt = 0;
+
+    for (std::size_t level = 0;; ++level) {
+        // a. Old oracle record for this level (null when invalid or absent).
+        const bool has_old =
+            level < hierarchy.levels.size() && valid_record(hierarchy.levels[level], level);
+        const PerLevelHierarchyState *old = has_old ? &hierarchy.levels[level] : nullptr;
+
+        // b. old_pos (per new member: index in old.member_ids, else npos) and
+        // affected (no old position OR the old member centroid differs from the
+        // new centroid component-wise by exact !=). Level 0 skips the centroid
+        // leg (member-id equality already handled; leaf centroids immutable).
+        std::vector<std::size_t> old_pos(members.size(), kNoPos);
+        std::vector<bool> affected(members.size(), false);
+        if (old != nullptr) {
+            std::unordered_map<NodeId, std::size_t> old_index;
+            old_index.reserve(old->member_ids.size() * 2);
+            for (std::size_t p = 0; p < old->member_ids.size(); ++p) {
+                old_index[old->member_ids[p]] = p;
+            }
+            for (std::size_t j = 0; j < members.size(); ++j) {
+                const auto it = old_index.find(members[j]);
+                if (it == old_index.end()) {
+                    affected[j] = true;
+                } else {
+                    old_pos[j] = it->second;
+                    if (level > 0) {
+                        const std::vector<float> &a = old->member_centroids[it->second].values;
+                        const std::vector<float> &b = centroids[j].values;
+                        if (a.size() != b.size() || !std::equal(a.begin(), a.end(), b.begin())) {
+                            affected[j] = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (std::size_t j = 0; j < members.size(); ++j) {
+                affected[j] = true;
+            }
+        }
+
+        // c. Early clean stop: level > 0 with no affected member — the member set
+        // and every centroid are unchanged, so this level and everything above it
+        // are unchanged (deterministic clustering): copy the old records and stop.
+        if (level > 0 && old != nullptr &&
+            std::none_of(affected.begin(), affected.end(), [](bool b) { return b; })) {
+            for (std::size_t i = level; i < hierarchy.levels.size(); ++i) {
+                new_levels.push_back(hierarchy.levels[i]);
+            }
+            break;
+        }
+
+        const std::size_t affected_count =
+            static_cast<std::size_t>(std::count(affected.begin(), affected.end(), true));
+
+        // d. kNN graph: G1 patch of the old graph when the dirty set is small,
+        // else a full recompute. For level 0 the old centroids are the tree's
+        // leaf own_embeddings (old member_ids[0] are the old leaves, still in
+        // the tree); for higher levels the old record's member_centroids.
+        Graph graph;
+        if (old != nullptr && affected_count <= std::max<std::size_t>(1, members.size() / 32)) {
+            std::vector<Embedding> old_cents;
+            if (level == 0) {
+                old_cents.reserve(old->member_ids.size());
+                for (const NodeId id : old->member_ids) {
+                    old_cents.push_back(tree.node(id).own_embedding);
+                }
+            } else {
+                old_cents = old->member_centroids;
+            }
+            graph = patch_knn_graph(graph_from_adjacency(old->knn_adjacency), old_cents, centroids,
+                                    old_pos, opts.k_neighbors);
+        } else {
+            graph = knn_graph(centroids, opts.k_neighbors);
+        }
+
+        // e. Leiden + per-community natural sub-clustering (unchanged communities
+        // reuse their old final groups).
+        std::vector<std::size_t> leiden_part = leiden_communities(graph, opts.resolution);
+        std::vector<std::size_t> final_part = natural_subcluster_incremental(
+            leiden_part, centroids, opts.resolution, members, old, old_pos, affected);
+        const std::size_t community_count =
+            final_part.empty() ? 0 : *std::max_element(final_part.begin(), final_part.end()) + 1;
+
+        // f. Record this level's oracle data. member_centroids (levels >= 1) are
+        // the level's clustering centroids; parent_ids is filled by g/h.
+        PerLevelHierarchyState per;
+        per.member_ids = members;
+        per.leiden_assignment = leiden_part;
+        per.community_assignment = final_part;
+        per.knn_adjacency = persist_graph(graph);
+        std::uint32_t max_member_height = 0;
+        for (const NodeId id : members) {
+            max_member_height = std::max(max_member_height, tree.node(id).subtree_depth);
+        }
+        per.height = max_member_height;
+        if (level > 0) {
+            per.member_centroids = centroids;
+        }
+        ++levels_rebuilt;
+        result.dirty_levels.push_back(members);
+
+        // g. Degenerate guards, mirroring cluster_hierarchy's all-leaf loop
+        // EXACTLY: no progress (community count did not decrease) OR the level
+        // cap. The height+16 belt-and-suspenders cap keeps the recorded height
+        // load-bearing (a carried singleton cannot drive the loop beyond the
+        // members' max depth by more than kMaxLevels without the no-progress
+        // guard firing first). A final root over ALL current members (leaf
+        // members wrapped iff the set mixes leaves and internals) is created,
+        // made the arena root, and recorded as the final root level.
+        const bool no_progress = community_count >= members.size();
+        const bool cap_reached = (level + 1 == kMaxLevels) ||
+                                 (level > static_cast<std::size_t>(per.height) + kMaxLevels);
+        if (no_progress || cap_reached) {
+            std::vector<NodeId> root_children = members;
+            std::vector<Embedding> root_child_centroids = centroids;
+            if (mixes_leaves_and_internals(tree, root_children)) {
+                auto [wrapped, wrapped_centroids] =
+                    wrap_leaf_members(tree, root_children, root_child_centroids, d_emb);
+                root_children = std::move(wrapped);
+                root_child_centroids = std::move(wrapped_centroids);
+            }
+            ParentResult pr = create_parent(tree, std::move(root_children), root_child_centroids);
+            new_internals.push_back(pr.id);
+            tree.set_root(pr.id);
+            // The root is the parent of every community of this level.
+            per.parent_ids.assign(community_count, pr.id);
+            new_levels.push_back(std::move(per));
+            new_levels.push_back(make_root_level(tree, pr.id, pr.centroid));
+            break;
+        }
+
+        // h. Materialize this level: preserved parents + newly created parents +
+        // carried singletons.
+        MaterializedLevel ml =
+            materialize_level(tree, members, centroids, final_part, d_emb, old, old_pos, affected);
+        new_internals.insert(new_internals.end(), ml.new_internals.begin(), ml.new_internals.end());
+        // parent_ids == the next level's members (parents ascending community
+        // order, then carried ascending community order).
+        per.parent_ids = ml.parents;
+        per.parent_ids.insert(per.parent_ids.end(), ml.carried.begin(), ml.carried.end());
+        new_levels.push_back(std::move(per));
+
+        // i. 1 community -> that node is the root (community_count counts
+        // singletons, so == 1 means no singletons were carried).
+        if (community_count == 1) {
+            const NodeId root = ml.parents.front();
+            tree.set_root(root);
+            new_levels.push_back(make_root_level(tree, root, ml.parent_centroids.front()));
+            break;
+        }
+
+        // j. Next level: the new parents (ascending community id) followed by the
+        // carried singletons (ascending vertex order), with their centroids.
+        members = std::move(ml.parents);
+        centroids = std::move(ml.parent_centroids);
+        members.insert(members.end(), ml.carried.begin(), ml.carried.end());
+        centroids.insert(centroids.end(), ml.carried_centroids.begin(), ml.carried_centroids.end());
+    }
+
+    // 4. Faithfulness-gated reuse over the newly created internals (preserved
+    // parents are not new and are automatically excluded), THEN the fidelity DP
+    // (the recorded member_centroids are the clustering centroids, which do not
+    // depend on the reuse gate; the DP order matters for the faithfulness pass
+    // downstream).
     std::size_t empty_cnt = 0;
     std::size_t reused_cnt = 0;
-    for (NodeId pid : new_internals) {
-        Node &parent = tree.node(pid);
-        // Wrapper fusion: single leaf child wrapper reuses leaf text/embedding verbatim
-        // cluster_hierarchy already created wrappers via create_wrapper (leaf text copy).
-        // Detect wrapper: single child that is leaf -> it already has leaf text, keep it and count
-        // as wrapper
-        if (parent.child_ids.size() == 1 && tree.node(parent.child_ids[0]).is_leaf) {
-            // Already correctly wrapped; not part of reuse gate
-            continue;
-        }
-        // For other parents: attempt reuse
-        // Build centroid_new = mean(child centroids)
-        std::vector<Embedding> child_cents;
-        child_cents.reserve(parent.child_ids.size());
-        for (NodeId cid : parent.child_ids) {
-            child_cents.push_back(centroid_of(tree.node(cid), d_emb));
-        }
-        Embedding centroid_new = mean_of_centroids(child_cents);
+    run_reuse_gate(tree, new_internals, old_text, old_emb, old_parent_of, d_emb,
+                   opts.faithfulness_threshold, empty_cnt, reused_cnt);
+    setr::core::compute_fidelity_loss(tree, d_emb);
 
-        // Candidate set (ADR-0023 Decision 6): the union of the former parents of
-        // the new parent's ACTUAL children (old_parent_of), sorted + dedup'd —
-        // restricted, replacing the v0 all-old-internals over-approximation. The
-        // identical-children fast-path candidate is added below (still gated).
-        std::vector<NodeId> candidates;
-        candidates.reserve(parent.child_ids.size());
-        for (const NodeId cid : parent.child_ids) {
-            const auto pit = old_parent_of.find(cid);
-            if (pit != old_parent_of.end()) {
-                candidates.push_back(pit->second);
-            }
-        }
-        std::sort(candidates.begin(), candidates.end());
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-        // Identical children fast-path: if all children have identical text, add shared
-        // text node as extra candidate (still faithfulness-gated).
-        bool all_same = true;
-        if (!parent.child_ids.empty()) {
-            const std::string &first = tree.node(parent.child_ids[0]).text;
-            for (NodeId cid : parent.child_ids) {
-                if (tree.node(cid).text != first) {
-                    all_same = false;
-                    break;
-                }
-            }
-        }
-
-        // Evaluate candidates
-        std::optional<int> best_faith;
-        NodeId best_id = std::numeric_limits<NodeId>::max();
-        std::string best_text;
-        Embedding best_emb;
-        for (NodeId cid : candidates) {
-            auto it = old_emb.find(cid);
-            if (it == old_emb.end()) continue;
-            const Embedding &cand_emb = it->second;
-            if (cand_emb.values.empty()) continue;
-            auto faith = faith_of_candidate(cand_emb, centroid_new);
-            if (!faith.has_value()) continue;
-            if (*faith < opts.faithfulness_threshold) continue;
-            if (!best_faith.has_value() || *faith > *best_faith ||
-                (*faith == *best_faith && cid < best_id)) {
-                best_faith = faith;
-                best_id = cid;
-                best_text = old_text[cid];
-                best_emb = cand_emb;
-            }
-        }
-        // Identical children extra candidate: evaluate leaf's embedding as candidate
-        if (all_same && !parent.child_ids.empty()) {
-            const Node &leaf = tree.node(parent.child_ids[0]);
-            auto faith = faith_of_candidate(leaf.own_embedding, centroid_new);
-            if (faith.has_value() && *faith >= opts.faithfulness_threshold) {
-                if (!best_faith.has_value() || *faith > *best_faith ||
-                    (*faith == *best_faith && parent.child_ids[0] < best_id)) {
-                    best_faith = faith;
-                    best_id = parent.child_ids[0];
-                    best_text = leaf.text;
-                    best_emb = leaf.own_embedding;
-                }
-            }
-        }
-
-        if (best_faith.has_value()) {
-            parent.text = best_text;
-            parent.own_embedding = best_emb;
-            ++reused_cnt;
-        } else {
-            // Empty node contract: text="" and embedding is mean(child own_embeddings).
-            // Mean already preserved via cluster_hierarchy; reuse failure just ensures
-            // text is empty (embedding left as mean). If cluster_hierarchy had set
-            // non-mean, we reset text only — mean invariant holds via birth embedding.
-            if (parent.text.empty()) {
-                ++empty_cnt;
-            } else {
-                // If cluster_hierarchy had set something else, reset to empty
-                parent.text = "";
-                ++empty_cnt;
-            }
-        }
-    }
-    // Update hierarchy from newly built levels. ch.levels contains all levels
-    // including leaves (0) and each internal layer + root; the per-level kNN
-    // graphs and final dense partitions recorded by cluster_hierarchy ARE the
-    // clustering-time oracle (ADR-0023 Decision 4) — rerunning knn_graph and
-    // Leiden + natural_subcluster here would be redundant (deterministic
-    // primitives).
-    setr::core::compute_subtree_depths(tree);
-    hierarchy = build_hierarchy_state(tree, ch.levels, ch.per_level_graphs, opts.k_neighbors,
-                                      opts.resolution, ch.per_level_partitions);
-    // Compute result stats
-    result.levels_rebuilt = ch.levels.size() > 0 ? ch.levels.size() - 1 : 0;
-    // Parents_created: number of new internal non-wrapper parents
+    // 5. Assemble the new oracle (rebuilt levels + the copied clean tail) and
+    // the result stats.
+    hierarchy = HierarchyState{std::move(new_levels)};
+    result.levels_rebuilt = levels_rebuilt;
     std::size_t wrappers = 0;
     for (NodeId id : new_internals) {
         const Node &n = tree.node(id);
@@ -678,10 +1300,6 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
     result.parents_created = new_internals.size() > wrappers ? new_internals.size() - wrappers : 0;
     result.empty_nodes = empty_cnt;
     result.reused_nodes = reused_cnt;
-    // dirty_levels: one entry per rebuilt level (always-upward, ADR-0023 Decision
-    // 2 — any insert dirties level 0, hence every level up to the root).
-    result.dirty_levels = ch.levels;
-
     return result;
 }
 

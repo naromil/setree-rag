@@ -99,17 +99,22 @@ struct BuildResult {
 // needed after the pass. Wrappers are never in `levels`, so no summarization
 // ever runs on them.
 //
-// After the pass: compute_subtree_depths(tree), then HierarchyState persist:
+// After the pass: an explicit compute_fidelity_loss keeps the recording
+// self-contained (the root's Subtree-scope commit IS the canonical DP; the extra
+// pass is idempotent), then HierarchyState persist:
 //   * 0 leaves -> empty HierarchyState, no per_level_graphs.
 //   * 1 leaf -> one PerLevel with {0}, knn size 1 height 0.
-//   * N>1 -> the clustering-time per-level graphs + final dense partitions recorded
-//     by cluster_hierarchy (ADR-0023 D4: the oracle exactly matches the clustering
-//     input, pure centroids) ->
-//     build_hierarchy_state(..., per_level_graphs, k_neighbors, resolution,
-//     per_level_partitions) ->
-//     dynamic_cast<SqliteTreeStore*>(&store) ? save_tree_with_hierarchy (single BEGIN
-//     IMMEDIATE txn for nodes/edges/root + hierarchy_state) : save_tree (leaves hierarchy
-//     stale by design per sqlite_tree_store.hpp:69-73) (ADR-0023 D3).
+//   * N>1 -> the full clustering-time oracle recorded by cluster_hierarchy
+//     (ADR-0023 D4 / structural-gap closure: per-level member lists, kNN graphs,
+//     final dense partitions, Leiden partitions, parent lists, clustering
+//     centroids — the oracle exactly matches the clustering input, pure
+//     centroids) ->
+//     build_hierarchy_state(tree, result, k_neighbors, resolution) ->
+//     dynamic_cast<SqliteTreeStore*>(&store) ? save_tree_with_hierarchy (single
+//     BEGIN IMMEDIATE txn for nodes/edges/root + hierarchy_state) : save_tree
+//     (leaves hierarchy stale by design per sqlite_tree_store.hpp) (ADR-0023 D3).
+//     subtree_depth is set at parent creation (create_parent/create_wrapper), so
+//     no whole-tree depth pass runs after the build.
 //
 // Deterministic: all clustering primitives tie-break toward the lowest id, the
 // summarize step runs at temperature 0.0, and the arena order is fixed by input
