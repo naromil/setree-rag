@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "harness.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/embedding.hpp"
@@ -40,73 +41,6 @@ namespace core = setr::core;
 namespace maintain = setr::maintain;
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
-
-// Floating-point equality within an explicit tolerance (binary-exact dyadic
-// coordinates used in the hand-computed expectations stay well inside this).
-constexpr double kTol = 1e-4;
-
-// -----------------------------------------------------------------------------------
-// Test doubles
-// -----------------------------------------------------------------------------------
-
-core::Embedding make_emb(std::vector<float> values) {
-    core::Embedding e;
-    e.values = std::move(values);
-    return e;
-}
-
-// A dimension-stable embedder for the maintenance path: explicit `overrides` for
-// the assertion texts whose coordinates a test controls, otherwise a
-// deterministic FNV-1a-hash-seeded vector in [-1, 1) so nothing degenerates to
-// all-zeros (which would flatten every similarity comparison).
-class FakeEmbedder : public core::Embedder {
-  public:
-    explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
-
-    std::size_t dim() const override { return dim_; }
-
-    std::vector<float> embed(std::string_view text) const override {
-        const std::string key(text);
-        const auto it = overrides.find(key);
-        if (it != overrides.end()) {
-            return it->second;
-        }
-        std::uint64_t h = 1469598103934665603ULL;
-        for (const char c : key) {
-            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
-            h *= 1099511628211ULL;
-        }
-        std::vector<float> v(dim_, 0.0F);
-        for (std::size_t i = 0; i < dim_; ++i) {
-            h = h * 6364136223846793005ULL + 1442695040888963407ULL;
-            const std::uint64_t lane = (h >> 33) % 2000;
-            v[i] = static_cast<float>(static_cast<int>(lane) - 1000) / 1000.0F;
-        }
-        return v;
-    }
-
-    // text -> exact embedding. An override MAY return a wrong-size vector; that is the
-    // embedder-contract corruption the fail-fast tests rely on.
-    std::map<std::string, std::vector<float>> overrides;
-
-  private:
-    std::size_t dim_;
-};
-
-// The sentinel script entry: a script item equal to this exact string makes
-// complete() throw std::runtime_error — a simulated transport failure mid-pass.
-// The call still counts and the request is still recorded, exactly like a real
-// network failure would be.
-constexpr const char *kThrowSentinel = "!!!THROW!!!";
 
 // A scripted TargetLLM: call i returns script[i]; a call past the end of the script
 // falls back to the short in-budget default draft "ok" (a test that overshoots the

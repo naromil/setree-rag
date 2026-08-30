@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "harness.hpp"
 #include "setr/core/embedding.hpp"
 #include "setr/maintain/clustering.hpp"
 #include "setr/maintain/leiden.hpp"
@@ -24,15 +25,6 @@ namespace core = setr::core;
 namespace maintain = setr::maintain;
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
 
 // -----------------------------------------------------------------------------------
 // Graph fixtures

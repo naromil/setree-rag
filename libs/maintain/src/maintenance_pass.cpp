@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "detail/persist.hpp"
 #include "setr/core/faithfulness.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree_walk.hpp"
@@ -14,6 +15,8 @@
 #include "setr/store/sqlite_tree_store.hpp"
 
 namespace setr::maintain {
+
+using namespace setr::maintain::detail;
 
 namespace {
 
@@ -59,19 +62,14 @@ void faithfulness_pass_from(Tree &tree, const setr::core::Embedder &embedder, co
         ++errors;
     }
 }
-
-}  // namespace
-
-// Core two-phase with hierarchy and Sqlite store (atomic save)
-MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &embedder,
-                                        const TargetLLM &llm, setr::store::SqliteTreeStore &store,
-                                        HierarchyState &hierarchy, const Calibration &cal,
-                                        const MaintainOptions &opts) {
+// The two-phase drain shared by the HierarchyState overloads: incremental
+// rebuild + faithfulness re-summarization + stats. Persistence is NOT handled
+// here — the overloads differ (the Sqlite overload saves directly, the generic
+// one dispatches on the store type).
+MaintainPassResult run_two_phase(Tree &tree, const setr::core::Embedder &embedder,
+                                 const TargetLLM &llm, HierarchyState &hierarchy,
+                                 const Calibration &cal, const MaintainOptions &opts) {
     MaintainPassResult result;
-    if (tree.empty()) {
-        store.save_tree_with_hierarchy(tree, hierarchy);
-        return result;
-    }
     const std::size_t d_emb = embedder.dim();
     auto rebuild = incremental_rebuild(tree, hierarchy, embedder, opts, d_emb);
     result.levels_rebuilt = rebuild.levels_rebuilt;
@@ -92,7 +90,22 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
         re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal, faith_errors);
     result.errors = faith_errors;
     result.nodes_processed = result.levels_rebuilt + result.nodes_re_summarized;
+    return result;
+}
 
+}  // namespace
+
+// Core two-phase with hierarchy and Sqlite store (atomic save)
+MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &embedder,
+                                        const TargetLLM &llm, setr::store::SqliteTreeStore &store,
+                                        HierarchyState &hierarchy, const Calibration &cal,
+                                        const MaintainOptions &opts) {
+    MaintainPassResult result;
+    if (tree.empty()) {
+        store.save_tree_with_hierarchy(tree, hierarchy);
+        return result;
+    }
+    result = run_two_phase(tree, embedder, llm, hierarchy, cal, opts);
     store.save_tree_with_hierarchy(tree, hierarchy);
     return result;
 }
@@ -103,38 +116,12 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
                                         const MaintainOptions &opts) {
     MaintainPassResult result;
     if (tree.empty()) {
-        if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-            sqlite->save_tree_with_hierarchy(tree, hierarchy);
-        } else {
-            store.save_tree(tree);
-        }
+        save_tree_and_hierarchy(store, tree, hierarchy);
         return result;
     }
-    const std::size_t d_emb = embedder.dim();
-    auto rebuild = incremental_rebuild(tree, hierarchy, embedder, opts, d_emb);
-    result.levels_rebuilt = rebuild.levels_rebuilt;
-    result.parents_created = rebuild.parents_created;
-    result.wrappers_created = rebuild.wrappers_created;
-    result.empty_nodes = rebuild.empty_nodes;
-    result.reused_nodes = rebuild.reused_nodes;
-    result.dirty_levels = rebuild.dirty_levels;
-
-    // incremental_rebuild recomputed fidelity internally before recording the
-    // oracle (and set subtree_depth at parent creation), so no separate
-    // compute_fidelity_loss / compute_subtree_depths pass runs here
-    // (ADR-0023 structural-gap closure).
-    std::size_t faith_errors = 0;
-    result.nodes_re_summarized =
-        re_summarize_faithfulness_pass(tree, embedder, llm, opts, cal, faith_errors);
-    result.errors = faith_errors;
-    result.nodes_processed = result.levels_rebuilt + result.nodes_re_summarized;
-
+    result = run_two_phase(tree, embedder, llm, hierarchy, cal, opts);
     // Try atomic hierarchy save if store is SqliteTreeStore
-    if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-        sqlite->save_tree_with_hierarchy(tree, hierarchy);
-    } else {
-        store.save_tree(tree);
-    }
+    save_tree_and_hierarchy(store, tree, hierarchy);
     return result;
 }
 

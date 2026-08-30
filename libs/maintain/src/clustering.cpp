@@ -1,5 +1,7 @@
 #include "setr/maintain/clustering.hpp"
 
+#include "detail/cluster_util.hpp"
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -12,30 +14,11 @@
 
 namespace setr::maintain {
 
+using namespace setr::maintain::detail;
+
 namespace {
 
 using setr::core::Embedding;
-
-// Fail fast at the boundary: every embedding must be a non-empty vector and all
-// must share one dimension, so a cosine comparison is never meaningless.
-void require_same_dimensions(const std::vector<Embedding> &embeddings, const char *caller) {
-    if (embeddings.empty()) {
-        return;
-    }
-    const std::size_t dim = embeddings.front().values.size();
-    if (dim == 0) {
-        throw std::invalid_argument(std::string(caller) +
-                                    ": embeddings must be non-empty vectors (got dimension 0)");
-    }
-    for (std::size_t i = 1; i < embeddings.size(); ++i) {
-        if (embeddings[i].values.size() != dim) {
-            throw std::invalid_argument(
-                std::string(caller) + ": embedding " + std::to_string(i) + " has dimension " +
-                std::to_string(embeddings[i].values.size()) +
-                " but the first embedding has dimension " + std::to_string(dim));
-        }
-    }
-}
 
 [[maybe_unused]] std::vector<std::vector<float>>
 pairwise_similarities(const std::vector<Embedding> &embeddings) {
@@ -112,26 +95,10 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     }
     require_same_dimensions(embeddings, "knn_graph");
 
-    // Precompute L2 norms to avoid re-normalizing/copying every embedding (PERF 7).
-    // Cosine is computed as dot/(norm_i*norm_j) without materializing unit vectors
-    // and without the n×n similarity matrix (only top-k per row are consumed).
-    std::vector<double> norms(n, 0.0);
-    for (std::size_t i = 0; i < n; ++i) {
-        norms[i] = std::sqrt(static_cast<double>(embeddings[i].norm_squared()));
-    }
-    auto cosine_no_copy = [&](std::size_t a, std::size_t b) -> float {
-        const double denom = norms[a] * norms[b];
-        if (denom <= std::numeric_limits<float>::epsilon()) {
-            return 0.0F;
-        }
-        double dot = 0.0;
-        const auto &av = embeddings[a].values;
-        const auto &bv = embeddings[b].values;
-        for (std::size_t d = 0; d < av.size(); ++d) {
-            dot += static_cast<double>(av[d]) * static_cast<double>(bv[d]);
-        }
-        return static_cast<float>(dot / denom);
-    };
+    // Shared cosine machinery (PERF 7): cosine = dot/(norm_i*norm_j) in double,
+    // no materialized unit vectors, no n×n similarity matrix (only top-k per row
+    // are consumed) — identical arithmetic to the G1 patch (ADR-0023 parity).
+    CosineEngine engine(embeddings);
 
     std::vector<std::pair<std::size_t, std::size_t>> edge_set;
     edge_set.reserve(n * std::min(k, n - 1));
@@ -139,7 +106,7 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
     if (complete) {
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = i + 1; j < n; ++j) {
-                const float s = cosine_no_copy(i, j);
+                const float s = engine.cosine(i, j);
                 if (s > 0.0F) {
                     edge_set.emplace_back(i, j);
                 }
@@ -147,50 +114,13 @@ Graph knn_graph(const std::vector<Embedding> &embeddings, std::size_t k) {
         }
     } else {
         std::vector<std::pair<float, std::size_t>> candidates;
+        candidates.reserve(n - 1);
         for (std::size_t i = 0; i < n; ++i) {
-            candidates.clear();
-            candidates.reserve(n - 1);
-            for (std::size_t j = 0; j < n; ++j) {
-                if (j == i) {
-                    continue;
-                }
-                const float s = cosine_no_copy(i, j);
-                if (s > 0.0F) {
-                    candidates.emplace_back(s, j);
-                }
-            }
-            if (candidates.empty()) {
-                continue;
-            }
-            const std::size_t take = std::min(k, candidates.size());
-            auto cmp = [](const std::pair<float, std::size_t> &a,
-                          const std::pair<float, std::size_t> &b) {
-                if (a.first != b.first) {
-                    return a.first > b.first;
-                }
-                return a.second < b.second;
-            };
-            std::sort(candidates.begin(), candidates.end(), cmp);
-            for (std::size_t t = 0; t < take; ++t) {
-                const std::size_t j = candidates[t].second;
-                edge_set.emplace_back(std::min(i, j), std::max(i, j));
-            }
+            collect_similarity_candidates(i, engine, candidates);
+            emit_top_k(candidates, k, i, edge_set);
         }
     }
-    std::sort(edge_set.begin(), edge_set.end());
-    edge_set.erase(std::unique(edge_set.begin(), edge_set.end()), edge_set.end());
-
-    for (const auto &edge : edge_set) {
-        // Recompute weight from cosine (same as above) to avoid storing matrix.
-        const float w = cosine_no_copy(edge.first, edge.second);
-        graph.adj[edge.first].push_back(GraphEdge{edge.second, w});
-        graph.adj[edge.second].push_back(GraphEdge{edge.first, w});
-    }
-    // Deterministic adjacency order: ascending destination id.
-    for (std::vector<GraphEdge> &list : graph.adj) {
-        std::sort(list.begin(), list.end(),
-                  [](const GraphEdge &a, const GraphEdge &b) { return a.to < b.to; });
-    }
+    finalize_edges(graph, edge_set, engine);
     return graph;
 }
 std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &partition,
@@ -226,19 +156,7 @@ std::vector<std::size_t> natural_subcluster(const std::vector<std::size_t> &part
     }
 
     // Dense renumbering ordered by each piece's lowest member id.
-    std::vector<std::size_t> order(pieces.size());
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        order[i] = i;
-    }
-    std::sort(order.begin(), order.end(),
-              [&](std::size_t a, std::size_t b) { return pieces[a].front() < pieces[b].front(); });
-    std::vector<std::size_t> out(n);
-    for (std::size_t i = 0; i < order.size(); ++i) {
-        for (const std::size_t v : pieces[order[i]]) {
-            out[v] = i;
-        }
-    }
-    return out;
+    return renumber_pieces(pieces, n);
 }
 
 std::vector<std::vector<std::size_t>>

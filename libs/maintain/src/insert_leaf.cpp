@@ -12,20 +12,15 @@
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree_walk.hpp"
 
+#include "detail/text_util.hpp"
+
 #include <unordered_map>
 #include <unordered_set>
 namespace setr::maintain {
 
-namespace {
+using namespace setr::maintain::detail;
 
-bool is_blank(std::string_view text) {
-    for (const char c : text) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            return false;
-        }
-    }
-    return true;
-}
+namespace {
 
 [[noreturn]] void malformed(const std::string &message) {
     throw std::logic_error(message);
@@ -81,11 +76,7 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     if (d_emb == 0) {
         throw std::logic_error("insert_leaf: embedder.dim() must be positive");
     }
-    const std::vector<float> emb = embedder.embed(assertion_text);
-    if (emb.size() != d_emb) {
-        throw std::logic_error("insert_leaf: embedder returned " + std::to_string(emb.size()) +
-                               " floats but dim()=" + std::to_string(d_emb));
-    }
+    const std::vector<float> emb = embed_or_throw(embedder, assertion_text, "insert_leaf");
     const setr::core::Embedding leaf_embedding{emb};
     const bool was_empty = tree.empty();
     if (was_empty) {

@@ -1,5 +1,6 @@
 #include "setr/maintain/cluster_hierarchy.hpp"
 
+#include "detail/cluster_util.hpp"
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/maintain/clustering.hpp"
@@ -18,111 +19,12 @@
 
 namespace setr::maintain {
 
-namespace {
+using namespace setr::maintain::detail;
 
 using setr::core::Embedding;
 using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
-
-// The outcome of creating one internal node: its arena id plus its LLM-free
-// centroid (the mean of its children's centroids), which seeds the next level's
-// clustering. The centroid is deliberately NOT stored on the node — it is
-// derived (emb + fid, ADR-0003) — so it is returned to the caller instead.
-struct ParentResult {
-    NodeId id;
-    Embedding centroid;
-};
-
-// single global pass after the hierarchy is built. The node's subtree_depth is
-// set at creation (1 + max child depth), so no whole-tree compute_subtree_depths
-// pass is needed in the maintenance path (ADR-0023 structural-gap closure). The
-// node is NOT made the arena's root: the primitive builds the hierarchy and
-// returns the root id in ClusterHierarchyResult.root without mutating the
-// arena's root (the arena needs no root during the loop — the loop only reads
-// nodes and appends new ones); the caller re-roots at convergence.
-ParentResult create_parent(Tree &tree, std::vector<NodeId> child_ids,
-                           const std::vector<Embedding> &child_centroids) {
-    std::vector<Embedding> child_embs;
-    child_embs.reserve(child_ids.size());
-    std::uint32_t max_child_depth = 0;
-    for (const NodeId child_id : child_ids) {
-        child_embs.push_back(tree.node(child_id).own_embedding);
-        max_child_depth = std::max(max_child_depth, tree.node(child_id).subtree_depth);
-    }
-    Node parent;
-    parent.text = "";
-    parent.is_leaf = false;
-    parent.own_embedding = setr::core::mean_embedding(child_embs);
-    parent.child_ids = std::move(child_ids);
-    parent.subtree_depth = max_child_depth + 1;
-    const NodeId parent_id = tree.add_node(std::move(parent));
-    return ParentResult{parent_id, setr::core::mean_embedding(child_centroids)};
-}
-
-// Create a 1-child internal wrapper over a carried-forward singleton LEAF so a
-// branch-parent's children stay homogeneous (Layer Invariant, ADR-0018 §1).
-// The wrapper carries the leaf's text and embedding (coverage preserved; the
-// duplicate-text window is permanent by design, ADR-0020) and a zero fidelity
-// (summarize_draft reads every child's fidelity before the parent's commit
-// computes it). NO summarization ever runs on a wrapper — it is never added to
-// `levels`. The wrapper's centroid equals the leaf's centroid, so clustering
-// is unaffected. Its subtree_depth is set at creation (1 + the leaf's 0).
-NodeId create_wrapper(Tree &tree, NodeId leaf_id, std::size_t d_emb) {
-    const Node &leaf = tree.node(leaf_id);
-    Node wrapper;
-    wrapper.text = leaf.text;
-    wrapper.is_leaf = false;
-    wrapper.own_embedding = leaf.own_embedding;
-    wrapper.fidelity = std::vector<float>(d_emb, 0.0F);
-    wrapper.child_ids = {leaf_id};
-    wrapper.subtree_depth = leaf.subtree_depth + 1;
-    return tree.add_node(std::move(wrapper));
-}
-
-// True when `ids` mixes leaf and internal nodes (a branch-parent's children
-// must be homogeneous — Layer Invariant, ADR-0018 §1).
-bool mixes_leaves_and_internals(const Tree &tree, const std::vector<NodeId> &ids) {
-    bool has_leaf = false;
-    bool has_internal = false;
-    for (const NodeId id : ids) {
-        if (tree.node(id).is_leaf) {
-            has_leaf = true;
-        } else {
-            has_internal = true;
-        }
-    }
-    return has_leaf && has_internal;
-}
-
-// Wrap every leaf member of `ids` via create_wrapper, then return the members
-// in `ids` order with each leaf replaced by its wrapper in place — the child
-// list of a parent over a mixed set, homogeneous by construction (all internal;
-// leaves never appear — Layer Invariant, ADR-0018 §1). Wrappers are created in
-// `ids` order, so their arena ids ascend. `ids` is `current` order (new parents
-// ascending, then carried singletons ascending), not globally ascending.
-std::pair<std::vector<NodeId>, std::vector<Embedding>>
-wrap_leaf_members(Tree &tree, const std::vector<NodeId> &ids,
-                  const std::vector<Embedding> &member_centroids, std::size_t d_emb) {
-    if (ids.size() != member_centroids.size()) {
-        throw std::logic_error("cluster_hierarchy: wrap_leaf_members ids/centroids size mismatch");
-    }
-    std::vector<NodeId> wrapped;
-    std::vector<Embedding> wrapped_centroids;
-    wrapped.reserve(ids.size());
-    wrapped_centroids.reserve(ids.size());
-    for (std::size_t i = 0; i < ids.size(); ++i) {
-        if (tree.node(ids[i]).is_leaf) {
-            wrapped.push_back(create_wrapper(tree, ids[i], d_emb));
-        } else {
-            wrapped.push_back(ids[i]);
-        }
-        wrapped_centroids.push_back(member_centroids[i]);
-    }
-    return {std::move(wrapped), std::move(wrapped_centroids)};
-}
-
-}  // namespace
 
 ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members,
                                          std::vector<Embedding> member_centroids, float resolution,
@@ -239,8 +141,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                 std::vector<NodeId> root_children = current;
                 std::vector<Embedding> root_child_centroids = centroids;
                 if (mixes_leaves_and_internals(tree, root_children)) {
-                    auto [wrapped, wrapped_centroids] =
-                        wrap_leaf_members(tree, root_children, root_child_centroids, d_emb);
+                    auto [wrapped, wrapped_centroids] = wrap_leaf_members(
+                        tree, root_children, root_child_centroids, d_emb, "cluster_hierarchy");
                     root_children = std::move(wrapped);
                     root_child_centroids = std::move(wrapped_centroids);
                 }
@@ -297,8 +199,8 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                 // not provably impossible — the wrap preserves the Layer Invariant
                 // (ADR-0018 §1) if it ever occurs.
                 if (mixes_leaves_and_internals(tree, child_ids)) {
-                    auto [wrapped, wrapped_centroids] =
-                        wrap_leaf_members(tree, child_ids, child_centroids, d_emb);
+                    auto [wrapped, wrapped_centroids] = wrap_leaf_members(
+                        tree, child_ids, child_centroids, d_emb, "cluster_hierarchy");
                     child_ids = std::move(wrapped);
                     child_centroids = std::move(wrapped_centroids);
                 }

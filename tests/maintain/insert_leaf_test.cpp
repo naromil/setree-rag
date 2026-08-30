@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "harness.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
@@ -42,132 +43,6 @@ namespace store = setr::store;
 
 namespace {
 
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
-
-// Floating-point equality within an explicit tolerance (binary-exact dyadic
-// coordinates used in the hand-computed expectations stay well inside this).
-constexpr double kTol = 1e-4;
-
-// -----------------------------------------------------------------------------------
-// Test doubles
-// -----------------------------------------------------------------------------------
-
-core::Embedding make_emb(std::vector<float> values) {
-    core::Embedding e;
-    e.values = std::move(values);
-    return e;
-}
-
-// A dimension-stable embedder for the maintenance path: explicit `overrides` for the
-// assertion texts whose coordinates a test controls, otherwise a deterministic
-// FNV-1a-hash-seeded vector in [-1, 1) so nothing degenerates to all-zeros (which
-// would flatten every S1 comparison).
-class FakeEmbedder : public core::Embedder {
-  public:
-    explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
-
-    std::size_t dim() const override { return dim_; }
-
-    std::vector<float> embed(std::string_view text) const override {
-        ++embed_count_;
-        const std::string key(text);
-        const auto it = overrides.find(key);
-        if (it != overrides.end()) {
-            return it->second;
-        }
-        std::uint64_t h = 1469598103934665603ULL;
-        for (const char c : key) {
-            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
-            h *= 1099511628211ULL;
-        }
-        std::vector<float> v(dim_, 0.0F);
-        for (std::size_t i = 0; i < dim_; ++i) {
-            h = h * 6364136223846793005ULL + 1442695040888963407ULL;
-            const std::uint64_t lane = (h >> 33) % 2000;
-            v[i] = static_cast<float>(static_cast<int>(lane) - 1000) / 1000.0F;
-        }
-        return v;
-    }
-
-    std::size_t embed_count() const { return embed_count_; }
-
-    // text -> exact embedding. An override MAY return a wrong-size vector; that is the
-    // embedder-contract corruption the fail-fast tests rely on.
-    std::map<std::string, std::vector<float>> overrides;
-
-  private:
-    std::size_t dim_;
-    mutable std::size_t embed_count_{0};
-};
-
-// A TreeStore that absorbs saves without persisting — the abstract-interface test
-// double for every case where persistence is not the thing under test.
-class NoopTreeStore : public core::TreeStore {
-  public:
-    void save_tree(const core::Tree &) override {}
-    core::Tree load_tree() const override {
-        throw std::runtime_error("NoopTreeStore: load_tree unsupported in this test");
-    }
-};
-
-// A unique temp DB path under the system temp dir; removed on destruction (mirrors
-// tests/store/sqlite_tree_store_test.cpp).
-struct TempDb {
-    std::filesystem::path path;
-    TempDb() {
-        const std::string name = "setr_insert_leaf_test_" +
-                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-                                 std::to_string(g_serial++);
-        path = std::filesystem::temp_directory_path() / name;
-    }
-    ~TempDb() {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-    }
-    static int g_serial;
-};
-int TempDb::g_serial = 0;
-
-bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
-    if (a.size() != b.size()) {
-        // PERF 5: leaf fidelity is now empty (zero contribution) rather than a
-        // d_emb zero vector. Treat empty vs all-zero as equal for backwards
-        // compatibility with pre-existing expectations.
-        auto is_all_zero = [](const std::vector<float> &v) {
-            for (float x : v) {
-                if (std::fabs(static_cast<double>(x)) > kTol) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        if (a.empty() && is_all_zero(b)) {
-            return true;
-        }
-        if (b.empty() && is_all_zero(a)) {
-            return true;
-        }
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])) > kTol) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool emb_approx(const core::Embedding &a, const core::Embedding &b) {
-    return floats_approx(a.values, b.values);
-}
-
 bool contains_id(const std::vector<core::NodeId> &ids, core::NodeId id) {
     for (const core::NodeId i : ids) {
         if (i == id) {
@@ -175,31 +50,6 @@ bool contains_id(const std::vector<core::NodeId> &ids, core::NodeId id) {
         }
     }
     return false;
-}
-
-// Number of nodes in the flat arena (Tree::size(), the dense count 0..N-1).
-std::size_t node_count(const core::Tree &t) {
-    return t.size();
-}
-
-// The set of nodes reachable from the root by child_id traversal.
-std::vector<bool> reachable_from_root(const core::Tree &t) {
-    const std::size_t n = node_count(t);
-    std::vector<bool> seen(n, false);
-    std::vector<core::NodeId> stack{t.root()};
-    while (!stack.empty()) {
-        const core::NodeId id = stack.back();
-        stack.pop_back();
-        const std::size_t idx = static_cast<std::size_t>(id);
-        if (idx >= n || seen[idx]) {
-            continue;
-        }
-        seen[idx] = true;
-        for (const core::NodeId child : t.node(id).child_ids) {
-            stack.push_back(child);
-        }
-    }
-    return seen;
 }
 
 // True when exactly `leaf_count` leaf nodes are reachable from the root (the

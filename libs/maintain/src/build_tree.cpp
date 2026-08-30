@@ -15,9 +15,13 @@
 #include "setr/maintain/incremental_rebuild.hpp"
 #include "setr/maintain/summarize_draft.hpp"
 #include "setr/maintain/thread_pool.hpp"
-#include "setr/store/sqlite_tree_store.hpp"
+
+#include "detail/persist.hpp"
+#include "detail/text_util.hpp"
 
 namespace setr::maintain {
+
+using namespace setr::maintain::detail;
 
 namespace {
 
@@ -26,13 +30,17 @@ using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
 
-bool is_blank(std::string_view text) {
-    for (const char c : text) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            return false;
-        }
-    }
-    return true;
+// Embed one leaf text (fail-fast on the dimension contract) and append the leaf
+// node — the shared body of the 1-leaf path and the multi-leaf loop.
+setr::core::NodeId embed_and_add_leaf(core::Tree &tree, const setr::core::Embedder &embedder,
+                                      const std::string &text, std::size_t d_emb) {
+    const std::vector<float> emb = embed_or_throw(embedder, text, "build_tree");
+    Node leaf_node;
+    leaf_node.text = text;
+    leaf_node.is_leaf = true;
+    leaf_node.own_embedding = Embedding{emb};
+    leaf_node.fidelity = std::vector<float>(d_emb, 0.0F);
+    return tree.add_node(std::move(leaf_node));
 }
 
 }  // namespace
@@ -61,63 +69,34 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
 
     if (leaf_count == 0) {
         // Empty tree: no hierarchy
-        if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-            HierarchyState hs;
-            sqlite->save_tree_with_hierarchy(tree, hs);
-        } else {
-            store.save_tree(tree);
-        }
+        HierarchyState hs;
+        save_tree_and_hierarchy(store, tree, hs);
         return BuildResult{std::move(tree), 0};
     }
 
     if (leaf_count == 1) {
         const LeafInput &leaf = leaves.front();
-        const std::vector<float> emb = embedder.embed(leaf.text);
-        if (emb.size() != d_emb) {
-            throw std::logic_error("build_tree: embedder returned " + std::to_string(emb.size()) +
-                                   " floats but dim()=" + std::to_string(d_emb));
-        }
-        Node leaf_node;
-        leaf_node.text = leaf.text;
-        leaf_node.is_leaf = true;
-        leaf_node.own_embedding = Embedding{emb};
-        leaf_node.fidelity = std::vector<float>(d_emb, 0.0F);
-        tree.add_node(std::move(leaf_node));
+        embed_and_add_leaf(tree, embedder, leaf.text, d_emb);
         tree.set_root(0);
         setr::core::compute_fidelity_loss(tree, d_emb);
-        if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-            HierarchyState hs;
-            // Single leaf has one level (the leaf is its own root): the
-            // per-level incremental format records the member list and parent
-            // list explicitly.
-            hs.levels.push_back(PerLevelHierarchyState{});
-            hs.levels.back().community_assignment = {0};
-            hs.levels.back().knn_adjacency =
-                std::vector<std::vector<std::pair<std::size_t, float>>>(1);
-            hs.levels.back().height = 0;
-            hs.levels.back().member_ids = {0};
-            hs.levels.back().parent_ids = {0};
-            hs.levels.back().leiden_assignment = {0};
-            // member_centroids stays empty: level 0 is derived from the tree.
-            sqlite->save_tree_with_hierarchy(tree, hs);
-        } else {
-            store.save_tree(tree);
-        }
+        HierarchyState hs;
+        // Single leaf has one level (the leaf is its own root): the
+        // per-level incremental format records the member list and parent
+        // list explicitly.
+        hs.levels.push_back(PerLevelHierarchyState{});
+        hs.levels.back().community_assignment = {0};
+        hs.levels.back().knn_adjacency = std::vector<std::vector<std::pair<std::size_t, float>>>(1);
+        hs.levels.back().height = 0;
+        hs.levels.back().member_ids = {0};
+        hs.levels.back().parent_ids = {0};
+        hs.levels.back().leiden_assignment = {0};
+        // member_centroids stays empty: level 0 is derived from the tree.
+        save_tree_and_hierarchy(store, tree, hs);
         return BuildResult{std::move(tree), 0};
     }
 
     for (const LeafInput &leaf : leaves) {
-        const std::vector<float> emb = embedder.embed(leaf.text);
-        if (emb.size() != d_emb) {
-            throw std::logic_error("build_tree: embedder returned " + std::to_string(emb.size()) +
-                                   " floats but dim()=" + std::to_string(d_emb));
-        }
-        Node leaf_node;
-        leaf_node.text = leaf.text;
-        leaf_node.is_leaf = true;
-        leaf_node.own_embedding = Embedding{emb};
-        leaf_node.fidelity = std::vector<float>(d_emb, 0.0F);
-        tree.add_node(std::move(leaf_node));
+        embed_and_add_leaf(tree, embedder, leaf.text, d_emb);
     }
 
     std::vector<NodeId> members;
@@ -169,12 +148,8 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
     // oracle (ADR-0023 Decision 4 / structural-gap closure); the tree structure
     // was clustered over pure centroids (own_embeddings), so the persisted oracle
     // now matches the clustering input exactly.
-    if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-        HierarchyState hs = build_hierarchy_state(tree, result, opts.k_neighbors, opts.resolution);
-        sqlite->save_tree_with_hierarchy(tree, hs);
-    } else {
-        store.save_tree(tree);
-    }
+    HierarchyState hs = build_hierarchy_state(tree, result, opts.k_neighbors, opts.resolution);
+    save_tree_and_hierarchy(store, tree, hs);
     return BuildResult{std::move(tree), result.root};
 }
 

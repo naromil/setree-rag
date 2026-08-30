@@ -31,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include "detail/cluster_util.hpp"
+#include "harness.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/embedding.hpp"
@@ -55,52 +57,6 @@ namespace store = setr::store;
 
 namespace {
 
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
-
-constexpr double kTol = 1e-4;
-
-core::Embedding make_emb(std::vector<float> values) {
-    core::Embedding e;
-    e.values = std::move(values);
-    return e;
-}
-
-class FakeEmbedder : public core::Embedder {
-  public:
-    explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
-    std::size_t dim() const override { return dim_; }
-    std::vector<float> embed(std::string_view text) const override {
-        const std::string key(text);
-        const auto it = overrides.find(key);
-        if (it != overrides.end()) return it->second;
-        std::uint64_t h = 1469598103934665603ULL;
-        for (const char c : key) {
-            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
-            h *= 1099511628211ULL;
-        }
-        std::vector<float> v(dim_, 0.0F);
-        for (std::size_t i = 0; i < dim_; ++i) {
-            h = h * 6364136223846793005ULL + 1442695040888963407ULL;
-            const std::uint64_t lane = (h >> 33) % 2000;
-            v[i] = static_cast<float>(static_cast<int>(lane) - 1000) / 1000.0F;
-        }
-        return v;
-    }
-    std::map<std::string, std::vector<float>> overrides;
-
-  private:
-    std::size_t dim_;
-};
-
-constexpr const char *kThrowSentinel = "!!!THROW!!!";
-
 class FakeLLM : public maintain::TargetLLM {
   public:
     explicit FakeLLM(std::vector<std::string> script) : script_(std::move(script)) {}
@@ -121,31 +77,6 @@ class FakeLLM : public maintain::TargetLLM {
     mutable std::mutex mutex_;
 };
 
-struct TempDb {
-    std::filesystem::path path;
-    TempDb() {
-        const std::string name = "setr_incremental_test_" +
-                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-                                 std::to_string(g_serial++);
-        path = std::filesystem::temp_directory_path() / name;
-    }
-    ~TempDb() {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-    }
-    static int g_serial;
-};
-int TempDb::g_serial = 0;
-
-// Bit-exact float-vector comparison (element-wise bit_cast).
-bool bit_exact_floats(const std::vector<float> &a, const std::vector<float> &b) {
-    if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (std::bit_cast<std::uint32_t>(a[i]) != std::bit_cast<std::uint32_t>(b[i])) return false;
-    }
-    return true;
-}
-
 bool graph_equal(const maintain::Graph &a, const maintain::Graph &b) {
     if (a.adj.size() != b.adj.size()) return false;
     for (std::size_t i = 0; i < a.adj.size(); ++i) {
@@ -158,20 +89,6 @@ bool graph_equal(const maintain::Graph &a, const maintain::Graph &b) {
         }
     }
     return true;
-}
-
-// faith_of_candidate copy from incremental_rebuild.cpp for gating tests
-std::optional<int> faith_of_candidate(const core::Embedding &cand, const core::Embedding &cent) {
-    if (cand.values.empty()) return std::nullopt;
-    if (cand.values.size() != cent.values.size()) return std::nullopt;
-    double n2 = 0;
-    for (float v : cent.values)
-        n2 += static_cast<double>(v) * v;
-    if (std::sqrt(n2) < 1e-6) return std::nullopt;
-    std::vector<float> fid(cent.values.size());
-    for (std::size_t i = 0; i < fid.size(); ++i)
-        fid[i] = cent.values[i] - cand.values[i];
-    return core::compute_faithfulness(cand, fid);
 }
 
 // -----------------------------------------------------------------------------------
@@ -611,12 +528,12 @@ void run_faithfulness_reuse() {
     core::Embedding centroid = make_emb({0.5F, 0.5F});
     // Candidate A at {1,0}: cos 0.707 -> 71
     core::Embedding candA = make_emb({1.0F, 0.0F});
-    auto fA = faith_of_candidate(candA, centroid);
+    auto fA = maintain::detail::faith_of_candidate(candA, centroid);
     CHECK(fA.has_value() && *fA == 71, "faith A should be 71", "g5-fa");
     // Candidate B rotated further: {0,-1} orthogonal-ish? {0,-1} vs {0.5,0.5}= dot -0.5
     // /1*0.707=-0.707=> -71
     core::Embedding candB = make_emb({0.0F, -1.0F});
-    auto fB = faith_of_candidate(candB, centroid);
+    auto fB = maintain::detail::faith_of_candidate(candB, centroid);
     CHECK(fB.has_value() && *fB < 60, "faith B below threshold", "g5-fb");
     // Argmax picks A
     CHECK(fA.value() > fB.value(), "A beats B", "g5-argmax");
@@ -629,15 +546,15 @@ void run_faithfulness_reuse() {
     // Both <60 -> Empty (gate fails)
     core::Embedding low1 = make_emb({-1.0F, 0.0F});  // cos with {0.5,0.5} ~ -0.707 => -71
     core::Embedding low2 = make_emb({0.0F, -1.0F});
-    auto fl1 = faith_of_candidate(low1, centroid);
-    auto fl2 = faith_of_candidate(low2, centroid);
+    auto fl1 = maintain::detail::faith_of_candidate(low1, centroid);
+    auto fl2 = maintain::detail::faith_of_candidate(low2, centroid);
     CHECK(fl1.has_value() && *fl1 < 60 && fl2.has_value() && *fl2 < 60, "both below 60 -> Empty",
           "g5-empty");
 
     // Identical children case: children both at {1,0} -> centroid {1,0} -> leaf faith 100
     core::Embedding child = make_emb({1.0F, 0.0F});
     core::Embedding cent_same = make_emb({1.0F, 0.0F});
-    auto f_same = faith_of_candidate(child, cent_same);
+    auto f_same = maintain::detail::faith_of_candidate(child, cent_same);
     CHECK(f_same.has_value() && *f_same == 100, "identical children faith 100", "g5-ident");
 
     // Now test incremental_rebuild reuse counts coherence

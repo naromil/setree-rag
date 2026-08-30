@@ -39,6 +39,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "harness.hpp"
 #include "setr/maintain/openai_compatible_llm.hpp"
 #include "setr/maintain/target_llm.hpp"
 
@@ -46,15 +47,6 @@ namespace maintain = setr::maintain;
 namespace json_ns = nlohmann;
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
 
 // --- In-process mock HTTP server ----------------------------------------------------
 //

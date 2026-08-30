@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "harness.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/embedding.hpp"
@@ -37,50 +38,6 @@ namespace maintain = setr::maintain;
 namespace store = setr::store;
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
-
-core::Embedding make_emb(std::vector<float> values) {
-    core::Embedding e;
-    e.values = std::move(values);
-    return e;
-}
-
-class FakeEmbedder : public core::Embedder {
-  public:
-    explicit FakeEmbedder(std::size_t dim) : dim_(dim) {}
-    std::size_t dim() const override { return dim_; }
-    std::vector<float> embed(std::string_view text) const override {
-        const std::string key(text);
-        const auto it = overrides.find(key);
-        if (it != overrides.end()) return it->second;
-        std::uint64_t h = 1469598103934665603ULL;
-        for (const char c : key) {
-            h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
-            h *= 1099511628211ULL;
-        }
-        std::vector<float> v(dim_, 0.0F);
-        for (std::size_t i = 0; i < dim_; ++i) {
-            h = h * 6364136223846793005ULL + 1442695040888963407ULL;
-            const std::uint64_t lane = (h >> 33) % 2000;
-            v[i] = static_cast<float>(static_cast<int>(lane) - 1000) / 1000.0F;
-        }
-        return v;
-    }
-    std::map<std::string, std::vector<float>> overrides;
-
-  private:
-    std::size_t dim_;
-};
-
-constexpr const char *kThrowSentinel = "!!!THROW!!!";
 
 class FakeLLM : public maintain::TargetLLM {
   public:
@@ -110,39 +67,6 @@ class FakeLLM : public maintain::TargetLLM {
     mutable std::vector<maintain::ChatParams> requests_;
     mutable std::mutex requests_mutex_;
 };
-
-class NoopTreeStore : public core::TreeStore {
-  public:
-    void save_tree(const core::Tree &) override {}
-    core::Tree load_tree() const override {
-        throw std::runtime_error("NoopTreeStore: load_tree unsupported");
-    }
-};
-
-struct TempDb {
-    std::filesystem::path path;
-    TempDb() {
-        const std::string name = "setr_maintenance_pass_test_" +
-                                 std::to_string(static_cast<unsigned long long>(::getpid())) + "_" +
-                                 std::to_string(g_serial++);
-        path = std::filesystem::temp_directory_path() / name;
-    }
-    ~TempDb() {
-        std::error_code ec;
-        std::filesystem::remove(path, ec);
-    }
-    static int g_serial;
-};
-int TempDb::g_serial = 0;
-
-bool throws_logic_error(const std::function<void()> &fn) {
-    try {
-        fn();
-    } catch (const std::logic_error &) {
-        return true;
-    }
-    return false;
-}
 
 core::Tree make_rebuild_pass_tree() {
     core::Tree t;

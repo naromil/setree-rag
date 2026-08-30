@@ -18,6 +18,7 @@ target_link_libraries(setr_maintain_llm_test PRIVATE setr_maintain Threads::Thre
 set_target_properties(setr_maintain_llm_test PROPERTIES
     OUTPUT_NAME "setr-maintain-llm-test")
 setr_configure_target(setr_maintain_llm_test)
+target_include_directories(setr_maintain_llm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_llm_test COMMAND setr_maintain_llm_test)
 
 add_executable(setr_maintain_insert_leaf_test insert_leaf_test.cpp)
@@ -26,6 +27,7 @@ target_link_libraries(setr_maintain_insert_leaf_test PRIVATE
 set_target_properties(setr_maintain_insert_leaf_test PROPERTIES
     OUTPUT_NAME "setr-maintain-insert-leaf-test")
 setr_configure_target(setr_maintain_insert_leaf_test)
+target_include_directories(setr_maintain_insert_leaf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_insert_leaf_test COMMAND setr_maintain_insert_leaf_test)
 
 # The offset-aware summarize_subtree test is pure arithmetic + fake doubles: it needs
@@ -35,6 +37,7 @@ target_link_libraries(setr_maintain_summarize_subtree_test PRIVATE setr_maintain
 set_target_properties(setr_maintain_summarize_subtree_test PROPERTIES
     OUTPUT_NAME "setr-maintain-summarize-subtree-test")
 setr_configure_target(setr_maintain_summarize_subtree_test)
+target_include_directories(setr_maintain_summarize_subtree_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_summarize_subtree_test COMMAND
     setr_maintain_summarize_subtree_test)
 
@@ -45,6 +48,7 @@ target_link_libraries(setr_maintain_leiden_test PRIVATE setr_maintain)
 set_target_properties(setr_maintain_leiden_test PROPERTIES
     OUTPUT_NAME "setr-maintain-leiden-test")
 setr_configure_target(setr_maintain_leiden_test)
+target_include_directories(setr_maintain_leiden_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_leiden_test COMMAND setr_maintain_leiden_test)
 
 # The slice 4f build_tree test follows the insert_leaf persistence pattern: pure
@@ -57,6 +61,7 @@ target_link_libraries(setr_maintain_build_tree_test PRIVATE
 set_target_properties(setr_maintain_build_tree_test PROPERTIES
     OUTPUT_NAME "setr-maintain-build-tree-test")
 setr_configure_target(setr_maintain_build_tree_test)
+target_include_directories(setr_maintain_build_tree_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_build_tree_test COMMAND setr_maintain_build_tree_test)
 
 # The Phase 2 ThreadPool test is a pure std::thread exercise of the lazy
@@ -67,6 +72,7 @@ target_link_libraries(setr_maintain_thread_pool_test PRIVATE
 set_target_properties(setr_maintain_thread_pool_test PROPERTIES
     OUTPUT_NAME "setr-maintain-thread-pool-test")
 setr_configure_target(setr_maintain_thread_pool_test)
+target_include_directories(setr_maintain_thread_pool_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_thread_pool_test COMMAND
     setr_maintain_thread_pool_test)
 
@@ -79,6 +85,7 @@ target_link_libraries(setr_maintain_fidelity_pass_test PRIVATE setr_maintain)
 set_target_properties(setr_maintain_fidelity_pass_test PROPERTIES
     OUTPUT_NAME "setr-maintain-fidelity-pass-test")
 setr_configure_target(setr_maintain_fidelity_pass_test)
+target_include_directories(setr_maintain_fidelity_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_fidelity_pass_test COMMAND
     setr_maintain_fidelity_pass_test)
 
@@ -91,6 +98,7 @@ target_link_libraries(setr_maintain_cluster_hierarchy_test PRIVATE setr_maintain
 set_target_properties(setr_maintain_cluster_hierarchy_test PROPERTIES
     OUTPUT_NAME "setr-maintain-cluster-hierarchy-test")
 setr_configure_target(setr_maintain_cluster_hierarchy_test)
+target_include_directories(setr_maintain_cluster_hierarchy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_cluster_hierarchy_test COMMAND
     setr_maintain_cluster_hierarchy_test)
 
@@ -108,6 +116,7 @@ target_link_libraries(setr_maintain_maintenance_pass_test PRIVATE
 set_target_properties(setr_maintain_maintenance_pass_test PROPERTIES
     OUTPUT_NAME "setr-maintain-maintenance-pass-test")
 setr_configure_target(setr_maintain_maintenance_pass_test)
+target_include_directories(setr_maintain_maintenance_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME setr_maintain_maintenance_pass_test COMMAND
     setr_maintain_maintenance_pass_test)
 
@@ -118,4 +127,7 @@ target_link_libraries(setr_maintain_incremental_rebuild_test PRIVATE setr_mainta
 set_target_properties(setr_maintain_incremental_rebuild_test PROPERTIES
     OUTPUT_NAME "setr-maintain-incremental-rebuild-test")
 setr_configure_target(setr_maintain_incremental_rebuild_test)
+target_include_directories(setr_maintain_incremental_rebuild_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../libs/maintain/src)
 add_test(NAME setr_maintain_incremental_rebuild_test COMMAND setr_maintain_incremental_rebuild_test)

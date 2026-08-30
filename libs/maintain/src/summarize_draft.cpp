@@ -11,11 +11,14 @@
 #include <utility>
 #include <vector>
 
+#include "detail/text_util.hpp"
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tokens.hpp"
 
 namespace setr::maintain {
+
+using namespace setr::maintain::detail;
 
 namespace {
 
@@ -162,9 +165,19 @@ struct UserContent {
 // then children from the end, to fit. The returned `m_sent` is recomputed over
 // the children actually kept, so the budget line and the (E4) machinery key to
 // the true sent total.
-UserContent build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
-                               const SummarizeOptions &opts,
-                               const std::vector<std::string> *truncated_child_texts) {
+// The (C1) children walk shared by build_user_content and the anchor-token
+// overhead estimate: applies the node cap (children first, anchor entries
+// dropped from the end) and the epsilon anchor gate, using
+// `truncated_child_texts` (when non-null) as the per-child text source. The two
+// call sites pass the SAME pointer they use today — build_user_content passes
+// the real truncation, the overhead estimate passes nullptr and walks the
+// stored texts — so each site keeps its current arithmetic exactly (the
+// estimate deliberately accounts pre-truncation texts; that divergence is
+// preserved, not "fixed", by this sharing).
+template <typename Fn>
+void walk_children_with_anchors(const Tree &tree, NodeId P, std::size_t d_emb,
+                                const SummarizeOptions &opts,
+                                const std::vector<std::string> *truncated_child_texts, Fn &&visit) {
     const Node &p = tree.node(P);
 
     // First pass: count the non-empty children (the ones that would be sent) so the
@@ -187,10 +200,8 @@ UserContent build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
     const std::size_t keep_children = std::min(non_empty, opts.max_context_nodes);
     std::size_t anchor_budget = opts.max_context_nodes - keep_children;
 
-    std::string content;
     std::size_t n = 1;  // 1-based index of the next child line
     std::size_t i = 0;  // index into truncated_child_texts (parallel to child_ids)
-    std::size_t m_sent = 0;
     for (const NodeId child_id : p.child_ids) {
         const Node &child = tree.node(child_id);
         const std::string &child_text =
@@ -204,27 +215,40 @@ UserContent build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
         }
         require_own_embedding(child, d_emb, "child");
         const float child_fid_norm = child.is_leaf ? 0.0F : fidelity_norm(child, d_emb);
-        m_sent += setr::core::estimate_tokens(child_text);
-
-        content += "Child " + std::to_string(n) + ": " + child_text + "\n";
+        std::vector<Anchor> anchors;
         if (child_fid_norm >= opts.epsilon && anchor_budget > 0) {
-            std::vector<Anchor> anchors;
             collect_anchors(tree, child_id, d_emb, opts, anchors);
-            if (!anchors.empty()) {
-                const std::size_t take = std::min(anchor_budget, anchors.size());
-                content += "Anchors for child " + std::to_string(n) + ": ";
-                for (std::size_t k = 0; k < take; ++k) {
-                    if (k > 0) {
-                        content += "; ";
-                    }
-                    content += tree.node(anchors[k].id).text;
-                }
-                content += "\n";
-                anchor_budget -= take;
-            }
+            const std::size_t take = std::min(anchor_budget, anchors.size());
+            anchors.resize(take);
+            anchor_budget -= take;
         }
+        visit(child_id, n, child_text, anchors);
         ++n;
     }
+}
+
+UserContent build_user_content(const Tree &tree, NodeId P, std::size_t d_emb,
+                               const SummarizeOptions &opts,
+                               const std::vector<std::string> *truncated_child_texts) {
+    std::string content;
+    std::size_t m_sent = 0;
+    walk_children_with_anchors(tree, P, d_emb, opts, truncated_child_texts,
+                               [&](NodeId, std::size_t n, const std::string &child_text,
+                                   const std::vector<Anchor> &anchors) {
+                                   m_sent += setr::core::estimate_tokens(child_text);
+                                   content +=
+                                       "Child " + std::to_string(n) + ": " + child_text + "\n";
+                                   if (!anchors.empty()) {
+                                       content += "Anchors for child " + std::to_string(n) + ": ";
+                                       for (std::size_t k = 0; k < anchors.size(); ++k) {
+                                           if (k > 0) {
+                                               content += "; ";
+                                           }
+                                           content += tree.node(anchors[k].id).text;
+                                       }
+                                       content += "\n";
+                                   }
+                               });
     const std::size_t output_budget = effective_output_budget(m_sent, opts);
     content += "Budget: children total \u2248 " + std::to_string(m_sent) +
                " tokens; your summary must be \u2264 " + std::to_string(output_budget) +
@@ -287,19 +311,6 @@ std::string hard_truncate(std::string_view draft, std::size_t budget) {
         result.pop_back();
     }
     return result;
-}
-
-// Whitespace predicate shared with hard_truncate (same unsigned-char cast as
-// hard_truncate: std::isspace must never see a negative char).
-bool is_space_like(const char c) {
-    return std::isspace(static_cast<unsigned char>(c)) != 0;
-}
-
-// All-whitespace or empty: a response that carries no draft text. content is
-// the ONLY summary source — the client's reasoning_content capture is never
-// consulted here (thinking is not a draft).
-bool is_blank(const std::string &s) {
-    return std::all_of(s.begin(), s.end(), is_space_like);
 }
 
 }  // namespace
@@ -376,35 +387,17 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         // context_window despite the truncation promise.
         std::size_t anchor_tokens = 0;
         {
-            std::size_t non_empty = 0;
-            for (const NodeId child_id : p.child_ids) {
-                if (!tree.node(child_id).text.empty()) {
-                    ++non_empty;
-                }
-            }
-            const std::size_t keep_children = std::min(non_empty, opts.max_context_nodes);
-            std::size_t anchor_budget = opts.max_context_nodes - keep_children;
-            std::size_t n = 1;
-            for (const NodeId child_id : p.child_ids) {
-                const Node &child = tree.node(child_id);
-                if (child.text.empty()) {
-                    continue;
-                }
-                if (n > keep_children) {
-                    break;
-                }
-                const float child_fid_norm = child.is_leaf ? 0.0F : fidelity_norm(child, d_emb);
-                if (child_fid_norm >= opts.epsilon && anchor_budget > 0) {
-                    std::vector<Anchor> anchors;
-                    collect_anchors(tree, child_id, d_emb, opts, anchors);
-                    const std::size_t take = std::min(anchor_budget, anchors.size());
-                    for (std::size_t k = 0; k < take; ++k) {
-                        anchor_tokens += setr::core::estimate_tokens(tree.node(anchors[k].id).text);
+            // The node-cap + epsilon-gated anchor walk over the STORED texts
+            // (nullptr = pre-truncation accounting, exactly as before): the
+            // overhead estimate deliberately does not see truncated_child_texts
+            // — that divergence is preserved (see walk_children_with_anchors).
+            walk_children_with_anchors(
+                tree, P, d_emb, opts, nullptr,
+                [&](NodeId, std::size_t, const std::string &, const std::vector<Anchor> &anchors) {
+                    for (const Anchor &a : anchors) {
+                        anchor_tokens += setr::core::estimate_tokens(tree.node(a.id).text);
                     }
-                    anchor_budget -= take;
-                }
-                ++n;
-            }
+                });
         }
         const std::size_t overhead = setr::core::estimate_tokens(build_system_prompt(m_raw)) +
                                      kContextFramingOverheadTokens + anchor_tokens;
@@ -558,11 +551,7 @@ void commit_summarize(Tree &tree, NodeId P, SummarizeDraft &&draft, std::size_t 
     // Precondition (post-LLM boundary check, same message as pre-split): the draft
     // embedding must match the ambient dimension — an embedder contract violation
     // throws BEFORE any mutation.
-    if (draft.embedding.size() != d_emb) {
-        throw std::logic_error("summarize_subtree: embedder returned " +
-                               std::to_string(draft.embedding.size()) +
-                               " floats but dim()=" + std::to_string(d_emb));
-    }
+    require_embed_dim(draft.embedding.size(), d_emb, "summarize_subtree");
 
     // (S1/S2-b) Post-success mutation — only after a fully successful final draft.
     Node &p = tree.node(P);

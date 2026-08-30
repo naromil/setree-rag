@@ -23,20 +23,12 @@
 #include <thread>
 #include <vector>
 
+#include "harness.hpp"
 #include "setr/maintain/thread_pool.hpp"
 
 namespace maintain = setr::maintain;
 
 namespace {
-
-int g_failures = 0;
-#define CHECK(cond, msg, tag)                                                                      \
-    do {                                                                                           \
-        if (!(cond)) {                                                                             \
-            ++g_failures;                                                                          \
-            std::fprintf(stderr, "  FAIL: %s | %s\n", (msg), (tag));                               \
-        }                                                                                          \
-    } while (0)
 
 // Spins (yielding) until `started` reaches `need`. Jobs rendezvous here before
 // the failure fires, so the assertions can rely on ALL first-claimed jobs
