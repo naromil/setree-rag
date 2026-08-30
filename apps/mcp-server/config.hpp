@@ -17,7 +17,8 @@ struct ServerConfig {
     float beta{1.0F};  // capability loss-vs-direction weight (ADR-0006 §1)
     std::optional<float> tau{
         std::nullopt};    // per-child capability threshold (nullopt = budget-only)
-    float epsilon{1.0F};  // absolute per-child fidelity floor (no scaling)
+    float epsilon{1.0F};  // absolute per-child ANGULAR-fidelity floor (no scaling;
+                          // default 1.0 ≈ 60°; ‖m̂−ŝ‖ = 2·sin(θ/2))
     int faithfulness_threshold{
         60};                 // re-summarize iff faithfulness < threshold or unknown ([-100,100])
     float resolution{1.0F};  // Leiden modularity gamma (file-only calibration.resolution)

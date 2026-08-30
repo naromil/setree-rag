@@ -979,12 +979,14 @@ void run_centroid_discriminator() {
 }
 
 // -----------------------------------------------------------------------------------
-// Phase 3 (5): centroid identity — the enabling identity of ADR-0019 end-to-end.
-// After the deferred pass, for every internal node, own_embedding + fidelity
-// equals the build-time centroid: the size-unweighted mean of the children's
-// (own_embedding + fidelity), which is exactly the DP recurrence (ADR-0019
-// "enabling identity"). Over a random corpus (FNV-fallback embeddings) with a
-// content-deterministic fake LLM.
+// Phase 3 (5): centroid identity — the spherical (unit-consensus) enabling
+// identity of the ADR-0003 §2–§4 amendment. After the deferred pass, for every
+// internal node, own_embedding + fidelity equals the node's unit consensus m̂(P):
+// the NORMALIZED size-unweighted mean of the children's (own_embedding +
+// fidelity) — m/‖m‖ when ‖m‖ >= 1e-6, else the zero vector. Magnitude is
+// discarded at each level, so the old ADR-0019 "enabling identity" (emb+fid
+// equals the RAW mean) is superseded by the spherical recurrence. Over a random
+// corpus (FNV-fallback embeddings) with a content-deterministic fake LLM.
 // -----------------------------------------------------------------------------------
 void run_centroid_identity() {
     std::vector<maintain::LeafInput> leaves;
@@ -1006,8 +1008,9 @@ void run_centroid_identity() {
         if (node.is_leaf) {
             continue;
         }
-        // The build-time centroid of P is the size-unweighted mean of its
-        // children's (own_embedding + fidelity) — the exact DP recurrence.
+        // The consensus m(P) of P is the size-unweighted mean of its children's
+        // (own_embedding + fidelity); the spherical DP normalizes it to the unit
+        // consensus m̂(P) = m/‖m‖ (zero when ‖m‖ < 1e-6). emb(P)+fid(P) = m̂(P).
         // Leaf children have empty fidelity (PERF 5: empty=zero).
         std::vector<float> centroid(2, 0.0F);
         for (const core::NodeId child : node.child_ids) {
@@ -1021,9 +1024,20 @@ void run_centroid_identity() {
         std::vector<float> emb_plus_fid(2);
         emb_plus_fid[0] = node.own_embedding.values[0] + node.fidelity[0];
         emb_plus_fid[1] = node.own_embedding.values[1] + node.fidelity[1];
-        CHECK(floats_approx(emb_plus_fid, centroid),
-              "post-pass emb+fid must equal the build-time centroid (mean of children's emb+fid)",
-              "centroid");
+        const float m_norm = std::sqrt(centroid[0] * centroid[0] + centroid[1] * centroid[1]);
+        if (m_norm < 1e-6F) {
+            // Degenerate consensus (symmetric cancellation): m̂ = 0, so emb+fid is 0.
+            CHECK(floats_approx(emb_plus_fid, {0.0F, 0.0F}),
+                  "degenerate consensus: post-pass emb+fid must be ~0 (m̂ = 0)", "centroid");
+        } else {
+            // emb+fid = m̂: unit length and collinear with m — component-wise
+            // m/‖m‖ within tolerance (implies ‖emb+fid‖ ≈ 1 and cos ≈ 1).
+            std::vector<float> unit(2);
+            unit[0] = centroid[0] / m_norm;
+            unit[1] = centroid[1] / m_norm;
+            CHECK(floats_approx(emb_plus_fid, unit),
+                  "post-pass emb+fid must equal the unit consensus m̂ = m/‖m‖", "centroid");
+        }
         ++internal_checked;
     }
     CHECK(internal_checked > 0, "the random corpus must produce internal nodes to check",

@@ -29,6 +29,8 @@ Propagation to root unconditionally (PD1, §1) is the locked v0 decision. A futu
 
 The offset-aware summarization requirement (ADR-0001 §3 consequence; ADR-0003 reference) is made concrete as follows. The summarizer model is invoked to generate a new parent summary `summary(P)` over children `{C_1 ... C_n}`. The prompt receives, for each child `C_k` whose `||fidelity(C_k)|| ≥ ε`:
 
+**Note (amended):** ε is now an **angular floor** — under the spherical recurrence (ADR-0003 §2–§4 amendment) `‖fidelity(C_k)‖` is the angular drift between the child's unit consensus and its summary direction, `‖m̂−ŝ‖ = 2·sin(θ/2)` (default 1.0 ≈ 60°).
+
 1. **Anchor search.** Walk `C_k`'s CHILDREN — leaves and internal children alike, no eligibility filter — and rank them by `cos( emb(X), fidelity(C_k) )`: the RAW summary embedding of `X`, the exact artifact whose text is injected as the anchor. Scoring by the injected summary removes the score/inject mismatch of the old corrected-position design (which ranked by `emb(X)+fidelity(X)` but injected `X.text`). Take the top `k_anchor` (=3 placeholder) as anchors for `C_k`.
 
    **Leaves participate in the same scoring** with no special handling — they compete with internal children alike by their raw summary embedding, so they serve as the guaranteed-honest fallback when no internal node aligns.
@@ -123,7 +125,7 @@ The following bullets were pooled for calibration in earlier drafts. ADR-0006 re
 - **`β` (loss-vs-direction scalar weight)** — RESOLVED by ADR-0006 §1 — (B-β) unit-free β via loss normalisation (`β · per_level_loss(P) / loss_baseline`); placeholder, defer to empirical tuning.
 - **`T_period` (maintenance pass cadence)** — RESOLVED by ADR-0006 §5 — (TP4, amended by the ADR-0006 clean-state refresh) single host-driven 5min maintenance LLM pass; baselines refresh from the clean state — at the end of full builds and after component rebuilds (ADR-0006 clean-state amendment).
 - **`k_min` (small-set LLM-clustering threshold)** — RESOLVED by ADR-0006 §3d — locked at 5.
-- **`ε` (offset-aware fidelity floor)** — RESOLVED by ADR-0006 §2a — (Eps2-restated) `ε = α₁ · fidelity_baseline`; α₁ placeholder.
+- **`ε` (offset-aware fidelity floor)** — RESOLVED by ADR-0006 §2a — (Eps2-restated) `ε = α₁ · fidelity_baseline`; α₁ placeholder (amended — see the §3 note / ADR-0006 §2a).
 - **`k_anchor` (anchor count per child)** — RESOLVED by ADR-0006 §2c — locked at 3.
 - **`α` (own-fidelity gate for internal-node anchors)** — RESOLVED by ADR-0006 §2b — locked at 0.5.
 - **Anomaly-threshold multiplier (RC3)** — RESOLVED by ADR-0006 §3a — locked at 3× (local sibling median).

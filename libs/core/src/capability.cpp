@@ -15,7 +15,10 @@ float capability_score(const Node &parent, const Node &child, const Embedding &q
     // (ADR-0017 §3, ADR-0023 D1). per_level_loss(P)=loss(P)/(subtree_depth+1), β=1.0
     // placeholder until retuned for unnormalized scale (loss_baseline retired, no guard).
     // The directional term is per-child: the specific child whose direction the prompt
-    // cares about. All quantities are stored (ADR-0009). An empty component contributes
+    // cares about. emb(C_i) + fid(C_i) is that child's UNIT consensus m̂(C_i) (magnitude
+    // discarded by the spherical recurrence); the old relation "fidelity(P) equals the
+    // mean of the per-child directional terms" no longer holds — normalization breaks
+    // mean-linearity. All quantities are stored (ADR-0009). An empty component contributes
     // nothing (empty vector = zero contribution).
     const std::size_t d_emb = q_unit.dim();
     // Validate dimensions before indexing: non-empty wrong-dim vectors are OOB (UB).

@@ -218,9 +218,9 @@ struct WorkerFixture {
 };
 
 // The G6 skewed arena (the tools-test fixture, ported): a DP-consistent tree with
-// internal nodes P/C1/C2/D and leaves L1..L4. Under fresh (0, 0) baselines the
-// pass's fidelity leg re-summarizes C1 (norm 5.0 > 0), so a pass over this tree
-// reliably calls the LLM.
+// internal nodes P/C1/C2/D and leaves L1..L4. C1's recomputed ‖fidelity‖ is
+// 4.797 ≥ the ε 1.0 gate, so the pass's fidelity leg re-summarizes C1 and a pass
+// over this tree reliably calls the LLM.
 void build_skewed_tree(core::Tree &t) {
     core::Node p;
     p.text = "P";
@@ -409,8 +409,9 @@ void run_request_maintain_runs_pass_on_thread() {
     // queue never ran a pass. drain_once alone was always correct (the
     // direct-drive tests above cannot see the bug), so this test drives the
     // real thread. The tree has an ANTI-ALIGNED root: own_embedding (-1,0)
-    // against children (2,0)+(0,1), so fidelity(R) = (1,1) and faithfulness =
-    // cos((-1,0), (-1,0)+(1,1)) = cos((-1,0), (0,1)) = 0 < threshold 60 — the
+    // against children (2,0)+(0,1): m(R) = {1,0.5} → m̂ = {0.894,0.447}, so
+    // fidelity(R) = (1.894,0.447) and faithfulness = cos((-1,0), (-1,0)+
+    // (1.894,0.447)) = cos((-1,0), (0.894,0.447)) = -0.894 < threshold 60 — the
     // pass should re-summarize R on any tree state, but the incremental rebuild
     // hierarchy gate may still legitimately skip LLM calls, so the observable
     // is that the thread completed, not that LLM was called. The 10s bound

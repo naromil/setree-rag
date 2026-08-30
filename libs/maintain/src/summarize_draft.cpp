@@ -133,6 +133,8 @@ struct UserContent {
 // (C1) Assembles the user message: one labeled summary line per child of P —
 //   Child <n>: <C.text>                     (n = 1-based index)
 // — plus, per child whose ||fidelity(C)|| ≥ opts.epsilon, the anchor block
+//   (epsilon now gates the ANGULAR drift norm ‖m̂−ŝ‖ = 2·sin(θ/2) ∈ [0,2] — purely
+//   directional, not L2 drift)
 //   Anchors for child <n>: <t1>; <t2>; <t3>
 // built from the top-k (Fb″) walk, and the budget line. `m_sent` is the SENT
 // children total (Σ estimate_tokens of the texts actually sent — the raw total

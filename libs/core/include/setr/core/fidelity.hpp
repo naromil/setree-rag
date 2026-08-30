@@ -7,12 +7,16 @@
 
 namespace setr::core {
 
-// Post-order (children-before-parent) additive DP from ADR-0003 §3-§4, canonical
-// form. For each internal node P with children C_i:
-//   fidelity(P) = ( mean_i emb(C_i.own_embedding) − emb(P.own_embedding) )
-//               + mean_i fidelity(C_i)
-//   loss(P)     = ||fidelity(P)|| + mean_i loss(C_i)
-// Leaves keep fidelity = 0-vector and loss = 0 by definition.
+// Post-order (children-before-parent) DP from ADR-0003 §2–§4 (the spherical
+// amendment of the §3–§4 additive recurrence). For each internal node P with
+// children C_i and consensus m(P) = mean_i (emb(C_i) + fidelity(C_i)):
+//   m̂(P)       = m/‖m‖ if ‖m‖ >= 1e-6, else 0   (unit consensus)
+//   fidelity(P) = m̂(P) − emb(P)  (zero iff the summary direction equals the
+//                consensus direction)
+//   loss(P)     = ‖fidelity(P)‖ + max(0, 1 − ‖m(P)‖) + mean_i loss(C_i)
+// Leaves keep fidelity = 0-vector and loss = 0 by definition. Magnitude is
+// discarded at each level: a child's stored emb(C_i) + fidelity(C_i) is its unit
+// consensus m̂(C_i), not a leaf centroid.
 //
 // Every embedding is read from stored state (design decision (B)): a child's
 // emb(C_i) is that child's own `own_embedding` in the arena, and the parent's
@@ -31,9 +35,10 @@ namespace setr::core {
 //                               fidelity to empty and corrupt capability scoring)
 void compute_fidelity_loss(Tree &tree, std::size_t d_emb);
 
-// Post-order (children-before-parent) additive DP from ADR-0003 §3-§4, scoped to
-// the subtree rooted at `id`: exactly the recurrence of compute_fidelity_loss, but
-// the walk starts at `id` and never leaves its subtree. The subtree root's
+// Post-order (children-before-parent) additive DP from ADR-0003 §2–§4 (the
+// spherical amendment of the §3–§4 additive recurrence), scoped to the subtree
+// rooted at `id`: exactly the recurrence of compute_fidelity_loss, but the walk
+// starts at `id` and never leaves its subtree. The subtree root's
 // `own_embedding` must be set like any other internal node's before this runs.
 // For id == tree.root() this is identical to compute_fidelity_loss — same float
 // operation order over the same nodes, bit-identical results.

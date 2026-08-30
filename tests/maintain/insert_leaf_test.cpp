@@ -410,7 +410,9 @@ core::Tree make_two_group_tree() {
 
 // -----------------------------------------------------------------------------------
 // (1) Empty-tree first insert (E2/Bbb): creates an internal root whose birth
-// embedding equals the leaf's; fidelity(root)/loss(root) stay ~0; affected_path {root}.
+// embedding equals the leaf's; fidelity(root)/loss(root) carry the non-unit birth
+// embedding's norm-drift (√14−1 ≈ 2.74); unit embeddings (production) keep zero at
+// birth; affected_path {root}.
 // -----------------------------------------------------------------------------------
 void run_empty_tree_first_insert() {
     core::Tree tree;
@@ -432,9 +434,12 @@ void run_empty_tree_first_insert() {
           "the birth root's text must be the first assertion's text (not empty)", "empty-first");
     CHECK(emb_approx(tree.node(root).own_embedding, tree.node(res.new_node).own_embedding),
           "root birth embedding must equal the first leaf's embedding", "empty-first");
-    CHECK(floats_approx(tree.node(root).fidelity, {0.0F, 0.0F, 0.0F}),
-          "root fidelity must be ~0 (single identical child)", "empty-first");
-    CHECK(std::fabs(tree.node(root).loss) <= kTol, "root loss must be ~0 (single identical child)",
+    CHECK(floats_approx(tree.node(root).fidelity, {-0.7327F, -1.4655F, -2.1982F}),
+          "root fidelity must be the norm-drift (1/√14−1)·{1,2,3} — unit embeddings "
+          "(production) keep zero fidelity at birth",
+          "empty-first");
+    CHECK(std::fabs(tree.node(root).loss - 2.7417F) <= kTol,
+          "root loss must be √14 − 1 (structural norm-drift; unit embeddings give zero)",
           "empty-first");
     CHECK(floats_approx(tree.node(res.new_node).fidelity, {0.0F, 0.0F, 0.0F}) &&
               tree.node(res.new_node).loss == 0.0F,
@@ -472,13 +477,14 @@ void run_second_insert_under_root() {
           "the two leaves must be siblings under the root", "second");
     CHECK(leaf1 != leaf2, "each insert must create a distinct leaf", "second");
 
-    // Recurrence: fidelity(root) = mean(emb(leaf1), emb(leaf2)) − emb(root);
-    //   emb(root) is the birth embedding {1,2,3}, leaves are 0/0.
-    CHECK(floats_approx(tree.node(root).fidelity, {1.5F, 1.5F, 1.5F}),
-          "root fidelity must be the 2-leaf centroid minus the birth embedding", "second");
-    const float expected_loss = std::sqrt(1.5F * 1.5F * 3.0F);
+    // Recurrence: fidelity(root) = m̂(root) − emb(root), with m̂ the unit consensus
+    //   of the children's (emb+fid): m = mean({1,2,3},{4,5,6}) = {2.5,3.5,4.5},
+    //   ‖m‖ = √38.75 ≈ 6.2249, so m̂ = m/‖m‖.
+    CHECK(floats_approx(tree.node(root).fidelity, {-0.5984F, -1.4377F, -2.2771F}),
+          "root fidelity must be m̂ − emb(root) with m̂ the unit consensus", "second");
+    const float expected_loss = 2.7587F;  // ‖fid‖; dispersion clamps to 0 (‖m‖ > 1)
     CHECK(std::fabs(tree.node(root).loss - expected_loss) <= kTol,
-          "root loss must equal ||fidelity|| with two identical-weight leaves", "second");
+          "root loss must equal ‖fidelity‖ (dispersion clamps to 0 with ‖m‖ > 1)", "second");
 }
 
 // -----------------------------------------------------------------------------------
@@ -508,17 +514,22 @@ void run_descent_into_b_subtree() {
               res.affected_path[1] == root,
           "affected_path must be {B, root}", "descent-b");
 
-    // B absorbs the {10,0} leaf: mean over {b1,b2,b3,leaf} = {10,0.5}.
-    CHECK(floats_approx(tree.node(B).fidelity, {0.0F, 0.5F}),
-          "B's fidelity must be {0, 0.5} after absorbing the leaf", "descent-b");
-    CHECK(std::fabs(tree.node(B).loss - 0.5F) <= kTol,
-          "B's loss must be 0.5 (mean child loss is 0)", "descent-b");
+    // B absorbs the {10,0} leaf: the raw consensus mean over {b1,b2,b3,leaf} is
+    // still {10,0.5}, but fidelity is the drift from the UNIT consensus: ‖m‖ =
+    // √100.25 ≈ 10.0125, m̂(B) = {0.998752, 0.049938}, so fid(B) = m̂(B) − {10,0}.
+    CHECK(floats_approx(tree.node(B).fidelity, {-9.0012F, 0.0499F}),
+          "B's fidelity must be m̂(B) − {10,0} after absorbing the leaf", "descent-b");
+    CHECK(std::fabs(tree.node(B).loss - 9.0014F) <= kTol,
+          "B's loss must be ‖fid‖ 9.0014 (dispersion 0, mean child loss 0)", "descent-b");
 
-    // Root sees A (0/0) and B ({0,0.5}): fidelity {0,0.25}, loss 0.25 + mean(0,0.5).
-    CHECK(floats_approx(tree.node(root).fidelity, {0.0F, 0.25F}),
-          "root's fidelity must be {0, 0.25} after B's update", "descent-b");
-    CHECK(std::fabs(tree.node(root).loss - 0.5F) <= kTol,
-          "root's loss must be 0.5 = child-loss mean 0.25 + ||fidelity|| 0.25", "descent-b");
+    // Root sees A (fid {9,0}, loss 9) and B (fid {-9.0012,0.0499}, loss 9.0014):
+    // m(root) = mean({-1,0}, {0.998752,0.049938}) = {-0.000624,0.024969} → m̂(root) =
+    // {-0.0250, 0.9997}; loss = ‖fid‖ 1.0 + dispersion 0.9750 + mean(9, 9.0014).
+    CHECK(floats_approx(tree.node(root).fidelity, {-0.0250F, 0.9997F}),
+          "root's fidelity must be m̂(root) after B's update", "descent-b");
+    CHECK(std::fabs(tree.node(root).loss - 10.9757F) <= kTol,
+          "root's loss must be 10.9757 = ‖fid‖ 1.0 + dispersion 0.9750 + mean child loss",
+          "descent-b");
     CHECK(std::fabs(tree.node(leaf_id).loss) <= kTol &&
               floats_approx(tree.node(leaf_id).fidelity, {0.0F, 0.0F}),
           "the new leaf must be 0/0", "descent-b");
@@ -997,14 +1008,14 @@ void run_persistence_round_trip() {
           "reloaded root's child_ids must be unchanged", "persist");
 
     // Recomputed fidelity/loss survive the round-trip.
-    CHECK(floats_approx(loaded.node(4).fidelity, {0.0F, 0.5F}),
+    CHECK(floats_approx(loaded.node(4).fidelity, {-9.0012F, 0.0499F}),
           "B's recomputed fidelity must round-trip", "persist");
-    CHECK(std::fabs(loaded.node(4).loss - 0.5F) <= kTol, "B's recomputed loss must round-trip",
+    CHECK(std::fabs(loaded.node(4).loss - 9.0014F) <= kTol, "B's recomputed loss must round-trip",
           "persist");
-    CHECK(floats_approx(loaded.node(0).fidelity, {0.0F, 0.25F}),
+    CHECK(floats_approx(loaded.node(0).fidelity, {-0.0250F, 0.9997F}),
           "root's recomputed fidelity must round-trip", "persist");
-    CHECK(std::fabs(loaded.node(0).loss - 0.5F) <= kTol, "root's recomputed loss must round-trip",
-          "persist");
+    CHECK(std::fabs(loaded.node(0).loss - 10.9757F) <= kTol,
+          "root's recomputed loss must round-trip", "persist");
 }
 
 // -----------------------------------------------------------------------------------

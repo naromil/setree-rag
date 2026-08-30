@@ -144,18 +144,30 @@ int main() {
     const core::Embedding q_unit = pick_prompt("how does the user manage their developer tooling?");
 
     // Fix the two branches to demonstrate BOTH traversal behaviours deterministically:
-    //   * A's summary embedding is set to exactly the mean of its two leaves, so the DP
-    //     yields zero fidelity/loss there and A is deterministically "capable" (select A,
-    //     halt descent).
+    //   * A's embedding is the NORMALIZED child mean m̂ → zero fidelity; loss(A) =
+    //     dispersion 1−‖m(A)‖ ≈ 0.359 (zero fidelity no longer implies zero loss; m(A)
+    //     is the raw mean, ‖m(A)‖ ≈ 0.641), so A is deterministically "capable" (select
+    //     A, halt descent).
     //   * B's summary embedding is forced far from its leaf centroid so fidelity(B)
     //     points in the prompt's own direction; capability(B) >= τ, so B is
-    //     deterministically "not capable" and always descends into all three leaves.
+    //     deterministically "not capable": B is selected and its leaves are popped on
+    //     prompt-aligned scores (b1 scores below τ and stays covered by B).
     {
         const std::vector<float> a1 = embedder.embed(tree.node(3).text);
         const std::vector<float> a2 = embedder.embed(tree.node(4).text);
         std::vector<float> a_mean(kDim);
         for (std::size_t d = 0; d < kDim; ++d) {
             a_mean[d] = (a1[d] + a2[d]) * 0.5F;
+        }
+        // L2-normalize the raw child mean in place: emb(A) = m̂(A), so fidelity(A) = 0
+        // exactly under the new recurrence (only the NORMALIZED mean zeroes fidelity).
+        float a_norm = 0.0F;
+        for (std::size_t d = 0; d < kDim; ++d) {
+            a_norm += a_mean[d] * a_mean[d];
+        }
+        a_norm = std::sqrt(a_norm);
+        for (std::size_t d = 0; d < kDim; ++d) {
+            a_mean[d] /= a_norm;
         }
         embedder.set(tree.node(kA).text, std::move(a_mean));
 
@@ -166,9 +178,19 @@ int main() {
         for (std::size_t d = 0; d < kDim; ++d) {
             b_mean[d] = (b1[d] + b2[d] + b3[d]) / 3.0F;
         }
-        // emb(B) = b_centroid - q_unit  =>  fidelity(B) = b_centroid - emb(B) = q_unit.
-        // capability(B) = dot(q_unit, q_unit) + β·per_level_loss(B)/baseline = 1 + 0.5β > τ
-        // (τ=0.5).
+        // L2-normalize the raw child mean in place BEFORE subtracting q_unit:
+        // emb(B) = m̂(B) − q_unit ⇒ fidelity(B) = m̂(B) − emb(B) = q_unit exactly.
+        float b_norm = 0.0F;
+        for (std::size_t d = 0; d < kDim; ++d) {
+            b_norm += b_mean[d] * b_mean[d];
+        }
+        b_norm = std::sqrt(b_norm);
+        for (std::size_t d = 0; d < kDim; ++d) {
+            b_mean[d] /= b_norm;
+        }
+        // emb(B) = m̂(B) − q_unit ⇒ fidelity(B) = q_unit exactly (‖fid‖ = 1);
+        // loss(B) = 1 + (1−‖m(B)‖) ≈ 1.181 (‖m(B)‖ ≈ 0.819); per-level ≈ 0.591;
+        // capability(B) ≈ 1.96 in the demo run, well above τ = 0.5.
         for (std::size_t d = 0; d < kDim; ++d) {
             b_mean[d] -= q_unit.values[d];
         }

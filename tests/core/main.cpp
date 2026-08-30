@@ -52,6 +52,37 @@ int g_failures = 0;
         }                                                                                          \
     } while (0)
 
+// Approximate float comparison helpers (same tolerance and shape as the maintain
+// fixtures): componentwise |a-b| <= kTol, with empty vs all-zero treated equal
+// for PERF 5 leaves (which store no fidelity vector at all).
+constexpr double kTol = 1e-4;
+
+bool floats_approx(const std::vector<float> &a, const std::vector<float> &b) {
+    if (a.size() != b.size()) {
+        auto is_all_zero = [](const std::vector<float> &v) {
+            for (float x : v) {
+                if (std::fabs(static_cast<double>(x)) > kTol) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (a.empty() && is_all_zero(b)) {
+            return true;
+        }
+        if (b.empty() && is_all_zero(a)) {
+            return true;
+        }
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])) > kTol) {
+            return false;
+        }
+    }
+    return true;
+}
+
 constexpr std::size_t kDim = 4;  // ambient embedder dim (matches layout)
 constexpr std::array<std::size_t, 10> kBudgets{1, 2, 3, 5, 10, 20, 50, 100, 200, 1000};
 
@@ -1297,6 +1328,181 @@ void run_compute_subtree_fidelity_loss() {
 }
 
 // -----------------------------------------------------------------------------------
+// (v2) Spherical fidelity recurrence (Resolution A): each internal node's fidelity
+// is measured against the unit consensus m̂ = m/‖m‖ of its children's emb+fid, so a
+// summary aligned with the consensus has zero fidelity and loss = dispersion +
+// mean child loss, where dispersion = max(0, 1 − ‖m‖). Hand-computed 2-dim
+// expectations; the degenerate ‖m‖ < 1e-6 case (symmetric cancellation) must stay
+// finite with m̂ = 0.
+// -----------------------------------------------------------------------------------
+
+// A 3-node consensus tree: root P (internal, emb `parent_emb`) with two leaves
+// (emb `leaf_emb1` / `leaf_emb2`) — the minimal arena exercising the recurrence.
+core::Tree make_consensus_tree(std::vector<float> parent_emb, std::vector<float> leaf_emb1,
+                               std::vector<float> leaf_emb2) {
+    core::Tree t;
+    core::Node parent;
+    parent.text = "P";
+    parent.is_leaf = false;
+    parent.own_embedding = core::Embedding{std::move(parent_emb)};
+    t.add_node(std::move(parent));
+
+    core::Node l1;
+    l1.text = "l1";
+    l1.is_leaf = true;
+    l1.own_embedding = core::Embedding{std::move(leaf_emb1)};
+    t.add_node(std::move(l1));
+
+    core::Node l2;
+    l2.text = "l2";
+    l2.is_leaf = true;
+    l2.own_embedding = core::Embedding{std::move(leaf_emb2)};
+    t.add_node(std::move(l2));
+
+    t.node(0).child_ids = {1, 2};
+    t.set_root(0);
+    return t;
+}
+
+void run_spherical_fidelity_recurrence() {
+    // (1) Reachable zero: m = {0.75, 0.4330127} → ‖m‖ = 0.8660254, m̂ = {0.8660254, 0.5}
+    //     equals the parent embedding, so fidelity ≈ {0, 0} and loss = 1 − ‖m‖.
+    {
+        core::Tree t = make_consensus_tree(/*parent_emb=*/{0.8660254F, 0.5F},
+                                           /*leaf_emb1=*/{1.0F, 0.0F},
+                                           /*leaf_emb2=*/{0.5F, 0.8660254F});
+        core::compute_fidelity_loss(t, 2);
+        CHECK(floats_approx(t.node(0).fidelity, {0.0F, 0.0F}),
+              "fidelity must be ~0 when the parent embedding equals the unit consensus",
+              "spherical fidelity reachable zero");
+        CHECK(std::fabs(static_cast<double>(t.node(0).loss) - 0.1339746) <= kTol,
+              "loss must be 1 − ‖m‖ = 0.1339746 (fidelity 0, dispersion only)",
+              "spherical fidelity reachable zero");
+    }
+
+    // (2) Misaligned: parent embedding is −m̂, so fidelity = m̂ − (−m̂) = 2·m̂ and
+    //     loss = ‖2·m̂‖ + dispersion = 2 + 0.1339746.
+    {
+        core::Tree t = make_consensus_tree(/*parent_emb=*/{-0.8660254F, -0.5F},
+                                           /*leaf_emb1=*/{1.0F, 0.0F},
+                                           /*leaf_emb2=*/{0.5F, 0.8660254F});
+        core::compute_fidelity_loss(t, 2);
+        CHECK(floats_approx(t.node(0).fidelity, {1.7320508F, 1.0F}),
+              "anti-aligned parent embedding must give fidelity 2·m̂ = {1.7320508, 1}",
+              "spherical fidelity misaligned");
+        CHECK(std::fabs(static_cast<double>(t.node(0).loss) - 2.1339746) <= kTol,
+              "loss must be ‖fidelity‖ 2 + dispersion 0.1339746", "spherical fidelity misaligned");
+    }
+
+    // (3) Identical children: m = {1, 0} is already unit, aligned parent → fidelity
+    //     ≈ 0 and loss ≈ 0.
+    {
+        core::Tree t = make_consensus_tree(/*parent_emb=*/{1.0F, 0.0F},
+                                           /*leaf_emb1=*/{1.0F, 0.0F},
+                                           /*leaf_emb2=*/{1.0F, 0.0F});
+        core::compute_fidelity_loss(t, 2);
+        CHECK(floats_approx(t.node(0).fidelity, {0.0F, 0.0F}),
+              "identical children aligned with the parent must give zero fidelity",
+              "spherical fidelity identical children");
+        CHECK(std::fabs(static_cast<double>(t.node(0).loss)) <= kTol,
+              "identical children aligned with the parent must give zero loss",
+              "spherical fidelity identical children");
+    }
+
+    // (4) Degenerate: m = {0, 0} (symmetric cancellation) → m̂ = 0, so fidelity =
+    //     −emb = {0, −1}, ‖fidelity‖ = 1, dispersion = 1, loss = 2 — finite, no NaN.
+    {
+        core::Tree t = make_consensus_tree(/*parent_emb=*/{0.0F, 1.0F},
+                                           /*leaf_emb1=*/{1.0F, 0.0F},
+                                           /*leaf_emb2=*/{-1.0F, 0.0F});
+        core::compute_fidelity_loss(t, 2);
+        CHECK(floats_approx(t.node(0).fidelity, {0.0F, -1.0F}),
+              "cancelled consensus (m̂ = 0) must give fidelity −emb = {0, −1}",
+              "spherical fidelity degenerate");
+        CHECK(std::fabs(static_cast<double>(t.node(0).loss) - 2.0) <= kTol,
+              "cancelled consensus must give loss 2 = ‖fidelity‖ 1 + dispersion 1",
+              "spherical fidelity degenerate");
+        CHECK(std::isfinite(t.node(0).loss) && std::isfinite(t.node(0).fidelity[0]) &&
+                  std::isfinite(t.node(0).fidelity[1]),
+              "degenerate cancellation must stay finite (no NaN/inf)",
+              "spherical fidelity degenerate");
+    }
+
+    // (5) Additivity through depth: two internal children, each identical to case
+    //     (1) (child fidelity ≈ 0, child loss ≈ 0.1339746). Both children share the
+    //     same consensus direction, so the root's m = {0.8660254, 0.5} is unit →
+    //     root fidelity ≈ 0 and root loss = mean child loss ≈ 0.1339746.
+    {
+        core::Tree t;
+        core::Node root;
+        root.text = "R";
+        root.is_leaf = false;
+        root.own_embedding = core::Embedding{std::vector<float>{0.8660254F, 0.5F}};
+        t.add_node(std::move(root));  // id 0
+        core::Node c1;
+        c1.text = "c1";
+        c1.is_leaf = false;
+        c1.own_embedding = core::Embedding{std::vector<float>{0.8660254F, 0.5F}};
+        t.add_node(std::move(c1));  // id 1
+        core::Node c1l1;
+        c1l1.text = "c1l1";
+        c1l1.is_leaf = true;
+        c1l1.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F}};
+        t.add_node(std::move(c1l1));  // id 2
+        core::Node c1l2;
+        c1l2.text = "c1l2";
+        c1l2.is_leaf = true;
+        c1l2.own_embedding = core::Embedding{std::vector<float>{0.5F, 0.8660254F}};
+        t.add_node(std::move(c1l2));  // id 3
+        core::Node c2;
+        c2.text = "c2";
+        c2.is_leaf = false;
+        c2.own_embedding = core::Embedding{std::vector<float>{0.8660254F, 0.5F}};
+        t.add_node(std::move(c2));  // id 4
+        core::Node c2l1;
+        c2l1.text = "c2l1";
+        c2l1.is_leaf = true;
+        c2l1.own_embedding = core::Embedding{std::vector<float>{1.0F, 0.0F}};
+        t.add_node(std::move(c2l1));  // id 5
+        core::Node c2l2;
+        c2l2.text = "c2l2";
+        c2l2.is_leaf = true;
+        c2l2.own_embedding = core::Embedding{std::vector<float>{0.5F, 0.8660254F}};
+        t.add_node(std::move(c2l2));  // id 6
+
+        t.node(1).child_ids = {2, 3};
+        t.node(4).child_ids = {5, 6};
+        t.node(0).child_ids = {1, 4};
+        t.set_root(0);
+
+        core::compute_fidelity_loss(t, 2);
+        CHECK(floats_approx(t.node(1).fidelity, {0.0F, 0.0F}) &&
+                  std::fabs(static_cast<double>(t.node(1).loss) - 0.1339746) <= kTol &&
+                  floats_approx(t.node(4).fidelity, {0.0F, 0.0F}) &&
+                  std::fabs(static_cast<double>(t.node(4).loss) - 0.1339746) <= kTol,
+              "each child must reproduce the case-(1) zero-fidelity/0.1339746-loss",
+              "spherical fidelity depth");
+        CHECK(floats_approx(t.node(0).fidelity, {0.0F, 0.0F}),
+              "root with two identical unit consensuses must have zero fidelity",
+              "spherical fidelity depth");
+        CHECK(std::fabs(static_cast<double>(t.node(0).loss) - 0.1339746) <= kTol,
+              "root loss must be the mean child loss ≈ 0.1339746", "spherical fidelity depth");
+    }
+
+    // (6) Leaves keep empty fidelity and loss 0 (PERF 5).
+    {
+        core::Tree t = make_consensus_tree(/*parent_emb=*/{0.8660254F, 0.5F},
+                                           /*leaf_emb1=*/{1.0F, 0.0F},
+                                           /*leaf_emb2=*/{0.5F, 0.8660254F});
+        core::compute_fidelity_loss(t, 2);
+        CHECK(t.node(1).fidelity.empty() && t.node(1).loss == 0.0F,
+              "leaves must keep empty fidelity and zero loss", "spherical fidelity leaves");
+        CHECK(t.node(2).fidelity.empty() && t.node(2).loss == 0.0F,
+              "leaves must keep empty fidelity and zero loss", "spherical fidelity leaves");
+    }
+}
+
+// -----------------------------------------------------------------------------------
 // (w) Arena metrics: Tree hands out ids from a monotonic counter (add_node returns
 //     the id it handed out) and maintains leaf/internal counts incrementally, so
 //     size(), max_id(), leaf_count() and internal_count() are all O(1) — the
@@ -1370,6 +1576,7 @@ int main() {
     run_quality_floor();
     run_compute_subtree_depths();
     run_compute_subtree_fidelity_loss();
+    run_spherical_fidelity_recurrence();
     run_tree_arena_metrics();
 
     if (g_failures == 0) {

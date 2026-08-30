@@ -38,8 +38,10 @@ constexpr std::size_t kMaxLevels = 16;
 constexpr std::size_t kNoPos = std::numeric_limits<std::size_t>::max();
 
 // Compute centroid = own_embedding + fidelity (if fidelity empty -> own_embedding).
-// If own_embedding is empty, fabricate zero vector of d_emb (least surprise, aligned
-// with build_hierarchy_state handling of empty embeddings).
+// emb+fid is now the UNIT consensus m̂(C_i) of the child's subtree (magnitude discarded
+// by the spherical recurrence); cosine-based clustering is unaffected (direction
+// unchanged). If own_embedding is empty, fabricate zero vector of d_emb (least surprise,
+// aligned with build_hierarchy_state handling of empty embeddings).
 Embedding centroid_of(const Node &n, std::size_t d_emb) {
     if (n.own_embedding.values.empty()) {
         // empty own_embedding: fabricate zero vector of d_emb (consistent with

@@ -1,6 +1,7 @@
 # ADR-0003: SETree Fidelity Restate — Ambient Embedding Vector with Additive DP
 
 **Status:** Accepted — **Note: Superseded by ADR-0023 for baseline calibration** — `loss_baseline`/`fidelity_baseline`/`refresh_baselines` retired; capability `β·per_level_loss` raw (see ADR-0023).
+**Amended:** §2–§4 — spherical fidelity recurrence: directional drift m̂−ŝ, explicit angular dispersion in loss (zero fidelity reachable iff summary direction == consensus direction).
 **Date:** 2026-07-30
 **Source:** Continuation of Session `ses_05a7` — grilling-with-docs interview
 **Supersedes:** ADR-0001 (Fidelity Formulation — Per-Node PCA) sections 1, 2, 3; ADR-0002 (Capability Decision — Semantic Embedding) sections 4, 5.
@@ -21,39 +22,39 @@ The capability predictor (ADR-0002 §4) changes from a dot-product against a PCA
 
 Supersedes ADR-0001 §2 (per-node PCA basis) and ADR-0002 §5 (PCA over leaf Δ-vectors). There is no PCA in v0. The roleplay-facets concern (ADR-0001 §2) is addressed because each facet's drift naturally points in a different ambient direction; no per-facet basis is needed.
 
-### 2. Fidelity = drift from the leaves (definition)
+### 2. Fidelity = directional drift from the children's unit consensus (definition)
 
-`fidelity(P) ≈ centroid(leaves(P)) − emb(P)` — the displacement from the node's summary embedding to the centroid of all its leaf embeddings. When the summary perfectly represents its leaves, fidelity is the zero vector.
+`fidelity(P) = m̂(P) − emb(P)` — the displacement from the node's summary embedding to the unit consensus `m̂(P)` of its children. Zero fidelity iff the summary direction equals the consensus direction (the summary embedding is unit and collinear with the children's consensus).
 
-Supersedes ADR-0001 §1 (which defined fidelity by comparing against direct children). Direct-child comparison is now a *computational mechanism* for the DP (Decision 3), not the definition.
+Supersedes ADR-0001 §1 (which defined fidelity by comparing against direct children). The leaf-centroid-magnitude identity of the original restate is historical: magnitude is discarded at each level (Decision 3), and dispersion is carried by the loss scalar (Decision 4), not by the fidelity vector. Direct-child comparison is now a *computational mechanism* for the DP (Decision 3), not the definition.
 
-### 3. Parent fidelity is computed via additive DP in ambient space
+### 3. Parent fidelity is computed via the unit-consensus DP in ambient space
 
-The leaf scan is avoided via dynamic programming. Each child's stored fidelity, added to the child's own embedding, approximates that child's leaf centroid. The parent's leaf centroid is approximated as the mean of these offset child embeddings, and the parent's fidelity is its displacement from that approximated centroid:
+The leaf scan is avoided via dynamic programming. Each child's stored quantity `emb(C_i) + fidelity(C_i)` is that child's **unit consensus** `m̂(C_i)` (leaves: `m̂ = emb`, since fidelity is zero). The parent's consensus direction is the normalized mean of its children's unit consensuses, and the parent's fidelity is its displacement from that direction:
 
 ```
-approx_leaves_centroid(P) = mean_i ( emb(C_i) + fidelity(C_i) )
-fidelity(P)              = approx_leaves_centroid(P) − emb(P)
-                        = ( mean_i emb(C_i) − emb(P) ) + mean_i fidelity(C_i)
+m(P)   = mean_i ( emb(C_i) + fidelity(C_i) )          // = mean_i m̂(C_i)
+m̂(P)   = 0 vector if ||m(P)|| < 1e-6, else m(P)/||m(P)||
+fidelity(P) = m̂(P) − emb(P)
 ```
 
-The first additive term captures the direct parent-vs-children drift; the second captures the averaged children's-own drifts (each propagated up via the same rule). This supersedes ADR-0001 §3's undefined "composition function that maps child PCA bases into parent's PCA space" — since there are no PCA bases, composition is plain vector arithmetic in ambient space; no basis rotation is required.
+`emb + fid` is a **unit consensus vector**, no longer a leaf centroid: magnitude is discarded at each level, so the old leaf-centroid-magnitude identity is historical. Normalization also breaks mean-linearity — the old relation "fidelity(P) equals the mean of the per-child directional terms `dot(q_unit, emb(C_i)+fid(C_i)−emb(P))`" no longer holds (see ADR-0006 §1 note). This supersedes ADR-0001 §3's undefined "composition function that maps child PCA bases into parent's PCA space" — since there are no PCA bases, composition is plain vector arithmetic in ambient space; no basis rotation is required.
 
 ### 4. A loss scalar is carried alongside fidelity (Lγ)
 
-`fidelity` alone is a centroid-drift vector and can be near-zero in pathological symmetric cases (e.g. leaves like "loves X", "hates X", "loves Y", "hates Y" — their centroids cancel even though total information loss is large). To address this, every node also stores:
+`fidelity` alone is a drift vector and can be near-zero in pathological symmetric cases (e.g. leaves like "loves X", "hates X", "loves Y", "hates Y" — their consensuses cancel even though total information loss is large). To address this, every node also stores:
 
 ```
-loss(P) = ||fidelity(P)|| + mean_i loss(C_i)
+loss(P) = ||fidelity(P)|| + max(0, 1 − ||m(P)||) + mean_i loss(C_i)
 ```
 
-This is monotone in subtree deviation and additive in the same way fidelity is — it composes cleanly through the DP without any second pass. `loss` is a scalar in ℝ.
+The `1 − ‖m(P)‖` term is the **per-level angular dispersion** of the children's consensuses — the additive per-node form of the Lβ variance that was rejected in its non-additive leaf-set form below. Its coefficient is fixed at 1 (β scales the loss at its single consumer, capability_score; no new config). The scalar is monotone in subtree deviation and additive in the same way fidelity is — it composes cleanly through the DP without any second pass. `loss` is a scalar in ℝ.
 
 **Use-time normalization (ADR-0006 §1, Option B):** the additive sum-over-levels form above stays the stored definition, but because it is a sum over levels it is monotone in subtree depth; consumers therefore normalize at use time — `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)` — so capability and maintenance comparisons are depth-fair. The stored `loss` is never consumed raw in comparisons.
 
 Alternatives rejected:
 - (Lα) Sum of leaf distances: requires leaf-scan at every node; expensive on deep trees and rebuild. Not DP-friendly.
-- (Lβ) Variance / spread around centroid: non-additive under DP (Var(X ∪ Y) ≠ Var(X) + Var(Y)); requires tracking pair-counts for exact propagation.
+- (Lβ) Variance / spread around centroid: non-additive under DP (Var(X ∪ Y) ≠ Var(X) + Var(Y)); requires tracking pair-counts for exact propagation. *(Realized per-node as `max(0, 1 − ‖m(P)‖)` in the amended §4 — additive because it is a per-node term, not a leaf-set statistic.)*
 - (Lδ) Max-leaf-distance: loses midcase signal; only catches the worst leaf.
 
 ### 5. Capability score is a two-signal additive combination (Ca)
@@ -90,7 +91,7 @@ Alternatives rejected:
 
 ## Removed alternatives (now unresolvable in this design)
 
-- **Concatenate-all-leaves Δ (headless centroid)** was originally rejected (ADR-0001 §1) for losing directional information. The restate *is* a centroid-drift formulation; the directional-info loss is mitigated by (a) the centroid-drift vector preserving non-anti-parallel leaf structure (real embedding spaces don't fully cancel opposite-facet leaves), and (b) the `loss(P)` scalar catching the fully-symmetric pathological case. The "headless Δ" rejection no longer applies.
+- **Concatenate-all-leaves Δ (headless centroid)** was originally rejected (ADR-0001 §1) for losing directional information. The restate was a centroid-drift formulation *(framing superseded by the §2–§4 amendment: fidelity is now directional drift from the unit consensus; magnitude is discarded)*; the directional-info loss is mitigated by (a) the drift vector preserving non-anti-parallel leaf structure (real embedding spaces don't fully cancel opposite-facet leaves), and (b) the `loss(P)` scalar catching the fully-symmetric pathological case. The "headless Δ" rejection no longer applies.
 
 ## Open Questions (not resolved by this ADR)
 

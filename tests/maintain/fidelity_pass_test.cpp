@@ -194,8 +194,11 @@ core::Tree make_three_level_tree() {
 // The leaf-parent arena — two pure leaf-parents, one drifted and one not:
 //   root(0, {0,0}) -> P(1, {1,0}) -> L1(2, {0,0}), L2(3, {0,0})   [P drifted]
 //                     B(4, {0.5,0.5}) -> L3(5, {0,1}), L4(6, {1,0}) [B not drifted]
-// After the DP: P fidelity {-1,0} (norm 1.0), B fidelity {0,0} (norm 0), root
-// fidelity {0.25,0.25} (norm ~0.354).
+// After the DP (spherical recurrence, ADR-0003 §2–§4): P fidelity {-1,0} (norm
+// 1.0; children mean {0,0} → m̂ = 0), B fidelity {0.2071,0.2071} (norm 0.2929;
+// m(B) = {0.5,0.5} → m̂ = {0.7071,0.7071}), root fidelity {0.7071,0.7071} (norm
+// 1.0; m(root) = mean({0,0},{0.7071,0.7071}) = {0.3536,0.3536} → m̂ =
+// {0.7071,0.7071}).
 core::Tree make_leaf_parent_tree() {
     core::Tree t;
     core::Node root;
@@ -311,7 +314,8 @@ void run_fidelity_leg_gating() {
 void run_leaf_parent_handling() {
     core::Tree tree = make_leaf_parent_tree();
     core::compute_fidelity_loss(tree, 2);
-    tree.node(0).own_embedding = make_emb({1.0F, 1.0F});  // root faithful (centroid 0.25,0.25)
+    tree.node(0).own_embedding =
+        make_emb({1.0F, 1.0F});  // root faithful (centroid {0.7071,0.7071})
     FakeEmbedder emb(2);
     emb.overrides["draftP"] = {0.0F, 0.0F};
     FakeLLM llm({"draftP"});

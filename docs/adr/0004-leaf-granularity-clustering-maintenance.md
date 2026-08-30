@@ -81,6 +81,9 @@ On a new leaf insertion (from either intake mode), the system synchronously perf
 3. Recompute the affected parent's `fidelity(P)` and `loss(P)` via the ADR-0003 §3-§4 formulas. This is pure arithmetic:
    - `fidelity(P) = (mean_i emb(C_i) − emb(P)) + mean_i fidelity(C_i)`
    - `loss(P) = ||fidelity(P)|| + mean_i loss(C_i)`
+
+   **Note (amended):** the fidelity/loss formulas are amended by ADR-0003 §2–§4 — spherical form: `fidelity(P) = m̂(P) − emb(P)` with `m̂(P)` the normalized children's consensus (`m̂(P) = norm(mean_i (emb(C_i) + fidelity(C_i)))`, zero vector when ‖m(P)‖ < 1e-6), and `loss(P) = ||fidelity(P)|| + max(0, 1 − ||m(P)||) + mean_i loss(C_i)`.
+
 4. Propagate the updated `(fidelity, loss)` one recurrence step up to the grandparent, and so on up the affected ancestor chain to the root. Each step is O(d_emb) on a CPU/GPU embedding scale.
 
 What is deferred to the asynchronous pass: **re-summarization** (LLM-bound — generation of a new summary text). Parent summaries can be stale; the tree cut's completeness invariant means stale summaries don't *drop* information, they just waste descent work (false-capable at a stale parent is mitigated by offset-aware summarization at the next maintenance pass — see ADR-0001 §3 consequence).
@@ -94,7 +97,7 @@ Re-summarization of a subtree is triggered automatically by either of:
 
 The design is demand-driven: the tree's own error metric (`fidelity`, `loss`) tells the maintenance system which subtrees need rewriting. Quiet trees don't trigger maintenance; busy trees do.
 
-**Monotone correctness:** under ADR-0003 §3-§4, `||fidelity(P)||` and `loss(P)` are monotone non-decreasing in the number of inserted leaves (as long as the parent summary is unchanged). The threshold trigger is monotone-correct. Edge case: if a leaf is *removed* (temporal refutation per §1b), `||fidelity||` may decrease — but the trigger is "≥ threshold triggers," never "< threshold triggers," so a decrease merely delays the next maintenance without producing a false trigger.
+**Monotone correctness:** under ADR-0003 §3-§4, `||fidelity(P)||` and `loss(P)` are monotone non-decreasing in the number of inserted leaves (as long as the parent summary is unchanged). **Note (superseded):** under the spherical recurrence (ADR-0003 §2–§4 amendment), ‖fidelity(P)‖ and loss(P) are NOT monotone non-decreasing in inserted leaves — normalization makes m̂ move nonlinearly. Historical: the threshold-trigger machinery this claim supported was retired by ADR-0021/0023. The threshold trigger is monotone-correct. Edge case: if a leaf is *removed* (temporal refutation per §1b), `||fidelity||` may decrease — but the trigger is "≥ threshold triggers," never "< threshold triggers," so a decrease merely delays the next maintenance without producing a false trigger.
 
 **Host-owned scheduling (library surface).** The maintenance cadence of §3b is concretized in the library as pure, deterministic functions; the scheduling loop itself lives in the host (or the MCP server), not inside the library. The library's surface is `refresh_baselines`, `due_for_maintenance`, `run_maintenance_pass`, and the `trigger_maintain` convenience.
 

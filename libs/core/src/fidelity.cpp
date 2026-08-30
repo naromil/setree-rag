@@ -1,5 +1,6 @@
 #include "setr/core/fidelity.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -9,13 +10,28 @@
 namespace setr::core {
 namespace {
 
+// Below this consensus norm the children's directions cancel to noise: m̂ is the
+// zero vector (no direction to be faithful to) instead of an arbitrarily scaled
+// unit vector. Mirrors the faithfulness r < 1e-6 "unknown" threshold.
+constexpr float kMinConsensusNorm = 1e-6F;
+
 // Post-order (children-before-parent) DP over the arena starting at `id`. Pure
 // arithmetic over stored state: every node's embedding comes from its own
 // `own_embedding`, read out of the arena (design decision (B)).
+//
+// For each internal node P with children C_i and consensus m(P) = mean_i
+// (emb(C_i) + fidelity(C_i)):
+//   m̂(P)       = m/‖m‖ if ‖m‖ >= kMinConsensusNorm, else 0  (unit consensus)
+//   fidelity(P) = m̂(P) − emb(P)  (zero iff the summary direction equals the
+//                consensus direction)
+//   dispersion(P) = max(0, 1 − ‖m(P)‖)  (uncertainty from a shrunk consensus)
+//   loss(P)     = ‖fidelity(P)‖ + dispersion(P) + mean_i loss(C_i)
+// Leaves keep fidelity = 0-vector and loss = 0 by definition.
 void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
     Node &node = tree.node(id);
 
-    // Leaves are their own representative: zero fidelity and zero loss by definition.
+    // Leaves are their own representative: with no children there is no consensus
+    // to drift from, so zero fidelity and zero loss by definition.
     // Empty fidelity = zero contribution (PERF 5): avoids 4*d_emb bytes per leaf in
     // memory and persisted blobs. Parent loop skips empty fidelity vectors.
     if (node.is_leaf) {
@@ -77,7 +93,28 @@ void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
         centroid[d] /= child_count;
     }
 
-    // fidelity(P) = (mean_i emb(C_i) − emb(P)) + mean_i fidelity(C_i)
+    // m(P) = mean_i (emb(C_i) + fidelity(C_i)) accumulated above — the children's
+    // consensus. m̂(P) is the unit consensus: m/‖m‖, or the zero vector when
+    // ‖m‖ < kMinConsensusNorm (symmetric cancellation → no direction to be
+    // faithful to). Normalize the centroid buffer in place.
+    float m_norm_sq = 0.0F;
+    for (std::size_t d = 0; d < d_emb; ++d) {
+        m_norm_sq += centroid[d] * centroid[d];
+    }
+    const float m_norm = std::sqrt(m_norm_sq);
+    if (m_norm < kMinConsensusNorm) {
+        std::fill(centroid.begin(), centroid.end(), 0.0F);
+    } else {
+        for (std::size_t d = 0; d < d_emb; ++d) {
+            centroid[d] /= m_norm;
+        }
+    }
+
+    // fidelity(P) = m̂(P) − emb(P): zero iff the summary direction equals the
+    // consensus direction. Degenerate case: ‖m‖ < 1e-6 (symmetric cancellation)
+    // makes m̂ = 0, so fidelity = −emb and loss ≈ ‖emb(P)‖ + 1 + mean child loss —
+    // faithful to the old behavior (centroid 0 → faithfulness unknown), finite,
+    // no NaN.
     std::vector<float> fidelity(d_emb, 0.0F);
     float fidelity_norm_sq = 0.0F;
     for (std::size_t d = 0; d < d_emb; ++d) {
@@ -85,10 +122,13 @@ void dp_walk(Tree &tree, NodeId id, std::size_t d_emb) {
         fidelity_norm_sq += fidelity[d] * fidelity[d];
     }
 
-    // loss(P) = ||fidelity(P)|| + mean_i loss(C_i)
+    // loss(P) = ||fidelity(P)|| + dispersion(P) + mean_i loss(C_i), where
+    // dispersion(P) = max(0, 1 − ‖m(P)‖) charges a shrunk consensus (small ‖m‖)
+    // even when its direction is still well defined.
     const float fidelity_norm = std::sqrt(fidelity_norm_sq);
+    const float dispersion = std::max(0.0F, 1.0F - m_norm);
     node.fidelity = std::move(fidelity);
-    node.loss = fidelity_norm + child_loss_sum / child_count;
+    node.loss = fidelity_norm + dispersion + child_loss_sum / child_count;
 }
 
 // Post-order (children-before-parent) depth pass over the arena starting at `id`.

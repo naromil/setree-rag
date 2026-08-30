@@ -17,14 +17,16 @@
 // computed, saved to the store):
 //   P(0, {0.5,0.5}) -> C1(1, {5.5,0.5}) -> L1(2, {1,0}), L2(3, {0,1})
 //                      C2(4, {0.5,0.5}) -> D(5, {0.5,0.5}) -> L3(6, {1,0}), L4(7, {0,1})
-// Internal losses {C1: 5.0, C2: 0.0, D: 0.0, P: 2.5}, norms {5.0, 0, 0, 0}.
+// Internal losses {C1: 5.090, C2: 0.879, D: 0.586, P: 3.277}, ‖fid‖ norms
+// {4.797, 0.293, 0.293, 0.293} (spherical DP: fid = m̂ − emb, m̂ the unit consensus).
 //
-// With the zero-vector prompt embedding and calib {beta=1, tau=0.5, baselines 1.0},
-// the per-child score is loss(parent) (directional term is 0): children of P score
-// 2.5, children of C1 score 5.0, children of C2/D score 0.0. The tau=0.5 quality
-// floor stops before D/L3/L4 (score 0.0 < 0.5), so the default-budget cover is
-// {L1, L2, C2}, and a budget-2 call (which cannot hold L1+L2+C2 at 3 tokens)
-// selects {C1, C2} (root P carried) and discards every leaf.
+// With the zero-vector prompt embedding and calib {beta=1, tau=0.5}, the per-child
+// score is β·per_level_loss(parent) (directional term is 0): children of P score
+// 0.82, children of C1 score 2.55, children of C2 score 0.29, children of D score
+// 0.29. The tau=0.5 quality floor stops before D (score 0.29 < 0.5), so the
+// default-budget cover is {L1, L2, C2} (P and C1 carried/hidden), and a budget-2
+// call (which cannot hold L1+L2+C2 at 3 tokens) selects {C1, C2} (root P carried)
+// and discards every leaf.
 
 #include <atomic>
 #include <cmath>
@@ -340,9 +342,10 @@ struct ServerFixture {
 };
 
 // The ε-gate arena (slice B6) — the arena whose P is the topmost lossy node with
-// two healthy internal endpoints {A, B}; after the whole-tree DP every fidelity
-// is 0, so the maintenance pass re-summarizes nothing. The summarizer's ε gate
-// itself is covered at the summarize_subtree level
+// two healthy internal endpoints {A, B}; after the whole-tree DP recompute P's
+// ‖fid‖ is 0.293 (loss 0.586) while A/B stay at 0 — every node sits below the
+// ε = 1.0 gate, so the maintenance pass re-summarizes nothing. The summarizer's
+// ε gate itself is covered at the summarize_subtree level
 // (tests/maintain/summarize_subtree_test.cpp run_epsilon_gate); this fixture
 // exercises the all-clean pass through trigger_maintain:
 //   P(0, loss 15, ‖fid‖ 0) -> A(1, ‖fid‖ 5.0) -> L1(2), L2(3)
@@ -356,9 +359,10 @@ struct ServerFixture {
 // CRITICAL embedding convention: embeddings follow the pattern's centroid chain
 // (emb(P) = mean of A/B embs, emb(A) = mean of L1/L2 embs, emb(B) = mean of L3/L4
 // embs) and leaves within a child get IDENTICAL embeddings with zero fidelities —
-// REQUIRED because the pass's whole-tree DP fidelity recompute overwrites the
-// hand-set fidelities, leaving every node at zero fidelity (so nothing is
-// re-summarized) while P's hand-set loss keeps it the topmost lossy node.
+// REQUIRED because the pass's whole-tree DP recompute overwrites the hand-set
+// fidelities, leaving every node below the ε = 1.0 gate (P at ‖fid‖ 0.293, A/B at
+// 0 — nothing is re-summarized) while P's hand-set loss keeps it the topmost
+// lossy node.
 void build_epsilon_arena(core::Tree &t) {
     core::Node p;
     p.text = "P";
