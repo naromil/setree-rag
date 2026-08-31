@@ -1,5 +1,6 @@
 #include "maintenance_worker.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
@@ -9,6 +10,11 @@
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/insert_leaf.hpp"
 #include "setr/store/store_helpers.hpp"
+
+namespace {
+constexpr auto kQuiescenceWindow = std::chrono::milliseconds(500);
+}  // namespace
+
 namespace setr::app {
 
 MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &embedder,
@@ -225,6 +231,14 @@ void MaintenanceWorker::run_loop() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (true) {
         cv_.wait(lock, [this] { return stop_ || maintenance_requested_ || !queue_.empty(); });
+        if (stop_) {
+            return;
+        }
+        // Quiescence debounce: after the first wake, give the queue a window to
+        // keep growing so a burst of mutations drains as one batch (one swap, one
+        // maintenance pass) instead of one drain per mutation. wait_for uses an
+        // absolute deadline, so notifies arriving within the window do not extend it.
+        cv_.wait_for(lock, kQuiescenceWindow, [this] { return stop_; });
         if (stop_) {
             return;
         }

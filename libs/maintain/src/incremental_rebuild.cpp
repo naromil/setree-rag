@@ -245,6 +245,7 @@ struct MaterializedLevel {
 // centroids are the mean of the unchanged children's centroids — the value the
 // previous clustering used — so the next level's clustering is bit-identical to
 // a full rebuild of the same members.
+
 MaterializedLevel materialize_level(Tree &tree, const std::vector<NodeId> &members,
                                     const std::vector<Embedding> &centroids,
                                     const std::vector<std::size_t> &final_part, std::size_t d_emb,
@@ -363,12 +364,27 @@ MaterializedLevel materialize_level(Tree &tree, const std::vector<NodeId> &membe
     return ml;
 }
 
-// Faithfulness-gated reuse for every new internal node (ADR-0023 Decision 6):
-// candidate set = the union of the former parents of the new parent's ACTUAL
-// children (old_parent_of), plus the identical-children fast-path candidate
-// (the shared child, still gated); argmax faithfulness (tie -> lowest NodeId),
-// gate faithfulness < threshold or unknown -> Empty (text="", embedding stays
-// the birth mean). Wrappers (single leaf child) are excluded.
+// Former-parent reuse candidate set (ADR-0023 Decision 6) — gated behind this
+// flag, currently DISABLED: while false, the former-parent candidate set (the
+// union of the former parents of the new parent's actual children) is not
+// collected or evaluated. The identical-children fast-path is ALWAYS active: a
+// parent whose children all carry the same non-empty text is the same citizen
+// as the wrapper — the shared text/embedding are copied verbatim, no LLM call.
+// Flipping the flag to true restores the full original Decision 6 candidate
+// set (former parents + fast-path competing by argmax faithfulness, tie ->
+// lowest NodeId). Remove the flag when the full mechanism is re-enabled.
+constexpr bool kFormerParentReuseEnabled = false;  // TEMPORARY
+
+// Faithfulness-gated reuse for every new internal node (ADR-0023 Decision 6).
+// The identical-children fast-path is ALWAYS active: when all children carry
+// the same NON-empty text the shared child competes (argmax faithfulness, tie
+// -> lowest NodeId) and, when the gate passes (faithfulness >= threshold), its
+// text/embedding are copied verbatim — the parent is the same citizen as a
+// wrapper, zero LLM work. The former-parent candidate set (old_parent_of) is
+// gated behind kFormerParentReuseEnabled (currently false); flipping the flag
+// restores the full original candidate set, the two sets competing by argmax.
+// Gate failure or unknown faithfulness -> Empty (text="", embedding stays the
+// birth mean). Wrappers (single leaf child) are excluded.
 void run_reuse_gate(Tree &tree, const std::vector<NodeId> &new_internals,
                     const std::unordered_map<NodeId, std::string> &old_text,
                     const std::unordered_map<NodeId, Embedding> &old_emb,
@@ -390,56 +406,70 @@ void run_reuse_gate(Tree &tree, const std::vector<NodeId> &new_internals,
         }
         Embedding centroid_new = mean_of_centroids(child_cents);
 
-        // Candidate set (ADR-0023 Decision 6): the union of the former parents of
-        // the new parent's ACTUAL children (old_parent_of), sorted + dedup'd —
-        // restricted, replacing the v0 all-old-internals over-approximation. The
-        // identical-children fast-path candidate is added below (still gated).
+        // Former-parent candidate set (ADR-0023 Decision 6): the union of the
+        // former parents of the new parent's ACTUAL children (old_parent_of),
+        // sorted + dedup'd — restricted, replacing the v0 all-old-internals
+        // over-approximation. Gated behind kFormerParentReuseEnabled (currently
+        // false); with the flag true these compete with the identical-children
+        // fast-path below by argmax faithfulness (tie -> lowest NodeId).
         std::vector<NodeId> candidates;
-        candidates.reserve(parent.child_ids.size());
-        for (const NodeId cid : parent.child_ids) {
-            const auto pit = old_parent_of.find(cid);
-            if (pit != old_parent_of.end()) {
-                candidates.push_back(pit->second);
+        if (kFormerParentReuseEnabled) {
+            candidates.reserve(parent.child_ids.size());
+            for (const NodeId cid : parent.child_ids) {
+                const auto pit = old_parent_of.find(cid);
+                if (pit != old_parent_of.end()) {
+                    candidates.push_back(pit->second);
+                }
             }
+            std::sort(candidates.begin(), candidates.end());
+            candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
         }
-        std::sort(candidates.begin(), candidates.end());
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-        // Identical children fast-path: if all children have identical text, add shared
-        // text node as extra candidate (still faithfulness-gated).
+        // Identical-children fast-path (ALWAYS active): if all children carry the
+        // same text, the shared child is the extra candidate — the parent is the
+        // same citizen as the wrapper, so the shared text/embedding are copied
+        // verbatim when the faithfulness gate passes. Skipped when the shared
+        // text is EMPTY (e.g. a community of all-new Empty parents): nothing to
+        // reuse, the Empty contract applies.
         bool all_same = true;
+        const std::string *first = nullptr;
         if (!parent.child_ids.empty()) {
-            const std::string &first = tree.node(parent.child_ids[0]).text;
+            first = &tree.node(parent.child_ids[0]).text;
             for (NodeId cid : parent.child_ids) {
-                if (tree.node(cid).text != first) {
+                if (tree.node(cid).text != *first) {
                     all_same = false;
                     break;
                 }
             }
         }
 
-        // Evaluate candidates
+        // Evaluate candidates: the former-parent set (when the flag is true) and
+        // the identical-children fast-path candidate compete by argmax
+        // faithfulness (tie -> lowest NodeId).
         std::optional<int> best_faith;
         NodeId best_id = std::numeric_limits<NodeId>::max();
         std::string best_text;
         Embedding best_emb;
-        for (NodeId cid : candidates) {
-            auto it = old_emb.find(cid);
-            if (it == old_emb.end()) continue;
-            const Embedding &cand_emb = it->second;
-            if (cand_emb.values.empty()) continue;
-            auto faith = faith_of_candidate(cand_emb, centroid_new);
-            if (!faith.has_value()) continue;
-            if (*faith < faithfulness_threshold) continue;
-            if (!best_faith.has_value() || *faith > *best_faith ||
-                (*faith == *best_faith && cid < best_id)) {
-                best_faith = faith;
-                best_id = cid;
-                best_text = old_text.at(cid);
-                best_emb = cand_emb;
+        if (kFormerParentReuseEnabled) {
+            for (NodeId cid : candidates) {
+                auto it = old_emb.find(cid);
+                if (it == old_emb.end()) continue;
+                const Embedding &cand_emb = it->second;
+                if (cand_emb.values.empty()) continue;
+                auto faith = faith_of_candidate(cand_emb, centroid_new);
+                if (!faith.has_value()) continue;
+                if (*faith < faithfulness_threshold) continue;
+                if (!best_faith.has_value() || *faith > *best_faith ||
+                    (*faith == *best_faith && cid < best_id)) {
+                    best_faith = faith;
+                    best_id = cid;
+                    best_text = old_text.at(cid);
+                    best_emb = cand_emb;
+                }
             }
         }
-        // Identical children extra candidate: evaluate leaf's embedding as candidate
-        if (all_same && !parent.child_ids.empty()) {
+        // Identical-children extra candidate: evaluate the shared child's embedding
+        // (always active; skipped when the shared text is empty).
+        if (all_same && first != nullptr && !first->empty()) {
             const Node &leaf = tree.node(parent.child_ids[0]);
             auto faith = faith_of_candidate(leaf.own_embedding, centroid_new);
             if (faith.has_value() && *faith >= faithfulness_threshold) {
@@ -453,14 +483,15 @@ void run_reuse_gate(Tree &tree, const std::vector<NodeId> &new_internals,
             }
         }
 
+        // Faithfulness gate decision: copy the best candidate's text/embedding
+        // verbatim when the gate passes, else the Empty contract (text="",
+        // embedding stays the birth mean from create_parent — the faithfulness
+        // pass summarizes the node later).
         if (best_faith.has_value()) {
             parent.text = best_text;
             parent.own_embedding = best_emb;
             ++reused_cnt;
         } else {
-            // Empty node contract: text="" and embedding is mean(child own_embeddings).
-            // Mean already preserved via create_parent; reuse failure just ensures
-            // text is empty (embedding left as mean).
             parent.text = "";
             ++empty_cnt;
         }

@@ -521,7 +521,14 @@ void run_natural_subcluster() {
 
 // -----------------------------------------------------------------------------------
 // G5 faithfulness reuse: S_A 70 vs S_B 55 -> S_A reused; both <60 -> Empty;
-// identical children 65 -> direct copy gated
+// identical children 65 -> direct copy gated. Current state: the former-parent
+// candidate set is disabled (kFormerParentReuseEnabled = false), so the gate
+// never reuses a former summary; the identical-children fast-path is ACTIVE but
+// this rebuild produces NO identical-text children (the new a-cluster parent's
+// children "ra0".."ra3","extra" are all distinct; the rebuilt root's children
+// "" vs "ok" differ) — so reused_cnt == 0 and empty_cnt == parents_created
+// still hold. The faith_of_candidate unit checks stay (the helper is the gate
+// the production path runs).
 // -----------------------------------------------------------------------------------
 void run_faithfulness_reuse() {
     // Direct faithfulness checks
@@ -605,8 +612,78 @@ void run_faithfulness_reuse() {
           "empty+reused bounded", "g5-bounded");
     CHECK(res.reused_nodes >= 1 || res.empty_nodes >= 1,
           "faithfulness gate produced reuse or empty", "g5-reuse");
+    // Former-parent reuse disabled; the identical-children fast-path is active
+    // but this scenario has no identical-text children, so nothing is reused.
+    CHECK(res.reused_nodes == 0,
+          "former-parent reuse disabled + no identical-text children -> reused 0",
+          "g5-reuse-disabled");
     // TODO: verify lowest NodeId tie-break by inspecting reused node identity — see
     // faithfulness spec ADR-0023 §faithfulness-gate (argmax tie lowest id).
+}
+
+// -----------------------------------------------------------------------------------
+// G13 identical-children fast-path (ADR-0023 Decision 6): a plural community
+// whose children all carry the same NON-empty text is the same citizen as the
+// wrapper — the reuse gate copies the shared child's text + embedding verbatim
+// (zero LLM work) instead of taking the Empty contract. Four leaves with the
+// SAME text and the SAME embedding, rebuilt from an EMPTY oracle (no parent
+// preservation, no former-parent candidates): both new internals — the 4-leaf
+// parent and the degenerate root (a 1-child internal over the reused parent) —
+// must be reused (faith cos({1,0},{1,0}) = 100 >= 60). The Empty-text guard is
+// covered by the tools_test maintain scenarios (communities of all-new Empty
+// parents are NOT reused).
+// -----------------------------------------------------------------------------------
+void run_identical_children_fast_path() {
+    core::Tree tree;
+    core::Node r;
+    r.text = "root";
+    r.is_leaf = false;
+    r.own_embedding = make_emb({1.0F, 0.0F});
+    r.subtree_depth = 1;
+    tree.add_node(std::move(r));  // id 0 (orphaned by the rebuild)
+    for (int i = 0; i < 4; ++i) {
+        core::Node leaf;
+        leaf.text = "shared fact";
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({1.0F, 0.0F});
+        leaf.subtree_depth = 0;
+        tree.add_node(std::move(leaf));
+        tree.node(0).child_ids.push_back(static_cast<core::NodeId>(i + 1));
+    }
+    tree.set_root(0);
+
+    maintain::HierarchyState hs;  // empty oracle -> full rebuild (delegate path)
+    FakeEmbedder emb(2);
+    maintain::MaintainOptions mopts;
+    mopts.k_neighbors = 4;
+    mopts.resolution = 1.0F;
+    mopts.faithfulness_threshold = 60;
+    auto res = maintain::incremental_rebuild(tree, hs, emb, mopts, 2);
+
+    // Both new internals (the 4-leaf parent + the degenerate root) are reused via
+    // the identical-children fast-path; none takes the Empty contract.
+    CHECK(res.reused_nodes >= 1, "identical-children fast-path must fire", "g13-reused");
+    CHECK(res.empty_nodes == 0, "no Empty contract when every new parent is reused", "g13-empty");
+    CHECK(res.reused_nodes + res.empty_nodes == res.parents_created,
+          "every new parent is reused or empty", "g13-cover");
+
+    // The level-0 parent over the four identical leaves carries the shared text
+    // and the shared embedding verbatim.
+    core::NodeId shared_parent = std::numeric_limits<core::NodeId>::max();
+    for (const core::NodeId id : hs.levels[0].parent_ids) {
+        const core::Node &n = tree.node(id);
+        if (!n.is_leaf && n.child_ids.size() == 4) shared_parent = id;
+    }
+    CHECK(shared_parent != std::numeric_limits<core::NodeId>::max(), "found the 4-leaf parent",
+          "g13-parent");
+    CHECK(tree.node(shared_parent).text == "shared fact",
+          "reused parent text == the shared child text", "g13-text");
+    CHECK(emb_approx(tree.node(shared_parent).own_embedding, make_emb({1.0F, 0.0F})),
+          "reused parent own_embedding == the shared child's embedding", "g13-emb");
+
+    // The rebuilt root (a 1-child internal over the reused parent) is reused too.
+    CHECK(tree.node(tree.root()).text == "shared fact", "the rebuilt root copies the shared text",
+          "g13-root-text");
 }
 
 // -----------------------------------------------------------------------------------
@@ -856,8 +933,9 @@ void run_multi_dirty_patch_identity() {
 // other leaf in the orthogonal 7-dim subspace, so the reuse gate's candidates
 // (root 0 emb = p0's embedding, and later the first rebuild's parents, all of
 // whose centroids stay in the subspace) have cosine 0 vs every parent centroid —
-// nothing is ever reused and every internal text is "" in both arms, making the
-// text-canonicalized comparison exact.
+// no former-parent reuse fires (candidates have cosine 0): every NON-wrapper
+// internal text is "" in both arms, while wrappers carry their leaf's text
+// verbatim in both arms (fusion), so the text-canonicalized comparison is exact.
 // -----------------------------------------------------------------------------------
 core::Embedding unit_axis_emb(std::size_t dim, std::size_t axis) {
     core::Embedding e;
@@ -900,6 +978,9 @@ std::string canonical_text_tree(const core::Tree &tree) {
             kids.push_back(visit(c));
         }
         std::sort(kids.begin(), kids.end());
+        // Wrapper fusion (ADR-0023 Decision 6): a wrapper carries its leaf
+        // child's text verbatim (create_wrapper's copy), so the canonical form
+        // compares wrapper text like any other internal node.
         std::string s = "I:" + n.text + ":{";
         for (const std::string &kid : kids) {
             s += kid + ",";
@@ -1311,6 +1392,7 @@ int main() {
     run_interval_carry();
     run_natural_subcluster();
     run_faithfulness_reuse();
+    run_identical_children_fast_path();
     run_hierarchy_roundtrip();
     run_multi_dirty_patch_identity();
     run_patch_through_rebuild_equivalence();

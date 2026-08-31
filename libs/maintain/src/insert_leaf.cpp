@@ -81,6 +81,9 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     const bool was_empty = tree.empty();
     if (was_empty) {
         setr::core::Node root;
+        // The born root is the same citizen as a wrapper (one leaf child): it
+        // carries the first assertion's text and the leaf's embedding verbatim.
+        // The faithfulness pass skips it — fidelity 0 -> faithfulness 100.
         root.text = std::string(assertion_text);
         root.is_leaf = false;
         root.own_embedding = leaf_embedding;

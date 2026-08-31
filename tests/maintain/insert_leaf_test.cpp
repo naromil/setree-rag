@@ -280,8 +280,11 @@ void run_empty_tree_first_insert() {
     CHECK(tree.node(res.new_node).is_leaf, "new_node must be a leaf", "empty-first");
     CHECK(tree.node(root).child_ids.size() == 1 && tree.node(root).child_ids[0] == res.new_node,
           "the root must have exactly one leaf child", "empty-first");
+    // The born root is the same citizen as a wrapper (one leaf child): it must
+    // carry the first assertion's text (the faithfulness pass skips it: fidelity
+    // 0 -> faithfulness 100).
     CHECK(tree.node(root).text == "alice fact",
-          "the birth root's text must be the first assertion's text (not empty)", "empty-first");
+          "the birth root must carry the first assertion's text", "empty-first");
     CHECK(emb_approx(tree.node(root).own_embedding, tree.node(res.new_node).own_embedding),
           "root birth embedding must equal the first leaf's embedding", "empty-first");
     CHECK(floats_approx(tree.node(root).fidelity, {-0.7327F, -1.4655F, -2.1982F}),

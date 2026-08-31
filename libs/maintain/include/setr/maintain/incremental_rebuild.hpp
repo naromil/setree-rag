@@ -38,12 +38,13 @@ Graph patch_knn_graph(const Graph &old_graph,
                       const std::vector<setr::core::Embedding> &new_centroids,
                       const std::vector<std::size_t> &old_pos_of_new,  // npos sentinel = new vertex
                       std::size_t k_neighbors);
-// Candidate set (ADR-0023 Decision 6) = the union of the former parents of the
-// new parent's ACTUAL children (plus the identical-children fast-path candidate,
-// shared string, still faithfulness-gated) — restricted, replacing the v0
-// all-old-internals over-approximation. Empty node contract: text="" and
-// embedding is mean(child own_embeddings) preserved via cluster_hierarchy birth
-// embedding.
+// Candidate set (ADR-0023 Decision 6): the union of the former parents of the
+// new parent's ACTUAL children (gated behind kFormerParentReuseEnabled,
+// currently false) plus the ALWAYS-active identical-children fast-path
+// candidate (the shared NON-empty child text, faithfulness-gated) — restricted,
+// replacing the v0 all-old-internals over-approximation. Empty node contract:
+// text="" and embedding is mean(child own_embeddings) preserved via
+// cluster_hierarchy birth embedding.
 IncrementalRebuildResult incremental_rebuild(setr::core::Tree &tree,
                                              setr::core::HierarchyState &hierarchy,
                                              const setr::core::Embedder &embedder,

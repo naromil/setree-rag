@@ -513,8 +513,10 @@ BuildSummary parse_build_summary(const std::string &text, const char *tag) {
     return s;
 }
 
-// The root_text segment of a stats text (the first assertion's text for the
-// insert birth root — the segment between "root_text=" and " max_arity=").
+// The root_text segment of a stats text — the substring between "root_text=" and
+// " max_arity=". For the insert birth root this is the first assertion's text
+// (the born root is the same citizen as a wrapper: one leaf child, text copied
+// verbatim).
 std::string stats_root_text(const std::string &text, const char *tag) {
     const std::string key = "root_text=";
     const std::string end_key = " max_arity=";
@@ -931,12 +933,16 @@ void run_trigger_maintain_engaged() {
         CHECK(en + rn <= pc + wc, "empty+reused bounded by parents+wrappers", "maintain engaged");
     }
 
-    // ADR-0023 Decision 6 restricted candidates: the rebuilt root's children are
-    // NEW nodes (no former parent), so the root is an Empty node re-summarized in
-    // Phase 3 — exactly one LLM call (the leaf-parents reuse their former
-    // parent's faithful summary and are not re-summarized).
-    CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
-          "exactly one LLM call: the Empty root is re-summarized in Phase 3", "maintain engaged");
+    // The reuse gate is active, but none of the rebuild's new parents has
+    // identical-text children ("L1 fact".."L4 fact" are all distinct), and the
+    // rebuilt root's children (both Empty leaf-parents) share an EMPTY text — the
+    // fast-path requires non-empty shared text — so all three new parents (the
+    // two leaf-parents + the rebuilt root) stay Empty and the faithfulness pass
+    // re-summarizes exactly them: 3 LLM calls (post-order: the two leaf-parents,
+    // then the root).
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 3,
+          "the two leaf-parents + the rebuilt root are Empty -> 3 Phase-3 re-summarizations",
+          "maintain engaged");
 
     store::SqliteTreeStore reader(fx.db.path);
     const core::Tree loaded = reader.load_tree();
@@ -976,11 +982,14 @@ void run_trigger_maintain_epsilon_gate() {
                 parse_number_field(summary, "wrappers_created", "maintain epsilon");
             CHECK(en + rn <= pc + wc, "epsilon: empty+reused bounded", "maintain epsilon");
         }
-        // The rebuilt root is an Empty node (children are new) -> exactly one
-        // Phase-3 re-summarization; the ε-gated subtree nodes are untouched.
-        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
-              "exactly one LLM call: the Empty root is re-summarized, ε-gated nodes are not",
-              "maintain epsilon");
+        // The reuse gate is active, but the new leaf-parents' children
+        // ("L1 fact"/"L2 fact", "L3 fact"/"L4 fact") have distinct texts and the
+        // rebuilt root's children (both Empty leaf-parents) share an EMPTY text —
+        // the fast-path requires non-empty shared text — so all three new parents
+        // stay Empty and the faithfulness pass re-summarizes exactly them: 3 LLM
+        // calls; the ε-gated subtree nodes are untouched.
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 3,
+              "every new parent is Empty -> 3 Phase-3 re-summarizations", "maintain epsilon");
     }
 
     {
@@ -999,9 +1008,10 @@ void run_trigger_maintain_epsilon_gate() {
               "summary must contain levels_rebuilt", "maintain epsilon stale");
         CHECK(summary.find("parents_created=") != std::string::npos,
               "summary must contain parents_created", "maintain epsilon stale");
-        CHECK(fx.llm.has_value() && fx.llm->call_count() == 1,
-              "exactly one LLM call under the stale ε too (the Empty root)",
-              "maintain epsilon stale");
+        // Same as above — every new parent is Empty (no identical non-empty
+        // children), so the stale ε pass still re-summarizes all three.
+        CHECK(fx.llm.has_value() && fx.llm->call_count() == 3,
+              "every new parent is Empty under the stale ε too", "maintain epsilon stale");
     }
 }
 
@@ -1168,9 +1178,10 @@ void run_insert_persistence_round_trip() {
     const core::Tree loaded = reader.load_tree();
     CHECK(node_count(loaded) == 3 && loaded.root() == 0,
           "root plus two leaves must round-trip after the server is gone", "insert persist reopen");
+    // The born root carries the first assertion's text (wrapper-citizen) and
+    // must round-trip verbatim.
     CHECK(loaded.node(0).text == "persisted alpha" && !loaded.node(0).is_leaf,
-          "the birth root must round-trip with the first assertion's text",
-          "insert persist reopen");
+          "the birth root must round-trip the first assertion's text", "insert persist reopen");
     bool saw_alpha = false;
     bool saw_beta = false;
     for (std::size_t i = 1; i < 3; ++i) {
@@ -1227,16 +1238,17 @@ void run_insert_leaf_root_refusal() {
 
 // -----------------------------------------------------------------------------------
 // (Phase 2) insert: birth-node retrieval visibility — the regression for the
-// empty-text fix. A birth internal node (the empty-store root, or the γ-fail node)
-// carries the triggering assertion's text, so retrieval at a small budget must
-// render it in the assembled context (an empty text with a non-empty embedding
-// would be selected yet invisible).
+// empty-text fix. The born root carries the triggering assertion's text (the
+// same citizen as a wrapper), so at a small budget the cover carries the root
+// and the inserted assertion renders directly in the assembled context.
 // -----------------------------------------------------------------------------------
 
 void run_insert_birth_root_retrieval_visible() {
-    // One insert into an empty store creates the birth root with the assertion's
-    // text. With the zero-vector FakeEmbedder the leaf scores 0 < tau=0.5 (quality
-    // floor), so the cover degrades to {root} — whose text must be the assertion.
+    // One insert into an empty store creates an internal birth root (text = the
+    // first assertion, embedding = the leaf's) plus the leaf. With the
+    // zero-vector FakeEmbedder the leaf scores 0.5 == tau=0.5 (the quality floor
+    // does not fire), so the cover carries the root and the leaf — the inserted
+    // assertion must appear in the assembled context.
     EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
     const nlohmann::json inserted = send(
         fx.server,
@@ -1253,7 +1265,8 @@ void run_insert_birth_root_retrieval_visible() {
           "retrieve on the birth tree must succeed", "insert birth visible");
     const std::string context = tool_text(response);
     CHECK(context.find("first fact") != std::string::npos,
-          "the birth root's text (the first assertion) must appear in the context",
+          "the inserted assertion must appear in the context (rendered by the "
+          "birth root's text)",
           "insert birth visible");
 }
 
@@ -1899,6 +1912,7 @@ void run_stats_insert_only() {
               parse_number_field(text, "root", "stats insert only") == 0 &&
               parse_number_field(text, "depth", "stats insert only") == 1,
           "the birth tree must be one internal root plus one leaf", "stats insert only");
+    // The born root carries the first assertion's text (wrapper-citizen).
     CHECK(stats_root_text(text, "stats insert only") == "first fact",
           "the birth root's text must be the first assertion's text", "stats insert only");
 }

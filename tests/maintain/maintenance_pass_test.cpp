@@ -313,6 +313,50 @@ void run_maintenance_pass_healthy_tree_untouched() {
     CHECK(!loaded.empty(), "healthy: persisted tree non-empty", "healthy-persist");
 }
 
+// -----------------------------------------------------------------------------------
+// Identical-children fast-path + faithfulness pass: a plural community whose
+// children all carry the same NON-empty text is reused verbatim by the rebuild
+// gate (same citizen as the wrapper), and the reused node is NOT re-summarized
+// by the faithfulness pass — its faithfulness vs. its own centroid is 100, so
+// the pass makes zero LLM calls. Four identical-text leaves rebuilt from an
+// EMPTY oracle: the 4-leaf parent AND the degenerate root are both reused.
+// -----------------------------------------------------------------------------------
+void run_identical_children_reuse_not_resummarized() {
+    const TempDb db;
+    store::SqliteTreeStore sql_store(db.path);
+    core::Tree tree;
+    core::Node r;
+    r.text = "root";
+    r.is_leaf = false;
+    r.own_embedding = make_emb({1.0F, 0.0F});
+    r.subtree_depth = 1;
+    tree.add_node(std::move(r));  // id 0 (orphaned by the rebuild)
+    for (int i = 0; i < 4; ++i) {
+        core::Node leaf;
+        leaf.text = "shared fact";
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({1.0F, 0.0F});
+        tree.add_node(std::move(leaf));
+        tree.node(0).child_ids.push_back(static_cast<core::NodeId>(i + 1));
+    }
+    tree.set_root(0);
+    FakeEmbedder emb(2);
+    FakeLLM llm({});
+    core::Calibration cal{1.0F, 1.0F};
+    maintain::MaintainOptions opts;
+    opts.resolution = 1.0F;
+    opts.k_neighbors = 4;
+    opts.faithfulness_threshold = 60;
+    maintain::HierarchyState hs;
+    auto res = maintain::run_maintenance_pass(tree, emb, llm, sql_store, hs, cal, opts);
+    CHECK(res.reused_nodes >= 1, "identical-children fast-path reused the shared text", "fp-reuse");
+    CHECK(res.nodes_re_summarized == 0,
+          "reused nodes are NOT re-summarized by the faithfulness pass", "fp-resum");
+    CHECK(llm.call_count() == 0, "zero LLM calls: reuse replaced summarization", "fp-llm");
+    CHECK(tree.node(tree.root()).text == "shared fact", "the rebuilt root carries the shared text",
+          "fp-root");
+}
+
 }  // namespace
 
 int main() {
@@ -321,6 +365,7 @@ int main() {
     run_burst_coalescing();
     run_corruption_propagates();
     run_maintenance_pass_healthy_tree_untouched();
+    run_identical_children_reuse_not_resummarized();
 
     if (g_failures == 0) {
         std::printf("setr-maintain-maintenance-pass-test: ALL CHECKS PASSED\n");
