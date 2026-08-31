@@ -1,6 +1,6 @@
 # SETree — Future Work
 
-Status of the v0 system: the core algorithm is implemented, tested (21/21 ctest targets), and documented (see `docs/algorithm.md`, `architecture.md`, and `docs/adr/0001..0023`). This document is the roadmap of everything known to remain, grouped by theme, with status markers and a suggested execution order.
+Status of the v0 system: the core algorithm is implemented, tested (21/21 ctest targets), and documented (see `architecture.md` and `docs/adr/0001..0023`). This document is the roadmap of everything known to remain, grouped by theme, with status markers and a suggested execution order.
 
 **Status legend:** _planned-contract_ — already specified in an ADR; only implementation remains. _open_ — design decisions remain. _per-deployment_ — deliberately outside the library.
 

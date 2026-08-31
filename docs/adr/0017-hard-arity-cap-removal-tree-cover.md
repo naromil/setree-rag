@@ -98,7 +98,7 @@ Shared constant to remove: `kDefaultArityCap = 7` in `libs/maintain/include/setr
 
 - **(a) Soft target instead of hard cap** — rejected: a softer version of the same mistake; it still forces hierarchy where it isn't meaningful and adds a tuning knob on top of the cap machinery.
 - **(b) Partial-coverage carry** — rejected: it drops coverage of unselected children's leaves (violating the at-least-once invariant) and reintroduces a threshold (§6b).
-- **(c) Rollback-based budget fix** — rejected: overcomplicated for the carry model; the pre-commit carry-aware check is simpler and correct (no mutation to undo, no cascade).
+- **(c) Rollback-based budget fix** — rejected: overcomplicated for the carry model; the pre-commit carry-aware check is simpler and correct (no mutation to undo, no cascade). *History:* the first budget fix collapsed to the shallowest fitting ancestor, wiping earlier sibling selections — that orphaned leaves; a reviewer's common-ancestor framing was over-engineered; rollback itself was then replaced by the pre-commit carry-aware check (§4), correct exactly because the Parent-Summary Size Constraint makes carrying always a strict-or-equal saving.
 
 ## Consequences
 

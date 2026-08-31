@@ -1,6 +1,6 @@
 # ADR-0018: Layer Invariant and Absolute-Space Descent for Insert — SUPERSEDED
 
-> **Superseded (2026-08-26): §2 Descent Rule is replaced by global sibling-of-most-similar-leaf** — insertion now scans all leaves for `argmax_L cos(new_emb, emb(L))` (leaf `own_embedding`, tie → lowest leaf id) and attaches as a sibling under `parent(L_best)`. The level-by-level greedy `C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))` descent is retired. Layer Invariant (§1), "insert never creates internal nodes" (§3), two actors (§4), transitional guard (§5), duplicate-text window (§6), path-local DP (§7), and affected_path (§8) remain in force. See `insert_leaf.cpp` and `algorithm.md §4`.
+> **Superseded (2026-08-26): §2 Descent Rule is replaced by global sibling-of-most-similar-leaf** — insertion now scans all leaves for `argmax_L cos(new_emb, emb(L))` (leaf `own_embedding`, tie → lowest leaf id) and attaches as a sibling under `parent(L_best)`. The level-by-level greedy `C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))` descent is retired. Layer Invariant (§1), "insert never creates internal nodes" (§3), two actors (§4), transitional guard (§5), duplicate-text window (§6), path-local DP (§7), and affected_path (§8) remain in force. See `insert_leaf.cpp`.
 
 **Status:** Superseded (Layer Invariant and §3/§7 remain; §2 descent retired)
 **Date:** 2026-08-18
@@ -30,11 +30,11 @@ Insertion now places **globally, not level-by-level**: scan every leaf `L` for m
 - `L_best = argmax_L cos(new_emb, emb(L))` over all leaves (tie → lowest `NodeId`, deterministic).
 - `P = parent(L_best)`; attach the new leaf under `P`.
 
-`P` is necessarily a leaf-parent (Layer Invariant); the new leaf is a sibling of the best leaf. `O(N_leaves·d_emb)` brute-force scan; `cosine_similarity` zero-vector guard (denominator ≤ ε → 0.0) applies. No cohesion, no threshold, no stop rule, and no internal node creation — same authority model: maintenance (Leiden) is the sole structure authority.
+`P` is necessarily a leaf-parent (Layer Invariant); the new leaf is a sibling of the best leaf. `O(N_leaves·d_emb)` brute-force scan; `cosine_similarity` zero-vector guard (denominator ≤ ε → 0.0) applies. Cost: e.g. 50k×384 ≈ 19M flops, <1ms Release — negligible offline; HNSW remains the documented scale-up contract (ADR-0006 §4). No cohesion, no threshold, no stop rule, and no internal node creation — same authority model: maintenance (Leiden) is the sole structure authority.
 
 *Historical (retained for the record):* the pre-supersession rule read: at each internal frame P, descend into the internal child whose leaf-centroid `emb(C_i)+fid(C_i)` was most cosine-similar (`C_best = argmax_i cos(new_emb, emb(C_i)+fid(C_i))`, tie → lowest child_id), repeating until a leaf-parent was reached. The same Layer Invariant and no-internal-creation constraints applied; the original γ-fail birth and cohesion median, and the marginal-drift `delta_attach/delta_descend` rule before that, were already retired and remain historical (see below).
 
-The formula uses leaf `own_embedding` directly; for leaves `emb+fid` is identical (`fid==0`). The global scan replaces absolute-space per-level descent while keeping the scale-adaptivity discipline (algorithm.md §8) — no embedder-specific threshold.
+The formula uses leaf `own_embedding` directly; for leaves `emb+fid` is identical (`fid==0`). The global scan replaces absolute-space per-level descent while keeping the scale-adaptivity discipline (ADR-0006 §1) — no embedder-specific threshold.
 
 Tie-break: lowest `NodeId` wins (deterministic, matches ADR-0017 §10 and ADR-0013).
 
@@ -58,7 +58,7 @@ The Layer Invariant constrains maintenance's structural actions:
 
 ### 6. Pre-maintenance duplicate-text window — root only
 
-The insert-only root carries the first assertion's text until maintenance summarizes it; if retrieval partially expands the root (not all children selected), the root's text can duplicate its first leaf's text in the cover output. This is a transient duplication, not corruption — the window closes when maintenance summarizes the root. (The γ-fail node's window is gone with the γ-fail node.)
+The insert-only root carries the first assertion's text until maintenance summarizes it (its birth `own_embedding` is the first leaf's embedding — honest zero fidelity at birth); if retrieval partially expands the root (not all children selected), the root's text can duplicate its first leaf's text in the cover output. This is a transient duplication, not corruption — the window closes when maintenance summarizes the root. (The γ-fail node's window is gone with the γ-fail node.)
 
 ### 7. Incremental fidelity/loss recompute
 
@@ -71,7 +71,7 @@ After attach, recompute fidelity and loss incrementally along the affected path 
 ## Considered Options
 
 - **(a) Relative-space descent (with `−emb(P)`)** — rejected: descent is an absolute "where does this belong" decision, not a relative "which child is most informative" decision. The `−emb(P)` framing is correct for retrieval but wrong for placement.
-- **(b) Absolute cosine threshold (e.g., 0.5)** — rejected: embedder-specific, scale-dependent. Violates the scale-adaptivity discipline (algorithm.md §8).
+- **(b) Absolute cosine threshold (e.g., 0.5)** — rejected: embedder-specific, scale-dependent. Violates the scale-adaptivity discipline (ADR-0006 §1).
 - **(c) Relative-to-siblings threshold** — viable but more complex than γ. Rejected in favor of γ (itself later removed — see (f)).
 - **(d) Synchronous summary on second-child transition (W2)** — rejected: breaks the "insert is no-LLM" invariant (ADR-0004 §3a).
 - **(e) Weaken the invariant (R3)** — rejected: the strict invariant is the central structural claim; weakening it collapses the design.
@@ -93,4 +93,4 @@ After attach, recompute fidelity and loss incrementally along the affected path 
 - ADR-0003 — fidelity definition (`fid(P) ≈ centroid(leaves(P)) − emb(P)`); the identity `emb(P)+fid(P) ≈ centroid(leaves(P))` is the basis for the descent formula.
 - ADR-0009 — node data model (own_embedding, fidelity, loss stored per node).
 - ADR-0013 — Leiden "lowest id wins" tie convention.
-- algorithm.md §8 — scale-adaptivity discipline (no absolute-scale constants; motivates cosine over absolute thresholds).
+- ADR-0006 §1 — scale-adaptivity discipline (no absolute-scale constants; motivates cosine over absolute thresholds).

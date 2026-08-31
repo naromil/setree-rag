@@ -97,7 +97,6 @@ libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyS
 libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
 docs/adr/            decision records 0001–0023
-docs/algorithm.md    the algorithm top to bottom, with every debated decision
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
 scripts/             asset fetch script
@@ -109,7 +108,6 @@ tests/               zero-dependency test harnesses per target
 ## Documentation
 
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
-- **docs/algorithm.md** — the full algorithm, top to bottom, including every decision where there was room for debate.
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/adr/0001–0023** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild).
 - [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)

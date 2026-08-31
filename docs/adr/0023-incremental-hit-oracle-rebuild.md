@@ -22,7 +22,7 @@ Insertion dirties `Clustering Level 0` (leaf level) via the placement rule (`arg
 
 ### 3. Per-Clustering-Level HIT oracle (`Hierarchy State`) persisted in SQLite
 
-One `CommunityState` (the `hit-leiden` `CommunityState` — `partition_state` + `hierarchy_levels` + per-level kNN adjacency for G1 patching) per Clustering Level is persisted in SQLite atomically with `save_tree` (`nodes/edges/root/hierarchy_state`). It is _oracle only_: it computes which communities are dirty at each level (via `ΔG^p`-style member/centroid deltas), but never defines `Tree` parent `child_ids`. The ephemeral alternative (rebuild `CommunityState` from `Tree` on startup) is rejected — it would lose the delta history needed for the first post-restart insert.
+One `CommunityState` (the `hit-leiden` `CommunityState` — `partition_state` + `hierarchy_levels` + per-level kNN adjacency for G1 patching) per Clustering Level is persisted in SQLite atomically with `save_tree` (`nodes/edges/root/hierarchy_state`). It is _oracle only_: it computes which communities are dirty at each level (via `ΔG^p`-style member/centroid deltas), but never defines `Tree` parent `child_ids`. The ephemeral alternative (rebuild `CommunityState` from `Tree` on startup) is rejected — it would lose the delta history needed for the first post-restart insert. An empty tree has no `PerLevelHierarchyState` — the store write is the atomic tree+oracle save.
 
 ### 4. Per-level kNN graph: G1 incremental patch, `natural_subcluster` fully rerun
 

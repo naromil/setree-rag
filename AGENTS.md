@@ -1,11 +1,39 @@
-This is the Selective Expansion Tree (SETree) — a C++20 CMake project. Everything in code uses the slug `setr`; the repo directory keeps its historical name `tree-rag` on purpose (see CONTEXT.md "Code mapping" and ADR-0007). Do NOT rename the folder, and never reintroduce the old slug `tree_rag` — it appears nowhere in tracked content and must stay that way.
+This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
-## Naming
+## Communication with user
 
-- Slug `setr` everywhere: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server,inspect}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME, env vars `SETR_*`, include path `libs/*/include/setr/`.
+- Use clear and concise language; Focus on the facts and core logic.
+- Use well-formatted markdown; Use headers, bullet points and charts where adequate; Avoid long paragraphs.
+- Remind the user of the impact of their architectural decisions; Suggest better ideas and fixes where adequate.
+
+## Documentation literacy
+
+- Before adding or designing anything that is not explicit in the instruction, search for and read the local `/docs` folders — especially the ADRs — plus CONTEXT.md and architecture.md. Base future decisions on the existing architecture and recorded decisions; do not contradict them without permission.
+- If the docs seem stale or conflicting with the instruction, do not guess or think overly — actively ask the user for clarification before proceeding.
+- Docs should be rewritten when the conflict or update is significant, and conflicting sections can be removed and then mentioned in name in the amendment.
+
+## Maintainability
+
+- Before writing code, the agent must output a 2-sentence summary proving it read the relevant existing code and/or documentation and explaining how the modification will be implemented in order to preserve long-term maintainability (e.g. how to achieve loose coupling and/or how to avoid DRY issues).
+- Before writing docs or code comments, the agent must focus on language clarity and effectiveness. They should be focused on the whole subject, not just the new recent modification, and only include necessary info. They should only refer to other texts by their names and don't try to explain them again.
+
+## Structure
+
+- `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
+- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
+- `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
+- Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/benchmarks.md, docs/future-work.md, docs/adr/0001–00xx (living docs — AI updates the relevant ADR when a decision changes).
+- `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
+
+## Code Conventions
+
+### Naming
+
+- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server,inspect}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME, env vars `SETR_*`, include path `libs/*/include/setr/`.
+- The repo directory keeps its historical name `tree-rag` on purpose (see CONTEXT.md "Code mapping" and ADR-0007).
 - Identifier style (enforced by .clang-tidy, deliberate — do not "fix"): functions/variables `lower_case`, classes/structs `CamelCase`, namespace/class constants `k` + `CamelCase` (e.g. `kPadId`). Local and enum constants are `aNy_CasE`.
 
-## Build & verify
+### Build & verify
 
 CMake >= 3.20, C++20 (extensions OFF), ccache auto-detected. `setr_configure_target` applies `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` to every target, plus `-fsanitize=address,undefined` in Debug or `-O3 -march=native` in Release. ENABLE_SANITIZERS defaults ON in Debug — never benchmark against a Debug build.
 
@@ -33,50 +61,31 @@ clang-format --dry-run --Werror $(git ls-files '*.cpp' '*.hpp' '*.h')
 
 No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run.
 
-## Static analysis (known baseline — do not chase)
+### Static analysis
 
 - `run-clang-tidy -p build -header-filter='setr/|apps/|tests/' -quiet` (build must be configured with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
 - `cppcheck --enable=warning,performance,portability,style --std=c++20 --language=c++ --inline-suppr --suppress=missingIncludeSystem --suppress=unusedFunction --check-level=normal -I libs/core/include -I libs/embed/include -I libs/store/include -I libs/maintain/include -I libs/mcp/include $(git ls-files '*.cpp')`
 
-Remaining findings are deliberate — leave them alone:
+Some findings are deliberate:
 
 - ~159 clang-tidy: 146 readability-simplify-boolean-expr inside the CHECK macro (macro DeMorgan, kept on purpose), 13 irreducible readability-identifier-naming (clang-tidy limitation). cert-err33-c is deliberately DISABLED in .clang-tidy (~1141 lines of printf noise) — do not re-enable.
 - ~103 cppcheck, all deferred style: useStlAlgorithm (79), variableScope (18), knownConditionTrueFalse (6, deliberate config-pinning asserts).
 - clangd drops clang-analyzer-* checks (CLI-only) — see .clang-tidy header comment.
 
-## Tests
+### Tests
 
-21 total: 20 registered in tests/ (core 1, embed 2, store 1, maintain 10, mcp 4, inspect 2) + setr_benchmark_smoke from apps/benchmark.
+20+ registered in tests/ + setr_benchmark_smoke from apps/benchmark.
 
 - Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (SKIP_RETURN_CODE 77): setr_embed_onnx_smoke and the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
 - LLM tests need NO API key: the OpenAiCompatibleLlm test exercises the real libcurl+JSON wire path against an in-process TCP mock server (loopback only, no external network).
 - Single test: `ctest --test-dir build -R <name>` (e.g. `-R setr_embed_onnx_smoke`).
 
-## Env & config
+### Env & config
 
 - `SETR_CONFIG` — config file path; an EMPTY value counts as "not given"; `--config ""` is a usage error.
-- `SETR_LLM_API_KEY` — env-first, `--llm-api-key` explicit override.
+- `SETR_LLM_API_KEY` — env-first, `--llm-api-key` explicit override. Do not read it.
 - `SETR_ALL_MINILM_MODEL_PATH` / `SETR_ALL_MINILM_VOCAB_PATH` / `SETR_ALL_MINILM_ASSET_DIR` — override the compiled-in asset dir; the fetch script also honors SETR_ALL_MINILM_ASSET_DIR.
 
-## Structure
-
-- `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
-- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
-- `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
-- Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/algorithm.md, docs/benchmarks.md, docs/future-work.md, docs/adr/0001–0022 (living docs — update the relevant ADR when a decision changes).
-- `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
-
-## Documentation literacy
-
-- Before adding or designing anything that is not explicit in the instruction, search for and read the local `/docs` folders — especially the ADRs — plus CONTEXT.md and architecture.md. Base future decisions on the existing architecture and recorded decisions; do not contradict them without permission.
-- If the docs seem stale or conflicting with the instruction, do not guess or think overly — actively ask the user for clarification before proceeding.
-- Docs should be rewritten when the conflict or update is significant, and conflicting sections can be removed and then mentioned in name in the amendment.
-
-## Maintainability
-
-- Before writing code, the agent must output a 2-sentence summary proving it read the relevant existing code and/or documentation and explaining how the modification will be implemented in order to preserve long-term maintainability (e.g. how to achieve loose coupling and/or how to avoid DRY issues).
-- Before writing docs or code comments, the agent must focus on language clarity and effectiveness. They should be focused on the whole subject, not just the new recent modification, and only include necessary info. They should only refer to other texts by their names and don't try to explain them again.
-
-## Git hygiene
+### Git hygiene
 
 Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).

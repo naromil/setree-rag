@@ -38,7 +38,7 @@ Invariant: every leaf is covered at least once. The deepest selected ancestor of
 
 The check is a strict-or-equal saving given the maintenance-time size constraint that a parent summary's token size never exceeds the sum of its children's (`estimate_tokens(summary(P)) ≤ Σ estimate_tokens(child_i.text)`, enforced at summarization time in `libs/maintain`), which makes the hierarchy budget-monotone. Degenerate last resort: the root is always selected first; if `tokens(root) > max_tokens`, return `{root}`. Details are documented in `libs/core/include/setr/core/tree_cover.hpp`.
 
-*This differs from RAPTOR (collapsed tree retrieval from all levels in parallel), GraphRAG (prunes irrelevant branches), and standard beam-k traversal.*
+*This differs from RAPTOR (collapsed tree retrieval from all levels in parallel — its authors abandoned greedy top-down descent as consistently worse), GraphRAG (prunes irrelevant branches), and standard beam-k traversal.*
 
 ### 3. Capability definition: response-difference (B3, RUMS-style)
 
@@ -126,7 +126,7 @@ The capability decision uses only cheap features: prompt embedding, node embeddi
 
 1. **The PCA-based semantic approach is the simplest path to a working system.** No training pipeline, no labeling infrastructure, no target-LLM calls at maintenance or query time (beyond summary generation, which RAPTOR already does).
 
-2. **Accuracy ceiling is unknown but likely below distillation.** The approach assumes embedding-space alignment is a sufficient proxy for response-difference. RUMS's 0.39 Pearson for embedding-only signals is a warning that this proxy is noisy. The tree-cover invariant mitigates this — wrong stops are less catastrophic because every leaf's topic still has at least one representative (coverage is at-least-once) — but false positives (not expanding when the summary is genuinely lossy for this prompt) will occur.
+2. **Accuracy ceiling is unknown but likely below distillation.** The approach assumes embedding-space alignment is a sufficient proxy for response-difference. RUMS's 0.39 Pearson for embedding-only signals is a warning that this proxy is noisy. The tree-cover invariant mitigates this — wrong stops are less catastrophic because every leaf's topic still has at least one representative (coverage is at-least-once) — but false positives (not expanding when the summary is genuinely lossy for this prompt) will occur. The cover-at-least-once invariant and the heap's selective expansion also bound the cost of a wrong score: a wrongly high-scoring child only wastes budget on a stale summary; a wrongly low-scoring child is simply never popped — nothing is silently dropped.
 
 3. **The PCA basis is per-node, not global.** This means cross-node threshold comparison is not directly meaningful. Either a global PCA basis must be used, or per-node thresholds must be calibrated. Global PCA is recommended for v0.
 

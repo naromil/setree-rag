@@ -45,7 +45,7 @@ With the merge gone and singletons carried, leaves end up at **natural (varying)
 3. **Determinism preserved.** All orderings are pinned: parents ascending community id, carried singletons ascending vertex order appended after the parents, wrappers created in ascending leaf order, child lists `[internals ascending] + [wrappers ascending]`.
 4. **LLM call count drops for singleton-heavy corpora.** A carried singleton leaf costs zero LLM calls (no parent, no wrapper summarization); the old merge forced it into a parent that then cost a call. Aggregate calls are now exactly one per internal node created by the loop plus the root.
 5. **`min_comm_size` is gone from the config surface.** `BuildOptions` shrinks to `{resolution, k_neighbors, max_concurrency, summarize}`; the B5 config-key plan (resolution, ADR-0007 amendment) drops `min_comm_size`.
-6. **Leaves at varying depths.** `subtree_depth` is no longer uniform across leaves; the maintainer's balance signal (algorithm.md §2.5) now sees the natural raggedness.
+6. **Leaves at varying depths.** `subtree_depth` is no longer uniform across leaves; the maintainer's balance signal (ADR-0009 §3) now sees the natural raggedness.
 
 ## Cross-references
 

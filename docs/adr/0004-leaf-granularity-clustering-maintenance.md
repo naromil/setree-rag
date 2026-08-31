@@ -13,7 +13,7 @@ Sessions to date have locked three build-time and maintenance-time design choice
 
 ### 1. Leaf Granularity — Single-Sentence Atomic Assertions (LG3)
 
-A leaf holds exactly one single-sentence atomic assertion from the knowledge base. Default length guide: optimistically ≤30 words, no hard maximum. The assertion is written as a self-contained truth claim about the user that can be re-stated, re-summarised, and embedded without losing semantic anchoring.
+A leaf holds exactly one single-sentence atomic assertion from the knowledge base. Default length guide: optimistically ≤30 words, no hard maximum. The assertion is written as a self-contained truth claim about the user that can be re-stated, re-summarised, and embedded without losing semantic anchoring. Single-fact churn also updates cleanly: one fact per leaf means an insert or retract touches exactly one leaf and one affected path.
 
 Rejected alternatives:
 - **(LG1) RAPTOR ~100-token chunks**: too coarse; mandatory co-location of unrelated facts in one embedding dilutes directional fidelity signal (ADR-0003 §1); and one leaf being expanded pulls the whole chunk into the tree-cut output even for irrelevant co-located facts.

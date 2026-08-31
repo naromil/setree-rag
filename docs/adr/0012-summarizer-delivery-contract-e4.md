@@ -14,7 +14,11 @@ ADR-0005 §3 locked the (Fb″) offset-aware prompt template and ADR-0006 §2 it
 
 ### 1. Context = children summaries + ε-gated anchors only (C1)
 
-The summarizer prompt contains the children's summary texts and, for children whose ‖fidelity‖ ≥ ε (ADR-0006 §2), the top-k anchor texts found by the (Fb″) walk. Leaves appear ONLY as anchor texts — full subtree dumps are never placed in the prompt. Rejected: dumping subtrees into the prompt (budget blowup, defeats the size constraint, and the anchors already carry the lost-information signal). Children's texts are sent FULL unless their total tokens exceed the target LLM's context window, in which case the inputs are hard-truncated to fit and M becomes the truncated total M_sent at every site that keys to M (ADR-0017 §8; reconciled in algorithm.md §7).
+The summarizer prompt contains the children's summary texts and, for children whose ‖fidelity‖ ≥ ε (ADR-0006 §2), the top-k anchor texts found by the (Fb″) walk. Leaves appear ONLY as anchor texts — full subtree dumps are never placed in the prompt. Rejected: dumping subtrees into the prompt (budget blowup, defeats the size constraint, and the anchors already carry the lost-information signal). Children's texts are sent FULL unless their total tokens exceed the target LLM's context window, in which case the inputs are hard-truncated to fit and M becomes the truncated total M_sent at every site that keys to M (ADR-0017 §8).
+
+### 1a. Message layout — five system rules and Child/Anchors blocks
+
+The system message carries five rules: (1) cover every child — nothing any child states may be omitted; (2) for any child with anchors, account for the anchored content (the soft bias-counter, T2 — ADR-0005 §3); (3) representative rewrite, not verbatim restatement; (4) invent no facts; (5) length ≤ B tokens (B = output_budget, Decision 7 — the same figure the budget line's requirement clause states, Decision 2). The user message carries `Child <n>: <text>` lines and `Anchors for child <n>: t1; t2; t3` blocks, followed by the budget line.
 
 ### 2. Size enforcement — soft budget, one corrective re-prompt, hard-truncate floor (E4)
 

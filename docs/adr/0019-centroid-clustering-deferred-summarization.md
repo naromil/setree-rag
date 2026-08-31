@@ -40,7 +40,7 @@ After the hierarchy is built, summarize bottom-up over levels (`depth = 1 .. lev
 
 ### 3. Node construction is summarize-free
 
-`create_parent` (`libs/maintain/src/build_tree.cpp`) sets placeholder text and a mean-of-children birth own_embedding and returns the centroid. The birth embedding is no longer overwritten by an immediate summarizer re-embed during the level loop (ADR-0014 §4 superseded) — it stands as the node's own_embedding until the deferred pass replaces it with the draft's re-embed.
+`create_parent` (`libs/maintain/src/build_tree.cpp`) sets placeholder text and a mean-of-children birth own_embedding and returns the centroid. The birth embedding is no longer overwritten by an immediate summarizer re-embed during the level loop (ADR-0014 §4 superseded) — it stands as the node's own_embedding until the deferred pass replaces it with the draft's re-embed. Because fidelity is zero at birth, the loop's centroids are raw means of members' own_embeddings; after the deferred Subtree-scope commit, `emb+fid` is the unit consensus m̂(P), not the raw mean (ADR-0003 §3). Consequence for the summarizer: level-1 parents summarize clean children-only rewrites (leaf children have zero fidelity); higher levels exercise the anchor walk naturally.
 
 ## Behavioral change — stated honestly
 

@@ -67,6 +67,7 @@ capable iff capability(P, q) < τ
 ```
 
 Where `q_unit` is the L2-normalized prompt embedding, `β` is a tunable scalar weighting the loss safeguard, and `τ` is the capability threshold. Capable ⇒ select this node and halt descent. Not capable ⇒ recurse into all children (tree-cut traversal per ADR-0002 §2).
+Fidelity and loss are **prompt-agnostic by decision (Q5)**: computed once at maintenance time and stored per node, they are reused for every query — the prompt enters the score only through the live `q_unit` dot product. No per-prompt recomputation, no prompt-conditioned drift: the only shape that fits the 1000ms budget (ADR-0002 §6 — no target-LLM calls online).
 
 `β` acts as a safety knob: small β trusts directional signal strongly (risk of dilution false-negatives); large β falls back toward "expand whenever there is substantial loss regardless of prompt direction" (risk of over-expansion). Default calibration: TBD (see Open Questions).
 
