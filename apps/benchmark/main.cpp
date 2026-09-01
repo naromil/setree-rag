@@ -40,6 +40,7 @@
 #include "setr/core/query.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
+#include "setr/core/tree_walk.hpp"
 #include "setr/embed/onnx_embedder.hpp"
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/openai_compatible_llm.hpp"
@@ -385,7 +386,7 @@ ArenaTallies tally_arena(const core::Tree &tree) {
     tallies.nodes = tree.size();
     tallies.leaves = tree.leaf_count();
     tallies.internal = tree.internal_count();
-    for (core::NodeId id = 0U; id < tree.size(); ++id) {
+    for (const core::NodeId id : core::collect_all_ids(tree)) {
         tallies.max_arity = std::max(tallies.max_arity, tree.node(id).child_ids.size());
     }
     return tallies;

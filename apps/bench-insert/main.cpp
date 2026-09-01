@@ -556,7 +556,7 @@ int main(int argc, char *argv[]) {
             auto t1 = Clock::now();
             batch_s = s_between(t0, t1);
             std::size_t max_ar = 0;
-            for (core::NodeId id = 0; id < br.tree.size(); ++id)
+            for (const core::NodeId id : core::collect_all_ids(br.tree))
                 max_ar = std::max(max_ar, br.tree.node(id).child_ids.size());
             std::printf("\nBatch baseline build_tree (StubLlm, k=%zu): %.2f s, nodes %zu depth %zu "
                         "max_ar %zu\n",

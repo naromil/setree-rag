@@ -21,6 +21,7 @@
 #include "maintenance_worker.hpp"
 #include "setr/core/context.hpp"
 #include "setr/core/query.hpp"
+#include "setr/core/tree_walk.hpp"
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/insert_leaf.hpp"
 #include "setr/mcp/mcp_server.hpp"
@@ -129,7 +130,7 @@ ArenaTallies tally_arena(const core::Tree &tree) {
     ArenaTallies tallies;
     tallies.nodes = tree.size();
     tallies.leaves = tree.leaf_count();
-    for (core::NodeId id = 0U; id < tree.size(); ++id) {
+    for (const core::NodeId id : core::collect_all_ids(tree)) {
         tallies.max_arity = std::max(tallies.max_arity, tree.node(id).child_ids.size());
     }
     return tallies;
