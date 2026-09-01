@@ -278,7 +278,12 @@ void run_per_node_error_isolation() {
     emb.overrides["draftB"] = {0.0F, 0.0F};
     FakeLLM llm({"!!!THROW!!!", "draftB"});
     const core::Calibration cal{1.0F, 1.0F};
+    // A and B both trip the gate at the SAME depth, so the default 0 = auto would
+    // draft them concurrently and race the throw sentinel onto either node — the
+    // per-node text assertions below would flake. Pin 1 (sequential) to keep the
+    // deterministic post-order A-before-B draft order the assertions rely on.
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
+    opts.max_concurrency = 1;
 
     const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 

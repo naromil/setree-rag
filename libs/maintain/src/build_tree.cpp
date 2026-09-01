@@ -13,6 +13,7 @@
 #include "setr/maintain/cluster_hierarchy.hpp"
 #include "setr/maintain/clustering.hpp"
 #include "setr/maintain/incremental_rebuild.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
 #include "setr/maintain/summarize_draft.hpp"
 #include "setr/maintain/thread_pool.hpp"
 
@@ -109,7 +110,6 @@ BuildResult build_tree(const std::vector<LeafInput> &leaves, const setr::core::E
         member_centroids.push_back(tree.node(id).own_embedding);
     }
 
-    constexpr std::size_t kAutoConcurrencyCap = 256;
     ThreadPool pool(opts.max_concurrency == 0 ? kAutoConcurrencyCap : opts.max_concurrency);
 
     ClusterHierarchyResult result =

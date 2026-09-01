@@ -26,6 +26,13 @@ class SqliteTreeStore;
 // compute_fidelity_loss / compute_subtree_depths pass runs in the maintenance
 // path.
 namespace setr::maintain {
+// The auto-concurrency cap for pool-based passes (build_tree's per-community
+// summarization and the faithfulness pass's draft phase): a max_concurrency of
+// 0 resolves to this cap, 1 means sequential, >1 means parallel. ThreadPool
+// lazily spawns min(max_workers, jobs) workers, so the cap costs nothing for a
+// small pass.
+inline constexpr std::size_t kAutoConcurrencyCap = 256;
+
 struct MaintainOptions {
     float epsilon{0.0F};      // summarizer ε — absolute per-child fidelity floor
     std::size_t k_anchor{3};  // anchor count per qualifying child (ADR-0006 §2c)
@@ -33,6 +40,8 @@ struct MaintainOptions {
         60};                 // re-summarize iff faithfulness < threshold or unknown ([-100,100])
     float resolution{1.0F};  // Leiden modularity gamma for incremental_rebuild
     std::size_t k_neighbors{32};  // exact-kNN neighborhood size for hierarchy_state
+    std::size_t max_concurrency{
+        0};  // 0 = auto (kAutoConcurrencyCap); 1 = sequential; >1 = parallel
 };
 
 struct MaintainPassResult {
@@ -88,6 +97,10 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
 // are handled in the rebuild (create_wrapper copies the leaf's text+embedding; the
 // reuse loop skips 1-child leaf parents) — this pass has no wrapper branch. Overload
 // with `errors` returns isolated error count.
+// Concurrency (opts.max_concurrency): 0 = auto (kAutoConcurrencyCap), 1 = sequential,
+// >1 = per-level parallel drafts on a ThreadPool; commits stay sequential in DFS order.
+// Results are identical for ALL values (drafts only ever read committed children and
+// never mutate; only wall-clock changes).
 std::size_t re_summarize_faithfulness_pass(core::Tree &tree, const core::Embedder &embedder,
                                            const TargetLLM &llm, const MaintainOptions &opts,
                                            const core::Calibration &cal);

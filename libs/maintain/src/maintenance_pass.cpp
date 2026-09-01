@@ -1,6 +1,7 @@
 #include "setr/maintain/maintenance_pass.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -11,7 +12,8 @@
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree_walk.hpp"
 #include "setr/maintain/incremental_rebuild.hpp"
-#include "setr/maintain/summarize_subtree.hpp"
+#include "setr/maintain/summarize_draft.hpp"
+#include "setr/maintain/thread_pool.hpp"
 #include "setr/store/sqlite_tree_store.hpp"
 
 namespace setr::maintain {
@@ -25,43 +27,45 @@ using setr::core::Node;
 using setr::core::NodeId;
 using setr::core::Tree;
 
-void faithfulness_pass_from(Tree &tree, const setr::core::Embedder &embedder, const TargetLLM &llm,
-                            const SummarizeOptions &summarize_opts, int threshold, NodeId P,
-                            std::size_t &re_summarized, std::size_t &errors) {
+// One post-order DFS bucketing every INTERNAL node by depth, each depth's list in
+// the exact post-order visit order of the legacy recursive walk — so processing
+// levels deepest-first and committing each level's nodes in list order reproduces
+// the sequential pass's commit sequence and every intermediate whole-tree DP
+// bit-for-bit. Leaves are skipped (never re-summarized).
+void collect_internal_nodes_by_depth(const Tree &tree, NodeId P,
+                                     std::vector<std::vector<NodeId>> &nodes_by_depth,
+                                     std::size_t depth) {
     const Node &p = tree.node(P);
     if (p.is_leaf) {
         return;
     }
-    const std::vector<NodeId> children = tree.children(P);
-    for (const NodeId child : children) {
-        faithfulness_pass_from(tree, embedder, llm, summarize_opts, threshold, child, re_summarized,
-                               errors);
+    for (const NodeId child : tree.children(P)) {
+        collect_internal_nodes_by_depth(tree, child, nodes_by_depth, depth + 1);
     }
-    const Node &cur = tree.node(P);
-    bool should_resummarize = false;
-    if (cur.text.empty()) {
-        should_resummarize = true;
-    } else if (cur.own_embedding.values.empty()) {
-        should_resummarize = true;
-    } else {
-        const std::optional<int> faith =
-            setr::core::compute_faithfulness(cur.own_embedding, cur.fidelity);
-        if (!faith.has_value()) {
-            should_resummarize = true;
-        } else if (*faith < threshold) {
-            should_resummarize = true;
-        }
+    if (nodes_by_depth.size() <= depth) {
+        nodes_by_depth.resize(depth + 1);
     }
-    if (!should_resummarize) {
-        return;
-    }
-    try {
-        (void)summarize_subtree(tree, embedder, llm, summarize_opts, P);
-        ++re_summarized;
-    } catch (const std::runtime_error &) {
-        ++errors;
-    }
+    nodes_by_depth[depth].push_back(P);
 }
+
+// The faithfulness gate, byte-identical to the legacy per-node check: a node is
+// re-summarized when its summary text is empty, its own_embedding is unset, its
+// faithfulness is unknown (empty or r<1e-6), or faithfulness < threshold.
+bool needs_resummarize(const Node &cur, int threshold) {
+    if (cur.text.empty()) {
+        return true;
+    }
+    if (cur.own_embedding.values.empty()) {
+        return true;
+    }
+    const std::optional<int> faith =
+        setr::core::compute_faithfulness(cur.own_embedding, cur.fidelity);
+    if (!faith.has_value()) {
+        return true;
+    }
+    return *faith < threshold;
+}
+
 // The two-phase drain shared by the HierarchyState overloads: incremental
 // rebuild + faithfulness re-summarization + stats. Persistence is NOT handled
 // here — the overloads differ (the Sqlite overload saves directly, the generic
@@ -158,10 +162,94 @@ std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedde
     if (tree.empty()) {
         return 0;
     }
+    const std::size_t d_emb = embedder.dim();
     const SummarizeOptions summarize_opts{.epsilon = opts.epsilon, .k_anchor = opts.k_anchor};
     std::size_t re_summarized = 0;
-    faithfulness_pass_from(tree, embedder, llm, summarize_opts, opts.faithfulness_threshold,
-                           tree.root(), re_summarized, errors);
+
+    // Bottom-up level-by-level walk in exact DFS (post-order) visit order: one
+    // DFS buckets internal nodes per depth; levels are processed deepest-first,
+    // so a parent's draft (and gate) only ever reads its children's COMMITTED
+    // summaries — the invariant the sequential post-order walk upheld.
+    std::vector<std::vector<NodeId>> nodes_by_depth;
+    collect_internal_nodes_by_depth(tree, tree.root(), nodes_by_depth, 0);
+
+    // The pool is created once per pass (workers are lazily spawned and reused
+    // across levels) and only when parallelism is actually wanted: 0 = auto
+    // (kAutoConcurrencyCap), 1 = sequential, >1 = parallel — mirroring
+    // build_tree. ThreadPool lazy-spawns min(max_workers, jobs) workers, so the
+    // auto cap costs nothing for a small pass; its constructor rejects 0, so the
+    // resolved effective value is always >= 1.
+    const std::size_t effective_concurrency =
+        opts.max_concurrency == 0 ? kAutoConcurrencyCap : opts.max_concurrency;
+    std::unique_ptr<ThreadPool> pool;
+    if (effective_concurrency > 1) {
+        pool = std::make_unique<ThreadPool>(effective_concurrency);
+    }
+
+    for (auto level_it = nodes_by_depth.rbegin(); level_it != nodes_by_depth.rend(); ++level_it) {
+        const std::vector<NodeId> &level = *level_it;
+        if (level.empty()) {
+            continue;
+        }
+
+        // (1) Faithfulness gate — read-only, sequential, per-node (the same gate
+        // as the legacy walk; a faithful node is never drafted).
+        std::vector<NodeId> candidates;
+        candidates.reserve(level.size());
+        for (const NodeId P : level) {
+            if (needs_resummarize(tree.node(P), opts.faithfulness_threshold)) {
+                candidates.push_back(P);
+            }
+        }
+        if (candidates.empty()) {
+            continue;
+        }
+
+        // (2) DRAFT phase — concurrent on the pool (or sequential when
+        // effective_concurrency <= 1, i.e. max_concurrency == 1). Every job
+        // catches its own std::runtime_error and records it at its own index
+        // (each index is written by exactly one worker and read only after the
+        // batch drains), so ThreadPool's first-exception rethrow can never
+        // escape and a failing node is simply skipped at commit. std::logic_error
+        // / std::out_of_range still propagate through the batch (fail fast, same
+        // as the legacy pass). The tree is const here: no mutation happens while
+        // workers read it.
+        std::vector<SummarizeDraft> drafts(candidates.size());
+        std::vector<char> draft_failed(candidates.size(), 0);
+        const auto draft_job = [&](std::size_t i) {
+            try {
+                drafts[i] = summarize_draft(tree, embedder, llm, summarize_opts, candidates[i]);
+            } catch (const std::runtime_error &) {
+                draft_failed[i] = 1;
+            }
+        };
+        if (pool != nullptr) {
+            pool->run_batch(candidates.size(), draft_job);
+        } else {
+            for (std::size_t i = 0; i < candidates.size(); ++i) {
+                draft_job(i);
+            }
+        }
+
+        // (3) COMMIT phase — sequential, in DFS order: the whole-tree DP
+        // recompute after each commit reproduces the legacy per-node fidelity
+        // propagation, so parents' gates and drafts read identical values. Draft
+        // failures and commit failures are isolated exactly like the legacy
+        // per-node try/catch around summarize_subtree.
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            if (draft_failed[i] != 0) {
+                ++errors;
+                continue;
+            }
+            try {
+                commit_summarize(tree, candidates[i], std::move(drafts[i]), d_emb,
+                                 SummarizeDpScope::WholeTree);
+                ++re_summarized;
+            } catch (const std::runtime_error &) {
+                ++errors;
+            }
+        }
+    }
     return re_summarized;
 }
 

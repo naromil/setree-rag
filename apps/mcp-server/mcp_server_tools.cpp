@@ -256,8 +256,8 @@ void register_default_tools(
     server.register_tool(
         "trigger_maintain", "Runs one maintenance pass over the knowledge tree.",
         kTriggerMaintainInputSchema,
-        [&tree, &embedder, &store, &calib, &llm, epsilon, faithfulness_threshold, resolution,
-         k_neighbors, worker](const nlohmann::json &) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &calib, &llm, epsilon, faithfulness_threshold, max_concurrency,
+         resolution, k_neighbors, worker](const nlohmann::json &) -> mcp::McpToolResult {
             // Guard — the LLM gate, UNCONDITIONAL: every pass requires the Target
             // LLM for summarization. The server deliberately boots without LLM
             // config (retrieve works); trigger_maintain is one of the surfaces
@@ -279,7 +279,8 @@ void register_default_tools(
             const maintain::MaintainOptions opts{.epsilon = epsilon,
                                                  .faithfulness_threshold = faithfulness_threshold,
                                                  .resolution = resolution,
-                                                 .k_neighbors = k_neighbors};
+                                                 .k_neighbors = k_neighbors,
+                                                 .max_concurrency = max_concurrency};
             const maintain::MaintainPassResult pass =
                 maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
             return mcp::McpToolResult{describe_pass(pass), /*is_error=*/false};

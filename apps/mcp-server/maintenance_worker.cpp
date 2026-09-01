@@ -256,6 +256,7 @@ std::size_t MaintenanceWorker::drain_once() {
             opts.faithfulness_threshold = faithfulness_threshold_;
             opts.resolution = resolution_;
             opts.k_neighbors = k_neighbors_;
+            opts.max_concurrency = max_concurrency_;
             // Use hierarchy-aware overload with atomic save
             maintain::run_maintenance_pass(tree_, embedder_, *llm_, store_, hierarchy_, calib_,
                                            opts);

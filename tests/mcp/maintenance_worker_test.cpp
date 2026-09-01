@@ -638,7 +638,7 @@ void run_max_concurrency_pass_through() {
     // the build.
     const std::vector<std::string> assertions = make_two_cluster_assertions();
     WorkerFixture fx(/*engage_llm=*/true, {"dA", "dB", "dRoot"}, /*epsilon=*/1.0F,
-                     /*max_concurrency=*/1);
+                     /*faithfulness_threshold=*/60, /*max_concurrency=*/1);
     add_two_cluster_overrides(fx.embedder);
 
     fx.worker->enqueue_build(assertions);
