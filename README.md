@@ -110,7 +110,10 @@ tests/               zero-dependency test harnesses per target
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/adr/0001–0023** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild).
-- [Future work](docs/future-work.md) — roadmap of everything remaining (calibration, HNSW scale-up, v1 capability-predictor slots)
+## Acknowledgements
+
+- **HIT-Leiden** — the maintenance path (per-level dirty tracking against a persisted hierarchy oracle, G1 kNN graph patching, affected-community recomputation) follows the algorithm of Chunxu Lin, Yumao Xie, Yixiang Fang, Yongmin Hu, Yingqian Hu, and Cheng Chen, *Maintaining Leiden Communities in Large Dynamic Graphs* ([arXiv:2601.08554](https://arxiv.org/abs/2601.08554), 2026). See [ADR-0023](docs/adr/0023-incremental-hit-oracle-rebuild.md) for how it maps onto this repo.
+- **[hit-leiden](https://github.com/randomvariable/hit-leiden)** (MIT OR Apache-2.0) — the persisted `PerLevelHierarchyState` oracle is modeled on its `CommunityState` (`partition_state` + `hierarchy_levels` + per-level kNN adjacency for G1 patching). License texts in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Status
 
