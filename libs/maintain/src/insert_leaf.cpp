@@ -99,9 +99,29 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
     if (!was_empty) {
         const setr::core::Node &root_node = tree.node(tree.root());
         if (root_node.is_leaf) {
-            malformed("insert_leaf: non-empty tree root is a leaf; expected an internal "
-                      "frame to accept the new leaf");
+            // Legacy single-leaf-build shape (a leaf root): wrap the leaf in a
+            // fresh internal frame instead of refusing. The frame is the same
+            // citizen as a wrapper (ADR-0023): it carries the wrapped leaf's
+            // text and embedding verbatim and holds the leaf as its single
+            // child. The arena is a flat std::vector — copy text and embedding
+            // BEFORE add_node invalidates the root_node reference.
+            const std::string wrapped_text = root_node.text;
+            const setr::core::Embedding wrapped_embedding = root_node.own_embedding;
+            const setr::core::NodeId wrapped_leaf = tree.root();
+            setr::core::Node frame;
+            frame.text = wrapped_text;
+            frame.is_leaf = false;
+            frame.own_embedding = wrapped_embedding;
+            // Depth set at creation (ADR-0023 structural-gap closure): the leaf
+            // attaches below, so the frame's subtree depth is 1.
+            frame.subtree_depth = 1;
+            frame.child_ids.push_back(wrapped_leaf);
+            tree.set_root(tree.add_node(std::move(frame)));
+            // The placement path's require_ancestor_ready demands a d_emb-sized
+            // fidelity on the ancestor chain — the frame must be DP-ready now.
+            setr::core::compute_fidelity_loss(tree, d_emb);
         }
+        accepting_parent = tree.root();  // the wrap may have replaced the root
         if (options.descent) {
             // Greedy centroid descent (experimental, ANN scale-up benchmark mode):
             // from the root, repeatedly follow the child whose centroid

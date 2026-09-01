@@ -871,11 +871,9 @@ void run_persistence_round_trip() {
           "root's recomputed loss must round-trip", "persist");
 }
 
-// -----------------------------------------------------------------------------------
-// (6) Fail fast: blank assertion -> invalid_argument; embedder dim corruption ->
-// logic_error; a descent-path internal node with an unset own_embedding -> logic_error;
-// a leaf root in a non-empty tree (malformed maintenance tree) -> logic_error.
-// Rejected inserts must leave the tree untouched.
+// logic_error; a descent-path internal node with an unset own_embedding -> logic_error.
+// Rejected inserts must leave the tree untouched. (A leaf root in a non-empty tree is
+// no longer a refusal — it is wrapped; see run_leaf_root_wrap.)
 // -----------------------------------------------------------------------------------
 void run_fail_fast() {
     // Blank / whitespace-only assertion is rejected before any embedding or mutation.
@@ -956,32 +954,52 @@ void run_fail_fast() {
               "fail-fast");
         CHECK(node_count(tree) == 8, "rejected insert must not add a node", "fail-fast");
     }
-
-    // A non-empty tree whose root is a leaf is a malformed maintenance tree.
-    {
-        core::Tree tree;
-        core::Node lone;
-        lone.text = "sole assertion";
-        lone.is_leaf = true;
-        lone.own_embedding = make_emb({1.0F, 2.0F});
-        tree.add_node(std::move(lone));  // id 0, a leaf root
-        tree.set_root(0);
-        FakeEmbedder emb(2);
-        emb.overrides["another fact"] = {1.0F, 1.0F};
-        NoopTreeStore store;
-        bool threw = false;
-        try {
-            (void)maintain::insert_leaf(tree, emb, store, "another fact");
-        } catch (const std::logic_error &) {
-            threw = true;
-        }
-        CHECK(threw, "a leaf root in a non-empty tree must throw std::logic_error", "fail-fast");
-        CHECK(node_count(tree) == 1, "rejected insert must not mutate the tree", "fail-fast");
-    }
 }
 
 // -----------------------------------------------------------------------------------
-// (6b) Corrupted leaf-child fail-fast (N1): a leaf child with an unset
+// (6b) Leaf-root wrap: a legacy single-leaf-build tree (a leaf root) is wrapped in
+// an internal frame on insert instead of refused — success, both leaves under the
+// new internal root, fidelity computed.
+// -----------------------------------------------------------------------------------
+void run_leaf_root_wrap() {
+    core::Tree tree;
+    core::Node lone;
+    lone.text = "sole assertion";
+    lone.is_leaf = true;
+    lone.own_embedding = make_emb({1.0F, 2.0F});
+    const core::NodeId lone_id = tree.add_node(std::move(lone));  // id 0, a leaf root
+    tree.set_root(lone_id);
+
+    FakeEmbedder emb(2);
+    emb.overrides["another fact"] = {1.0F, 1.0F};
+    NoopTreeStore store;
+    const maintain::InsertResult res = maintain::insert_leaf(tree, emb, store, "another fact");
+
+    CHECK(!tree.empty(), "the wrapped insert must leave a non-empty tree", "leaf-root wrap");
+    const core::NodeId root = tree.root();
+    CHECK(root != lone_id, "the root must be the new internal frame", "leaf-root wrap");
+    CHECK(!tree.node(root).is_leaf, "the wrapped root must be an internal frame", "leaf-root wrap");
+    CHECK(tree.node(root).subtree_depth == 1,
+          "the frame's subtree depth must be 1 (both leaves attach below)", "leaf-root wrap");
+    CHECK(tree.node(root).child_ids.size() == 2 &&
+              contains_id(tree.node(root).child_ids, lone_id) &&
+              contains_id(tree.node(root).child_ids, res.new_node),
+          "both leaves must be present under the frame", "leaf-root wrap");
+    CHECK(tree.node(res.new_node).is_leaf, "the new node must be a leaf", "leaf-root wrap");
+    CHECK(tree.node(lone_id).is_leaf, "the wrapped leaf must stay a leaf", "leaf-root wrap");
+    CHECK(tree.node(root).text == "sole assertion",
+          "the frame must carry the wrapped leaf's text verbatim", "leaf-root wrap");
+    CHECK(emb_approx(tree.node(root).own_embedding, make_emb({1.0F, 2.0F})),
+          "the frame must carry the wrapped leaf's embedding verbatim", "leaf-root wrap");
+    CHECK(tree.node(root).fidelity.size() == 2,
+          "the frame's fidelity must be computed (d_emb-sized)", "leaf-root wrap");
+    CHECK(tree.node(root).loss > 0.0F, "the frame's loss must be computed", "leaf-root wrap");
+    CHECK(res.affected_path.size() == 1 && res.affected_path[0] == root,
+          "the wrapped insert's affected_path must be {frame}", "leaf-root wrap");
+}
+
+// -----------------------------------------------------------------------------------
+// (6c) Corrupted leaf-child fail-fast (N1): a leaf child with an unset
 // own_embedding is caught BEFORE any mutation. Leaf fidelity is NOT validated
 // for placement — global sibling scan uses leaf.own_embedding only (leaf fidelity
 // is always zero and DP overwrites it), so a wrong-dim leaf fidelity does not
@@ -1286,6 +1304,7 @@ int main() {
     run_dp_propagation_matches_canonical();
     run_persistence_round_trip();
     run_fail_fast();
+    run_leaf_root_wrap();
     run_corrupted_leaf_child_fail_fast();
     run_insert_no_split();
     run_descent_star_equivalence();

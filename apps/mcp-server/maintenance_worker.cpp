@@ -3,16 +3,23 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 
+#include "archive_helpers.hpp"
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/insert_leaf.hpp"
 #include "setr/store/store_helpers.hpp"
 
 namespace {
 constexpr auto kQuiescenceWindow = std::chrono::milliseconds(500);
+// The quiescence wait is a poll (std::atomic::wait has no timeout), so stop()
+// latency while the worker is inside the debounce window is bounded by this
+// interval.
+constexpr auto kDebouncePoll = std::chrono::milliseconds(10);
 }  // namespace
 
 namespace setr::app {
@@ -21,12 +28,15 @@ MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &emb
                                      const maintain::TargetLLM *llm, store::SqliteTreeStore &store,
                                      core::Calibration &calib, float epsilon,
                                      int faithfulness_threshold, std::size_t max_concurrency,
-                                     std::mutex &tree_mutex, float resolution,
-                                     std::size_t k_neighbors)
+                                     std::mutex &mutation_mutex, float resolution,
+                                     std::size_t k_neighbors,
+                                     std::atomic<std::shared_ptr<const core::Tree>> *snapshot)
     : tree_(tree), embedder_(embedder), llm_(llm), store_(store), calib_(calib), epsilon_(epsilon),
       faithfulness_threshold_(faithfulness_threshold), max_concurrency_(max_concurrency),
-      tree_mutex_(tree_mutex), resolution_(resolution), k_neighbors_(k_neighbors) {
-    // Startup single-threaded, no lock needed; drain_once holds tree_mutex_ for whole drain.
+      mutation_mutex_(mutation_mutex), resolution_(resolution), k_neighbors_(k_neighbors),
+      snapshot_(snapshot) {
+    // Startup single-threaded, no lock needed; drain_once holds mutation_mutex_
+    // for whole drain.
     try {
         hierarchy_ = store_.load_hierarchy_state();
     } catch (const std::exception &e) {
@@ -37,81 +47,116 @@ MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &emb
 
 MaintenanceWorker::~MaintenanceWorker() {
     stop();
+    // Reclaim any node pushed after stop()'s exchange (never drained; enqueue's
+    // up-front stop_ check makes this a rare race).
+    free_list(head_.exchange(nullptr));
 }
 
 void MaintenanceWorker::enqueue_insert(std::string assertion) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push_back(InsertMutation{std::move(assertion)});
-    }
-    cv_.notify_one();
+    push_mutation(InsertMutation{std::move(assertion)});
 }
 
 void MaintenanceWorker::enqueue_build(std::vector<std::string> assertions) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push_back(BuildMutation{std::move(assertions)});
-    }
-    cv_.notify_one();
+    push_mutation(BuildMutation{std::move(assertions)});
 }
 
-void MaintenanceWorker::enqueue_reset() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        queue_.push_back(ResetMutation{});
-    }
-    cv_.notify_one();
+void MaintenanceWorker::enqueue_reset(std::optional<std::string> archive_path) {
+    push_mutation(ResetMutation{std::move(archive_path)});
 }
 
 void MaintenanceWorker::request_maintain() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        maintenance_requested_ = true;
-    }
-    cv_.notify_one();
+    maintenance_requested_.store(true, std::memory_order_release);
+    wake_seq_.fetch_add(1, std::memory_order_release);
+    wake_seq_.notify_one();
 }
 
 bool MaintenanceWorker::is_idle() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return queue_.empty() && !draining_ && !maintenance_requested_;
+    return head_.load(std::memory_order_acquire) == nullptr &&
+           !draining_.load(std::memory_order_acquire) &&
+           !maintenance_requested_.load(std::memory_order_acquire);
+}
+
+// Lock-free MPSC push: allocate the node, then CAS it onto the atomic head
+// (Treiber-stack style). Never blocks, never takes a lock. The worker is woken
+// via wake_seq_ (std::atomic::wait) — a notify can never be lost between the
+// worker's value check and its block, which a plain condition_variable with a
+// lock-free producer side could not guarantee.
+void MaintenanceWorker::push_mutation(Mutation &&mutation) {
+    // A stopped worker never drains again: drop the mutation up front (the
+    // destructor reclaims any node that races this check).
+    if (stop_.load(std::memory_order_acquire)) {
+        return;
+    }
+    MutationNode *node = new MutationNode{std::move(mutation)};
+    MutationNode *expected = head_.load(std::memory_order_relaxed);
+    do {
+        node->next.store(expected, std::memory_order_relaxed);
+    } while (!head_.compare_exchange_weak(expected, node, std::memory_order_release,
+                                          std::memory_order_relaxed));
+    wake_seq_.fetch_add(1, std::memory_order_release);
+    wake_seq_.notify_one();
 }
 
 void MaintenanceWorker::stop() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (stop_) {
-            return;
-        }
-        if (!queue_.empty() || maintenance_requested_) {
-            std::fprintf(stderr, "MaintenanceWorker::stop: dropping %zu queued mutation(s)%s\n",
-                         queue_.size(), maintenance_requested_ ? " with pending maintenance" : "");
-        }
-        stop_ = true;
+    if (stop_.exchange(true)) {
+        return;
     }
-    cv_.notify_all();
+    // Drop everything still queued, with the existing log message.
+    MutationNode *dropped = head_.exchange(nullptr);
+    std::size_t count = 0;
+    for (const MutationNode *n = dropped; n != nullptr;
+         n = n->next.load(std::memory_order_relaxed)) {
+        ++count;
+    }
+    if (count > 0 || maintenance_requested_.load(std::memory_order_acquire)) {
+        std::fprintf(stderr, "MaintenanceWorker::stop: dropping %zu queued mutation(s)%s\n", count,
+                     maintenance_requested_.load(std::memory_order_acquire)
+                         ? " with pending maintenance"
+                         : "");
+    }
+    free_list(dropped);
+    wake_seq_.fetch_add(1, std::memory_order_release);
+    wake_seq_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
 }
 
-std::size_t MaintenanceWorker::drain_once() {
-    std::lock_guard<std::mutex> tree_lock(tree_mutex_);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        draining_ = true;
+void MaintenanceWorker::free_list(MutationNode *head) {
+    while (head != nullptr) {
+        MutationNode *next = head->next.load(std::memory_order_relaxed);
+        delete head;
+        head = next;
     }
-    std::deque<Mutation> drained;
-    bool maintain_was_requested = false;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        drained.swap(queue_);
-        maintain_was_requested = maintenance_requested_;
-        maintenance_requested_ = false;
+}
+
+std::size_t MaintenanceWorker::drain_once() {
+    std::lock_guard<std::mutex> tree_lock(mutation_mutex_);
+    draining_.store(true, std::memory_order_release);
+    // Lock-free pop of the whole queue; pushes build a LIFO stack, so reverse
+    // it into FIFO order to preserve mutation order.
+    MutationNode *stack = head_.exchange(nullptr, std::memory_order_acq_rel);
+    const bool maintain_was_requested =
+        maintenance_requested_.exchange(false, std::memory_order_acq_rel);
+    MutationNode *fifo = nullptr;
+    while (stack != nullptr) {
+        MutationNode *next = stack->next.load(std::memory_order_relaxed);
+        stack->next.store(fifo, std::memory_order_relaxed);
+        fifo = stack;
+        stack = next;
+    }
+
+    std::size_t drained = 0;
+    for (const MutationNode *n = fifo; n != nullptr; n = n->next.load(std::memory_order_relaxed)) {
+        ++drained;
     }
 
     std::size_t insert_applied = 0;
     bool build_applied = false;
-    for (Mutation &mutation : drained) {
+    MutationNode *cur = fifo;
+    while (cur != nullptr) {
+        MutationNode *next = cur->next.load(std::memory_order_relaxed);
+        Mutation &mutation = cur->mutation;
         if (std::holds_alternative<InsertMutation>(mutation)) {
             InsertMutation &insert = std::get<InsertMutation>(mutation);
             try {
@@ -120,10 +165,25 @@ std::size_t MaintenanceWorker::drain_once() {
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "maintenance worker: insert failed: %s\n", e.what());
             }
-            continue;
-        }
-        if (std::holds_alternative<ResetMutation>(mutation)) {
+        } else if (std::holds_alternative<ResetMutation>(mutation)) {
+            ResetMutation &reset = std::get<ResetMutation>(mutation);
             try {
+                // Full guards at apply time (the reset handler enqueues after
+                // only filesystem-safe checks): the read-only and WAL
+                // journal-mode guards are db access and must run here, inside
+                // the worker, while it owns the store connection. The archive
+                // copy happens BEFORE any destructive step — on any refusal or
+                // copy failure the reset mutation is aborted and logged.
+                if (const std::optional<std::string> error =
+                        require_read_write_store(store_, "reset")) {
+                    throw std::runtime_error(*error);
+                }
+                if (reset.archive_path.has_value()) {
+                    if (const std::optional<std::string> error =
+                            archive_current_db(store_, *reset.archive_path, "reset")) {
+                        throw std::runtime_error(*error);
+                    }
+                }
                 store_.close();
                 if (const std::optional<std::string> error =
                         store::remove_store_sidecars(store_, "MaintenanceWorker: reset")) {
@@ -144,45 +204,49 @@ std::size_t MaintenanceWorker::drain_once() {
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "maintenance worker: reset failed: %s\n", e.what());
             }
-            continue;
-        }
-        BuildMutation &build = std::get<BuildMutation>(mutation);
-        try {
-            if (llm_ == nullptr) {
-                throw std::logic_error(
-                    "MaintenanceWorker: build mutation requires a configured TargetLLM");
-            }
-            if (!tree_.empty()) {
-                throw std::logic_error(
-                    "MaintenanceWorker: build mutation skipped — tree is not empty at apply time");
-            }
-            std::vector<maintain::LeafInput> leaves;
-            leaves.reserve(build.assertions.size());
-            for (std::string &text : build.assertions) {
-                leaves.push_back(maintain::LeafInput{std::move(text)});
-            }
-            maintain::BuildOptions opts;
-            opts.resolution = resolution_;
-            opts.k_neighbors = k_neighbors_;
-            opts.summarize.epsilon = epsilon_;
-            opts.max_concurrency = max_concurrency_;
-            maintain::BuildResult result =
-                maintain::build_tree(leaves, embedder_, *llm_, store_, opts);
-            tree_ = std::move(result.tree);
-            // Reload hierarchy after build (build_tree already persisted it)
+        } else {
+            BuildMutation &build = std::get<BuildMutation>(mutation);
             try {
-                hierarchy_ = store_.load_hierarchy_state();
+                if (llm_ == nullptr) {
+                    throw std::logic_error(
+                        "MaintenanceWorker: build mutation requires a configured TargetLLM");
+                }
+                if (!tree_.empty()) {
+                    throw std::logic_error(
+                        "MaintenanceWorker: build mutation skipped — tree is not empty at apply "
+                        "time");
+                }
+                std::vector<maintain::LeafInput> leaves;
+                leaves.reserve(build.assertions.size());
+                for (std::string &text : build.assertions) {
+                    leaves.push_back(maintain::LeafInput{std::move(text)});
+                }
+                maintain::BuildOptions opts;
+                opts.resolution = resolution_;
+                opts.k_neighbors = k_neighbors_;
+                opts.summarize.epsilon = epsilon_;
+                opts.max_concurrency = max_concurrency_;
+                maintain::BuildResult result =
+                    maintain::build_tree(leaves, embedder_, *llm_, store_, opts);
+                tree_ = std::move(result.tree);
+                // Reload hierarchy after build (build_tree already persisted it)
+                try {
+                    hierarchy_ = store_.load_hierarchy_state();
+                } catch (const std::exception &e) {
+                    std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: %s\n",
+                                 e.what());
+                    hierarchy_ = core::HierarchyState{};
+                } catch (...) {
+                    std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: unknown\n");
+                    hierarchy_ = core::HierarchyState{};
+                }
+                build_applied = true;
             } catch (const std::exception &e) {
-                std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: %s\n", e.what());
-                hierarchy_ = core::HierarchyState{};
-            } catch (...) {
-                std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: unknown\n");
-                hierarchy_ = core::HierarchyState{};
+                std::fprintf(stderr, "maintenance worker: build failed: %s\n", e.what());
             }
-            build_applied = true;
-        } catch (const std::exception &e) {
-            std::fprintf(stderr, "maintenance worker: build failed: %s\n", e.what());
         }
+        delete cur;
+        cur = next;
     }
 
     if (llm_ != nullptr && (insert_applied > 0 || build_applied || maintain_was_requested)) {
@@ -200,11 +264,18 @@ std::size_t MaintenanceWorker::drain_once() {
         }
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        draining_ = false;
+    draining_.store(false, std::memory_order_release);
+    publish_snapshot();
+    return drained;
+}
+
+void MaintenanceWorker::publish_snapshot() {
+    // Publish at the END of the drain, AFTER the maintenance pass and
+    // persistence, so readers see a fully-consistent tree. Published even when
+    // the pass threw (structural changes still applied) and after reset/build.
+    if (snapshot_ != nullptr) {
+        snapshot_->store(std::make_shared<const core::Tree>(tree_));
     }
-    return drained.size();
 }
 
 void MaintenanceWorker::reload_hierarchy() {
@@ -220,7 +291,6 @@ void MaintenanceWorker::reload_hierarchy() {
 }
 
 void MaintenanceWorker::start() {
-    std::lock_guard<std::mutex> lock(mutex_);
     if (worker_.joinable()) {
         return;
     }
@@ -228,23 +298,37 @@ void MaintenanceWorker::start() {
 }
 
 void MaintenanceWorker::run_loop() {
-    std::unique_lock<std::mutex> lock(mutex_);
     while (true) {
-        cv_.wait(lock, [this] { return stop_ || maintenance_requested_ || !queue_.empty(); });
-        if (stop_) {
+        // Lock-free wait for work (no lost wakeups): block until the queue is
+        // non-empty or a control flag is set. Producers push and bump wake_seq_
+        // lock-free; std::atomic::wait guarantees the wake is not lost between
+        // the value check and the block.
+        std::uint64_t seen = wake_seq_.load(std::memory_order_acquire);
+        while (!stop_.load(std::memory_order_acquire) &&
+               !maintenance_requested_.load(std::memory_order_acquire) &&
+               head_.load(std::memory_order_acquire) == nullptr) {
+            wake_seq_.wait(seen, std::memory_order_acquire);
+            seen = wake_seq_.load(std::memory_order_acquire);
+        }
+        if (stop_.load(std::memory_order_acquire)) {
             return;
         }
         // Quiescence debounce: after the first wake, give the queue a window to
-        // keep growing so a burst of mutations drains as one batch (one swap, one
-        // maintenance pass) instead of one drain per mutation. wait_for uses an
-        // absolute deadline, so notifies arriving within the window do not extend it.
-        cv_.wait_for(lock, kQuiescenceWindow, [this] { return stop_; });
-        if (stop_) {
+        // keep growing so a burst of mutations drains as one batch (one pop, one
+        // maintenance pass) instead of one drain per mutation. The window is an
+        // absolute deadline — notifies arriving within it do not extend it. It is
+        // polled (std::atomic::wait has no timeout); stop() latency inside the
+        // window is bounded by kDebouncePoll.
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + kQuiescenceWindow;
+        while (!stop_.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(kDebouncePoll);
+        }
+        if (stop_.load(std::memory_order_acquire)) {
             return;
         }
-        lock.unlock();
         drain_once();
-        lock.lock();
     }
 }
 

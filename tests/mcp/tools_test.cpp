@@ -684,6 +684,9 @@ struct AsyncFixture {
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
     mcp::McpServer server;
     std::mutex tree_mutex;
+    // The published-tree snapshot, wired like main.cpp: the worker republishes
+    // it at the end of every drain and the reader handlers serve it lock-free.
+    std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
     std::unique_ptr<setr::app::MaintenanceWorker> worker;
 
     AsyncFixture(bool engage_llm, std::vector<std::string> script, std::size_t max_concurrency = 0)
@@ -696,12 +699,14 @@ struct AsyncFixture {
         const maintain::TargetLLM *llm_ptr = llm.has_value() ? &*llm : nullptr;
         worker = std::make_unique<setr::app::MaintenanceWorker>(
             tree, embedder, llm_ptr, store, calib, /*epsilon=*/1.0F, /*faithfulness_threshold=*/60,
-            max_concurrency, tree_mutex);
+            max_concurrency, tree_mutex, /*resolution=*/1.0F, /*k_neighbors=*/32, &snapshot);
         setr::app::register_default_tools(server, tree, embedder, store, llm_ref, calib,
                                           /*default_budget=*/4096, tree_mutex,
                                           /*epsilon=*/1.0F, /*faithfulness_threshold=*/60,
-                                          max_concurrency, worker.get());
-        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, worker.get());
+                                          max_concurrency, /*resolution=*/1.0F,
+                                          /*k_neighbors=*/32, worker.get(), &snapshot);
+        setr::app::register_dev_tools(server, tree, store, calib, tree_mutex, worker.get(),
+                                      &snapshot);
     }
 };
 
@@ -1193,10 +1198,10 @@ void run_insert_persistence_round_trip() {
           "insert persist reopen");
 }
 
-void run_insert_leaf_root_refusal() {
-    // The single-leaf build shape (a leaf root) is a malformed maintenance tree:
-    // construct it directly, save it, then insert must refuse with a friendly
-    // isError — never a raw logic_error escaping the dispatch layer.
+void run_insert_leaf_root_wraps() {
+    // The single-leaf build shape (a leaf root) is no longer refused: insert_leaf
+    // wraps the leaf root in an internal frame (ADR-0024), so the tool insert
+    // succeeds and both leaves land under the new internal root.
     const TempDb db;
     store::SqliteTreeStore store(db.path);
     core::Tree tree;
@@ -1224,16 +1229,20 @@ void run_insert_leaf_root_refusal() {
     const nlohmann::json response = send(
         server,
         R"({"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"another fact"}}})",
-        "insert leaf root");
-    CHECK(!response.contains("error") && is_tool_error(response),
-          "insert below a leaf root must be a friendly isError, not a crash", "insert leaf root");
-    const std::string text = tool_text(response);
-    CHECK(text.find("tree root is a leaf") != std::string::npos &&
-              text.find("id=0") != std::string::npos,
-          "the refusal must name the leaf root and its id", "insert leaf root");
+        "insert leaf root wrap");
+    CHECK(!response.contains("error") && !is_tool_error(response),
+          "insert below a leaf root must succeed by wrapping it", "insert leaf root wrap");
+    CHECK(!tree.empty() && !tree.node(tree.root()).is_leaf,
+          "the root must be the new internal frame", "insert leaf root wrap");
+    CHECK(tree.node(tree.root()).child_ids.size() == 2, "both leaves must sit under the frame",
+          "insert leaf root wrap");
+    CHECK(tree.node(tree.root()).fidelity.size() == kDim, "the frame's fidelity must be computed",
+          "insert leaf root wrap");
     store::SqliteTreeStore reader(db.path);
-    CHECK(node_count(reader.load_tree()) == 1, "the refusal must not touch the persisted tree",
-          "insert leaf root");
+    const core::Tree loaded = reader.load_tree();
+    CHECK(node_count(loaded) == 3 && !loaded.node(loaded.root()).is_leaf &&
+              loaded.node(loaded.root()).child_ids.size() == 2,
+          "the wrapped tree must persist (frame + two leaves)", "insert leaf root wrap");
 }
 
 // -----------------------------------------------------------------------------------
@@ -3011,7 +3020,7 @@ int main() {
     run_tools_list_surface();
     run_insert_into_empty_tree();
     run_insert_persistence_round_trip();
-    run_insert_leaf_root_refusal();
+    run_insert_leaf_root_wraps();
     run_insert_birth_root_retrieval_visible();
     run_insert_descends_retrieval_visible();
     run_build_success();

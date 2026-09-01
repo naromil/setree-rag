@@ -1,7 +1,9 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -58,15 +60,16 @@ class MaintenanceWorker;
 //
 //   * insert(assertion) -> ack / inserted summary
 //     With a worker wired (phase 3), enqueues the leaf insertion
-//     (worker->enqueue_insert) and returns the ack "insert queued"; the worker
-//     applies it asynchronously. Without a worker (test seam), performs the
-//     deterministic, no-LLM leaf insertion (maintain::insert_leaf; persists
-//     hierarchy atomically) synchronously. The handler owns the boundary rejects
-//     as isError results in BOTH paths: a blank assertion, and a tree whose root is a leaf
-//     (the single-leaf build shape — insert_leaf would otherwise throw a raw
-//     logic_error at the descent). The leaf-root check is best-effort under
-//     tree_mutex_ (the worker re-checks at apply time). The synchronous path
-//     reports the new leaf's id and the affected ancestor chain.
+//     (worker->enqueue_insert) and returns the ack "insert queued" — the worker
+//     path NEVER takes a lock; the worker applies it asynchronously. Without a
+//     worker (test seam), performs the deterministic, no-LLM leaf insertion
+//     (maintain::insert_leaf; persists hierarchy atomically) synchronously
+//     under the writer-only mutation_mutex. The handler owns ONE boundary reject
+//     as an isError result in BOTH paths: a blank assertion. A legacy leaf-root
+//     tree (the single-leaf build shape) is no longer refused — insert_leaf
+//     wraps the leaf root in an internal frame at apply time (ADR-0024), so the
+//     insert succeeds in both paths. The synchronous path reports the new leaf's
+//     id and the affected ancestor chain.
 //
 //   * build(assertions) -> ack / build summary
 //     With a worker wired (phase 3), enqueues the initial build
@@ -77,8 +80,32 @@ class MaintenanceWorker;
 //     BOTH paths: (1) no Target LLM — the pinned kTargetLlmNotConfigured
 //     message, uniform for every call (the 1-assertion shape build_tree could
 //     serve without the LLM is closed by guard (4), not this gate); (2) a
-//     non-empty tree — build only replaces an empty store (checked under
-//     tree_mutex_, best-effort); (3) an empty `assertions` array (the schema's
+//     non-empty tree — build only replaces an empty store (with a worker wired
+//     the guard reads the published snapshot lock-free; without a worker it
+//     reads the live tree under the writer-only mutation_mutex — the worker
+//     re-checks at apply time); (3) an empty `assertions` array (the schema's
+//     minItems: 1 is advisory; the handler owns the boundary reject); (4) fewer
+//     than 2 assertions — the 1-assertion build shape is a dead end: a leaf root
+//     that insert cannot grow and trigger_maintain never visits (its gate is
+//     metric-only), so it is rejected regardless of the LLM; (5) any non-string
+//     element (nlohmann's type_error is not in the dispatch allowlist and would
+//     escape as -32603); (6) any blank element. The synchronous path wires
+//     BuildOptions with summarize.epsilon = epsilon (absolute) and
+//     faithfulness_threshold from the server config (default 60) plus
+//     max_concurrency from the server config (0 = auto = up to 256 in-flight
+//
+//   * build(assertions) -> ack / build summary
+//     With a worker wired (phase 3), enqueues the initial build
+//     (worker->enqueue_build) and returns the ack "build queued"; the worker
+//     builds asynchronously. Without a worker (test seam), performs the full
+//     deterministic initial build (maintain::build_tree; LLM required for
+//     summarization) synchronously. Guards, IN ORDER, each an isError result in
+//     BOTH paths: (1) no Target LLM — the pinned kTargetLlmNotConfigured
+//     message, uniform for every call (the 1-assertion shape build_tree could
+//     serve without the LLM is closed by guard (4), not this gate); (2) a
+//     non-empty tree — build only replaces an empty store (with a worker wired
+//     the guard reads the published snapshot lock-free; the worker re-checks at
+//     apply time); (3) an empty `assertions` array (the schema's
 //     minItems: 1 is advisory; the handler owns the boundary reject); (4) fewer
 //     than 2 assertions — the 1-assertion build shape is a dead end: a leaf root
 //     that insert cannot grow and trigger_maintain never visits (its gate is
@@ -103,9 +130,16 @@ class MaintenanceWorker;
 // The handlers capture `tree`, `embedder`, `store`, `calib`, and `llm` by
 // reference — all must outlive `server`. `worker` is an optional pointer to the
 // in-process maintenance worker (phase 3): when non-null, the modification tools
-// (trigger_maintain, insert, build) enqueue and return an ack instead of mutating
-// synchronously; when null (the test seam), they fall back to the synchronous
-// path so existing tests keep working. `worker` must outlive `server` when given.
+// (trigger_maintain, insert, build, reset) enqueue and return an ack instead of
+// mutating synchronously; when null (the test seam), they fall back to the
+// synchronous path so existing tests keep working. `worker` must outlive
+// `server` when given. `snapshot` is the published-tree atomic (shared_ptr to a
+// CONST Tree) the reader tools (retrieve, stats, build's empty-tree guard) serve
+// lock-free when a worker is wired — it is republished by the worker at the end
+// of every drain and by setr_switch after a swap; it must outlive `server` when
+// given. `mutation_mutex` is the WRITER-ONLY lock (never held by readers):
+// it excludes the worker's drain from the setr_switch handler and the no-worker
+// seams.
 //
 // The maintenance pass runs under MaintainOptions{.epsilon = epsilon, k_anchor = 3,
 // faithfulness_threshold, resolution, k_neighbors}: the pass gates (the
@@ -120,20 +154,23 @@ void register_default_tools(
     setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,
     setr::core::TreeStore &store,
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
-    setr::core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex,
+    setr::core::Calibration &calib, std::size_t default_budget, std::mutex &mutation_mutex,
     float epsilon = 1.0F, int faithfulness_threshold = 60, std::size_t max_concurrency = 0,
-    float resolution = 1.0F, std::size_t k_neighbors = 32, MaintenanceWorker *worker = nullptr);
+    float resolution = 1.0F, std::size_t k_neighbors = 32, MaintenanceWorker *worker = nullptr,
+    std::atomic<std::shared_ptr<const setr::core::Tree>> *snapshot = nullptr);
 // Legacy overload for existing tests that pass worker as the 11th positional arg
-// (pre-resolution wiring). Forwards with ship defaults for resolution/k_neighbors.
+// (pre-resolution wiring). Forwards with ship defaults for resolution/k_neighbors
+// and a null snapshot (the legacy callers are all no-worker seams).
 inline void register_default_tools(
     setr::mcp::McpServer &server, setr::core::Tree &tree, const setr::core::Embedder &embedder,
     setr::core::TreeStore &store,
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
-    setr::core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex,
+    setr::core::Calibration &calib, std::size_t default_budget, std::mutex &mutation_mutex,
     float epsilon, int faithfulness_threshold, std::size_t max_concurrency,
     MaintenanceWorker *worker) {
-    register_default_tools(server, tree, embedder, store, llm, calib, default_budget, tree_mutex,
-                           epsilon, faithfulness_threshold, max_concurrency, 1.0F, 32, worker);
+    register_default_tools(server, tree, embedder, store, llm, calib, default_budget,
+                           mutation_mutex, epsilon, faithfulness_threshold, max_concurrency, 1.0F,
+                           32, worker);
 }
 // Registers the two dev-facing ADMIN tools — the SIXTH and SEVENTH tools,
 // complementing the locked v0 five. Registration order is retrieve,
@@ -142,20 +179,25 @@ inline void register_default_tools(
 // store::SqliteTreeStore (not the core::TreeStore interface) because both tools
 // drive the store's lifecycle: close(), file deletion/replacement, reopen().
 //
-//   * reset(archive_path?) -> ack / reset summary
-//     ADMIN surface — the client controls a filesystem write (the archive copy)
-//     and the store's deletion. With a worker wired (phase 3), the handler
-//     performs the read-only guard and the optional archive copy synchronously,
-//     then enqueues a ResetMutation (worker->enqueue_reset()) and returns the
-//     ack "reset queued"; the worker performs the destructive sequence
-//     asynchronously (close, delete the db file with sidecars `-wal`/`-shm`/
-//     `-journal` FIRST and the db LAST, reopen a fresh empty store, replace the
-//     in-memory `tree` with an empty arena and reset hierarchy state
-//     (HierarchyState cleared; baseline reload retired per ADR-0023). NOTE: the
-//     synchronous path reported are LOST in the async model — the worker logs
-//     instead. Without a worker (test seam), the handler performs the whole
-//     reset synchronously and reports the pre-reset tallies. The handler owns
-//     ALL boundary rejects as isError results in BOTH paths:
+//     performs only the FILESYSTEM-SAFE argument checks (blank archive_path,
+//     a destination that is canonically the db or one of its `-wal`/`-shm`/
+//     `-journal` siblings, a destination that already exists) and enqueues a
+//     ResetMutation (worker->enqueue_reset(archive_path)), returning the ack
+//     "reset queued"; the WORKER performs the archive (the full guard set
+//     including the db-dependent guards — read-only store "reset requires a
+//     read-write store", WAL journal mode "reset supports rollback-journal dbs"
+//     — and the copy) and the destructive sequence asynchronously (close, delete
+//     the db file with sidecars FIRST and the db LAST, reopen a fresh empty
+//     store, replace the in-memory `tree` with an empty arena and reset
+//     hierarchy state (HierarchyState cleared; baseline reload retired per
+//     ADR-0023). db access happens inside the worker, never on the handler
+//     thread while the worker owns the connection. NOTE: db-dependent
+//     rejections now surface ASYNCHRONOUSLY in the worker log, not as tool
+//     isError results — the client ack is always "reset queued" once the
+//     filesystem-safe checks pass; on any refusal/copy failure the worker aborts
+//     that reset mutation and logs. Without a worker (test seam), the handler
+//     performs the whole reset synchronously and reports the pre-reset tallies.
+//     The no-worker seam owns ALL boundary rejects as isError results:
 //       - read-only store      -> "reset requires a read-write store" (a
 //                                 read-only store stays read-only across
 //                                 reopen, so it can never be reset)
@@ -168,7 +210,7 @@ inline void register_default_tools(
 //         (PRAGMA journal_mode check; archiving is only supported for
 //         rollback-journal dbs)
 //     Failure atomicity: the archive copy happens BEFORE any destructive step;
-//     a copy failure returns an isError with NOTHING destroyed and the store
+//     a copy failure aborts the reset with NOTHING destroyed and the store
 //     still open. Post-failure recovery (synchronous path): any real failure
 //     after close attempts a reopen of whatever remains (the old db is deleted
 //     LAST, so a mid-sequence failure leaves it intact and reopens it; the tree
@@ -180,11 +222,12 @@ inline void register_default_tools(
 //     ADMIN surface — hot-switches the TRACKED database: it copies another setr
 //     db file's state into the file the server currently tracks (existing tracked
 //     data is lost; the server keeps tracking the same file path — it does NOT
-//     start tracking a different file). setr_switch must NOT race the worker
-//     (the sole writer): the handler acquires tree_mutex_ and requires the
-//     worker to be idle (worker->is_idle() — queue empty AND not mid-drain);
-//     if the worker is busy it returns the isError "setr_switch: worker busy,
-//     retry later". The handler owns ALL boundary rejects as isError results:
+//     (the sole writer): the handler acquires the WRITER-ONLY mutation_mutex
+//     and requires the worker to be idle (worker->is_idle() — queue empty AND
+//     not mid-drain); if the worker is busy it returns the isError
+//     "setr_switch: worker busy, retry later". On success the handler
+//     republishes the tree snapshot so lock-free readers see the switched tree
+//     immediately. The handler owns ALL boundary rejects as isError results:
 //       - read-only store      -> "setr_switch requires a read-write store" (a
 //                                 read-only store stays read-only across reopen,
 //                                 so it can never be switched)
@@ -220,6 +263,7 @@ inline void register_default_tools(
 //     (runtime_error and friends -> isError via the dispatch allowlist).
 void register_dev_tools(setr::mcp::McpServer &server, setr::core::Tree &tree,
                         setr::store::SqliteTreeStore &store, setr::core::Calibration &calib,
-                        std::mutex &tree_mutex, MaintenanceWorker *worker = nullptr);
+                        std::mutex &mutation_mutex, MaintenanceWorker *worker = nullptr,
+                        std::atomic<std::shared_ptr<const setr::core::Tree>> *snapshot = nullptr);
 
 }  // namespace setr::app

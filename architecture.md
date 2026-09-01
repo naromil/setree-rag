@@ -1,7 +1,7 @@
 # SETree — Architecture
 
 **Product:** SETree (Selective Expansion Tree). **Code slug:** `setr`.
-**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0023 (decision records).
+**Companion docs:** CONTEXT.md (glossary), docs/adr/0001–0024 (decision records).
 
 ## 1. Overview
 
@@ -22,8 +22,9 @@ SETree is a retrieval algorithm for LLMs that organizes a user knowledge base in
                       ┌─────────────────────────────────────────────┐
    server process     │  mutation path: server thread enqueues      │
    (single process)  │  insert/build/reset → worker drain_once      │
-   ─────────────────► │  applies mutations (sole writer; reads      │
-                      │  serialized by mutex) → incremental_rebuild │
+   ─────────────────► │  applies mutations (sole writer; readers    │
+                      │  serve the published const snapshot,        │
+                      │  lock-free) → incremental_rebuild           │
                       │  (level-0 clean skip by exact member-id     │
                       │  comparison; else per-level dirty loop —    │
                       │  G1 kNN patch at every dirty level,         │
@@ -90,7 +91,7 @@ Maintenance is the **incremental HIT-oracle rebuild** (ADR-0023, supersedes ADR-
 
 **Query path (per prompt):** embed prompt once (~10ms) → pop children from a global best-first heap by per-child capability (least-capable-parent-first), selecting each and pushing its children → carry-compact → stop on budget or the optional quality floor → TreeCover → `assemble_context` → context string to the host. Total: P50 ≤ 100ms, P99 ≤ 1000ms.
 
-**Maintenance path (single process, in-process worker — ADR-0023, supersedes ADR-0021):** the server thread **enqueues** each mutation (`enqueue_insert` / `enqueue_build` / `enqueue_reset`) and never mutates the tree directly; the **in-process worker thread is the sole writer** — on each cycle it polls the store version, reloads `Tree` + `PerLevelHierarchyState`, applies the mutations, and persists atomically. The worker's drain loop **fully clears the queue, then runs one maintenance pass, repeating until empty** (`drain_once`: apply the whole queue, then one pass if an LLM is configured and an insert or a build was applied, or a pass was requested). Each pass: structural incremental rebuild (`incremental_rebuild` — level-0 clean skip by exact member-id comparison; else the per-level dirty loop with the G1 kNN patch at every dirty level, per-community `natural_subcluster` rerun with parent preservation, and early clean stop; an empty/unusable oracle delegates to the `cluster_hierarchy` full rebuild; the fidelity DP runs inside the rebuild and `subtree_depth` is set at parent creation) → `re_summarize_faithfulness_pass` (LLM-bound, faithfulness < threshold or unknown, default 60) → atomic `save_tree_with_hierarchy` (`PerLevelHierarchyState`). Historical component-rebuild `refresh_baselines`/`loss_baseline` leg is retired (ADR-0023).
+**Maintenance path (single process, in-process worker — ADR-0023, supersedes ADR-0021):** the server thread **enqueues** each mutation (`enqueue_insert` / `enqueue_build` / `enqueue_reset`) onto a lock-free MPSC queue and never mutates the tree directly; the **in-process worker thread is the sole writer** of the live tree. The worker's drain loop **pops the whole queue (reversed into FIFO), applies the mutations to the in-memory tree, then runs one maintenance pass, repeating until empty** (`drain_once`: apply the whole queue, then one pass if an LLM is configured and an insert or a build was applied, or a pass was requested). Each pass: structural incremental rebuild (`incremental_rebuild` — level-0 clean skip by exact member-id comparison; else the per-level dirty loop with the G1 kNN patch at every dirty level, per-community `natural_subcluster` rerun with parent preservation, and early clean stop; an empty/unusable oracle delegates to the `cluster_hierarchy` full rebuild; the fidelity DP runs inside the rebuild and `subtree_depth` is set at parent creation) → `re_summarize_faithfulness_pass` (LLM-bound, faithfulness < threshold or unknown, default 60) → atomic `save_tree_with_hierarchy` (`PerLevelHierarchyState`). Historical component-rebuild `refresh_baselines`/`loss_baseline` leg is retired (ADR-0023).
 
 ## 5. Calibration
 - **Auto (PerLevelHierarchyState — ADR-0023, supersedes `loss_baseline`):** `PerLevelHierarchyState` (per-Clustering-Level HIT oracle — per-level `member_ids`, `member_centroids` (≥ 1), `parent_ids`, `leiden_assignment`, final `community_assignment`, kNN adjacency, `height` — driving the per-level dirty test, G1 patching, and affected-community recomputation) persisted atomically with `save_tree_with_hierarchy` in SQLite (`nodes/edges/root/hierarchy_state`); `loss_baseline`/`fidelity_baseline`/`refresh_baselines`/`save_calibration_baselines` retired — capability is `β·per_level_loss` raw. An empty tree has no `PerLevelHierarchyState` — the store write is the atomic tree+oracle save.

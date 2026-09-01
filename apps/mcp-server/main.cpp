@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -6,6 +7,7 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -372,30 +374,31 @@ int main(int argc, char *argv[]) {
             llm_ref.emplace(*llm);
         }
 
-        // The in-process maintenance worker (host wiring, phase 1): the sole
-        // writer to the tree, running maintenance asynchronously after queued
-        // mutations. It is constructed and started here and wired into the tool
-        // registrations below (phase 3): the modification tools (trigger_maintain,
-        // insert, build, reset) enqueue and ack, and the worker applies them
-        // asynchronously. The worker and the tool handlers share `tree_mutex`
-        // guarding `tree` + `calib` (phase 2): the worker holds it for the whole
-        // drain, the handlers lock it briefly around their reads/writes. The
-        // worker takes epsilon and faithfulness_threshold and rebuilds
-        // MaintainOptions per drain from the current values. The LLM pointer is
-        // null when none is configured; in that case the worker applies mutations
-        // but never runs a pass.
-        std::mutex tree_mutex;
+        // asynchronously. `mutation_mutex` is the WRITER-ONLY lock: it excludes
+        // the worker's drain from the setr_switch handler and the no-worker test
+        // seams — readers NEVER take it, they serve `tree_snapshot` (an atomic
+        // shared_ptr to a const Tree) which the worker republishes at the end of
+        // every drain (including after reset/build) and setr_switch republishes
+        // after a swap. The worker takes epsilon and faithfulness_threshold and
+        // rebuilds MaintainOptions per drain from the current values. The LLM
+        // pointer is null when none is configured; in that case the worker applies
+        // mutations but never runs a pass.
+        std::mutex mutation_mutex;
+        std::atomic<std::shared_ptr<const core::Tree>> tree_snapshot{
+            std::make_shared<const core::Tree>()};
         app::MaintenanceWorker worker(tree, onnx_embedder, llm ? &*llm : nullptr, tree_store, calib,
                                       cfg.epsilon, cfg.faithfulness_threshold, cfg.max_concurrency,
-                                      tree_mutex, cfg.resolution, cfg.k_neighbors);
+                                      mutation_mutex, cfg.resolution, cfg.k_neighbors,
+                                      &tree_snapshot);
         worker.start();
 
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
-                                          cfg.default_budget, tree_mutex, cfg.epsilon,
+                                          cfg.default_budget, mutation_mutex, cfg.epsilon,
                                           cfg.faithfulness_threshold, cfg.max_concurrency,
-                                          cfg.resolution, cfg.k_neighbors, &worker);
-        setr::app::register_dev_tools(server, tree, tree_store, calib, tree_mutex, &worker);
+                                          cfg.resolution, cfg.k_neighbors, &worker, &tree_snapshot);
+        setr::app::register_dev_tools(server, tree, tree_store, calib, mutation_mutex, &worker,
+                                      &tree_snapshot);
         mcp::serve_stdio(server, std::cin, std::cout);
         worker.stop();  // EOF on stdin: stop and join the worker before exiting
         return EXIT_SUCCESS;

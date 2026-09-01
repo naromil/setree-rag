@@ -1,11 +1,11 @@
 #include "mcp_server_tools.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -17,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "archive_helpers.hpp"
 #include "maintenance_worker.hpp"
 #include "setr/core/context.hpp"
 #include "setr/core/query.hpp"
@@ -116,18 +117,6 @@ const nlohmann::json kSwitchInputSchema = {
 constexpr const char *kTargetLlmNotConfigured =
     "TargetLLM not configured — start server with --llm-base-url";
 
-// Canonical blank predicate — keep byte-identical across
-// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
-// apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
-bool is_blank(std::string_view text) {
-    for (const char c : text) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 // Node and leaf counts come from Tree's maintained counters (size(),
 // leaf_count()); the single pass over the arena only computes max_arity.
 struct ArenaTallies {
@@ -170,73 +159,6 @@ std::string describe_pass(const maintain::MaintainPassResult &pass) {
            ", reused_nodes=" + std::to_string(pass.reused_nodes);
 }
 
-// Thin wrapper over the store's canonical sidecar list (the ONE list in
-// setr/store/store_helpers.hpp). Kept for local readability — the suffixes
-// themselves live in store::kSidecarSuffixes.
-std::vector<std::filesystem::path> db_sidecars(const std::filesystem::path &db_path) {
-    return store::sidecar_paths(db_path);
-}
-
-// The shared reset/switch archive mechanism: validates `archive_path` against
-// every boundary guard and copies the current db to it. Returns nullopt on
-// success, or the full prefixed isError text on any refusal/failure. `tool`
-// names the calling tool ("reset" / "setr_switch") so reset's pinned texts stay
-// byte-identical while switch reuses the same guards. The copy happens BEFORE
-// any destructive step (failure atomicity): a refusal or copy failure leaves
-// the store open and untouched.
-std::optional<std::string> archive_current_db(const store::SqliteTreeStore &store,
-                                              const std::string &archive_path,
-                                              std::string_view tool) {
-    // Guard 1 — blank is a usage error (mirrors the `--config ""` strictness).
-    if (is_blank(archive_path)) {
-        return std::string(tool) + ": archive_path must not be blank";
-    }
-    // Guard 2 — the archive destination must not be (canonically) the db or any
-    // of its sidecars (the copy would clobber the live store). The db path is
-    // canonicalized once; the sidecars derive from that canonical form so every
-    // comparison shares a single resolution.
-    const std::filesystem::path canonical_db = std::filesystem::weakly_canonical(store.db_path());
-    const std::filesystem::path dest = std::filesystem::weakly_canonical(archive_path);
-    if (dest == canonical_db) {
-        return std::string(tool) + ": archive_path must not be the store db file";
-    }
-    for (const std::filesystem::path &sidecar : db_sidecars(canonical_db)) {
-        if (dest == std::filesystem::weakly_canonical(sidecar)) {
-            return std::string(tool) + ": archive_path must not be a store sidecar (" +
-                   sidecar.string() + ")";
-        }
-    }
-    // Guard 3 — no clobber: the archive destination must not exist.
-    if (std::filesystem::exists(dest)) {
-        return std::string(tool) + ": archive_path already exists — refusing to clobber";
-    }
-    // Guard 4 — archiving is only supported for rollback-journal dbs; a WAL-mode
-    // store's `-wal` file would carry uncheckpointed pages.
-    if (store.journal_mode() == "wal") {
-        return std::string(tool) + " supports rollback-journal dbs";
-    }
-    try {
-        std::filesystem::copy_file(store.db_path(), archive_path,
-                                   std::filesystem::copy_options::none);
-    } catch (const std::filesystem::filesystem_error &ex) {
-        return std::string(tool) + ": archive copy failed: " + std::string(ex.what());
-    }
-    return std::nullopt;
-}
-
-// The shared reset/switch read-only guard: a read-only store can never be reset
-// or switched (its connection stays read-only across reopen and its file must be
-// deleted/replaced). Returns nullopt for a writable store, or the full prefixed
-// isError text ("reset requires a read-write store" / "setr_switch requires a
-// read-write store").
-std::optional<std::string> require_read_write_store(const store::SqliteTreeStore &store,
-                                                    std::string_view tool) {
-    if (store.read_only()) {
-        return std::string(tool) + " requires a read-write store";
-    }
-    return std::nullopt;
-}
-
 // Thin wrapper over the store's canonical sidecar remover (the ONE destructive
 // sequence helper in setr/store/store_helpers.hpp).
 std::optional<std::string> remove_sidecars(store::SqliteTreeStore &store, std::string_view tool) {
@@ -269,9 +191,10 @@ void register_default_tools(
     mcp::McpServer &server, core::Tree &tree, const core::Embedder &embedder,
     core::TreeStore &store,
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
-    core::Calibration &calib, std::size_t default_budget, std::mutex &tree_mutex, float epsilon,
+    core::Calibration &calib, std::size_t default_budget, std::mutex &mutation_mutex, float epsilon,
     int faithfulness_threshold, std::size_t max_concurrency, float resolution,
-    std::size_t k_neighbors, MaintenanceWorker *worker) {
+    std::size_t k_neighbors, MaintenanceWorker *worker,
+    std::atomic<std::shared_ptr<const core::Tree>> *snapshot) {
     server.register_tool(
         "retrieve",
         "Retrieves context for a prompt from the knowledge tree. The `budget` (in "
@@ -279,8 +202,8 @@ void register_default_tools(
         "selected within the budget, so a smaller budget yields a more selective "
         "(smaller) context.",
         kRetrieveInputSchema,
-        [&tree, &embedder, &calib, &tree_mutex,
-         default_budget](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &calib, &mutation_mutex, default_budget, snapshot,
+         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Semantic checks ONLY (the dispatch layer already validated shape,
             // types, and required fields against the schema).
             const std::string prompt = arguments.at("prompt").get<std::string>();
@@ -313,10 +236,17 @@ void register_default_tools(
             }
 
             const core::TreeCover cut = [&] {
-                // The worker may be mid-drain (mutating tree/calib); lock the
-                // shared tree mutex around the read so retrieve serves a
-                // consistent tree + fresh medians.
-                std::lock_guard<std::mutex> lock(tree_mutex);
+                if (worker != nullptr && snapshot != nullptr) {
+                    // Lock-free reader path: serve the worker's latest published
+                    // snapshot (a const copy) — readers never block on a
+                    // mid-drain tree.
+                    const std::shared_ptr<const core::Tree> snap = snapshot->load();
+                    return core::retrieve(*snap, embedder, calib, prompt, budget);
+                }
+                // No-worker test seam: mutation_mutex is the WRITER-only lock —
+                // a reader takes it briefly around the live tree (the drain
+                // holds it for its whole run).
+                std::lock_guard<std::mutex> lock(mutation_mutex);
                 return core::retrieve(tree, embedder, calib, prompt, budget);
             }();
             const std::string context = core::assemble_context(cut, budget);
@@ -358,32 +288,18 @@ void register_default_tools(
     server.register_tool(
         "insert", "Inserts a single atomic assertion into the knowledge tree as a new leaf.",
         kInsertInputSchema,
-        [&tree, &embedder, &store, &calib, &tree_mutex,
+        [&tree, &embedder, &store, &mutation_mutex,
          worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
             const std::string assertion = arguments.at("assertion").get<std::string>();
             if (is_blank(assertion)) {
                 return mcp::McpToolResult{"insert: assertion must not be blank",
                                           /*is_error=*/true};
             }
-            // Leaf-root guard, checked under tree_mutex_ (best-effort — the
-            // worker re-checks at apply time). A leaf root (the single-leaf build
-            // shape) is a malformed maintenance tree: insert_leaf would throw a
-            // raw logic_error at the descent. Shield the client with a friendly
-            // refusal instead.
-            {
-                std::lock_guard<std::mutex> lock(tree_mutex);
-                if (!tree.empty()) {
-                    const core::Node &root_node = tree.node(tree.root());
-                    if (root_node.is_leaf) {
-                        return mcp::McpToolResult{
-                            "insert: tree root is a leaf (id=" + std::to_string(root_node.id) +
-                                ") — cannot insert below a leaf root (single-leaf build)",
-                            /*is_error=*/true};
-                    }
-                }
-            }
             // With a worker wired (phase 3), enqueue the leaf insertion and ack
-            // immediately; the worker applies it (and runs a maintenance pass)
+            // immediately — the worker path NEVER takes a lock. A legacy
+            // leaf-root tree is wrapped into an internal frame by insert_leaf at
+            // apply time (ADR-0024), so there is no refusal to pre-check; the
+            // worker applies the insert (and runs a maintenance pass)
             // asynchronously with hierarchy persistence (baseline reload retired
             // per ADR-0023).
             if (worker != nullptr) {
@@ -391,9 +307,10 @@ void register_default_tools(
                 return mcp::McpToolResult{"insert queued", /*is_error=*/false};
             }
             // Synchronous fallback (no worker — the test seam): deterministic,
-            // no-LLM insertion; persists hierarchy atomically inside
-            // (baseline reload retired per ADR-0023).
-            std::lock_guard<std::mutex> lock(tree_mutex);
+            // no-LLM insertion under the writer-only mutation_mutex; persists
+            // hierarchy atomically inside (baseline reload retired per
+            // ADR-0023).
+            std::lock_guard<std::mutex> lock(mutation_mutex);
             const maintain::InsertResult result =
                 maintain::insert_leaf(tree, embedder, store, assertion);
             return mcp::McpToolResult{"inserted: id=" + std::to_string(result.new_node) +
@@ -404,24 +321,33 @@ void register_default_tools(
     server.register_tool(
         "build", "Builds a fresh knowledge tree from atomic assertions (only into an empty store).",
         kBuildInputSchema,
-        [&tree, &embedder, &store, &llm, &calib, &tree_mutex, epsilon, max_concurrency, resolution,
-         k_neighbors, worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &embedder, &store, &llm, &mutation_mutex, epsilon, max_concurrency, resolution,
+         k_neighbors, worker, snapshot](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
             // Target LLM for summarization (the 1-assertion shape build_tree could
             // serve without it is closed by the size guard below, not this gate).
             if (!llm.has_value()) {
                 return mcp::McpToolResult{kTargetLlmNotConfigured, /*is_error=*/true};
             }
-            // Guard 2 — build replaces an empty store only. Checked under
-            // tree_mutex_ (best-effort — the worker re-checks at apply time).
+            // Guard 2 — build replaces an empty store only. With a worker wired,
+            // the guard reads the published snapshot (lock-free — the worker
+            // re-checks at apply time); without a worker (test seam) it reads the
+            // live tree under the writer-only mutation_mutex.
+            std::size_t occupied_nodes = 0;
             {
-                std::lock_guard<std::mutex> lock(tree_mutex);
-                if (!tree.empty()) {
-                    return mcp::McpToolResult{"build: tree is not empty (" +
-                                                  std::to_string(tally_arena(tree).nodes) +
-                                                  " nodes) — build only replaces an empty store",
-                                              /*is_error=*/true};
+                if (worker != nullptr && snapshot != nullptr) {
+                    const std::shared_ptr<const core::Tree> snap = snapshot->load();
+                    occupied_nodes = snap->empty() ? 0 : tally_arena(*snap).nodes;
+                } else {
+                    std::lock_guard<std::mutex> lock(mutation_mutex);
+                    occupied_nodes = tree.empty() ? 0 : tally_arena(tree).nodes;
                 }
+            }
+            if (occupied_nodes > 0) {
+                return mcp::McpToolResult{"build: tree is not empty (" +
+                                              std::to_string(occupied_nodes) +
+                                              " nodes) — build only replaces an empty store",
+                                          /*is_error=*/true};
             }
             // Guard 3 — dispatch checks required-presence and top-level types only;
             // the schema's minItems: 1 is advisory (same as retrieve's budget minimum).
@@ -470,7 +396,7 @@ void register_default_tools(
 
             // Synchronous fallback (no worker — the test seam): build here and
             // report the summary, exactly as before phase 3.
-            std::lock_guard<std::mutex> lock(tree_mutex);
+            std::lock_guard<std::mutex> lock(mutation_mutex);
             std::vector<maintain::LeafInput> leaves;
             leaves.reserve(assertions.size());
             for (const auto &item : assertions) {
@@ -506,10 +432,28 @@ void register_default_tools(
 
     server.register_tool(
         "stats", "Reports structural statistics for the knowledge tree.", kStatsInputSchema,
-        [&tree, &tree_mutex](const nlohmann::json &) -> mcp::McpToolResult {
-            // The worker may be mid-drain (mutating tree); lock the shared tree
-            // mutex around the read so stats reports a consistent tree.
-            std::lock_guard<std::mutex> lock(tree_mutex);
+        [&tree, &mutation_mutex, snapshot, worker](const nlohmann::json &) -> mcp::McpToolResult {
+            if (worker != nullptr && snapshot != nullptr) {
+                // Lock-free reader path: tally the latest published snapshot.
+                const std::shared_ptr<const core::Tree> snap = snapshot->load();
+                if (snap->empty()) {
+                    return mcp::McpToolResult{"empty tree: 0 nodes", /*is_error=*/false};
+                }
+                const core::Node &root_node = snap->node(snap->root());
+                const ArenaTallies tallies = tally_arena(*snap);
+                return mcp::McpToolResult{
+                    "stats: nodes=" + std::to_string(tallies.nodes) +
+                        " leaves=" + std::to_string(tallies.leaves) +
+                        " internal=" + std::to_string(tallies.nodes - tallies.leaves) +
+                        " root=" + std::to_string(root_node.id) + " depth=" +
+                        std::to_string(root_node.subtree_depth) + " root_text=" + root_node.text +
+                        " max_arity=" + std::to_string(tallies.max_arity),
+                    /*is_error=*/false};
+            }
+            // No-worker test seam: mutation_mutex is the WRITER-only lock — a
+            // reader takes it briefly around the live tree (the drain holds it
+            // for its whole run).
+            std::lock_guard<std::mutex> lock(mutation_mutex);
             if (tree.empty()) {
                 return mcp::McpToolResult{"empty tree: 0 nodes", /*is_error=*/false};
             }
@@ -527,25 +471,52 @@ void register_default_tools(
 }
 
 void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteTreeStore &store,
-                        core::Calibration &calib, std::mutex &tree_mutex,
-                        MaintenanceWorker *worker) {
+                        // calib is a legacy wiring parameter: neither dev tool uses it
+                        // (baseline reload retired per ADR-0023).
+                        [[maybe_unused]] core::Calibration &calib, std::mutex &mutation_mutex,
+                        MaintenanceWorker *worker,
+                        std::atomic<std::shared_ptr<const core::Tree>> *snapshot) {
     server.register_tool(
         "reset",
         "Resets the knowledge tree: optionally archives the db, then deletes it and "
         "starts a fresh empty store.",
         kResetInputSchema,
-        [&tree, &store, &calib, &tree_mutex,
+        [&tree, &store, &mutation_mutex,
          worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
+            // With a worker wired, the handler performs ONLY the filesystem-safe
+            // argument checks (blank, canonical self/sidecar, exists) and
+            // enqueues; the worker runs the db-dependent guards (read-only
+            // store, WAL journal mode), the archive copy, and the destructive
+            // sequence at apply time (db access must never race the worker's
+            // connection), so those rejections surface ASYNCHRONOUSLY in the
+            // worker log and the client ack is "reset queued".
+            if (worker != nullptr) {
+                std::optional<std::string> archive;
+                const auto archive_it = arguments.find("archive_path");
+                if (archive_it != arguments.end()) {
+                    const std::string archive_path = archive_it->get<std::string>();
+                    if (const std::optional<std::string> error =
+                            validate_archive_destination(store, archive_path, "reset")) {
+                        return mcp::McpToolResult{*error, /*is_error=*/true};
+                    }
+                    archive = archive_path;
+                }
+                worker->enqueue_reset(std::move(archive));
+                return mcp::McpToolResult{"reset queued", /*is_error=*/false};
+            }
+
+            // No-worker synchronous seam (test): the whole reset here, unchanged.
             // Guard 1 — a read-only store can never be reset: its connection
             // stays read-only across reopen and its file must be deleted.
             if (const std::optional<std::string> error = require_read_write_store(store, "reset")) {
                 return mcp::McpToolResult{*error, /*is_error=*/true};
             }
 
-            // Hold the shared tree mutex for the whole handler: the archive copy
-            // reads the live db file, which the worker (the sole writer) mutates
-            // during a drain — locking prevents a torn archive copy.
-            std::lock_guard<std::mutex> lock(tree_mutex);
+            // Hold the writer-only mutation_mutex for the whole handler: the
+            // archive copy reads the live db file, which the worker (the sole
+            // writer) mutates during a drain — locking prevents a torn archive
+            // copy.
+            std::lock_guard<std::mutex> lock(mutation_mutex);
 
             // archive_path is optional; when present it must pass every boundary
             // guard of the shared archive helper (which also performs the copy).
@@ -562,21 +533,12 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                 archive = archive_path;
             }
 
-            // With a worker wired (phase 3), enqueue the reset and ack immediately;
-            // the worker performs the destructive sequence asynchronously. NOTE:
-            // the pre-reset snapshot tallies the synchronous path reported are
-            // LOST in the async model — the worker logs instead.
-            if (worker != nullptr) {
-                worker->enqueue_reset();
-                return mcp::McpToolResult{"reset queued", /*is_error=*/false};
-            }
-
             // Synchronous fallback (no worker — the test seam): perform the whole
             // reset here, exactly as before phase 3.
 
             // Snapshot the pre-reset arena BEFORE any mutation so the result text
             // reports what was cleared (nodes/leaves/root).
-            const ArenaSnapshot snapshot = snapshot_arena(tree);
+            const ArenaSnapshot arena_snapshot = snapshot_arena(tree);
             const bool was_empty = tree.empty();
 
             // Destructive sequence: close, then remove the sidecars FIRST and the
@@ -610,9 +572,9 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
             }
 
             std::string result = "reset complete: tree cleared (was nodes=" +
-                                 std::to_string(snapshot.tallies.nodes) +
-                                 " leaves=" + std::to_string(snapshot.tallies.leaves) +
-                                 " root=" + snapshot.root_text + ")";
+                                 std::to_string(arena_snapshot.tallies.nodes) +
+                                 " leaves=" + std::to_string(arena_snapshot.tallies.leaves) +
+                                 " root=" + arena_snapshot.root_text + ")";
             if (archive.has_value()) {
                 result += " archived=" + *archive;
             }
@@ -626,8 +588,8 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
         "the file this server tracks (existing tracked data is lost; the server keeps "
         "tracking the same file path).",
         kSwitchInputSchema,
-        [&tree, &store, &calib, &tree_mutex,
-         worker](const nlohmann::json &arguments) -> mcp::McpToolResult {
+        [&tree, &store, &mutation_mutex, worker,
+         snapshot](const nlohmann::json &arguments) -> mcp::McpToolResult {
             // Guard 1 — a read-only store can never be switched: its connection
             // stays read-only across reopen and its file must be replaced.
             if (const std::optional<std::string> error =
@@ -690,13 +652,13 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
             }
 
             // setr_switch must NOT race the worker (the sole writer to the tree):
-            // acquire the shared tree mutex for the whole switch and require the
-            // worker to be idle (queue empty AND not mid-drain). Acquiring
-            // tree_mutex_ already blocks until any in-flight drain completes; the
-            // is_idle() check additionally refuses a switch while mutations are
-            // queued but not yet drained. If the worker is busy, fail loudly and
-            // let the client retry.
-            std::lock_guard<std::mutex> lock(tree_mutex);
+            // acquire the WRITER-ONLY mutation_mutex for the whole switch and
+            // require the worker to be idle (queue empty AND not mid-drain).
+            // Acquiring mutation_mutex_ already blocks until any in-flight drain
+            // completes; the is_idle() check additionally refuses a switch while
+            // mutations are queued but not yet drained. If the worker is busy,
+            // fail loudly and let the client retry.
+            std::lock_guard<std::mutex> lock(mutation_mutex);
             if (worker != nullptr && !worker->is_idle()) {
                 return mcp::McpToolResult{"setr_switch: worker busy, retry later",
                                           /*is_error=*/true};
@@ -734,7 +696,7 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
 
             // Snapshot the pre-switch tallies BEFORE any mutation so the result
             // text reports what was replaced.
-            const ArenaSnapshot snapshot = snapshot_arena(tree);
+            const ArenaSnapshot arena_snapshot = snapshot_arena(tree);
 
             // Copy the source to a temp sibling of the tracked db, then rename it
             // over the tracked db (atomic on POSIX). overwrite_existing makes a
@@ -813,6 +775,12 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
                 // HierarchyState is private — reload via worker; logs on failure.
                 worker->reload_hierarchy();
             }
+            // Republish the snapshot so lock-free readers see the switched tree
+            // immediately (the switch is the one writer-side mutation that runs
+            // outside drain_once; still under the writer-only mutation_mutex).
+            if (worker != nullptr && snapshot != nullptr) {
+                snapshot->store(std::make_shared<const core::Tree>(tree));
+            }
 
             if (tree.empty()) {
                 return mcp::McpToolResult{
@@ -822,9 +790,9 @@ void register_dev_tools(mcp::McpServer &server, core::Tree &tree, store::SqliteT
 
             const ArenaTallies source_tallies = tally_arena(tree);
             std::string result = "setr_switch complete: tree switched (was nodes=" +
-                                 std::to_string(snapshot.tallies.nodes) +
-                                 " leaves=" + std::to_string(snapshot.tallies.leaves) +
-                                 " root=" + snapshot.root_text + ") source=" + source_path +
+                                 std::to_string(arena_snapshot.tallies.nodes) +
+                                 " leaves=" + std::to_string(arena_snapshot.tallies.leaves) +
+                                 " root=" + arena_snapshot.root_text + ") source=" + source_path +
                                  " now nodes=" + std::to_string(source_tallies.nodes) +
                                  " leaves=" + std::to_string(source_tallies.leaves) +
                                  " root=" + std::to_string(tree.root());
