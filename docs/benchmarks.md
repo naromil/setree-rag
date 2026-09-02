@@ -164,3 +164,45 @@ Historical smoke sanity check (pre-Release, existing Debug build; synthetic `--g
 | 200 | 4.65 | 628.6 | 18.86 | 32.11 | PASS |
 
 Full rows, verbatim: `100,0.725721,2.14114,3.48199,120.414,529.562,124,100,24,3,7,24,9.50368,8.99599,17.248,10.3724,15.1633,36.7188,19.876,9418.7` and `200,1.85979,4.65461,7.1074,63.3047,628.641,247,200,47,3,7,47,8.12753,9.54276,21.4591,10.3971,18.8575,32.1103,18.5246,17229`.
+
+
+## LoCoMo QA benchmark (route-1 harness)
+
+`scripts/locomo/` runs the official LoCoMo QA benchmark (Maharana et al., ACL 2024 —
+10 long multi-session conversations, 1,986 QA pairs) against the **MCP server** instead
+of a bespoke retriever: one setr tree per conversation (dialog turns as assertions,
+`setr_build`), retrieval via `setr_retrieve`, answer generation via any
+OpenAI-compatible endpoint, scored with the official `task_eval` metrics.
+
+```sh
+./scripts/fetch_locomo.sh              # corpus/locomo/locomo10.json (pinned sha256)
+python3 scripts/locomo/convert.py      # per-conversation assertions/turns/qa inputs
+cmake --build build                    # build/apps/mcp-server/setr-mcp-server
+scripts/locomo/run_locomo.py --llm-base-url <url> --llm-model <name> [--gen]
+```
+
+- **Retrieval per token budget** (default sweep 256–4096): `hit@budget` (gold
+  evidence turn retrieved), official evidence recall (`|evidence ∩ retrieved| /
+  |evidence|`), official `has_answer` recall (gold answer's token sequence in the
+  context). The setr surface returns budget-bounded context, not a ranked top-k,
+  so the official R@K is approximated by the budget curve.
+- **Generation (`--gen`)**: the official gpt-utils prompts verbatim; F1 (Porter-
+  stemmed, category-1 multi-answer split, category-3 ';'-truncated) and the
+  category-5 refusal rule. EM is a bonus (the official pipeline reports F1 only).
+- **Category integers are the dataset encoding**: 1=multi-hop, 2=single-hop,
+  3=temporal, 4=open-domain, 5=adversarial (verified against the data: 95% of
+  category-1 evidence spans multiple sessions; matches `task_eval`'s treatment).
+- **Zero Python dependencies**: nltk's PorterStemmer is vendored (Apache-2.0,
+  verified 0/23,531 mismatches against the official NLTK test vectors); `regex`
+  used when importable, `re` fallback otherwise.
+- **Caveats**: build needs a real LLM (like e2e); keep `--max-concurrency` low
+  for throttled endpoints; `--no-build --db <tree.db>` reuses an existing tree;
+  per-QA generation errors are recorded in the output rows, not fatal.
+- **Output**: `bench-out/locomo/<run>/` — per-conversation rows, `summary.json`
+  (per-budget × per-category aggregates), `server.log`.
+
+A server defect found while building the harness: readers served an EMPTY tree
+after a restart on a non-empty db (the published snapshot was initialized empty
+and only republished after the first mutation drain). Fixed in
+`apps/mcp-server/main.cpp` — the loaded tree is now published as the initial
+snapshot.

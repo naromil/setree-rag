@@ -20,7 +20,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
 ## Maintainability
 
-- Before writing code, the agent must output a 2-sentence summary proving it read the relevant existing code and/or documentation and explaining how the modification will be implemented in order to preserve long-term maintainability (e.g. how to achieve loose coupling and/or how to avoid DRY issues).
+- Before writing code, the agent must output a 2-sentence summary proving it read the relevant existing code and/or documentation and explaining how the modification will be implemented so that long-term maintainability will not be harmed (e.g. how to stay loosely coupled and/or how to reuse existing infrastructure).
 - Before writing docs or code comments, the agent must focus on language clarity and effectiveness. They should be focused on the whole subject, not just the new recent modification, and only include necessary info. They should only refer to other texts by their names and don't try to explain them again.
 
 ## Structure

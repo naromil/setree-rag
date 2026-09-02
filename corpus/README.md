@@ -30,6 +30,14 @@ Extraction (subdir-agnostic):
 
 Output: `corpus/eng_news_2025_100K/sentences.txt` (one sentence per line).
 
+## LoCoMo benchmark dataset
+
+`corpus/locomo/locomo10.json` — the official LoCoMo QA benchmark dataset
+(Maharana et al., ACL 2024, Snap Research; MIT license): 10 long multi-session
+conversations with QA annotations. Fetched by `scripts/locomo/fetch_locomo.sh`
+(pinned sha256); converted to per-conversation setr inputs by
+`scripts/locomo/convert.py` (see docs/benchmarks.md).
+
 ## Fallback (not yet implemented)
 
 Tatoeba CC0 export: https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences_CC0.tsv.bz2
