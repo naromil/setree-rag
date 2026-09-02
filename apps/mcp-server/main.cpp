@@ -391,6 +391,11 @@ int main(int argc, char *argv[]) {
                                       mutation_mutex, cfg.resolution, cfg.k_neighbors,
                                       &tree_snapshot);
         worker.start();
+        // Publish the tree loaded from the store (or the empty arena on a fresh
+        // db) as the INITIAL snapshot: readers serve the snapshot lock-free, so
+        // without this a restart on a non-empty db serves an empty tree until
+        // the first mutation drain republishes.
+        tree_snapshot.store(std::make_shared<const core::Tree>(tree));
 
         mcp::McpServer server(mcp::McpServerInfo{"setr-mcp-server", SETR_VERSION});
         setr::app::register_default_tools(server, tree, onnx_embedder, tree_store, llm_ref, calib,
