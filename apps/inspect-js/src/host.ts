@@ -1,0 +1,345 @@
+// Loopback HTTP host for setr-inspect-js (Bun port of apps/inspect/host.cpp).
+//
+// Serves the static single-page UI from public/ at GET / and the JSON
+// inspection API consumed by that page. Binds 127.0.0.1 ONLY via
+// Bun.serve({ hostname: "127.0.0.1", ... }) — never 0.0.0.0.
+//
+// All tree content comes from the core-owned modules: Inspection snapshots
+// via loadInspection/loadTree, ranking via topIndices, text truncation via
+// truncateText, and node/dump JSON shapes via formatJson (./inspect.ts,
+// ./store.ts). This file owns only the HTTP layer: routing, query parsing,
+// status codes, and the flat-row projection for /api/flat and /api/top.
+//
+// Route contract (exact parity with HostServer::dispatch in host.cpp):
+//   GET  /                        -> index.html (text/html)
+//   GET  /app.js                   -> public/app.js (extracted page script)
+//   GET  /styles.css               -> public/styles.css (extracted page styles)
+//   GET  /api/stats                -> {node_count, leaf_count, internal_count,
+//                                      max_depth, max_arity, root_id, warnings}
+//   GET  /api/root                 -> {node} (null when the store is empty)
+//   GET  /api/node/<id>            -> {node} (?full=1 adds own_embedding)
+//   GET  /api/node/<id>/children   -> {node_id, children[]}
+//   GET  /api/flat                 -> {truncate, rows[]} (?truncate=N, default 60)
+//   GET  /api/top                  -> {by, n, truncate, rows[]}
+//                                      (?by=loss|fidelity|faithfulness, ?n>=1)
+//   GET  /api/json                 -> format_json dump (?full=1|0|absent)
+//   POST /api/reload               -> re-reads the DB via reload(); {ok:true}
+// Anything else (unknown paths, POST elsewhere, DELETE/PUT/...) is 404 with
+// {"error":"not found"} — host.cpp defines no 405. Bad params are 400 with
+// the same messages as host.cpp; a throwing reload keeps the old snapshot
+// and answers 500.
+//
+// Intentional simplifications vs host.cpp (documented):
+// - No kMaxConnections 503 cap: Bun.serve multiplexes connections on its own
+//   event loop instead of the C++ thread-per-connection model, so the hard
+//   cap has no meaningful analogue. Overload surfaces as OS-level backpressure.
+// - No malformed-request 400 path: HTTP parsing is Bun's job; an unparsable
+//   request never reaches the fetch handler.
+// - Snapshot swap is a plain reassignment: JS runs the handler and the reload
+//   on one thread, so a reload can never tear a request mid-handler (the C++
+//   mutex exists for its handler threads; there are none here).
+// - Query parsing takes the first occurrence of each name like query_value()
+//   and ignores unknown params; unlike host.cpp it percent-decodes names and
+//   values (URLSearchParams semantics) — equivalent for every value this API
+//   accepts (decimal ints, loss|fidelity|faithfulness, 0|1).
+// - Row/node payloads are re-serialized with JSON.stringify while /api/json
+//   serves the core formatJson string verbatim: whole-number doubles render
+//   without the C++ ".0" suffix on the row routes (same parsed value).
+
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+    formatJson,
+    nodeToJson,
+    topIndices,
+    truncateText,
+    type Inspection,
+    type TopBy,
+} from "./inspect.ts";
+
+/** Re-reads the DB into a fresh in-memory snapshot. Throws on store errors. */
+export type LoadInspection = () => Inspection;
+
+export interface HostOptions {
+    port: number;
+}
+
+export interface HostHandle {
+    /** The port actually bound (supports --port 0 for an ephemeral port). */
+    port: number;
+    url: string;
+    stop: () => void;
+    currentSnapshot: () => Inspection;
+}
+
+const kDefaultTruncate = 60;
+
+const kJsonHeaders = {
+    "content-type": "application/json; charset=utf-8",
+    "x-content-type-options": "nosniff",
+};
+
+function json(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), { status, headers: kJsonHeaders });
+}
+
+function error(status: number, message: string): Response {
+    return json(status, { error: message });
+}
+
+function notFound(): Response {
+    return error(404, "not found");
+}
+
+// Canonical decimal size parser mirroring parse_uint (host.cpp): rejects
+// empty text, leading +/- signs, trailing garbage, overflow, and values
+// below min_value.
+export function parseUint(text: string, minValue: number): number | null {
+    if (text.length === 0 || text[0] === "-" || text[0] === "+") return null;
+    if (!/^[0-9]+$/.test(text)) return null;
+    const value = Number(text);
+    if (!Number.isSafeInteger(value) || value < minValue) return null;
+    return value;
+}
+
+function firstQuery(rawQuery: string, name: string): string | null {
+    if (rawQuery.length === 0) return null;
+    for (const pair of rawQuery.split("&")) {
+        if (pair.length === 0) continue;
+        const eq = pair.indexOf("=");
+        const key = eq === -1 ? pair : pair.slice(0, eq);
+        let decodedKey: string;
+        try {
+            decodedKey = decodeURIComponent(key.replace(/\+/g, " "));
+        } catch {
+            decodedKey = key;
+        }
+        if (decodedKey !== name) continue;
+        const raw = eq === -1 ? "" : pair.slice(eq + 1);
+        try {
+            return decodeURIComponent(raw.replace(/\+/g, " "));
+        } catch {
+            return raw;
+        }
+    }
+    return null;
+}
+
+function loadPublicAssets(publicDir: string): { html: string; js: string; css: string } {
+    return {
+        html: readFileSync(join(publicDir, "index.html"), "utf8"),
+        js: readFileSync(join(publicDir, "app.js"), "utf8"),
+        css: readFileSync(join(publicDir, "styles.css"), "utf8"),
+    };
+}
+
+// The node object for one id through the core nodeToJson seam — the same
+// fields the CLI renders, so the server and the CLI cannot drift apart.
+function nodeObject(ins: Inspection, id: number, fullVectors: boolean): Record<string, unknown> {
+    const found = ins.nodes.find((info) => info.id === id);
+    if (found === undefined) {
+        throw new Error(`unknown node id ${id}`);
+    }
+    return nodeToJson(found, fullVectors);
+}
+
+// One flat row in the host.cpp row_json shape, projected from the core
+// NodeInfo with the core truncator. Keys are sorted like nodeToJson so the
+// re-serialized row bytes match the C++ key order as closely as node routes.
+function rowObject(
+    info: Inspection["nodes"][number],
+    truncate: number,
+): Record<string, unknown> {
+    const row: Record<string, unknown> = {
+        id: info.id,
+        type: info.isLeaf ? "leaf" : "internal",
+        loss: info.loss,
+        fidelity_norm: info.fidelityNorm,
+        faithfulness: info.faithfulness,
+        depth: info.depth,
+        arity: info.arity,
+        text: truncateText(info.text, truncate),
+    };
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(row).sort()) {
+        sorted[key] = row[key];
+    }
+    return sorted;
+}
+
+/** Starts the loopback host. Throws on bind failure, naming the port. */
+export function startHostServer(
+    initial: Inspection,
+    opts: HostOptions,
+    reload: LoadInspection,
+    publicDir = join(import.meta.dir, "..", "public"),
+): HostHandle {
+    let current = initial;
+    const assets = loadPublicAssets(publicDir);
+
+    function routeNode(idText: string, childrenRoute: boolean, rawQuery: string): Response {
+        const id = parseUint(idText, 0);
+        if (id === null) return error(400, `invalid node id ${idText}`);
+        const found = current.nodes.find((info) => info.id === id);
+        if (found === undefined) return error(404, `unknown node id ${id}`);
+        if (childrenRoute) {
+            // Node objects for every child through the same formatJson seam
+            // (no full vectors on children — own_embedding only via full=1).
+            // One id→node map per request so fanout stays O(n), not O(n²).
+            const byId = new Map(current.nodes.map((info) => [info.id, info] as const));
+            const children = found.childIds.map((childId) => {
+                const child = byId.get(childId);
+                if (child === undefined) throw new Error(`unknown node id ${childId}`);
+                return nodeToJson(child, false);
+            });
+            return json(200, { node_id: id, children });
+        }
+        const full = firstQuery(rawQuery, "full");
+        // No full vectors on the plain node route unless ?full=1 — matches
+        // route_node (only "1" opts in; anything else behaves as absent).
+        return json(200, { node: nodeObject(current, id, full === "1") });
+    }
+
+    function routeFlat(rawQuery: string): Response {
+        const truncateValue = firstQuery(rawQuery, "truncate");
+        let truncate = kDefaultTruncate;
+        if (truncateValue !== null) {
+            const parsed = parseUint(truncateValue, 0);
+            if (parsed === null) return error(400, "invalid truncate value");
+            truncate = parsed;
+        }
+        return json(200, { truncate, rows: current.nodes.map((info) => rowObject(info, truncate)) });
+    }
+
+    function routeTop(rawQuery: string): Response {
+        const byValue = firstQuery(rawQuery, "by");
+        if (byValue !== "loss" && byValue !== "fidelity" && byValue !== "faithfulness") {
+            return error(400, "invalid by value");
+        }
+        const by: TopBy = byValue;
+        const nValue = firstQuery(rawQuery, "n");
+        if (nValue === null) return error(400, "invalid n value");
+        const n = parseUint(nValue, 1);
+        if (n === null) return error(400, "invalid n value");
+        const truncateValue = firstQuery(rawQuery, "truncate");
+        let truncate = kDefaultTruncate;
+        if (truncateValue !== null) {
+            const parsed = parseUint(truncateValue, 0);
+            if (parsed === null) return error(400, "invalid truncate value");
+            truncate = parsed;
+        }
+        const rows = topIndices(current, by, n).map((index) => rowObject(current.nodes[index]!, truncate));
+        return json(200, { by: byValue, n, truncate, rows });
+    }
+
+    function routeJsonDump(rawQuery: string): Response {
+        const fullValue = firstQuery(rawQuery, "full");
+        let fullVectors = false;
+        if (fullValue !== null) {
+            if (fullValue === "1") fullVectors = true;
+            else if (fullValue !== "0") return error(400, "invalid full value");
+        }
+        // Byte-identical to the CLI's --json output: the same seam, same dump.
+        return new Response(formatJson(current, fullVectors, undefined), {
+            status: 200,
+            headers: kJsonHeaders,
+        });
+    }
+
+    let server: ReturnType<typeof Bun.serve>;
+    try {
+        server = Bun.serve({
+            hostname: "127.0.0.1",
+            port: opts.port,
+            fetch(req) {
+                try {
+                    const url = new URL(req.url);
+                    const path = url.pathname;
+                    const rawQuery = url.search.length > 0 ? url.search.slice(1) : "";
+                    if (req.method === "POST") {
+                        if (path === "/api/reload") {
+                            try {
+                                current = reload();
+                            } catch (e) {
+                                // The old snapshot is kept: the swap never ran.
+                                return error(500, e instanceof Error ? e.message : "internal error");
+                            }
+                            return json(200, { ok: true });
+                        }
+                        return notFound();
+                    }
+                    if (req.method !== "GET") return notFound();
+                    if (path === "/") {
+                        return new Response(assets.html, {
+                            status: 200,
+                            headers: {
+                                "content-type": "text/html; charset=utf-8",
+                                "x-content-type-options": "nosniff",
+                            },
+                        });
+                    }
+                    if (path === "/app.js") {
+                        return new Response(assets.js, {
+                            status: 200,
+                            headers: {
+                                "content-type": "text/javascript; charset=utf-8",
+                                "x-content-type-options": "nosniff",
+                            },
+                        });
+                    }
+                    if (path === "/styles.css") {
+                        return new Response(assets.css, {
+                            status: 200,
+                            headers: {
+                                "content-type": "text/css; charset=utf-8",
+                                "x-content-type-options": "nosniff",
+                            },
+                        });
+                    }
+                    if (path === "/api/stats") {
+                        return json(200, {
+                            node_count: current.nodeCount,
+                            leaf_count: current.leafCount,
+                            internal_count: current.internalCount,
+                            max_depth: current.maxDepth,
+                            max_arity: current.maxArity,
+                            root_id: current.rootId,
+                            warnings: [...current.warnings],
+                        });
+                    }
+                    if (path === "/api/root") {
+                        const root = current.nodes.find((info) => info.id === current.rootId);
+                        return json(200, {
+                            node: current.nodeCount === 0 || root === undefined ? null : nodeObject(current, root.id, false),
+                        });
+                    }
+                    if (path === "/api/flat") return routeFlat(rawQuery);
+                    if (path === "/api/top") return routeTop(rawQuery);
+                    if (path === "/api/json") return routeJsonDump(rawQuery);
+                    const nodePrefix = "/api/node/";
+                    if (path.startsWith(nodePrefix)) {
+                        let idText = path.slice(nodePrefix.length);
+                        const childrenSuffix = "/children";
+                        let childrenRoute = false;
+                        if (idText.endsWith(childrenSuffix)) {
+                            childrenRoute = true;
+                            idText = idText.slice(0, -childrenSuffix.length);
+                        }
+                        return routeNode(idText, childrenRoute, rawQuery);
+                    }
+                    return notFound();
+                } catch (e) {
+                    return error(500, e instanceof Error ? e.message : "internal error");
+                }
+            },
+        });
+    } catch (e) {
+        throw new Error(`setr-inspect-js host: cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`);
+    }
+    return {
+        port: server.port ?? opts.port,
+        url: `http://127.0.0.1:${server.port}/`,
+        stop: () => server.stop(),
+        currentSnapshot: () => current,
+    };
+}

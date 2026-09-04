@@ -26,7 +26,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 ## Structure
 
 - `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
-- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies).
+- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies). `apps/inspect-js/` — Bun+TypeScript port of setr-inspect (read-only inspector + loopback host; gates are `bun test` and `bunx tsc --noEmit` from that dir).
 - `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/benchmarks.md, docs/future-work.md, docs/adr/0001–00xx (living docs — AI updates the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.

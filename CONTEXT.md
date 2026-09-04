@@ -4,7 +4,7 @@ SETree (short for Selective Expansion Tree) is a retrieval algorithm for LLMs th
 
 ## Code mapping
 
-The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed. In `apps/inspect`, the web host lives in `host.hpp`/`host.cpp` (loopback HTTP server + JSON API) and `web_page.hpp` (the embedded single-page UI, `kWebPage`), alongside the inspect seam `inspect.hpp`/`inspect.cpp`.
+The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed. In `apps/inspect`, the web host lives in `host.hpp`/`host.cpp` (loopback HTTP server + JSON API) and `web_page.hpp` (the embedded single-page UI, `kWebPage`), alongside the inspect seam `inspect.hpp`/`inspect.cpp`. `apps/inspect-js` is the Bun+TypeScript port of that app: `src/cli.ts`/`store.ts`/`inspect.ts` mirror the C++ parse/load/format seams with byte-identical output, and `src/host.ts`/`serve.ts` own the loopback host.
 
 ## Language
 

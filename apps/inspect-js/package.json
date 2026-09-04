@@ -6,11 +6,13 @@
   "description": "JS/TS rewrite of setr-inspect (read-only SQLite inspector + loopback host)",
   "scripts": {
     "start": "bun run src/index.ts",
+    "serve": "bun run src/serve.ts",
     "dev": "bun --hot run src/index.ts",
     "check": "bunx tsc --noEmit",
     "test": "bun test"
   },
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "1.4.0",
+    "typescript": "5.9.3"
   }
 }
