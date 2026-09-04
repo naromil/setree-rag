@@ -26,7 +26,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 ## Structure
 
 - `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
-- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies). `apps/inspect-js/` — Bun+TypeScript port of setr-inspect (read-only inspector + loopback host; gates are `bun test` and `bunx tsc --noEmit` from that dir).
+- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies). `apps/inspect-js/` — Bun+TypeScript port of setr-inspect (read-only inspector + loopback host; after every JS/TS update run `bun test`, `bun run check` (tsc), `bun run lint` (eslint), `bun run format:check` (prettier) from that dir; configs: eslint.config.mjs, .prettierrc.json).
 - `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/benchmarks.md, docs/future-work.md, docs/adr/0001–00xx (living docs — AI updates the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
@@ -65,7 +65,9 @@ Formatting: .clang-format = LLVM base, ColumnLimit 100, IndentWidth 4. Run `clan
 clang-format --dry-run --Werror $(git ls-files '*.cpp' '*.hpp' '*.h')
 ```
 
-No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run.
+JS/TS (apps/inspect-js): after every JS/TS update run all four from that dir — `bun test`, `bun run check` (tsc --noEmit), `bun run lint` (eslint `eslint.config.mjs`), `bun run format:check` (prettier `.prettierrc.json`; fix with `bun run format`). Prettier governs `src/` only; `public/` page assets keep their hand style but stay eslint-clean.
+
+No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run, plus the four inspect-js gates for JS/TS changes.
 
 ### Static analysis
 

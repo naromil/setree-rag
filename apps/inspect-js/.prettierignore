@@ -1,0 +1,7 @@
+# Build output and caches.
+node_modules/
+dist/
+*.tsbuildinfo
+# Served page assets keep their hand-written 2-space style; prettier governs
+# src/ only. public/app.js is still covered by eslint.
+public/

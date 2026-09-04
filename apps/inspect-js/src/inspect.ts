@@ -461,12 +461,7 @@ export function formatWarnings(ins: Inspection): string {
 // with nlohmann number_float rules (shortest round-trip, ".0" appended to
 // whole-number doubles, non-finite as null) while ints stay bare.
 export type JsonValue =
-    | null
-    | string
-    | number
-    | { float: number }
-    | JsonValue[]
-    | { [key: string]: JsonValue };
+    null | string | number | { float: number } | JsonValue[] | { [key: string]: JsonValue };
 
 export const flt = (v: number): JsonValue => ({ float: v });
 
@@ -523,7 +518,10 @@ function writeJsonValue(value: JsonValue, level: number): string {
     return (
         "{\n" +
         keys
-            .map((key) => `${inner}${JSON.stringify(key)}: ${writeJsonValue(value[key]!, level + 1)}`)
+            .map(
+                (key) =>
+                    `${inner}${JSON.stringify(key)}: ${writeJsonValue(value[key]!, level + 1)}`,
+            )
             .join(",\n") +
         "\n" +
         outer +

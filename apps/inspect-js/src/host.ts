@@ -146,10 +146,7 @@ function nodeObject(ins: Inspection, id: number, fullVectors: boolean): Record<s
 // One flat row in the host.cpp row_json shape, projected from the core
 // NodeInfo with the core truncator. Keys are sorted like nodeToJson so the
 // re-serialized row bytes match the C++ key order as closely as node routes.
-function rowObject(
-    info: Inspection["nodes"][number],
-    truncate: number,
-): Record<string, unknown> {
+function rowObject(info: Inspection["nodes"][number], truncate: number): Record<string, unknown> {
     const row: Record<string, unknown> = {
         id: info.id,
         type: info.isLeaf ? "leaf" : "internal",
@@ -208,7 +205,10 @@ export function startHostServer(
             if (parsed === null) return error(400, "invalid truncate value");
             truncate = parsed;
         }
-        return json(200, { truncate, rows: current.nodes.map((info) => rowObject(info, truncate)) });
+        return json(200, {
+            truncate,
+            rows: current.nodes.map((info) => rowObject(info, truncate)),
+        });
     }
 
     function routeTop(rawQuery: string): Response {
@@ -228,7 +228,9 @@ export function startHostServer(
             if (parsed === null) return error(400, "invalid truncate value");
             truncate = parsed;
         }
-        const rows = topIndices(current, by, n).map((index) => rowObject(current.nodes[index]!, truncate));
+        const rows = topIndices(current, by, n).map((index) =>
+            rowObject(current.nodes[index]!, truncate),
+        );
         return json(200, { by: byValue, n, truncate, rows });
     }
 
@@ -262,7 +264,10 @@ export function startHostServer(
                                 current = reload();
                             } catch (e) {
                                 // The old snapshot is kept: the swap never ran.
-                                return error(500, e instanceof Error ? e.message : "internal error");
+                                return error(
+                                    500,
+                                    e instanceof Error ? e.message : "internal error",
+                                );
                             }
                             return json(200, { ok: true });
                         }
@@ -310,7 +315,10 @@ export function startHostServer(
                     if (path === "/api/root") {
                         const root = current.nodes.find((info) => info.id === current.rootId);
                         return json(200, {
-                            node: current.nodeCount === 0 || root === undefined ? null : nodeObject(current, root.id, false),
+                            node:
+                                current.nodeCount === 0 || root === undefined
+                                    ? null
+                                    : nodeObject(current, root.id, false),
                         });
                     }
                     if (path === "/api/flat") return routeFlat(rawQuery);
@@ -334,7 +342,10 @@ export function startHostServer(
             },
         });
     } catch (e) {
-        throw new Error(`setr-inspect-js host: cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`);
+        throw new Error(
+            `setr-inspect-js host: cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`,
+            { cause: e },
+        );
     }
     return {
         port: server.port ?? opts.port,

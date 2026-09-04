@@ -126,14 +126,18 @@ function parseChildren(raw) {
 }
 
 // --- fetch + fail-fast -------------------------------------------------------
+// Non-JSON (or empty) bodies are not an error here: callers treat a null body
+// as "no payload" and build their own HTTP-status message instead.
+async function readJsonBody(res) {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
 async function api(path, options) {
   const res = await fetch(path, options);
-  let body = null;
-  try {
-    body = await res.json();
-  } catch (err) {
-    body = null;
-  }
+  const body = await readJsonBody(res);
   if (!res.ok) {
     const message = body && typeof body.error === "string"
       ? body.error
@@ -199,10 +203,6 @@ function warningsPanel(list) {
   for (const warning of list) ul.appendChild(el("li", "", warning));
   wrap.appendChild(ul);
   return wrap;
-}
-
-function badge(text, kind) {
-  return el("div", "badge " + kind, text);
 }
 
 function statCard(label, value, hero) {
@@ -870,7 +870,7 @@ async function handleJsonFullChange() {
   if (state.json.full && !state.stats) {
     try {
       state.stats = parseStats(await api("/api/stats"));
-    } catch (err) {
+    } catch {
       // stats stay unknown; the warning simply stays hidden
     }
   }
@@ -887,7 +887,7 @@ async function copyJson() {
     await navigator.clipboard.writeText(text);
     status.textContent = "copied";
     return;
-  } catch (err) {
+  } catch {
     // clipboard API unavailable; fall back to execCommand below
   }
   try {
@@ -898,7 +898,7 @@ async function copyJson() {
     document.execCommand("copy");
     document.body.removeChild(textarea);
     status.textContent = "copied";
-  } catch (err) {
+  } catch {
     status.textContent = "copy failed";
   }
 }
@@ -935,12 +935,7 @@ async function reloadAll() {
   btn.disabled = true;
   try {
     const res = await fetch("/api/reload", { method: "POST" });
-    let body = null;
-    try {
-      body = await res.json();
-    } catch (err) {
-      body = null;
-    }
+    const body = await readJsonBody(res);
     if (!res.ok) {
       const message = body && typeof body.error === "string"
         ? body.error

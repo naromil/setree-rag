@@ -35,7 +35,7 @@ function diyMul(x: Diyfp, y: Diyfp): Diyfp {
 function diyNormalize(x: Diyfp): Diyfp {
     let f = x.f;
     let e = x.e;
-    while ((f >> 63n) === 0n) {
+    while (f >> 63n === 0n) {
         f = (f << 1n) & MASK64;
         e--;
     }
@@ -69,7 +69,11 @@ function computeBoundaries(value: number): Boundaries {
         ? { f: (4n * vf - 1n) & MASK64, e: ve - 2 }
         : { f: (2n * vf - 1n) & MASK64, e: ve - 1 };
     const wPlus = diyNormalize(mPlus);
-    return { w: diyNormalize({ f: vf, e: ve }), minus: diyNormalizeTo(mMinus, wPlus.e), plus: wPlus };
+    return {
+        w: diyNormalize({ f: vf, e: ve }),
+        minus: diyNormalizeTo(mMinus, wPlus.e),
+        plus: wPlus,
+    };
 }
 
 const kCachedPowers: [bigint, number, number][] = [
@@ -182,22 +186,13 @@ function grisu2Round(
     tenK: bigint,
 ): void {
     let r = rest;
-    while (
-        r < dist &&
-        delta - r >= tenK &&
-        (r + tenK < dist || dist - r > r + tenK - dist)
-    ) {
+    while (r < dist && delta - r >= tenK && (r + tenK < dist || dist - r > r + tenK - dist)) {
         digits[digits.length - 1]!--;
         r += tenK;
     }
 }
 
-function grisu2DigitGen(
-    digits: number[],
-    mMinus: Diyfp,
-    w: Diyfp,
-    mPlus: Diyfp,
-): number {
+function grisu2DigitGen(digits: number[], mMinus: Diyfp, w: Diyfp, mPlus: Diyfp): number {
     let delta = diySub(mPlus, mMinus).f;
     let dist = diySub(mPlus, w).f;
     const shift = BigInt(-mPlus.e);
@@ -246,7 +241,7 @@ function grisu2DigitGen(
 }
 
 function appendExponent(e: number): string {
-    let out = e < 0 ? "-" : "+";
+    const out = e < 0 ? "-" : "+";
     let k = e < 0 ? -e : e;
     let text = "";
     if (k < 10) {

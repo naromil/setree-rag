@@ -131,7 +131,7 @@ export function openReadonly(path: string): Database {
         return new Database(path, { readonly: true });
     } catch (e) {
         const detail = e instanceof Error ? e.message : String(e);
-        throw new Error(`SqliteTreeStore: cannot open '${path}': ${detail}`);
+        throw new Error(`SqliteTreeStore: cannot open '${path}': ${detail}`, { cause: e });
     }
 }
 
