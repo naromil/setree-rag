@@ -61,7 +61,7 @@ OMP discovers `/.omp/` automatically when you start `omp` in the repo root (`/.o
    - **Build**: ask the subagent to call `setr_build` after mass extractions or when a rebuild is needed (needs the LLM; requires ≥2 assertions).
    - **Retrieve**: ask a question, e.g. "Using `setr_retrieve`, answer: [question] — quote the retrieved assertions".
    - **Maintain**: ask the subagent to call `setr_trigger_maintain`, then `setr_stats` again.
-6. Ask the subagent to generate a read-only snapshot after any major step: `build/apps/inspect/setr-inspect --db e2e/setr.db --json`. Note the flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. The subagent should report honestly and without inference because it might not understand the task purpose.
+6. Ask the subagent to generate a read-only snapshot after any major step: `bun apps/inspect/src/index.ts --db e2e/setr.db --json`. Note the flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. The subagent should report honestly and without inference because it might not understand the task purpose.
 7. Snapshots can be stored in `e2e/` temporarily. After used, move the snapshots to the latest `e2e/v*/` with meaningful naming that reflects the specific tested cases or functions and the order (e.g. `insert_30_after_build_2.db`).
 
 ## Pitfalls

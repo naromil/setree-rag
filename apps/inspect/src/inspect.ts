@@ -33,8 +33,8 @@ export type TopBy = "loss" | "fidelity" | "faithfulness";
 
 const kFaithfulnessEpsilon = 1e-6;
 
-// Strict UTF-8 validation mirroring text_utils.cpp: every invalid sequence
-// becomes one U+FFFD; overlongs, surrogates and >U+10FFFF are invalid.
+// Strict UTF-8 validation: every invalid sequence becomes one U+FFFD;
+// overlongs, surrogates and >U+10FFFF are invalid.
 export function sanitizeUtf8(bytes: Buffer): Buffer {
     const out: number[] = [];
     const fffd = [0xef, 0xbf, 0xbd];

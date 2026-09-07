@@ -1,8 +1,7 @@
-// setr-inspect-js entry point (Bun + TypeScript).
-// Boot order mirrors apps/inspect/main.cpp run(): cheap CLI/help checks
-// first, then the read-only probe, then the store load. Args come from the
-// single cli.ts parser; host mode delegates serving to serveHost in
-// serve.ts, so both entries share one boot path.
+// setr-inspect entry point (Bun + TypeScript).
+// Boot order: cheap CLI/help checks first, then the read-only probe, then the
+// store load. Args come from the single cli.ts parser; host mode delegates
+// serving to serveHost in serve.ts, so both entries share one boot path.
 
 import { parseArgs, usageText, type Options } from "./cli.ts";
 import { checkStoreFile } from "./boot.ts";

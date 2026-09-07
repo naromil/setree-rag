@@ -26,7 +26,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 ## Structure
 
 - `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
-- `apps/{playground,benchmark,mcp-server,inspect}/` — binaries; mcp-server talks to an OpenAI-compatible LLM endpoint; setr-inspect's `host` subcommand = loopback HTTP web UI (single embedded page in web_page.hpp, no new dependencies). `apps/inspect-js/` — Bun+TypeScript port of setr-inspect (read-only inspector + loopback host; after every JS/TS update run `bun test`, `bun run check` (tsc), `bun run lint` (eslint), `bun run format:check` (prettier) from that dir; configs: eslint.config.mjs, .prettierrc.json).
+- `apps/{playground,benchmark,mcp-server,bench-insert}/` — CMake binaries; mcp-server talks to an OpenAI-compatible LLM endpoint. `apps/inspect/` — the setr-inspect diagnostics app in Bun+TypeScript: read-only inspector + loopback HTTP web UI (served from `public/`, no new dependencies); no CMake target, runs via Bun. After every JS/TS update run `bun test`, `bun run check` (tsc), `bun run lint` (eslint), `bun run format:check` (prettier) from that dir; configs: eslint.config.mjs, .prettierrc.json.
 - `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/benchmarks.md, docs/future-work.md, docs/adr/0001–00xx (living docs — AI updates the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
@@ -35,7 +35,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
 ### Naming
 
-- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server,inspect}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME, env vars `SETR_*`, include path `libs/*/include/setr/`.
+- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME, env vars `SETR_*`, include path `libs/*/include/setr/`. apps/inspect has no CMake binary — it runs via Bun (package `setr-inspect`).
 - The repo directory keeps its historical name `tree-rag` on purpose (see CONTEXT.md "Code mapping" and ADR-0007).
 - Identifier style (enforced by .clang-tidy, deliberate — do not "fix"): functions/variables `lower_case`, classes/structs `CamelCase`, namespace/class constants `k` + `CamelCase` (e.g. `kPadId`). Local and enum constants are `aNy_CasE`.
 
@@ -65,9 +65,9 @@ Formatting: .clang-format = LLVM base, ColumnLimit 100, IndentWidth 4. Run `clan
 clang-format --dry-run --Werror $(git ls-files '*.cpp' '*.hpp' '*.h')
 ```
 
-JS/TS (apps/inspect-js): after every JS/TS update run all four from that dir — `bun test`, `bun run check` (tsc --noEmit), `bun run lint` (eslint `eslint.config.mjs`), `bun run format:check` (prettier `.prettierrc.json`; fix with `bun run format`). Prettier governs `src/` only; `public/` page assets keep their hand style but stay eslint-clean.
+JS/TS (apps/inspect): after every JS/TS update run all four from that dir — `bun test`, `bun run check` (tsc --noEmit), `bun run lint` (eslint `eslint.config.mjs`), `bun run format:check` (prettier `.prettierrc.json`; fix with `bun run format`). Prettier governs `src/` only; `public/` page assets keep their hand style but stay eslint-clean.
 
-No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run, plus the four inspect-js gates for JS/TS changes.
+No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run, plus the four apps/inspect JS/TS gates for JS/TS changes.
 
 ### Static analysis
 
@@ -82,7 +82,7 @@ Some findings are deliberate:
 
 ### Tests
 
-20+ registered in tests/ + setr_benchmark_smoke from apps/benchmark.
+20 ctest targets total: 19 registered in tests/ + setr_benchmark_smoke from apps/benchmark.
 
 - Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (SKIP_RETURN_CODE 77): setr_embed_onnx_smoke and the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
 - LLM tests need NO API key: the OpenAiCompatibleLlm test exercises the real libcurl+JSON wire path against an in-process TCP mock server (loopback only, no external network).

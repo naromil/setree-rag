@@ -1,10 +1,10 @@
 // Parity tests for the pure inspection helpers (src/inspect.ts).
-// Float expectations are pinned against the C++ behavior: fmtFloat against
-// printf("%.6g") over the float32-widened double (inspect.cpp fmt_float),
-// computeFaithfulness against libs/core/src/faithfulness.cpp, sanitizeUtf8 /
-// truncateText against apps/inspect/text_utils.cpp, topIndices against the
-// inspect.cpp top_indices comparator (loss/fidelity highest-first, NaN-safe
-// via only-> comparisons; faithfulness lowest-first, unknown last).
+// Float expectations pin the documented C++-parity behavior: fmtFloat against
+// printf("%.6g") over the float32-widened double, computeFaithfulness against
+// libs/core/src/faithfulness.cpp, and the strict UTF-8/truncation rules for
+// sanitizeUtf8/truncateText. topIndices pins the comparator semantics:
+// loss/fidelity highest-first, NaN-safe via only-> comparisons; faithfulness
+// lowest-first, unknown last.
 
 import { describe, expect, test } from "bun:test";
 

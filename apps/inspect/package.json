@@ -1,9 +1,9 @@
 {
-    "name": "setr-inspect-js",
+    "name": "setr-inspect",
     "version": "0.1.0",
     "private": true,
     "type": "module",
-    "description": "JS/TS rewrite of setr-inspect (read-only SQLite inspector + loopback host)",
+    "description": "SETree read-only diagnostics inspector (Bun + TypeScript): SQLite inspection CLI + loopback HTTP host",
     "scripts": {
         "start": "bun run src/index.ts",
         "serve": "bun run src/serve.ts",

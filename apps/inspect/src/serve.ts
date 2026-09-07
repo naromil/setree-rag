@@ -1,19 +1,18 @@
-// Host-mode entry for setr-inspect-js (Bun port of run_host in
-// apps/inspect/main.cpp):
+// Host-mode entry for setr-inspect:
 //
 //   bun run src/serve.ts --db <path> [--port 8123] [--open] [--no-open]
 //
-// Boot order mirrors main.cpp: cheap CLI checks first, then existence, then
-// the read-only probe, then the store read — any failure is loud (exit 1).
+// Boot order: cheap CLI checks first, then existence, then the read-only
+// probe, then the store read — any failure is loud (exit 1).
 // Serves the UI on 127.0.0.1 until SIGINT/SIGTERM.
 //
 // Args are parsed by the single cli.ts parser shared with src/index.ts, so
 // flag semantics converge: --open is accepted explicitly (same effect as the
 // default auto-open), bare --db/--port report a missing value, and errors
-// carry the `setr-inspect: ` prefix with C++-identical text.
+// carry the `setr-inspect: ` prefix with the documented error text.
 //
-// Browser parity with the C++ host: the system browser opens to the served
-// URL by default (xdg-open on Linux, open on macOS, start via cmd on
+// Browser behavior: the system browser opens to the served URL by default
+// (xdg-open on Linux, open on macOS, start via cmd on
 // Windows); --no-open opts out, --open is accepted explicitly (same effect
 // as the default). A failed open never fails the server — one stderr line,
 // then keep serving.
@@ -46,7 +45,7 @@ export function serveHost(opts: Options): void {
     }
     // Builds the Inspection snapshot from the store; boot and POST
     // /api/reload share this single closure so their semantics are
-    // identical — the make_build_inspection pattern from main.cpp.
+    // identical.
     const buildInspection = makeBuildInspection(opts.dbPath, probe.rootRowPresent);
 
     let initial: Inspection;
@@ -75,7 +74,7 @@ export function serveHost(opts: Options): void {
             const proc = Bun.spawn(opener, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
             proc.unref();
         } catch {
-            console.error("setr-inspect-js: warning: failed to open browser");
+            console.error("setr-inspect: warning: failed to open browser");
         }
     }
 

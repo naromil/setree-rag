@@ -1,8 +1,8 @@
 # ADR-0016: Web Inspect Host — Loopback HTTP UI for setr-inspect
 
-**Status:** Accepted
+**Status:** Accepted — amended 2026-09-06 (Bun+TypeScript cutover; see Amendment at the end)
 **Date:** 2026-08-15
-**Source:** Implementation records — apps/inspect/host.{hpp,cpp} (loopback HTTP server), apps/inspect/web_page.hpp (embedded single-page UI), apps/inspect/main.cpp (host-mode boot); verified by tests/inspect/host_test.cpp (14 groups over an ephemeral loopback port) and the full ctest suite (18 targets).
+**Source:** Implementation records — the original C++ host (apps/inspect/host.{hpp,cpp}, web_page.hpp, main.cpp; verified by tests/inspect/host_test.cpp) was removed in the 2026-09-06 cutover; the current implementation is the Bun+TypeScript port in apps/inspect (src/host.ts, src/serve.ts, public/index.html + app.js + styles.css).
 
 ## Context
 
@@ -44,6 +44,8 @@ SIGINT/SIGTERM trigger clean shutdown through a `volatile sig_atomic_t` flag wri
 
 tests/inspect/host_test.cpp seam-compiles `inspect.cpp` + `host.cpp` directly into the test (the same documented deviation as `setr_inspect_test`), runs a real `HostServer` on an ephemeral loopback port, and exercises the wire contract with a small POSIX-socket HTTP client — no libcurl, no subprocess. Fourteen groups cover the host-mode CLI surface, the two seam extensions' byte-identity, every route, reload success/failure (old snapshot kept), 404s, malformed-request 400, and the 64-cap 503. ctest went 17 → 18.
 
+> **Amended 2026-09-06:** the C++ server, the embedded `kWebPage` document, and `setr_host_test` were removed in the Bun+TypeScript cutover — see the Amendment at the end.
+
 ## Consequences
 
 1. **setr-inspect remains read-only.** The store is opened read-only at boot and on every reload; the server serves an in-memory snapshot. The web UI is a new capability, not a new write path.
@@ -51,3 +53,16 @@ tests/inspect/host_test.cpp seam-compiles `inspect.cpp` + `host.cpp` directly in
 3. **The page and the server are coupled by contract.** The routes in host.cpp and the fetches in web_page.hpp were specified together; changing one without the other breaks the UI. setr_host_test covers the server's wire contract, not the page's JavaScript, so that coupling lives on in the code.
 4. **Browser auto-open is best-effort.** It depends on `xdg-open` being present; a missing binary or failed fork degrades to a warning and a printed URL, and `--no-open` opts out entirely.
 5. **Reload is explicit, not automatic.** The page refreshes only on demand (Reload button); there is no polling and no watch on the DB file, keeping the server's store interaction strictly pull-based.
+
+## Amendment 2026-09-06 — Bun+TypeScript cutover
+
+The C++ implementation of the `host` subcommand (host.{hpp,cpp}, web_page.hpp, the setr_host_test wire tests, and the setr_inspect_test seam tests) is **removed**. `apps/inspect` is now the Bun+TypeScript port (formerly `apps/inspect-js`, package `setr-inspect`): `src/host.ts` + `src/serve.ts` own the loopback server and the host-mode boot, and the UI lives in `public/index.html` + `app.js` + `styles.css` instead of the `kWebPage` raw string. The app has no CMake target — it runs via Bun. Decisions 1–6 above describe the original C++ design and remain the historical rationale for the route contract, the snapshot+reload semantics, the host-mode CLI surface, and the hardening posture; the port keeps all of those.
+
+Documented divergences in the port:
+
+- No kMaxConnections 503 cap: Bun.serve multiplexes connections on its own event loop instead of thread-per-connection, so the hard cap has no meaningful analogue; overload surfaces as OS-level backpressure.
+- No hand-rolled malformed-request 400 path: Bun.serve owns HTTP parsing, so an unparsable request never reaches the fetch handler.
+- Snapshot swap is a plain reassignment: the handler and the reload run on one thread, so a reload can never tear a request mid-handler (the C++ mutex existed for its handler threads; there are none here).
+- `/api/flat` and `/api/top` rows are re-serialized with JSON.stringify, so whole-number doubles render without the C++ `".0"` suffix (same parsed values); `/api/json` still serves the core `format_json` string verbatim.
+
+Test gap: `setr_host_test` — the only live HTTP wire test — was removed together with the C++ sources. The Bun unit tests cover the parsing/format seams (CLI args, %.6g float rendering, UTF-8/truncation, top-N ranking) but do not exercise a live HTTP server, so the wire contract is currently untested end to end.

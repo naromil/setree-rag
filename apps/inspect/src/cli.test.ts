@@ -1,6 +1,6 @@
 // Parity tests for CLI arg parsing (src/cli.ts).
-// Expected error strings are byte-identical to apps/inspect/inspect.cpp
-// parse_args; the C++ side is the source of truth for every message below.
+// Expected error strings pin the documented C++-parity surface of the CLI:
+// every message below is byte-identical to the original setr-inspect binary.
 
 import { describe, expect, test } from "bun:test";
 

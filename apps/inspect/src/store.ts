@@ -1,4 +1,4 @@
-// Read-only SQLite access for setr-inspect-js.
+// Read-only SQLite access for setr-inspect.
 // Mirrors the SqliteTreeStore load path (libs/store/src/sqlite_tree_store.cpp):
 // nodes SELECT ORDER BY id, little-endian blob vectors (u64 LE count followed
 // by float32 LE values), dense id remap, edges ORDER BY parent_id/child_order,

@@ -1,4 +1,5 @@
-// Flat config for the inspect-js Bun+TypeScript sources and the served page script.
+// Flat config for the setr-inspect Bun+TypeScript sources and the served
+// page script.
 // Recommended sets only (no type-aware rules): keeps `bun run lint` fast with
 // no project-service setup. `Bun` is a runtime global via @types/bun, so it is
 // declared readonly for src/; public/app.js runs in the browser.

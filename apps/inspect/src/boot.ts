@@ -1,12 +1,11 @@
-// Shared boot for both setr-inspect-js entries (src/index.ts and
-// src/serve.ts), mirroring the boot order in apps/inspect/main.cpp run():
-// cheap existence check first, then the read-only probe, then the store
-// read. Both entries share the one buildInspection closure the way boot and
-// POST /api/reload share make_build_inspection in main.cpp.
+// Shared boot for both setr-inspect entries (src/index.ts and src/serve.ts):
+// cheap existence check first, then the read-only probe, then the store read.
+// Both entries share the one buildInspection closure, and POST /api/reload
+// reuses the same closure, so boot and reload cannot drift apart.
 //
 // Errors are thrown as bare messages (no `setr-inspect: ` prefix, no usage
 // text); each entry owns its fail() formatting so the CLI surface stays
-// byte-identical to the C++ binary.
+// byte-identical to the original C++ binary.
 
 import { existsSync } from "node:fs";
 

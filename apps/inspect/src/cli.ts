@@ -1,6 +1,7 @@
-// CLI arg parsing for setr-inspect-js.
-// Mirrors apps/inspect/inspect.cpp parse_args + usage_text (error strings are
-// byte-identical so usage failures diff clean against the C++ binary).
+// CLI arg parsing for setr-inspect.
+// Hand-rolled parser + usage text (no flag libraries); error strings are the
+// documented C++-parity surface and stay byte-identical to the original
+// setr-inspect binary.
 
 export interface Options {
     dbPath: string;

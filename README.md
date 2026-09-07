@@ -90,7 +90,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack; dev-facing admin tools `reset` and `setr_switch` register together via the combined `register_dev_tools` seam outside the locked v0 surface
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
-apps/inspect/        read-only DB inspector: dumps tree shape, per-node properties, faithfulness, health diagnostics; `host` mode serves the same data as a web UI (never writes)
+apps/inspect/        read-only DB inspector (Bun + TypeScript): dumps tree shape, per-node properties, faithfulness, health diagnostics; `host` mode serves the same data as a web UI (never writes)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
@@ -103,7 +103,7 @@ scripts/             asset fetch script
 tests/               zero-dependency test harnesses per target
 ```
 
-`setr-inspect --db <path> host` serves an interactive web UI — Overview, Tree, Node, Flat, Top, and JSON tabs over the same read-only inspection data — on a loopback-only HTTP server (default port 8123; `--port <n>` and `--no-open` adjust it). Reload re-reads the DB into a fresh snapshot; the DB is never written.
+The inspector runs via Bun from `apps/inspect/` (no CMake target): `bun run src/index.ts --db <path> ...` for the CLI and `bun run src/serve.ts --db <path> [host]` for the interactive web UI — Overview, Tree, Node, Flat, Top, and JSON tabs over the same read-only inspection data — on a loopback-only HTTP server (default port 8123; `--port <n>` and `--no-open` adjust it). Reload re-reads the DB into a fresh snapshot; the DB is never written.
 
 ## Documentation
 

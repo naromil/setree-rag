@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "setr-inspect-js",
+      "name": "setr-inspect",
       "devDependencies": {
         "@eslint/js": "^10.0.1",
         "@types/bun": "1.4.0",

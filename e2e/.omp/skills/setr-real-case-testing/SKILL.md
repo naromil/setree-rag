@@ -34,7 +34,7 @@ Read **`e2e/README.md`** first — it is the canonical workflow document and ove
    - **Build**: `setr_build` (needs the LLM; requires ≥2 assertions).
    - **Retrieve**: answer a question via `setr_retrieve`, quoting retrieved assertions.
    - **Maintain**: `setr_trigger_maintain`, then `setr_stats` again.
-6. Read-only snapshot any time: `build/apps/inspect/setr-inspect --db e2e/setr.db --json` (flags are exclusive: `--node` ⊥ `--flat`/`--top-*`, `--json` ⊥ `--flat`, `--top-*` ⊥ `--json`/`--flat`). In omp the tester runs this via the `bash` tool; in opencode the tester had a dedicated bash allowlist for it.
+6. Read-only snapshot any time: `bun apps/inspect/src/index.ts --db e2e/setr.db --json` (flags are exclusive: `--node` ⊥ `--flat`/`--top-*`, `--json` ⊥ `--flat`, `--top-*` ⊥ `--json`/`--flat`). In omp the tester runs this via the `bash` tool; in opencode the tester had a dedicated bash allowlist for it.
 
 ## Pitfalls
 

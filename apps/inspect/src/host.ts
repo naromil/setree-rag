@@ -1,4 +1,4 @@
-// Loopback HTTP host for setr-inspect-js (Bun port of apps/inspect/host.cpp).
+// Loopback HTTP host for setr-inspect (Bun implementation).
 //
 // Serves the static single-page UI from public/ at GET / and the JSON
 // inspection API consumed by that page. Binds 127.0.0.1 ONLY via
@@ -10,7 +10,7 @@
 // ./store.ts). This file owns only the HTTP layer: routing, query parsing,
 // status codes, and the flat-row projection for /api/flat and /api/top.
 //
-// Route contract (exact parity with HostServer::dispatch in host.cpp):
+// Route contract:
 //   GET  /                        -> index.html (text/html)
 //   GET  /app.js                   -> public/app.js (extracted page script)
 //   GET  /styles.css               -> public/styles.css (extracted page styles)
@@ -25,11 +25,11 @@
 //   GET  /api/json                 -> format_json dump (?full=1|0|absent)
 //   POST /api/reload               -> re-reads the DB via reload(); {ok:true}
 // Anything else (unknown paths, POST elsewhere, DELETE/PUT/...) is 404 with
-// {"error":"not found"} — host.cpp defines no 405. Bad params are 400 with
-// the same messages as host.cpp; a throwing reload keeps the old snapshot
-// and answers 500.
+// {"error":"not found"} — this API defines no 405. Bad params are 400 with
+// the documented messages; a throwing reload keeps the old snapshot and
+// answers 500.
 //
-// Intentional simplifications vs host.cpp (documented):
+// Deliberate departures from the original C++ host (documented):
 // - No kMaxConnections 503 cap: Bun.serve multiplexes connections on its own
 //   event loop instead of the C++ thread-per-connection model, so the hard
 //   cap has no meaningful analogue. Overload surfaces as OS-level backpressure.
@@ -38,10 +38,10 @@
 // - Snapshot swap is a plain reassignment: JS runs the handler and the reload
 //   on one thread, so a reload can never tear a request mid-handler (the C++
 //   mutex exists for its handler threads; there are none here).
-// - Query parsing takes the first occurrence of each name like query_value()
-//   and ignores unknown params; unlike host.cpp it percent-decodes names and
-//   values (URLSearchParams semantics) — equivalent for every value this API
-//   accepts (decimal ints, loss|fidelity|faithfulness, 0|1).
+// - Query parsing takes the first occurrence of each name and ignores
+//   unknown params; it percent-decodes names and values (URLSearchParams
+//   semantics) — equivalent for every value this API accepts (decimal ints,
+//   loss|fidelity|faithfulness, 0|1).
 // - Row/node payloads are re-serialized with JSON.stringify while /api/json
 //   serves the core formatJson string verbatim: whole-number doubles render
 //   without the C++ ".0" suffix on the row routes (same parsed value).
@@ -91,9 +91,8 @@ function notFound(): Response {
     return error(404, "not found");
 }
 
-// Canonical decimal size parser mirroring parse_uint (host.cpp): rejects
-// empty text, leading +/- signs, trailing garbage, overflow, and values
-// below min_value.
+// Canonical decimal size parser (parse_uint semantics): rejects empty text,
+// leading +/- signs, trailing garbage, overflow, and values below min_value.
 export function parseUint(text: string, minValue: number): number | null {
     if (text.length === 0 || text[0] === "-" || text[0] === "+") return null;
     if (!/^[0-9]+$/.test(text)) return null;
@@ -143,7 +142,7 @@ function nodeObject(ins: Inspection, id: number, fullVectors: boolean): Record<s
     return nodeToJson(found, fullVectors);
 }
 
-// One flat row in the host.cpp row_json shape, projected from the core
+// One flat row in the documented row_json shape, projected from the core
 // NodeInfo with the core truncator. Keys are sorted like nodeToJson so the
 // re-serialized row bytes match the C++ key order as closely as node routes.
 function rowObject(info: Inspection["nodes"][number], truncate: number): Record<string, unknown> {
@@ -343,7 +342,7 @@ export function startHostServer(
         });
     } catch (e) {
         throw new Error(
-            `setr-inspect-js host: cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`,
+            `setr-inspect host: cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`,
             { cause: e },
         );
     }

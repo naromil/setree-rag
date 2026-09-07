@@ -4,7 +4,7 @@ SETree (short for Selective Expansion Tree) is a retrieval algorithm for LLMs th
 
 ## Code mapping
 
-The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed. In `apps/inspect`, the web host lives in `host.hpp`/`host.cpp` (loopback HTTP server + JSON API) and `web_page.hpp` (the embedded single-page UI, `kWebPage`), alongside the inspect seam `inspect.hpp`/`inspect.cpp`. `apps/inspect-js` is the Bun+TypeScript port of that app: `src/cli.ts`/`store.ts`/`inspect.ts` mirror the C++ parse/load/format seams with byte-identical output, and `src/host.ts`/`serve.ts` own the loopback host.
+The product name is **SETree** (Selective Expansion Tree), and the internal code identifier is `setr` (CMake targets `setr_core`, namespaces `setr::core`). Use "SETree" in prose; follow the code slug `setr` in code. The repository directory intentionally keeps its historical name `tree-rag` — the folder is deliberately not renamed. `apps/inspect` is the Bun+TypeScript diagnostics inspector (no CMake target — it runs via Bun): `src/cli.ts`/`src/store.ts`/`src/inspect.ts` own the parse/load/format seams, `src/host.ts`/`src/serve.ts` the loopback HTTP host, and `public/index.html`/`app.js`/`styles.css` the served single-page UI.
 
 ## Language
 
@@ -188,4 +188,4 @@ _Avoid_: HTTP transport, TCP socket, pipes (the transport term is "stdio").
 ### Diagnostics
 
 **setr-inspect**:
-A read-only diagnostics app that dumps tree shape, per-node properties, faithfulness, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store. The `host` subcommand (`setr-inspect --db <path> host`) serves the same data as an interactive web UI over a loopback-only HTTP server (default port 8123; ADR-0016); Reload re-reads the DB into a fresh in-memory snapshot, and the store stays read-only throughout.
+A read-only diagnostics app that dumps tree shape, per-node properties, faithfulness, and health diagnostics from a SETree SQLite DB. Never writes to the DB — it uses a read-only pre-flight probe before opening the store. The `host` subcommand (`bun run src/index.ts --db <path> host` from apps/inspect; the `host` positional is parsed by src/cli.ts and served by src/serve.ts) serves the same data as an interactive web UI over a loopback-only HTTP server (default port 8123; ADR-0016); Reload re-reads the DB into a fresh in-memory snapshot, and the store stays read-only throughout.
