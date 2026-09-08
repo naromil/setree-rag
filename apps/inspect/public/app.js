@@ -962,11 +962,13 @@ function placeholder_for_type(type) {
   return "";
 }
 
-// Required plus optional-with-default JSON template from the served
-// inputSchema (stays valid JSON for the Run path's JSON.parse; falls back to
-// {} with no usable properties). Required keys come first in schema-required
-// order, then optional keys declaring a default in schema-properties order.
-// Optional keys without any default stay omitted to keep the template minimal.
+// Required plus optional JSON template from the served inputSchema (stays
+// valid JSON for the Run path's JSON.parse; falls back to {} with no usable
+// properties). Required keys come first in schema-required order, then the
+// optional keys in schema-properties order: a default-declaring optional key
+// uses its default, any other optional key gets a type placeholder so the
+// full argument surface stays visible. Drop keys you don't want before Run
+// (additionalProperties=false rejects unknown keys on the wire).
 function build_args_template(inputSchema) {
   const schema = inputSchema && typeof inputSchema === "object" ? inputSchema : {};
   const props = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
@@ -986,9 +988,10 @@ function build_args_template(inputSchema) {
     if (required_set.has(key)) continue;
     const prop = props[key];
     if (!prop || typeof prop !== "object" || Array.isArray(prop)) continue;
-    if (!Object.prototype.hasOwnProperty.call(prop, "default")) continue;
     const fallback = placeholder_for_type(prop.type);
-    template[key] = json_default_or_fallback(prop.default, fallback);
+    template[key] = Object.prototype.hasOwnProperty.call(prop, "default")
+      ? json_default_or_fallback(prop.default, fallback)
+      : fallback;
   }
   return JSON.stringify(template, null, 2);
 }
