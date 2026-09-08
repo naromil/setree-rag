@@ -14,6 +14,7 @@ const state = {
   node: { id: "" },
   preview: { id: null },
   json: { full: false, payload: null },
+  chat: { configured: false, sending: false },
 };
 let nodeRequestSeq = 0; // stale node fetches must not paint over newer ones
 let previewRequestSeq = 0; // stale preview fetches must not paint over newer ones
@@ -903,6 +904,338 @@ async function copyJson() {
   }
 }
 
+// --- chat --------------------------------------------------------------------
+let chatLoaded = false; // first activation fetches status; later ones refresh the transcript
+let chatConfig = null; // last GET /api/chat/config payload (null when unconfigured)
+
+function parseChatStatus(raw) {
+  const s = raw || {};
+  return {
+    enabled: s.enabled === true,
+    configured: s.configured === true,
+    connected: s.connected === true,
+    tools: Array.isArray(s.tools)
+      ? s.tools
+        .filter((t) => t && typeof t.name === "string")
+        .map((t) => ({
+          name: t.name,
+          description: typeof t.description === "string" ? t.description : "",
+          inputSchema: t.inputSchema && typeof t.inputSchema === "object" ? t.inputSchema : {},
+        }))
+      : [],
+  };
+}
+
+function parseChatEvent(raw) {
+  const r = raw || {};
+  const kinds = ["assistant", "tool_call", "tool_result", "manual_tool_result", "system", "error", "user"];
+  return {
+    kind: kinds.includes(r.kind) ? r.kind : "system",
+    text: typeof r.text === "string" ? r.text : "",
+  };
+}
+
+function appendChatLine(className, text) {
+  const log = $("chat-log");
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.appendChild(el("div", className, text));
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+}
+
+function renderChatEvent(ev) {
+  if (ev.kind === "assistant") appendChatLine("chat-msg chat-assistant", ev.text);
+  else if (ev.kind === "tool_call" || ev.kind === "tool_result" || ev.kind === "manual_tool_result") {
+    appendChatLine("chat-msg chat-tool", ev.text);
+  } else if (ev.kind === "error") appendChatLine("chat-msg chat-error", ev.text);
+  else if (ev.kind === "user") renderChatUser(ev.text);
+  else appendChatLine("chat-msg chat-system", ev.text);
+}
+
+function renderChatUser(text) {
+  appendChatLine("chat-msg chat-user", text);
+}
+function placeholder_for_type(type) {
+  if (type === "boolean") return false;
+  if (type === "number" || type === "integer") return 0;
+  if (type === "array") return [];
+  if (type === "object") return {};
+  return "";
+}
+
+// Required plus optional-with-default JSON template from the served
+// inputSchema (stays valid JSON for the Run path's JSON.parse; falls back to
+// {} with no usable properties). Required keys come first in schema-required
+// order, then optional keys declaring a default in schema-properties order.
+// Optional keys without any default stay omitted to keep the template minimal.
+function build_args_template(inputSchema) {
+  const schema = inputSchema && typeof inputSchema === "object" ? inputSchema : {};
+  const props = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
+    ? schema.properties
+    : {};
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((k) => typeof k === "string" && Object.prototype.hasOwnProperty.call(props, k))
+    : [];
+  const required_set = new Set(required);
+  const template = {};
+  for (const key of required) {
+    const prop = props[key];
+    const type = prop && typeof prop === "object" && !Array.isArray(prop) ? prop.type : undefined;
+    template[key] = placeholder_for_type(type);
+  }
+  for (const key of Object.keys(props)) {
+    if (required_set.has(key)) continue;
+    const prop = props[key];
+    if (!prop || typeof prop !== "object" || Array.isArray(prop)) continue;
+    if (!Object.prototype.hasOwnProperty.call(prop, "default")) continue;
+    const fallback = placeholder_for_type(prop.type);
+    template[key] = json_default_or_fallback(prop.default, fallback);
+  }
+  return JSON.stringify(template, null, 2);
+}
+
+// Verbatim copy of a schema default when it is a JSON value
+// (string/number/boolean/array/object/null); otherwise the type placeholder.
+function json_default_or_fallback(def, fallback) {
+  if (def === undefined || typeof def === "function" || typeof def === "symbol") return fallback;
+  if (typeof def === "number" && !Number.isFinite(def)) return fallback;
+  let text;
+  try {
+    text = JSON.stringify(def);
+  } catch {
+    return fallback;
+  }
+  if (text === undefined) return fallback;
+  return JSON.parse(text);
+}
+
+function fitChatToolArgs() {
+  const args = $("chat-tool-args");
+  args.style.height = "auto";
+  args.style.height = args.scrollHeight + "px";
+}
+
+function fillChatToolArgs() {
+  const select = $("chat-tool-select");
+  const tool = state.chat.tools.find((t) => t.name === select.value);
+  $("chat-tool-args").value = build_args_template(tool ? tool.inputSchema : {});
+  fitChatToolArgs();
+}
+
+function fillChatToolSelect(tools) {
+  const select = $("chat-tool-select");
+  clear(select);
+  for (const t of tools) {
+    const opt = el("option");
+    opt.value = t.name;
+    opt.textContent = t.name;
+    opt.title = t.description;
+    select.appendChild(opt);
+  }
+  fillChatToolArgs();
+}
+
+function fillChatSettings(cfg) {
+  const llm = (cfg && cfg.llm) || {};
+  const mcp = (cfg && cfg.mcp) || {};
+  const text = (v, fallback) => (typeof v === "string" ? v : fallback);
+  const numeric = (v, fallback) => (typeof v === "number" && Number.isFinite(v) ? String(v) : fallback);
+  $("chat-cfg-base-url").value = text(llm.baseUrl, "");
+  $("chat-cfg-model").value = text(llm.model, "");
+  $("chat-cfg-api-key").value = text(llm.apiKey, "");
+  $("chat-cfg-temperature").value = numeric(llm.temperature, "0");
+  $("chat-cfg-max-tokens").value = numeric(llm.maxTokens, "2048");
+  $("chat-cfg-context-window").value = numeric(llm.contextWindow, "32768");
+  $("chat-cfg-timeout-s").value = numeric(llm.timeoutS, "600");
+  $("chat-cfg-system-prompt").value = text(llm.systemPrompt, "");
+  $("chat-cfg-mcp-command").value = text(mcp.command, "");
+  $("chat-cfg-mcp-args").value = Array.isArray(mcp.args) ? mcp.args.join(", ") : "";
+  $("chat-cfg-mcp-init-timeout-s").value = numeric(mcp.initTimeoutS, "120");
+  $("chat-config-error").textContent = "";
+}
+
+function showChatSettingsMode() {
+  $("chat-meta").textContent = "not configured";
+  $("chat-composer").hidden = true;
+  $("chat-toolrow").hidden = true;
+  $("chat-log").hidden = true;
+  fillChatSettings(null);
+  $("chat-config-hint").hidden = false;
+  $("chat-config-hint").textContent = "chat is not configured — set the endpoint and MCP command, then Save";
+  $("chat-settings").hidden = false;
+}
+
+async function refreshChatTranscript() {
+  const body = await api("/api/chat/transcript");
+  const events = body && Array.isArray(body.events) ? body.events : [];
+  clear($("chat-log"));
+  for (const raw of events) renderChatEvent(parseChatEvent(raw));
+}
+
+async function fetchChatIntoView() {
+  const status = parseChatStatus(await api("/api/chat/status"));
+  state.chat.configured = status.configured;
+  state.chat.tools = status.tools;
+  if (!status.configured) {
+    showChatSettingsMode();
+    return;
+  }
+  try {
+    const body = await api("/api/chat/config");
+    chatConfig = body && body.config ? body.config : null;
+  } catch {
+    chatConfig = null;
+  }
+  fillChatToolSelect(status.tools);
+  $("chat-meta").textContent = status.tools.length + " tools · " + (status.connected ? "connected" : "idle");
+  $("chat-composer").hidden = false;
+  $("chat-toolrow").hidden = false;
+  $("chat-log").hidden = false;
+  $("chat-settings").hidden = true;
+  await refreshChatTranscript();
+}
+
+async function loadChat() {
+  if (chatLoaded) {
+    if (!state.chat.configured) return;
+    await runPanel("chat", refreshChatTranscript);
+    return;
+  }
+  chatLoaded = true;
+  await runPanel("chat", fetchChatIntoView);
+}
+
+async function sendChat() {
+  if (state.chat.sending) return;
+  const input = $("chat-input");
+  const text = input.value.trim();
+  if (text === "") return;
+  renderChatUser(text);
+  input.value = "";
+  state.chat.sending = true;
+  $("chat-stop").disabled = false;
+  setPanelStatus("chat", "busy", "thinking…");
+  try {
+    const body = await api("/api/chat/turn", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const events = body && Array.isArray(body.events) ? body.events : [];
+    for (const raw of events) renderChatEvent(parseChatEvent(raw));
+  } catch (err) {
+    renderChatEvent({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+  } finally {
+    state.chat.sending = false;
+    $("chat-stop").disabled = true;
+    setPanelStatus("chat", "", "");
+  }
+}
+
+async function stopChat() {
+  await runPanel("chat", async () => {
+    await api("/api/chat/stop", { method: "POST" });
+    await refreshChatTranscript();
+  });
+}
+
+async function resetChat() {
+  await runPanel("chat", async () => {
+    await api("/api/chat/reset", { method: "POST" });
+    clear($("chat-log"));
+  });
+}
+
+async function runChatTool() {
+  const name = $("chat-tool-select").value;
+  let args;
+  try {
+    args = JSON.parse($("chat-tool-args").value);
+  } catch (err) {
+    renderChatEvent({ kind: "error", text: "invalid JSON arguments: " + (err instanceof Error ? err.message : String(err)) });
+    return;
+  }
+  try {
+    const body = await api("/api/chat/tool", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, arguments: args }),
+    });
+    renderChatEvent(parseChatEvent(body && body.event ? body.event : {}));
+  } catch (err) {
+    renderChatEvent({ kind: "error", text: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+function openChatSettings() {
+  fillChatSettings(chatConfig);
+  if (state.chat.configured) {
+    $("chat-config-hint").hidden = true;
+  } else {
+    $("chat-config-hint").hidden = false;
+    $("chat-config-hint").textContent = "chat is not configured — set the endpoint and MCP command, then Save";
+  }
+  $("chat-settings").hidden = false;
+}
+
+async function saveChatSettings() {
+  const errLine = $("chat-config-error");
+  const readNumber = (id) => {
+    const raw = $(id).value;
+    if (raw.trim() === "" || Number.isNaN(Number(raw))) {
+      errLine.textContent = id + " must be a number";
+      return null;
+    }
+    return Number(raw);
+  };
+  const temperature = readNumber("chat-cfg-temperature");
+  if (temperature === null) return;
+  const maxTokens = readNumber("chat-cfg-max-tokens");
+  if (maxTokens === null) return;
+  const contextWindow = readNumber("chat-cfg-context-window");
+  if (contextWindow === null) return;
+  const timeoutS = readNumber("chat-cfg-timeout-s");
+  if (timeoutS === null) return;
+  const initTimeoutS = readNumber("chat-cfg-mcp-init-timeout-s");
+  if (initTimeoutS === null) return;
+  const apiKeyInput = $("chat-cfg-api-key").value;
+  const config = {
+    llm: {
+      baseUrl: $("chat-cfg-base-url").value,
+      model: $("chat-cfg-model").value,
+      apiKey: apiKeyInput === "" ? "" : apiKeyInput,
+      temperature,
+      maxTokens,
+      contextWindow,
+      timeoutS,
+      systemPrompt: $("chat-cfg-system-prompt").value,
+    },
+    mcp: {
+      command: $("chat-cfg-mcp-command").value,
+      args: $("chat-cfg-mcp-args").value.split(",").map((s) => s.trim()).filter((s) => s !== ""),
+      initTimeoutS,
+    },
+  };
+  let body;
+  try {
+    body = await api("/api/chat/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    });
+  } catch (err) {
+    errLine.textContent = err instanceof Error ? err.message : String(err);
+    return;
+  }
+  if (body && body.ok === false) {
+    errLine.textContent = typeof body.error === "string" ? body.error : "save failed";
+    return;
+  }
+  errLine.textContent = "";
+  $("chat-settings").hidden = true;
+  await runPanel("chat", fetchChatIntoView);
+  renderChatEvent({ kind: "system", text: "chat reconfigured" });
+}
+
 // --- tabs & reload -----------------------------------------------------------
 const loaders = {
   overview: loadOverview,
@@ -911,6 +1244,7 @@ const loaders = {
   flat: loadFlat,
   top: loadTop,
   json: loadJson,
+  chat: loadChat,
 };
 
 function showTab(name) {
@@ -961,6 +1295,8 @@ async function refreshEverything() {
   state.flat.rows = [];
   state.json.payload = null;
   $("json-copy-status").textContent = "";
+  chatLoaded = false;
+  clear($("chat-log"));
   await loadOverview();
   if (state.active !== "overview") await loaders[state.active]();
 }
@@ -1006,6 +1342,23 @@ function bindControls() {
   $("json-fetch").addEventListener("click", loadJson);
   $("json-copy").addEventListener("click", copyJson);
   $("json-full").addEventListener("change", handleJsonFullChange);
+  $("chat-send").addEventListener("click", sendChat);
+  $("chat-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      sendChat();
+    }
+  });
+  $("chat-stop").addEventListener("click", stopChat);
+  $("chat-reset").addEventListener("click", resetChat);
+  $("chat-tool-run").addEventListener("click", runChatTool);
+  $("chat-tool-select").addEventListener("change", fillChatToolArgs);
+  $("chat-tool-args").addEventListener("input", fitChatToolArgs);
+  $("chat-settings-btn").addEventListener("click", openChatSettings);
+  $("chat-config-save").addEventListener("click", saveChatSettings);
+  $("chat-config-cancel").addEventListener("click", () => {
+    if (state.chat.configured) $("chat-settings").hidden = true;
+  });
   $("preview-close").addEventListener("click", () => closePreview(true));
   document.addEventListener("keydown", (ev) => {
     if (state.preview.id === null) return; // preview closed: Escape does nothing

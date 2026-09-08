@@ -41,6 +41,7 @@
               aria-controls="panel-json" data-tab="json">
         <span class="tab-idx">06</span><span>JSON</span>
       </button>
+      <button class="tab" id="tab-chat" role="tab" aria-selected="false" aria-controls="panel-chat" data-tab="chat"><span class="tab-idx">07</span><span>Chat</span></button>
     </nav>
     <div class="rail-foot">
       <div class="status">
@@ -175,6 +176,55 @@
       <div class="panel-body">
         <div class="size-warning" id="json-size-warning" hidden></div>
         <pre class="json-out" id="json-out">—</pre>
+      </div>
+    </section>
+    <section class="panel" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat" hidden>
+      <div class="panel-head">
+        <div class="panel-idx">07</div>
+        <div>
+          <div class="panel-kicker">Agentic Chat</div>
+          <div class="panel-title">Chat</div>
+        </div>
+        <div class="panel-meta" id="chat-meta">—</div>
+      </div>
+      <div class="panel-status" id="chat-status" aria-live="polite" hidden></div>
+      <div class="node-controls" id="chat-composer">
+        <textarea class="field" id="chat-input" rows="2" placeholder="Ask about the tree…"></textarea>
+        <button class="btn btn-accent" id="chat-send">Send</button>
+        <button class="btn" id="chat-stop" disabled>Stop</button>
+        <button class="btn" id="chat-reset">Reset</button>
+        <button class="btn" id="chat-settings-btn">Settings</button>
+      </div>
+      <div class="node-controls" id="chat-toolrow">
+        <span class="controls-label">tool</span>
+        <select class="field" id="chat-tool-select"></select>
+        <textarea class="field" id="chat-tool-args" rows="1">{}</textarea>
+        <button class="btn" id="chat-tool-run">Run</button>
+      </div>
+      <div class="panel-body">
+        <div class="chat-log" id="chat-log" aria-live="polite"></div>
+      </div>
+      <div class="panel-body" id="chat-settings" hidden>
+        <div class="chat-hint" id="chat-config-hint" hidden></div>
+        <div class="chat-form">
+          <label class="chat-row"><span class="chat-label">Base URL</span><input class="field" id="chat-cfg-base-url"></label>
+          <label class="chat-row"><span class="chat-label">Model</span><input class="field" id="chat-cfg-model"></label>
+          <label class="chat-row"><span class="chat-label">API key</span><input class="field" id="chat-cfg-api-key" type="password" placeholder="leave as-is to keep"></label>
+          <div class="chat-row"><span></span><span class="card-caption">Saved key is never shown — this field always shows the same fixed mask, so its length means nothing. Leave it as-is to keep the saved key, or type a new key to replace it.</span></div>
+          <label class="chat-row"><span class="chat-label">Temperature</span><input class="field" id="chat-cfg-temperature"></label>
+          <label class="chat-row"><span class="chat-label">Max tokens</span><input class="field" id="chat-cfg-max-tokens"></label>
+          <label class="chat-row"><span class="chat-label">Context window</span><input class="field" id="chat-cfg-context-window"></label>
+          <label class="chat-row"><span class="chat-label">Request timeout (s)</span><input class="field" id="chat-cfg-timeout-s"></label>
+          <label class="chat-row"><span class="chat-label">System prompt</span><input class="field" id="chat-cfg-system-prompt"></label>
+          <label class="chat-row"><span class="chat-label">MCP command</span><input class="field" id="chat-cfg-mcp-command"></label>
+          <label class="chat-row"><span class="chat-label">MCP args (comma-separated)</span><input class="field" id="chat-cfg-mcp-args" placeholder="--db, path/to.db"></label>
+          <label class="chat-row"><span class="chat-label">MCP init timeout (s)</span><input class="field" id="chat-cfg-mcp-init-timeout-s"></label>
+        </div>
+        <div class="controls">
+          <button class="btn btn-accent" id="chat-config-save">Save</button>
+          <button class="btn" id="chat-config-cancel">Cancel</button>
+          <span class="copy-status" id="chat-config-error"></span>
+        </div>
       </div>
     </section>
   </main>

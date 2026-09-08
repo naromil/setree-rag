@@ -24,6 +24,14 @@
 //                                      (?by=loss|fidelity|faithfulness, ?n>=1)
 //   GET  /api/json                 -> format_json dump (?full=1|0|absent)
 //   POST /api/reload               -> re-reads the DB via reload(); {ok:true}
+//   GET  /api/chat/status          -> {enabled, configured, connected, tools[]} (always 200)
+//   GET  /api/chat/transcript      -> {events[]} (always 200)
+//   GET  /api/chat/config          -> {ok:true, config} (404 when unconfigured)
+//   POST /api/chat/turn            -> {text} to {events[]} (400 without text)
+//   POST /api/chat/reset|stop      -> {ok:true}
+//   POST /api/chat/tool            -> {name, arguments?} to {event} (unknown tool is a 200 error event)
+//   POST /api/chat/config          -> validates+saves mode-0600 ({ok:true}; 400 on errors)
+// Unconfigured chat routes (except status/transcript/config-save) are 404 "chat is not configured".
 // Anything else (unknown paths, POST elsewhere, DELETE/PUT/...) is 404 with
 // {"error":"not found"} — this API defines no 405. Bad params are 400 with
 // the documented messages; a throwing reload keeps the old snapshot and
@@ -56,6 +64,8 @@ import {
     type Inspection,
     type TopBy,
 } from "./inspect.ts";
+import { type ChatHostDeps } from "./chat/agent.ts";
+import { type ChatConfig } from "./chat/config.ts";
 
 /** Re-reads the DB into a fresh in-memory snapshot. Throws on store errors. */
 export type LoadInspection = () => Inspection;
@@ -101,6 +111,18 @@ export function parseUint(text: string, minValue: number): number | null {
     return value;
 }
 
+// Parsed JSON body, or the 400 Response when the body is not JSON.
+async function jsonBody(req: Request): Promise<{ body: unknown } | { response: Response }> {
+    try {
+        return { body: await req.json() };
+    } catch {
+        return { response: error(400, "invalid JSON body") };
+    }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 function firstQuery(rawQuery: string, name: string): string | null {
     if (rawQuery.length === 0) return null;
     for (const pair of rawQuery.split("&")) {
@@ -169,6 +191,7 @@ export function startHostServer(
     opts: HostOptions,
     reload: LoadInspection,
     publicDir = join(import.meta.dir, "..", "public"),
+    chat: ChatHostDeps,
 ): HostHandle {
     let current = initial;
     const assets = loadPublicAssets(publicDir);
@@ -252,7 +275,7 @@ export function startHostServer(
         server = Bun.serve({
             hostname: "127.0.0.1",
             port: opts.port,
-            fetch(req) {
+            async fetch(req) {
                 try {
                     const url = new URL(req.url);
                     const path = url.pathname;
@@ -268,6 +291,57 @@ export function startHostServer(
                                     e instanceof Error ? e.message : "internal error",
                                 );
                             }
+                            return json(200, { ok: true });
+                        }
+                        if (path === "/api/chat/turn") {
+                            if (!chat.config().configured) {
+                                return error(404, "chat is not configured");
+                            }
+                            const parsed = await jsonBody(req);
+                            if ("response" in parsed) return parsed.response;
+                            const text = isRecord(parsed.body) ? parsed.body["text"] : undefined;
+                            if (typeof text !== "string") return error(400, "missing text");
+                            return json(200, { events: await chat.turn(text) });
+                        }
+                        if (path === "/api/chat/reset") {
+                            if (!chat.config().configured) {
+                                return error(404, "chat is not configured");
+                            }
+                            chat.reset();
+                            return json(200, { ok: true });
+                        }
+                        if (path === "/api/chat/stop") {
+                            if (!chat.config().configured) {
+                                return error(404, "chat is not configured");
+                            }
+                            chat.stop();
+                            return json(200, { ok: true });
+                        }
+                        if (path === "/api/chat/tool") {
+                            if (!chat.config().configured) {
+                                return error(404, "chat is not configured");
+                            }
+                            const parsed = await jsonBody(req);
+                            if ("response" in parsed) return parsed.response;
+                            const name = isRecord(parsed.body) ? parsed.body["name"] : undefined;
+                            if (typeof name !== "string") return error(400, "missing name");
+                            const rawArgs = isRecord(parsed.body)
+                                ? parsed.body["arguments"]
+                                : undefined;
+                            let args: Record<string, unknown> = {};
+                            if (rawArgs !== undefined) {
+                                if (!isRecord(rawArgs)) {
+                                    return error(400, "arguments must be a JSON object");
+                                }
+                                args = rawArgs;
+                            }
+                            return json(200, { event: await chat.manualTool(name, args) });
+                        }
+                        if (path === "/api/chat/config") {
+                            const parsed = await jsonBody(req);
+                            if ("response" in parsed) return parsed.response;
+                            const result = await chat.saveConfig(parsed.body as ChatConfig);
+                            if (!result.ok) return json(400, result);
                             return json(200, { ok: true });
                         }
                         return notFound();
@@ -319,6 +393,31 @@ export function startHostServer(
                                     ? null
                                     : nodeObject(current, root.id, false),
                         });
+                    }
+                    if (path === "/api/chat/status") {
+                        const base = chat.status();
+                        if (!base.configured) return json(200, base);
+                        // Fresh sessions have not spawned the MCP client yet, so
+                        // the cached tool list is empty until the first turn.
+                        // Ensure-start here so the manual tool runner lists
+                        // tools immediately; a start failure falls back to the
+                        // cached (possibly empty) list and surfaces on next use.
+                        try {
+                            const tools = await chat.tools();
+                            return json(200, { ...chat.status(), tools });
+                        } catch {
+                            return json(200, base);
+                        }
+                    }
+                    if (path === "/api/chat/transcript") {
+                        return json(200, { events: chat.transcript() });
+                    }
+                    if (path === "/api/chat/config") {
+                        const current = chat.config();
+                        if (!current.configured) {
+                            return json(404, { ok: false, error: "chat is not configured" });
+                        }
+                        return json(200, { ok: true, config: current.cfg });
                     }
                     if (path === "/api/flat") return routeFlat(rawQuery);
                     if (path === "/api/top") return routeTop(rawQuery);

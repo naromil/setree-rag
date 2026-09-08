@@ -16,6 +16,7 @@ import {
 } from "./inspect.ts";
 import { kEmptyStoreMessage, loadTree, openReadonly, type ProbeResult } from "./store.ts";
 import { serveHost } from "./serve.ts";
+import { runChatCli } from "./chat_cli.ts";
 
 function fail(message: string, usage: boolean): never {
     process.stderr.write(`setr-inspect: ${message}\n`);
@@ -25,7 +26,26 @@ function fail(message: string, usage: boolean): never {
     process.exit(1);
 }
 
-function main(): void {
+// A formatting flag is an explicit one-shot inspection request and always wins
+// over env/default-file chat config; the chat REPL engages only with --chat or
+// with no formatting flag at all. NOTE: `truncate === 60` approximates "not
+// explicit" — an explicit `--truncate 60` takes the chat path (accepted wart).
+function isChatInvocation(opts: Options): boolean {
+    // The parser already rejected --chat combined with formatting flags.
+    if (opts.chatConfigPath !== undefined) return true;
+    return (
+        opts.nodeId === undefined &&
+        !opts.flat &&
+        !opts.json &&
+        !opts.fullVectors &&
+        opts.topLoss === undefined &&
+        opts.topFidelity === undefined &&
+        opts.topFaithfulness === undefined &&
+        opts.truncate === 60
+    );
+}
+
+async function main(): Promise<void> {
     let opts: Options;
     try {
         opts = parseArgs(process.argv.slice(2));
@@ -36,10 +56,25 @@ function main(): void {
         process.stdout.write(usageText());
         return;
     }
+    if (!opts.host && !isChatInvocation(opts)) {
+        await runInspector(opts);
+        return;
+    }
+    if (!opts.host) {
+        try {
+            await runChatCli(opts);
+        } catch (e) {
+            fail(e instanceof Error ? e.message : String(e), false);
+        }
+        return;
+    }
     if (opts.host) {
         serveHost(opts);
         return;
     }
+}
+
+async function runInspector(opts: Options): Promise<void> {
     let probe: ProbeResult;
     try {
         probe = checkStoreFile(opts.dbPath);
@@ -89,4 +124,4 @@ function main(): void {
     }
 }
 
-main();
+await main();

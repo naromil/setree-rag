@@ -52,3 +52,6 @@ e2e/*
 node_modules/
 dist/
 *.tsbuildinfo
+
+# Inspect chat config (user-created; holds a possibly-secret LLM key, written 0600)
+apps/inspect/chat.config.json

@@ -17,6 +17,7 @@ export interface Options {
     host: boolean;
     port: number;
     openBrowser: boolean;
+    chatConfigPath?: string;
 }
 
 // Decimal size parser mirroring the C++ parse_size helper (base-10,
@@ -64,6 +65,8 @@ export function usageText(): string {
         "  --top-fidelity <n>   top-n nodes by fidelity, n >= 1\n" +
         "  --top-faithfulness <n> top-n nodes by lowest faithfulness, n >= 1\n" +
         "  --truncate <n>       truncate node text to n characters (default: 60)\n" +
+        "  --chat <path>        chat mode config JSON (default: env SETR_INSPECT_CONFIG;\n" +
+        "                       enables the AI chat: CLI REPL without `host`, Chat tab with `host`)\n" +
         "  --help               show this usage text\n" +
         "\n" +
         "Rules:\n" +
@@ -74,6 +77,8 @@ export function usageText(): string {
         "  --top-faithfulness.\n" +
         "  --full-vectors requires --json and is exclusive with --node.\n" +
         "  host mode is exclusive with --node/--flat/--json/--full-vectors/\n" +
+        "  --top-loss/--top-fidelity/--top-faithfulness/--truncate.\n" +
+        "  --chat is exclusive with --node/--flat/--json/--full-vectors/\n" +
         "  --top-loss/--top-fidelity/--top-faithfulness/--truncate.\n"
     );
 }
@@ -198,6 +203,11 @@ export function parseArgs(argv: string[]): Options {
             noOpenExplicit = true;
         } else if (arg === "host") {
             opts.host = true;
+        } else if (arg === "--chat") {
+            const value = valueOf();
+            if (value === null) throw new Error("missing value for --chat");
+            if (value === "") throw new Error("--chat requires a non-empty path");
+            opts.chatConfigPath = value;
         } else if (arg.startsWith("-")) {
             throw new Error(`unknown option: ${arg}`);
         } else {
@@ -230,6 +240,19 @@ export function parseArgs(argv: string[]): Options {
         if (offending !== null) {
             throw new Error(`option ${offending} cannot be combined with host mode`);
         }
+    }
+    if (opts.chatConfigPath !== undefined) {
+        let chatOffending: string | null = null;
+        if (opts.nodeId !== undefined) chatOffending = "--node";
+        else if (opts.flat) chatOffending = "--flat";
+        else if (opts.json) chatOffending = "--json";
+        else if (opts.fullVectors) chatOffending = "--full-vectors";
+        else if (opts.topLoss !== undefined) chatOffending = "--top-loss";
+        else if (opts.topFidelity !== undefined) chatOffending = "--top-fidelity";
+        else if (opts.topFaithfulness !== undefined) chatOffending = "--top-faithfulness";
+        else if (truncateExplicit) chatOffending = "--truncate";
+        if (chatOffending !== null)
+            throw new Error(`option ${chatOffending} cannot be combined with --chat`);
     }
     if (!opts.host && portExplicit) {
         throw new Error("option --port requires host mode");

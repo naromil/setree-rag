@@ -17,11 +17,13 @@
 // as the default). A failed open never fails the server — one stderr line,
 // then keep serving.
 
-import { type HostHandle, startHostServer } from "./host.ts";
+import { startHostServer } from "./host.ts";
 import { checkStoreFile, makeBuildInspection } from "./boot.ts";
 import { parseArgs, usageText, type Options } from "./cli.ts";
 import { type Inspection } from "./inspect.ts";
 import { type ProbeResult } from "./store.ts";
+import { loadChatConfig, resolveChatConfigPath } from "./chat/config.ts";
+import { createChatHost, createUnconfiguredChatHost, type ChatHostDeps } from "./chat/agent.ts";
 
 function fail(message: string, usage: boolean): never {
     process.stderr.write(`setr-inspect: ${message}\n`);
@@ -55,12 +57,17 @@ export function serveHost(opts: Options): void {
         fail(`fatal: ${e instanceof Error ? e.message : String(e)}`, false);
     }
 
-    let server: HostHandle;
+    const chatPath = resolveChatConfigPath(opts); // undefined only when nothing set AND default file absent
+    let chat: ChatHostDeps;
     try {
-        server = startHostServer(initial, { port: opts.port }, buildInspection);
+        chat =
+            chatPath !== undefined
+                ? createChatHost(loadChatConfig(chatPath))
+                : createUnconfiguredChatHost();
     } catch (e) {
-        fail(`fatal: ${e instanceof Error ? e.message : String(e)}`, false);
+        fail(e instanceof Error ? e.message : String(e), false);
     }
+    const server = startHostServer(initial, { port: opts.port }, buildInspection, undefined, chat);
 
     console.log(`Serving on ${server.url}`);
     console.log("press Ctrl-C to stop");
@@ -79,10 +86,11 @@ export function serveHost(opts: Options): void {
     }
 
     let stopping = false;
-    function shutdown(): void {
+    async function shutdown(): Promise<void> {
         if (stopping) return;
         stopping = true;
         server.stop();
+        await chat.close();
         console.log("stopped");
         process.exit(0);
     }

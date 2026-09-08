@@ -5,3 +5,5 @@ dist/
 # Served page assets keep their hand-written 2-space style; prettier governs
 # src/ only. public/app.js is still covered by eslint.
 public/
+# Local chat secrets (gitignored); never a repo source.
+chat.config.json

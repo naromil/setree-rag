@@ -1,0 +1,238 @@
+// Interactive chat CLI (REPL) for setr-inspect.
+// Entry: runChatCli(opts). Assumes chat-or-setup duty: index.ts only calls
+// this for --chat invocations or formatting-flag-free runs; the plain one-shot
+// inspector path lives in index.ts (runInspector).
+
+import { writeFileSync } from "node:fs";
+
+import type { Options } from "./cli.ts";
+import {
+    applyChatConfigField,
+    kChatConfigFields,
+    kDefaultChatConfigPath,
+    kMaskedApiKey,
+    loadChatConfig,
+    resolveChatConfigPath,
+    serializeChatConfig,
+    type ChatConfig,
+} from "./chat/config.ts";
+import { ChatSession, type ChatTurnEvent } from "./chat/agent.ts";
+import type { McpToolDescriptor } from "./chat/mcp_client.ts";
+
+const kSetupNotice =
+    "no chat config found — configure the chat LLM and MCP server now; " +
+    "saved to apps/inspect/chat.config.json";
+const kIncompleteMessage = "config incomplete: chat.base_url and mcp.command are required";
+
+function blankConfig(): ChatConfig {
+    return {
+        llm: { baseUrl: "", temperature: 0, maxTokens: 2048, contextWindow: 32768, timeoutS: 600 },
+        mcp: { command: "", args: [], initTimeoutS: 120 },
+    };
+}
+
+function isComplete(cfg: ChatConfig): boolean {
+    return cfg.llm.baseUrl !== "" && cfg.mcp.command !== "";
+}
+
+function fieldDisplayValue(cfg: ChatConfig, key: string): string {
+    switch (key) {
+        case "chat.base_url":
+            return cfg.llm.baseUrl;
+        case "chat.model":
+            return cfg.llm.model ?? "";
+        case "chat.api_key":
+            return cfg.llm.apiKey !== undefined && cfg.llm.apiKey !== "" ? "<set>" : "<empty>";
+        case "chat.temperature":
+            return String(cfg.llm.temperature);
+        case "chat.max_tokens":
+            return String(cfg.llm.maxTokens);
+        case "chat.context_window":
+            return String(cfg.llm.contextWindow);
+        case "chat.timeout_s":
+            return String(cfg.llm.timeoutS);
+        case "chat.system_prompt":
+            return cfg.llm.systemPrompt ?? "";
+        case "mcp.command":
+            return cfg.mcp.command;
+        case "mcp.args":
+            return cfg.mcp.args.join(", ");
+        case "mcp.init_timeout_s":
+            return String(cfg.mcp.initTimeoutS);
+        default:
+            return "";
+    }
+}
+
+function printEvent(e: ChatTurnEvent): void {
+    switch (e.kind) {
+        case "assistant":
+        case "tool_call":
+            process.stdout.write(e.text + "\n");
+            break;
+        case "tool_result":
+            process.stdout.write("[tool] " + e.text + "\n");
+            break;
+        case "manual_tool_result":
+            process.stdout.write("[manual] " + e.text + "\n");
+            break;
+        case "system":
+            process.stdout.write("[system] " + e.text + "\n");
+            break;
+        case "error":
+            process.stdout.write("[error] " + e.text + "\n");
+            break;
+        case "user":
+            break;
+    }
+}
+
+export async function runChatCli(opts: Options): Promise<void> {
+    // Single shared stdin line iterator for the REPL loop and the /config
+    // editor alike — this is what makes piped (non-TTY) input work for both.
+    const lines = console[Symbol.asyncIterator]();
+    async function nextLine(prompt: string): Promise<string | null> {
+        process.stdout.write(prompt);
+        const result = await lines.next();
+        if (result.done) return null;
+        let text = String(result.value);
+        if (text.endsWith("\n")) text = text.slice(0, text.endsWith("\r\n") ? -2 : -1);
+        return text;
+    }
+
+    // One pass of the field editor over start; returns the edited config
+    // (possibly still incomplete — the caller validates and saves).
+    async function editConfig(start: ChatConfig): Promise<ChatConfig> {
+        let edited = start;
+        for (const field of kChatConfigFields) {
+            const current = fieldDisplayValue(edited, field.key);
+            const raw = await nextLine(`${field.prompt} [${current}]: `);
+            if (raw === null || raw === "") continue;
+            try {
+                edited = applyChatConfigField(
+                    edited,
+                    field.key,
+                    raw,
+                    field.kind === "secret" ? kMaskedApiKey : undefined,
+                );
+            } catch (e) {
+                const detail = e instanceof Error ? e.message : String(e);
+                process.stdout.write(`invalid value: ${detail} (kept current)\n`);
+            }
+        }
+        return edited;
+    }
+
+    const chatPath = resolveChatConfigPath(opts);
+    let current: ChatConfig;
+    if (chatPath === undefined) {
+        process.stdout.write(kSetupNotice + "\n");
+        let cfg = await editConfig(blankConfig());
+        if (!isComplete(cfg)) {
+            process.stdout.write(kIncompleteMessage + "\n");
+            cfg = await editConfig(cfg);
+            if (!isComplete(cfg)) throw new Error("chat is not configured");
+        }
+        writeFileSync(kDefaultChatConfigPath, serializeChatConfig(cfg), { mode: 0o600 });
+        process.stdout.write("config saved to apps/inspect/chat.config.json\n");
+        current = loadChatConfig(kDefaultChatConfigPath);
+    } else {
+        current = loadChatConfig(chatPath);
+    }
+
+    const session = new ChatSession(current.llm, current.mcp);
+
+    async function handleLine(line: string): Promise<"quit" | undefined> {
+        const trimmed = line.trim();
+        if (trimmed === "/quit" || trimmed === "/q") {
+            process.stdout.write("bye\n");
+            await session.close();
+            return "quit";
+        }
+        if (trimmed === "/reset") {
+            session.reset();
+            process.stdout.write("reset\n");
+            return undefined;
+        }
+        if (trimmed === "/tools") {
+            let tools: McpToolDescriptor[];
+            try {
+                tools = await session.tools();
+            } catch (e) {
+                const detail = e instanceof Error ? e.message : String(e);
+                process.stdout.write(`[error] ${detail}\n`);
+                return undefined;
+            }
+            if (tools.length === 0) {
+                process.stdout.write("(no tools)\n");
+            } else {
+                for (const tool of tools) {
+                    process.stdout.write(`${tool.name} — ${tool.description}\n`);
+                }
+            }
+            return undefined;
+        }
+        if (trimmed === "/tool" || trimmed.startsWith("/tool ")) {
+            const match = /^(\S+)(?:\s+(\S+)(?:\s+([\s\S]*))?)?$/.exec(trimmed);
+            const name = match?.[2];
+            if (name === undefined || name === "") {
+                process.stdout.write("usage: /tool <name> <json-args>\n");
+                return undefined;
+            }
+            const argsText = match?.[3];
+            let args: unknown = {};
+            if (argsText !== undefined && argsText !== "") {
+                try {
+                    args = JSON.parse(argsText);
+                } catch (e) {
+                    const detail = e instanceof Error ? e.message : String(e);
+                    process.stdout.write(`invalid JSON arguments: ${detail}\n`);
+                    return undefined;
+                }
+                if (typeof args !== "object" || args === null || Array.isArray(args)) {
+                    process.stdout.write("arguments must be a JSON object\n");
+                    return undefined;
+                }
+            }
+            const ev = await session.manualTool(name, args);
+            printEvent(ev);
+            return undefined;
+        }
+        if (trimmed === "/config" || trimmed === "/config save") {
+            const edited = await editConfig(current);
+            if (!isComplete(edited)) {
+                process.stdout.write(kIncompleteMessage + "\n");
+                return undefined;
+            }
+            writeFileSync(kDefaultChatConfigPath, serializeChatConfig(edited), { mode: 0o600 });
+            current = loadChatConfig(kDefaultChatConfigPath);
+            session.reconfigure(current);
+            process.stdout.write("config saved + reloaded\n");
+            return undefined;
+        }
+        if (trimmed.startsWith("/")) {
+            const command = trimmed.split(/\s+/, 1)[0];
+            process.stdout.write(`unknown command: ${command}\n`);
+            return undefined;
+        }
+        const onSigint = (): void => {
+            session.abort();
+        };
+        process.on("SIGINT", onSigint);
+        try {
+            await session.turn(line, (e) => printEvent(e));
+        } finally {
+            process.off("SIGINT", onSigint);
+        }
+        return undefined;
+    }
+
+    for (;;) {
+        const line = await nextLine("> ");
+        if (line === null) {
+            await session.close();
+            return;
+        }
+        if ((await handleLine(line)) === "quit") return;
+    }
+}

@@ -90,26 +90,26 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 apps/playground/     demo executable
 apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack; dev-facing admin tools `reset` and `setr_switch` register together via the combined `register_dev_tools` seam outside the locked v0 surface
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
-apps/inspect/        read-only DB inspector (Bun + TypeScript): dumps tree shape, per-node properties, faithfulness, health diagnostics; `host` mode serves the same data as a web UI (never writes)
+apps/inspect/        read-only DB inspector (Bun + TypeScript): dumps tree shape, per-node properties, faithfulness, health diagnostics; `host` mode serves the same data as a web UI (never writes); optional AI chat mode drives a spawned setr-mcp-server (ADR-0025 — the chat itself can mutate the DB)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
 libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
 libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
-docs/adr/            decision records 0001–0023
+docs/adr/            decision records 0001–0025
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
 scripts/             asset fetch script
 tests/               zero-dependency test harnesses per target
 ```
 
-The inspector runs via Bun from `apps/inspect/` (no CMake target): `bun run src/index.ts --db <path> ...` for the CLI and `bun run src/serve.ts --db <path> [host]` for the interactive web UI — Overview, Tree, Node, Flat, Top, and JSON tabs over the same read-only inspection data — on a loopback-only HTTP server (default port 8123; `--port <n>` and `--no-open` adjust it). Reload re-reads the DB into a fresh snapshot; the DB is never written.
+The inspector runs via Bun from `apps/inspect/` (no CMake target): `bun run src/index.ts --db <path> ...` for the CLI and `bun run src/serve.ts --db <path> [host]` for the interactive web UI — Overview, Tree, Node, Flat, Top, and JSON tabs over the same read-only inspection data — on a loopback-only HTTP server (default port 8123; `--port <n>` and `--no-open` adjust it). Reload re-reads the DB into a fresh snapshot; the DB is never written. An optional AI chat (`--chat <config.json>`, or interactive setup when no config exists; env fallback `SETR_INSPECT_CONFIG`) adds a CLI REPL and a Chat tab in the web UI that drive a spawned setr-mcp-server — chat history stays in memory, manual tool runs are visible to the agent, and the chat itself can mutate the DB (ADR-0025).
 
 ## Documentation
 
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **architecture.md** — module topology, contracts, data flow, latency budget.
-- **docs/adr/0001–0023** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild).
+- **docs/adr/0001–0025** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild, inspect chat mode).
 ## Acknowledgements
 
 - **HIT-Leiden** — the maintenance path (per-level dirty tracking against a persisted hierarchy oracle, G1 kNN graph patching, affected-community recomputation) follows the algorithm of Chunxu Lin, Yumao Xie, Yixiang Fang, Yongmin Hu, Yingqian Hu, and Cheng Chen, *Maintaining Leiden Communities in Large Dynamic Graphs* ([arXiv:2601.08554](https://arxiv.org/abs/2601.08554), 2026). See [ADR-0023](docs/adr/0023-incremental-hit-oracle-rebuild.md) for how it maps onto this repo.

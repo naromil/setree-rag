@@ -93,6 +93,8 @@ Some findings are deliberate:
 - `SETR_CONFIG` — config file path; an EMPTY value counts as "not given"; `--config ""` is a usage error.
 - `SETR_LLM_API_KEY` — env-first, `--llm-api-key` explicit override. Do not read it.
 - `SETR_ALL_MINILM_MODEL_PATH` / `SETR_ALL_MINILM_VOCAB_PATH` / `SETR_ALL_MINILM_ASSET_DIR` — override the compiled-in asset dir; the fetch script also honors SETR_ALL_MINILM_ASSET_DIR.
+- `SETR_INSPECT_CONFIG` — inspect chat config path (empty value counts as "not given"; default `apps/inspect/chat.config.json` is gitignored and holds a possibly-secret key).
+- `SETR_INSPECT_LLM_API_KEY` — chat LLM key fallback (read only when the config file has no api_key). Do not read it.
 
 ### Git hygiene
 

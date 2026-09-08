@@ -201,3 +201,56 @@ describe("parseArgs combination rules", () => {
         expect(() => parseArgs(["--db", "x", "bogus"])).toThrow("unknown argument: bogus");
     });
 });
+
+describe("parseArgs --chat", () => {
+    test("--chat parses a config path", () => {
+        expect(parseArgs(["--db", "x", "--chat", "c.json"]).chatConfigPath).toBe("c.json");
+    });
+
+    test("--chat missing value throws", () => {
+        expect(() => parseArgs(["--db", "x", "--chat"])).toThrow("missing value for --chat");
+    });
+
+    test("--chat empty path throws", () => {
+        expect(() => parseArgs(["--db", "x", "--chat", ""])).toThrow(
+            "--chat requires a non-empty path",
+        );
+    });
+    test("--chat conflicts with formatting flags", () => {
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--node", "1"])).toThrow(
+            "option --node cannot be combined with --chat",
+        );
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--flat"])).toThrow(
+            "option --flat cannot be combined with --chat",
+        );
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--json"])).toThrow(
+            "option --json cannot be combined with --chat",
+        );
+        expect(() =>
+            parseArgs(["--db", "x", "--chat", "c.json", "--full-vectors", "--json"]),
+        ).toThrow("cannot be combined with --chat");
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--full-vectors"])).toThrow(
+            "option --full-vectors cannot be combined with --chat",
+        );
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--top-loss", "1"])).toThrow(
+            "option --top-loss cannot be combined with --chat",
+        );
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--top-fidelity", "1"])).toThrow(
+            "option --top-fidelity cannot be combined with --chat",
+        );
+        expect(() =>
+            parseArgs(["--db", "x", "--chat", "c.json", "--top-faithfulness", "1"]),
+        ).toThrow("option --top-faithfulness cannot be combined with --chat");
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--truncate", "60"])).toThrow(
+            "option --truncate cannot be combined with --chat",
+        );
+    });
+
+    test("--chat with host is allowed", () => {
+        expect(parseArgs(["--db", "x", "host", "--chat", "c.json"]).chatConfigPath).toBe("c.json");
+    });
+
+    test("chatConfigPath defaults to undefined", () => {
+        expect(parseArgs(["--db", "x"]).chatConfigPath).toBeUndefined();
+    });
+});
