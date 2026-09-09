@@ -1,71 +1,127 @@
 # Real-Case Testing Workflow
 
-End-to-end testing of the setr MCP server through a simulated end-user agent (subagent `setr-tester`), against real text data and a real LLM.
-The subagent itself, which is exposed to setr MCP tools, should not read this README document so that real-case test authenticity can be ensured.
+End-to-end testing of the setr MCP server through setr-inspect's AI chat simulated end-user agent (ADR-0025), against real text data and real LLMs. The simulated agent is an external OpenAI-compatible LLM inside the inspect chat session; its only tools are the setr MCP tools of a `setr-mcp-server` the session itself spawns, configured in a local chat config file rather than a harness. The agent cannot read repo files, so test authenticity is structural (isolation by construction, not withheld information): this README and `prompts/` can be read freely.
 
 ## Layout
 
 | Path                      | Purpose                                                                             |
 | ------------------------- | ----------------------------------------------------------------------------------- |
+| `chat.config.json`        | Local chat config (may hold secrets; untracked, mode 0600) — see Setup              |
 | `test_doc.txt`            | Real testing data (user-provided document/transcript)                               |
-| `setr.db`                 | SQLite knowledge store used by the MCP server (generated; cleared by `setr_reset`)  |
+| `setr.db`                 | SQLite knowledge store used by the spawned MCP server (generated; cleared by `reset`) |
 | `extracted-assertions.md` | Generated extract output from prior rounds (numbered atomic assertions; gitignored) |
-| `prompts/`                | Fixed, audited task prompts given to `setr-tester` (currently `extract.md`)         |
+| `prompts/`                | Audited prompt text the build agent sends into chat sessions (`extract.md`, `tester.md`) |
 
-This directory is mostly gitignored to exclude user-specific testing documents and database.
-The shared resources should not contain any information regarding these user-specific content.
+This directory is mostly gitignored to exclude user-specific data; the shared resources (`README.md`, `prompts/`, the tracked `.omp/` skill copy) contain none.
 
 ## Roles
 
-- **Build agent** — the orchestrator: communicates with the user, organizes the overall testing and fixes, writes the task prompts, and dispatches the `setr-tester` subagent. It does NOT run the setr tools itself.
-- **setr-tester** — executes the steps: extract (reads `test_doc.txt` per the extract prompt), store (`setr_insert`), build (`setr_build`), retrieve (`setr_retrieve`), maintain (`setr_trigger_maintain`), snapshot (`setr-inspect`), and reset (`setr_reset`).
-
-## Harness configuration
-
-An omp format project-level config is present in this directory for reference. Other harness such as OpenCode can be configured manually.
-
-| Example Harness | MCP server                                        | Tester agent                 | Test skill                                    |
-| --------------- | ------------------------------------------------- | ---------------------------- | --------------------------------------------- |
-| **omp**         | `.omp/mcp.json` (`mcpServers.setr`, priority 100) | `.omp/agents/setr-tester.md` | `.omp/skills/setr-real-case-testing/SKILL.md` |
-
-OMP discovers `/.omp/` automatically when you start `omp` in the repo root (`/.omp/mcp.json` + `/.omp/agents/` + `/.omp/skills/`); `e2e/.omp/` is the tracked reference copy kept in sync (both trees byte-identical; keep them in sync).
+- **Build agent** — the orchestrator (the user's main coding-agent session): organizes the testing and fixes, composes the chat lines from the audited prompts, drives the chat CLI, and takes the read-only snapshots. It does NOT call the setr tools itself.
+- **Simulated end-user agent** — the inspect chat agent: an external LLM whose only tools are the setr MCP tools of the spawned server. It cannot read files or run commands; it executes whatever the build agent's chat lines ask of it.
 
 ## Components
 
-- **`setr-tester`** — simulated end-user subagent. omp: defined in `.omp/agents/setr-tester.md` with `tools: [read, glob, grep, bash, mcp__setr_*]` (deny-by-allowlist); opencode: defined in its `agents/setr-tester.md` with `*: deny` + explicit `setr_*` / `bash` allow. In both harnesses it is a blank "random end-user agent": no skills, no web, no repo knowledge; it only executes the task prompt it is given.
-- **MCP server `setr`** — local stdio server `setr-mcp-server`, spawned by your harness at session start, pointing at `e2e/setr.db`. Tools, in registration order: `setr_retrieve`, `setr_trigger_maintain`, `setr_insert`, `setr_build`, `setr_stats`, `setr_reset`, `setr_switch` (hot-switches the tracked database from another setr db — e.g. restoring a snapshot or loading an archived tree). LLM endpoint: any OpenAI-compatible endpoint of your choice (hosted or local), selected via `--llm-base-url` / `--llm-model` / `--max-concurrency` (see Prerequisites). omp entry: `.omp/mcp.json` (`command` string + `args` array, `timeout: 300000`); opencode entry: `opencode.jsonc` `command` array, `type: local`.
+- **Inspect chat CLI** — `bun apps/inspect/src/index.ts --chat <config>` (ADR-0025): a line-based REPL where every non-command stdin line is exactly one user turn and EOF on stdin ends the session and closes the MCP client (the spawned server exits; it starts lazily on first tool use). Commands: `/exit` `/quit` `/q` end the session (prints `bye`), `/reset` clears in-session history, `/tools` lists the tools (`name — description`), `/tool <name> [json-args]` runs one tool manually (no json-args → prints the tool's input schema; manual results are appended to the agent-visible history), `/config` edits + reloads the config, `/help` prints this list. `--db` is required by the CLI in every mode but accepted-and-ignored in chat mode: the database comes from `mcp.args`.
+- **MCP server** — local stdio `setr-mcp-server` (built binary) spawned by the chat session. Tools on the wire, locked registration order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch` — older docs' `setr_`/`mcp__setr_*` names were harness-namespace shorthand, not wire names (only `setr_switch` is prefixed). `build`/`trigger_maintain` need the maintenance LLM; the rest do not. `setr_switch` hot-switches the tracked db (e.g. restoring a snapshot in-session). Spawned with no allowlist, so every tool is reachable and the store can be mutated.
 
 ## Prerequisites
 
-- Binaries built: `cmake --build build` (in the repo root).
-- LLM for `setr_build` / `setr_trigger_maintain`:
-  - Any OpenAI-compatible endpoint of your choice (hosted or local), configured via the `--llm-base-url`, `--llm-model`, and `--max-concurrency` flags of the `setr` MCP server entry in your harness configuration. Optionally set `SETR_LLM_API_KEY` (or pass `--llm-api-key`, which overrides the env var; the env var keeps the secret out of argv). The env var alone does NOT switch providers — it only supplies the key for whatever `--llm-base-url` points at.
+- Binaries built: `cmake --build build` in the repo root. The inspect CLI runs via [Bun](https://bun.sh) (`apps/inspect`, no CMake target).
+- An OpenAI-compatible endpoint for the chat agent (hosted or local) and one for the spawned server's maintenance tools (`build`/`trigger_maintain`) — may be the same endpoint. The maintenance key is the `SETR_LLM_API_KEY` env var, inherited by the spawned server — never in argv or `mcp.args`. The env var only supplies the key; it does not switch providers.
+
+## Setup
+
+Create `e2e/chat.config.json` (mode 0600) from this sample — the schema is strict (`chat` + `mcp` objects; an unknown key at any level fails the load with `config file <path>: unknown key …`):
+
+```json
+{
+  "chat": {
+    "base_url": "https://opencode.ai/zen/go/v1",
+    "model": "deepseek-v4-flash",
+    "temperature": 0,
+    "max_tokens": 4096,
+    "context_window": 32768
+  },
+  "mcp": {
+    "command": "/home/naromil/Projects/tree-rag/build/apps/mcp-server/setr-mcp-server",
+    "args": [
+      "--db",
+      "e2e/setr.db",
+      "--llm-base-url",
+      "https://opencode.ai/zen/go/v1",
+      "--llm-model",
+      "deepseek-v4-flash",
+      "--max-concurrency",
+      "8"
+    ],
+    "init_timeout_s": 120
+  }
+}
+```
+
+- `chat.base_url`/`chat.model`: any OpenAI-compatible endpoint of your choice (hosted or local). Omit `chat.api_key` and export `SETR_INSPECT_LLM_API_KEY` instead, or put the key in the file — a file key always wins; an empty env value counts as not given. The file is gitignored (`e2e/*`) and holds secrets: keep it mode 0600, never commit it.
+- `chat.system_prompt` (optional): the audited simulated-agent persona lives in `e2e/prompts/tester.md` — embed its text with newlines escaped (`\n`) to activate it.
+- `chat.max_tokens`: the 2048 default truncates long extraction replies (a ~30-assertion extract can exceed it); the sample raises it to 4096.
+- `chat.context_window`: a single message that exceeds `context_window − system − 256` tokens is hard-truncated (token estimate `chars/4`, ~4 chars/token, `\n[...truncated]` suffix). Keep the biggest inline document under ~4× that budget in characters, or raise `context_window`.
+- `mcp.args` embeds the server configuration of the retired `e2e/.omp/mcp.json`. `--db` paths resolve against the chat CLI's working directory (repo root in the examples); use absolute paths otherwise. Booting the spawned server without `--llm-base-url` keeps `build`/`trigger_maintain` disabled.
 
 ## Running a real-case test
 
-1. Start your harness with the configuration that registers the `setr` MCP server and the `setr-tester` agent. omp: `omp` in the repo root (auto-loads `.omp/mcp.json` etc.; run `/mcp` to verify `setr` is connected); If the subagent doesn't exist yet, the build agent should suggest creating one for the user.
-2. The build agent organizes the test and dispatches `setr-tester` with a task prompt; the tester executes every step below — the build agent does not call the setr tools itself.
-3. **Reset — tester-invoked, at the start of each test round**: like `setr-inspect` (a read-only probe), `setr_reset` is called BY the tester to guarantee a clean store — no restart required, even though the MCP server holds the db open for the whole session. Pass `archive_path` (e.g. `build-1.db`, `build-2.db`) to snapshot the previous round's db for side-by-side comparison. The handler rejects filesystem-safe misuse as isError results (a blank `archive_path`, an archive destination that canonically equals the db or its `-wal`/`-shm`/`-journal` sidecars, an already-existing destination — no clobber); once those pass, the ack is "reset queued" and the WORKER performs the archive and the destructive reset asynchronously, including the db-dependent guards (a read-only store "reset requires a read-write store", a WAL-mode db "reset supports rollback-journal dbs") — those rejections surface in the worker log, not as tool errors. The archive copy happens before any destructive step, so a copy failure destroys nothing.
-4. **Suggested per-round loop** (all steps executed by the tester):
-   1. `setr_reset` (pass `archive_path` when comparing rounds)
-   2. `setr_stats` — confirm the store is empty
-   3. build / insert (per the task prompts below)
-   4. `setr_stats`
-   5. `setr-inspect` snapshot
-   6. `setr_retrieve`
-   7. `setr_trigger_maintain`
-   8. compare results across rounds (pass other database to `setr-inspect`, no need to `setr-switch`)
-5. Task prompts (composed by the build agent):
-   - **Extract**: give instructions from `prompts/extract.md` with specified documents and subjects → the subagent returns atomic assertions extracted from the document (`prompts/extract.md`: never merge multiple facts into one sentence / never add inference; ADR-0004: one single-sentence atomic assertion, optimistically ≤30 words (no hard maximum), self-contained).
-   - **Store**: give incremental insertions in simulated real conversations → the subagent inserts each assertion via `setr_insert` and confirms with `setr_stats`.
-   - **Build**: ask the subagent to call `setr_build` after mass extractions or when a rebuild is needed (needs the LLM; requires ≥2 assertions).
-   - **Retrieve**: ask a question, e.g. "Using `setr_retrieve`, answer: [question] — quote the retrieved assertions".
-   - **Maintain**: ask the subagent to call `setr_trigger_maintain`, then `setr_stats` again.
-6. Ask the subagent to generate a read-only snapshot after any major step: `bun apps/inspect/src/index.ts --db e2e/setr.db --json`. Note the flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. The subagent should report honestly and without inference because it might not understand the task purpose.
-7. Snapshots can be stored in `e2e/` temporarily. After used, move the snapshots to the latest `e2e/v*/` with meaningful naming that reflects the specific tested cases or functions and the order (e.g. `insert_30_after_build_2.db`).
+The build agent reads the session's stdout stream — every event is one line: `> ` prompts mark input lines; assistant replies print raw; agent tool calls echo `-> tool <name> <args>`, their results `[tool] …`; manual runs `[manual] …`; session notes `[system] …`; failures `[error] …`.
+
+**(a) One-shot scripted steps** — pipe the step's lines (each line = one user turn; EOF ends the session cleanly):
+
+```sh
+printf '%s\n' '<line1>' '<line2>' | bun apps/inspect/src/index.ts --db e2e/setr.db --chat e2e/chat.config.json
+```
+
+A plumbing check needing no LLM (manual runs, then exit):
+
+```sh
+printf '%s\n' '/tool stats {}' '/tools' '/exit' | bun apps/inspect/src/index.ts --db e2e/setr.db --chat e2e/chat.config.json
+```
+
+**(b) Interactive terminal sessions** — run the same command without piping for exploratory rounds; `/reset` clears history mid-session.
+
+**(c) Per-round loop** — mapped 1:1 from the pre-chat flow; every step is now a chat line or command (the build agent orchestrates, the chat agent executes):
+
+1. `reset` with an `archive_path` when comparing rounds (e.g. `build-1.db`) — as a chat message ("start a fresh round: call reset with archive_path build-1.db, then stats") or a manual `/tool reset {"archive_path": "build-1.db"}` line (manual runs are appended to the agent-visible history). Reset guarantees a clean store with no server restart. The handler rejects filesystem-unsafe misuse as isError results (blank `archive_path`; destination canonically equal to the db or its `-wal`/`-shm`/`-journal` sidecars; already-existing destination — no clobber); once those pass, the ack is "reset queued" and the WORKER archives and resets asynchronously, including the db-dependent guards (read-only store, WAL-mode db) — those rejections surface in the worker log, not as tool errors. The archive copy happens before any destructive step, so a copy failure destroys nothing.
+2. `stats` — confirm the store is empty.
+3. build / insert (per the task messages below).
+4. `stats`.
+5. Snapshot — step (e), by the build agent outside chat.
+6. `retrieve`.
+7. `trigger_maintain`.
+8. Compare results across rounds: pass the other round's db to the one-shot inspector (`setr_switch` is only for in-session restoration).
+
+**(d) The 8-tool-round cap** — each user turn allows at most 8 model→tool round trips. If the 8th round is also a tool call, the turn stops and prints `[system] tool round limit (8) reached; stopping this turn`; send a follow-up line (e.g. `continue inserting the remaining assertions`) to resume. Worked example — a 30-assertion store inserted one `insert` call at a time: 8 inserts, then a continuation for 8 more, another for 8 more, and a third for the remaining 6 plus the agent's answer: 30 inserts = 4 turns. Manual `/tool` runs do not count toward the cap (they are not model→tool round trips).
+
+**(e) Snapshots** — taken by the BUILD agent outside chat with the unchanged one-shot invocation:
+
+```sh
+bun apps/inspect/src/index.ts --db e2e/setr.db --json
+```
+
+Flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. Snapshots can sit in `e2e/` temporarily; afterwards move them into the latest `e2e/v*/` with meaningful naming reflecting the tested case and order (e.g. `insert_30_after_build_2.db`).
+
+**(f) Single-line constraint** — a chat turn is one stdin line, so any inline document must be flattened to one line before piping: collapse paragraph breaks and hard newlines to single spaces. Verify the flattened length stays under the hard-truncate budget of `chat.context_window` (see Setup), or raise `context_window`. This applies to extraction — the document rides in the message, since the agent has no file access.
+
+**(g) Task messages** — composed by the build agent from the audited prompts (tool names are the wire names `/tools` lists):
+
+- **Extract**: flatten the rules of `prompts/extract.md` (unchanged: never merge multiple facts into one sentence / never add inference; ADR-0004: one single-sentence atomic assertion, optimistically ≤30 words, no hard maximum, self-contained) into one line with the subject and the flattened document inline, e.g. `Extract 30 core atomic facts from the document below about <subject> as a list of single-sentence assertions. Rules: <flattened extract.md> Document: <flattened document>`. The reply is the numbered list; the build agent saves it to `extracted-assertions.md` (the agent cannot write files).
+- **Store**: a chat line giving incremental insertions in simulated real conversations — `Insert each of the following assertions with the insert tool, one per call, then confirm with stats: <assertions inline>` — watching the round cap (d).
+- **Build**: `Call the build tool with these assertions: <assertions inline>` after mass extractions or when a rebuild is needed (needs the maintenance LLM; ≥2 assertions; only into an empty store).
+- **Retrieve**: `Using the retrieve tool, answer: <question> — quote the retrieved assertions`.
+- **Maintain**: `Call trigger_maintain, then stats again`.
 
 ## Pitfalls
 
-- The `setr-tester` agent is deliberately isolated. omp: `tools:` allowlist `read`/`glob`/`grep`/`bash` (for `setr-inspect`) + `mcp__setr_*` only; opencode: `skill`/`webfetch`/`websearch`/`task`/`edit`/`write` denied and `*`: `deny` with `setr_*` allow. Only read tools, `setr_*` MCP tools and `setr-inspect` are allowed — the agent must not learn the repo via other tools.
-- Config changes require the harness to restart to take effect (omp: MCP changes via `/mcp reload` or restart, agent/skill changes via restart; opencode: restart required).
-- Don't benchmark or stress-test through the tester — it's an end-user simulation, not a load harness.
+- **Line-based turns**: one stdin line = one user turn — flatten multi-line content (f) or split across lines.
+- **8-round cap**: a turn stops after 8 model→tool round trips with a `[system]` note; send continuation lines for bulk inserts.
+- **Memory-only history**: history lives in the session process; a fresh process starts blank and `/reset` clears it in-session — run one session per round or re-send context.
+- **EOF ends the session**: stdin EOF closes the MCP client and the spawned server — pipe a whole step in one shot or run interactively.
+- **No file access**: the agent cannot read `test_doc.txt` — documents travel inline; authenticity is structural.
+- **`--db` ignored in chat mode**: the session's database comes from `mcp.args`; keep both on the same store.
+- **Config strictness + secrets**: unknown keys fail the load; `chat.config.json` may hold a key — mode 0600, never commit (or use `SETR_INSPECT_LLM_API_KEY`).
+- **Spawned-server LLM gating**: no `--llm-base-url` in `mcp.args` → `build`/`trigger_maintain` disabled; the maintenance key comes from the inherited `SETR_LLM_API_KEY`.
+- Don't benchmark or stress-test through the chat agent — it's an end-user simulation, not a load harness.

@@ -98,4 +98,4 @@ Some findings are deliberate:
 
 ### Git hygiene
 
-Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow using an external subagent + real LLM — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`).
+Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow driven through setr-inspect's AI chat simulated agent CLI against real LLMs — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`, `.omp/` — `e2e/.omp/` IS tracked, unlike the gitignored root `.omp/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`) and never `**/chat.config.json` (local secrets).
