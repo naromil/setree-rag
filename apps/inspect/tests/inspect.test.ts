@@ -16,7 +16,7 @@ import {
     truncateText,
     type Inspection,
     type NodeInfo,
-} from "./inspect.ts";
+} from "../src/inspect.ts";
 
 const fffd = "�";
 

@@ -72,12 +72,18 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ```json
 {
-  "calibration": { "beta": 1.0, "tau": 0.5, "epsilon": 1.0, "faithfulness_threshold": 60 },
+  "calibration": {
+    "beta": 1.0,
+    "tau": 0.5,
+    "epsilon": 1.0,
+    "faithfulness_threshold": 60
+  },
   "default_budget": 4096,
   "max_concurrency": 0,
   "context_window": 8192
 }
 ```
+
 - Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request. See `apps/mcp-server/config.hpp:16` for canonical defaults.
 - `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
 - `beta`/`tau`/`epsilon`/`faithfulness_threshold` must be finite; `epsilon >= 0`, `faithfulness_threshold` is an int in [-100,100] default 60; `default_budget` ≥ 1. `epsilon` is absolute per-child fidelity floor (no baseline scaling); `faithfulness_threshold` is the bottom-up re-summarization gate. Capability is `β·per_level_loss` raw (no `loss_baseline` normalization — ADR-0023).
@@ -103,16 +109,17 @@ scripts/             asset fetch script
 tests/               zero-dependency test harnesses per target
 ```
 
-The inspector runs via Bun from `apps/inspect/` (no CMake target): `bun run src/index.ts --db <path> ...` for the CLI and `bun run src/serve.ts --db <path> [host]` for the interactive web UI — Overview, Tree, Node, Flat, Top, and JSON tabs over the same read-only inspection data — on a loopback-only HTTP server (default port 8123; `--port <n>` and `--no-open` adjust it). Reload re-reads the DB into a fresh snapshot; the DB is never written. An optional AI chat (`--chat <config.json>`, or interactive setup when no config exists; env fallback `SETR_INSPECT_CONFIG`) adds a CLI REPL and a Chat tab in the web UI that drive a spawned setr-mcp-server — chat history stays in memory, manual tool runs are visible to the agent, and the chat itself can mutate the DB (ADR-0025).
+The inspector (CLI dumps, loopback web UI, optional AI chat) runs on Bun from `apps/inspect/` and is documented in its own guide: [apps/inspect/README.md](apps/inspect/README.md).
 
 ## Documentation
 
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **architecture.md** — module topology, contracts, data flow, latency budget.
 - **docs/adr/0001–0025** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild, inspect chat mode).
+
 ## Acknowledgements
 
-- **HIT-Leiden** — the maintenance path (per-level dirty tracking against a persisted hierarchy oracle, G1 kNN graph patching, affected-community recomputation) follows the algorithm of Chunxu Lin, Yumao Xie, Yixiang Fang, Yongmin Hu, Yingqian Hu, and Cheng Chen, *Maintaining Leiden Communities in Large Dynamic Graphs* ([arXiv:2601.08554](https://arxiv.org/abs/2601.08554), 2026). See [ADR-0023](docs/adr/0023-incremental-hit-oracle-rebuild.md) for how it maps onto this repo.
+- **HIT-Leiden** — the maintenance path (per-level dirty tracking against a persisted hierarchy oracle, G1 kNN graph patching, affected-community recomputation) follows the algorithm of Chunxu Lin, Yumao Xie, Yixiang Fang, Yongmin Hu, Yingqian Hu, and Cheng Chen, _Maintaining Leiden Communities in Large Dynamic Graphs_ ([arXiv:2601.08554](https://arxiv.org/abs/2601.08554), 2026). See [ADR-0023](docs/adr/0023-incremental-hit-oracle-rebuild.md) for how it maps onto this repo.
 - **[hit-leiden](https://github.com/randomvariable/hit-leiden)** (MIT OR Apache-2.0) — the persisted `PerLevelHierarchyState` oracle is modeled on its `CommunityState` (`partition_state` + `hierarchy_levels` + per-level kNN adjacency for G1 patching). License texts in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Status

@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { formatJsonFloat } from "./json_float.ts";
+import { formatJsonFloat } from "../src/json_float.ts";
 
 describe("formatJsonFloat", () => {
     test.each([

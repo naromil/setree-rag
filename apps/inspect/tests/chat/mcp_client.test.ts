@@ -4,7 +4,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 
-import { McpClient, readLines, type McpProcess } from "./mcp_client.ts";
+import { McpClient, readLines, type McpProcess } from "../../src/chat/mcp_client.ts";
 
 function echoConfig(): { command: string; args: string[]; initTimeoutS: number } {
     return {

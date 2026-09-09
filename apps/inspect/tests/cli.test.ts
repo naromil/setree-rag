@@ -4,7 +4,7 @@
 
 import { describe, expect, test } from "bun:test";
 
-import { parseArgs } from "./cli.ts";
+import { parseArgs } from "../src/cli.ts";
 
 describe("parseArgs required/empty", () => {
     test("missing --db throws", () => {

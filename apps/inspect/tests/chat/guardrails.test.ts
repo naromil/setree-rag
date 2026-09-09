@@ -9,7 +9,7 @@ import {
     hardTruncate,
     kContextFramingOverheadTokens,
     type ChatMessage,
-} from "./guardrails.ts";
+} from "../../src/chat/guardrails.ts";
 
 describe("estimateTokens", () => {
     test("empty string floors at 1", () => {

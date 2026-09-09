@@ -16,7 +16,7 @@ import {
     resolveChatConfigPath,
     serializeChatConfig,
     type ChatConfig,
-} from "./config.ts";
+} from "../../src/chat/config.ts";
 
 const kMinimal = {
     chat: { base_url: "http://localhost:8080/v1" },

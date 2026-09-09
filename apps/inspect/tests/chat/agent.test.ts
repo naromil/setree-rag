@@ -11,10 +11,10 @@ import {
     buildSystemPrompt,
     ChatSession,
     kMaxToolRounds,
-} from "./agent.ts";
-import type { ChatLlmConfig, ChatMcpConfig } from "./config.ts";
-import type { ChatMessage } from "./guardrails.ts";
-import type { McpCallResult, McpClient, McpToolDescriptor } from "./mcp_client.ts";
+} from "../../src/chat/agent.ts";
+import type { ChatLlmConfig, ChatMcpConfig } from "../../src/chat/config.ts";
+import type { ChatMessage } from "../../src/chat/guardrails.ts";
+import type { McpCallResult, McpClient, McpToolDescriptor } from "../../src/chat/mcp_client.ts";
 
 function kLlm(overrides: Partial<ChatLlmConfig> = {}): ChatLlmConfig {
     return {
