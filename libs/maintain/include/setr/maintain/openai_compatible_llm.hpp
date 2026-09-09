@@ -31,8 +31,8 @@ struct OpenAiCompatibleLlmConfig {
 // The default whole-request transport bound, in seconds (CURLOPT_TIMEOUT_MS =
 // timeout_s * 1000): 600s. A WALL-CLOCK TIME bound — never a size bound: the
 // wire never carries max_tokens, and the algorithm (E4, ADR-0012) is the sole
-// size truncator. apps/mcp-server's --llm-timeout default and the constructor
-// default share this constant (one default, no drift).
+// size truncator. The engine's llm_timeout_s override default and the
+// constructor default share this constant (one default, no drift).
 constexpr long kDefaultLlmTimeoutS = 600;
 
 // Concrete local OpenAI-compatible REST client for the TargetLLM interface.

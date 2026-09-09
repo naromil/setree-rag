@@ -133,9 +133,9 @@ void print_usage(std::ostream &out) {
            "in usage or errors)\n"
         << "  --help               show this usage text\n";
 }
-// Canonical decimal size parser — keep byte-identical across
-// apps/mcp-server/main.cpp and apps/benchmark/main.cpp (ADR-0007: apps are
-// wiring points, libs are deep modules — the copies share one body).
+// Canonical decimal size parser (ADR-0007: apps are wiring points, libs are
+// deep modules — the engine consumes sizes as JSON integers, so this app copy
+// is the surviving parser).
 bool parse_size(std::string_view text, std::size_t min_value, std::size_t &out) {
     // Fail fast on a leading sign: strtoull("-1") succeeds as ULLONG_MAX without
     if (text.empty() || text.front() == '-' || text.front() == '+') {
@@ -869,8 +869,9 @@ int main(int argc, char *argv[]) {
         embed::OnnxEmbedder embedder(embed::default_all_minilm_model_path(),
                                      embed::default_all_minilm_vocab_path());
 
-        // The Target LLM: OpenAiCompatibleLlm exactly like apps/mcp-server when
-        // --llm-base-url is given, else the deterministic stub. The API key is
+        // The Target LLM: OpenAiCompatibleLlm exactly like the engine lib
+        // (apps/server/native) when --llm-base-url is given, else the
+        // deterministic stub. The API key is
         // env-first (SETR_LLM_API_KEY); --llm-api-key is an explicit override
         // for non-shell environments only. CountingLlm wraps whichever impl is
         // engaged so llm_calls is honest for both.

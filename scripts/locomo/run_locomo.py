@@ -9,7 +9,17 @@ chat/completions endpoint, scored with the official LoCoMo metrics.
 Setup (one time):
     scripts/fetch_locomo.sh                 # downloads locomo10.json
     scripts/locomo/convert.py               # materializes per-conversation inputs
-    cmake --build build                     # builds build/apps/mcp-server/setr-mcp-server
+    cmake --build build-release --target setr_engine
+                                            # builds the embedded engine lib
+                                            # build-release/apps/server/native/
+                                            # libsetr-engine.so
+
+The harness speaks newline-delimited JSON-RPC over stdio with the merged
+app's `mcp` role (bun apps/server/src/index.ts --db <path> mcp), which embeds
+the C++ engine via bun:ffi. The engine lib resolves from the repo's build
+trees: build-release/ first, then build/. Debug-tree libs are ASan-instrumented
+and unsupported under bun even with LD_PRELOAD (see apps/server/README.md);
+the Release lib loads clean. SETR_ENGINE_LIB overrides the paths.
 
 Run (retrieval only):
     scripts/locomo/run_locomo.py --llm-base-url https://... --llm-model M
@@ -54,7 +64,7 @@ Outputs (--out, default bench-out/locomo/<run-id>):
     server.log       the MCP server's stderr (diagnostics)
 
 Usage:
-    run_locomo.py [--server build/apps/mcp-server/setr-mcp-server]
+    run_locomo.py [--server apps/server/src/index.ts]
                   [--db PATH] [--llm-base-url URL] [--llm-model NAME]
                   [--max-concurrency N] [--context-window N] [--conv ID ...]
                   [--budgets CSV] [--gen] [--gen-budget N] [--max-qa N]
@@ -92,7 +102,9 @@ except ImportError:
     from porter import stem as _stem
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SERVER = REPO_ROOT / "build/apps/mcp-server/setr-mcp-server"
+# The merged app's TS entry — spawned via `bun ... mcp` (the stdio MCP role
+# with the embedded engine). Override with --server for a different entry.
+DEFAULT_SERVER = REPO_ROOT / "apps/server/src/index.ts"
 DEFAULT_CONVERTED = REPO_ROOT / "corpus/locomo/converted"
 DEFAULT_OUT_ROOT = REPO_ROOT / "bench-out/locomo"
 
@@ -219,7 +231,11 @@ class McpError(Exception):
 
 class SetrServer:
     def __init__(self, args, db_path: Path, out_dir: Path):
-        cmd = [str(args.server), "--db", str(db_path)]
+        # The merged app's stdio MCP role: bun apps/server/src/index.ts mcp.
+        # All flags below are the role's engine options (same grammar as the
+        # deleted binary's); the engine lib path resolves from the repo build
+        # trees (build-release/ then build/) unless SETR_ENGINE_LIB is set.
+        cmd = ["bun", str(args.server), "mcp", "--db", str(db_path)]
         if args.llm_base_url:
             cmd += ["--llm-base-url", args.llm_base_url]
         if args.llm_model:

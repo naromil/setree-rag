@@ -15,7 +15,7 @@ namespace setr::bench {
 namespace {
 
 // Canonical blank predicate — keep byte-identical across
-// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/mcp-server/mcp_server_tools.cpp,
+// libs/maintain/src/{insert_leaf,build_tree}.cpp, apps/server/native/engine_ops.cpp,
 // apps/benchmark/corpus.cpp (ADR-0007: no cross-lib helper to avoid coupling).
 bool is_blank(std::string_view line) {
     for (const char c : line) {

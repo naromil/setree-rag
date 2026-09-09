@@ -25,8 +25,8 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
 ## Structure
 
-- `libs/{core,embed,store,maintain,mcp}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
-- `apps/{playground,benchmark,mcp-server,bench-insert}/` — CMake binaries; mcp-server talks to an OpenAI-compatible LLM endpoint. `apps/inspect/` — the setr-inspect diagnostics app in Bun+TypeScript: read-only inspector + loopback HTTP web UI (served from `public/`, no new dependencies); no CMake target, runs via Bun. After every JS/TS update run `bun test`, `bun run check` (tsc), `bun run lint` (eslint), `bun run format:check` (prettier) from that dir; configs: eslint.config.mjs, .prettierrc.json.
+- `libs/{core,embed,store,maintain}/` — deep modules, each with `include/setr/<lib>/*.hpp` public headers + `src/`. Tree data structure lives in libs/core (tree.hpp / tree_node.hpp / tree_cover.hpp).
+- `apps/{playground,benchmark,bench-insert}/` — CMake binaries (bench-insert: bulk-load harness; the old mcp-server binary is gone — see ADR-0026). `apps/server/` — the merged Bun+TS app (package `setr-server`): role positionals `host` (loopback web UI + chat) and `mcp` (stdio MCP server), default = one-shot DB inspector; the C++ compute engine lives in `apps/server/native/` (CMake shared lib `setr_engine`, `OUTPUT_NAME setr-engine` → `libsetr-engine.so`, extern-C API `setr_engine_{create,call,destroy,free}`) and is embedded in-process via `bun:ffi`. After every JS/TS update run `bun test`, `bun run check` (tsc), `bun run lint` (eslint), `bun run format:check` (prettier) from apps/server; configs: eslint.config.mjs, .prettierrc.json.
 - `${CMAKE_CURRENT_BINARY_DIR}/generated/setr/embed` (`build/libs/embed/generated/setr/embed/`, `build-release/...`) is BUILD-TIME ONLY (embed_config.h configured via SETR_EMBED_CONFIG_DIR; libs/embed/CMakeLists.txt:8) — never create it in the source tree.
 - Docs: CONTEXT.md (canonical glossary + code mapping), architecture.md (AT THE REPO ROOT, not docs/), docs/benchmarks.md, docs/future-work.md, docs/adr/0001–00xx (living docs — AI updates the relevant ADR when a decision changes).
 - `corpus/` — benchmark corpora (data dirs untracked); `bench-out/` — benchmark outputs.
@@ -35,7 +35,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
 ### Naming
 
-- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,mcp-server}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME, env vars `SETR_*`, include path `libs/*/include/setr/`. apps/inspect has no CMake binary — it runs via Bun (package `setr-inspect`).
+- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME — plus the engine lib `setr_engine` under apps/server/native, env vars `SETR_*`, include path `libs/*/include/setr/`. apps/server runs via Bun (package `setr-server`).
 - The repo directory keeps its historical name `tree-rag` on purpose (see CONTEXT.md "Code mapping" and ADR-0007).
 - Identifier style (enforced by .clang-tidy, deliberate — do not "fix"): functions/variables `lower_case`, classes/structs `CamelCase`, namespace/class constants `k` + `CamelCase` (e.g. `kPadId`). Local and enum constants are `aNy_CasE`.
 
@@ -65,14 +65,14 @@ Formatting: .clang-format = LLVM base, ColumnLimit 100, IndentWidth 4. Run `clan
 clang-format --dry-run --Werror $(git ls-files '*.cpp' '*.hpp' '*.h')
 ```
 
-JS/TS (apps/inspect): after every JS/TS update run all four from that dir — `bun test`, `bun run check` (tsc --noEmit), `bun run lint` (eslint `eslint.config.mjs`), `bun run format:check` (prettier `.prettierrc.json`; fix with `bun run format`). Prettier governs `src/` only; `public/` page assets keep their hand style but stay eslint-clean.
+JS/TS (apps/server): after every JS/TS update run all four from that dir — `bun test`, `bun run check` (tsc --noEmit), `bun run lint` (eslint `eslint.config.mjs`), `bun run format:check` (prettier `.prettierrc.json`; fix with `bun run format`). Prettier governs `src/` only; `public/` page assets keep their hand style but stay eslint-clean. bun runs use the Release-tree engine lib (Debug-tree libs are ASan-instrumented and unsupported under bun — see apps/server/README.md); set SETR_ENGINE_LIB to override the default build-tree search.
 
-No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run, plus the four apps/inspect JS/TS gates for JS/TS changes.
+No CI, no pre-commit hooks, no Makefile, no task runner. The only gates: build, ctest, clang-format dry-run, plus the four apps/server JS/TS gates for JS/TS changes.
 
 ### Static analysis
 
 - `run-clang-tidy -p build -header-filter='setr/|apps/|tests/' -quiet` (build must be configured with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
-- `cppcheck --enable=warning,performance,portability,style --std=c++20 --language=c++ --inline-suppr --suppress=missingIncludeSystem --suppress=unusedFunction --check-level=normal -I libs/core/include -I libs/embed/include -I libs/store/include -I libs/maintain/include -I libs/mcp/include $(git ls-files '*.cpp')`
+- `cppcheck --enable=warning,performance,portability,style --std=c++20 --language=c++ --inline-suppr --suppress=missingIncludeSystem --suppress=unusedFunction --check-level=normal -I libs/core/include -I libs/embed/include -I libs/store/include -I libs/maintain/include $(git ls-files '*.cpp')`
 
 Some findings are deliberate:
 
@@ -82,7 +82,7 @@ Some findings are deliberate:
 
 ### Tests
 
-20 ctest targets total: 19 registered in tests/ + setr_benchmark_smoke from apps/benchmark.
+19 ctest targets total: 18 registered in tests/ + setr_benchmark_smoke from apps/benchmark.
 
 - Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (SKIP_RETURN_CODE 77): setr_embed_onnx_smoke and the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
 - LLM tests need NO API key: the OpenAiCompatibleLlm test exercises the real libcurl+JSON wire path against an in-process TCP mock server (loopback only, no external network).
@@ -93,9 +93,10 @@ Some findings are deliberate:
 - `SETR_CONFIG` — config file path; an EMPTY value counts as "not given"; `--config ""` is a usage error.
 - `SETR_LLM_API_KEY` — env-first, `--llm-api-key` explicit override. Do not read it.
 - `SETR_ALL_MINILM_MODEL_PATH` / `SETR_ALL_MINILM_VOCAB_PATH` / `SETR_ALL_MINILM_ASSET_DIR` — override the compiled-in asset dir; the fetch script also honors SETR_ALL_MINILM_ASSET_DIR.
-- `SETR_INSPECT_CONFIG` — inspect chat config path (empty value counts as "not given"; default `apps/inspect/chat.config.json` is gitignored and holds a possibly-secret key).
-- `SETR_INSPECT_LLM_API_KEY` — chat LLM key fallback (read only when the config file has no api_key). Do not read it.
+- `SETR_SERVER_CONFIG` — chat config path for the merged app (empty value counts as "not given"; default `apps/server/chat.config.json` is gitignored and holds a possibly-secret chat key).
+- `SETR_SERVER_LLM_API_KEY` — chat LLM key fallback (read only when the config file has no api_key). Do not read it.
+- `SETR_ENGINE_LIB` — engine shared-library path override for apps/server's bun:ffi loader (default: `build-release/` then `build/` under apps/server/native; Debug-tree libs are unsupported under bun).
 
 ### Git hygiene
 
-Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow driven through setr-inspect's AI chat simulated agent CLI against real LLMs — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`, `.omp/` — `e2e/.omp/` IS tracked, unlike the gitignored root `.omp/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`) and never `**/chat.config.json` (local secrets).
+Never commit: build/, build-release/, .cache/, .vscode/, .idea/, .kilo/, .opencode/ (opencode tool caches incl. semantic index), .ruff_cache/, archive/, bench-out/, libs/embed/assets/all-minilm-l6-v2/model.onnx. `e2e/` is a manual end-to-end workflow driven through setr-server's AI chat simulated agent CLI against real LLMs — not part of ctest. Within `e2e/`, commit only the shared files (`README.md`, `prompts/`, `.omp/` — `e2e/.omp/` IS tracked, unlike the gitignored root `.omp/`) — never the user-specific data (`test_doc.txt`, `*.db`, `extracted-assertions.md`) and never `**/chat.config.json` (local secrets).

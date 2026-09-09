@@ -48,10 +48,10 @@ e2e/*
 !e2e/.omp/
 
 
-# Bun / Node (apps/inspect Bun+TS app; C++ build trees stay above)
+# Bun / Node (apps/server Bun+TS app; C++ build trees stay above)
 node_modules/
 dist/
 *.tsbuildinfo
 
-# Inspect chat config (user-created; holds a possibly-secret LLM key, written 0600)
-apps/inspect/chat.config.json
+# Server chat config (user-created; holds a possibly-secret LLM key, written 0600)
+**/chat.config.json

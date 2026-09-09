@@ -66,3 +66,7 @@ Documented divergences in the port:
 - `/api/flat` and `/api/top` rows are re-serialized with JSON.stringify, so whole-number doubles render without the C++ `".0"` suffix (same parsed values); `/api/json` still serves the core `format_json` string verbatim.
 
 Test gap: `setr_host_test` — the only live HTTP wire test — was removed together with the C++ sources. The Bun unit tests cover the parsing/format seams (CLI args, %.6g float rendering, UTF-8/truncation, top-N ranking) but do not exercise a live HTTP server, so the wire contract is currently untested end to end.
+
+## Amendment 2026-09-09 — merged into apps/server (ADR-0026)
+
+The Bun app moved and merged: `apps/inspect` is now `apps/server` (package `setr-server`), the merged app whose roles are the one-shot dump, `host` (this host), and the `mcp` role (ADR-0026). `src/serve.ts` was deleted — host boot lives solely in `src/index.ts` (`bun apps/server/src/index.ts --db <path> host`; the trailing-`host`-token compatibility in the parser remains). The host contract of Decisions 2–4 (loopback binding, tab set, snapshot + reload, host-only flags) is unchanged; the Chat tab now drives the in-process engine (ADR-0025, amended) instead of a spawned server.

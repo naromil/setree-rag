@@ -177,7 +177,7 @@ OpenAI-compatible endpoint, scored with the official `task_eval` metrics.
 ```sh
 ./scripts/fetch_locomo.sh              # corpus/locomo/locomo10.json (pinned sha256)
 python3 scripts/locomo/convert.py      # per-conversation assertions/turns/qa inputs
-cmake --build build                    # build/apps/mcp-server/setr-mcp-server
+cmake --build build-release --target setr_engine   # engine lib for the merged app's mcp role
 scripts/locomo/run_locomo.py --llm-base-url <url> --llm-model <name> [--gen]
 ```
 
@@ -204,5 +204,5 @@ scripts/locomo/run_locomo.py --llm-base-url <url> --llm-model <name> [--gen]
 A server defect found while building the harness: readers served an EMPTY tree
 after a restart on a non-empty db (the published snapshot was initialized empty
 and only republished after the first mutation drain). Fixed in
-`apps/mcp-server/main.cpp` — the loaded tree is now published as the initial
-snapshot.
+the former `apps/mcp-server/main.cpp` (now `apps/server/native/engine_api.cpp`) — the loaded
+tree is published as the initial snapshot.

@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 21 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 19 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
 
@@ -47,8 +47,21 @@ The run prints a per-rung table plus the HNSW-mandatory decision line and writes
 
 ### MCP server quickstart
 
+The MCP server is the merged app's `mcp` role (`bun apps/server/src/index.ts --db <path> mcp`): the stdio JSON-RPC surface is pure TypeScript (`src/mcp/`), and the compute engine is the C++ shared lib embedded in-process via `bun:ffi` — build it first:
+
 ```sh
-# Serve the five v0 MCP tools over JSON-RPC 2.0 / stdio (plus the dev-facing admin tools `reset` and `setr_switch`).
+cmake --build build-release --target setr_engine   # -> build-release/apps/server/native/libsetr-engine.so
+```
+
+The engine lib resolves from the repo build trees (`build-release/` first, then `build/`); `SETR_ENGINE_LIB` overrides the path. **Debug-tree libs are ASan-instrumented and NOT supported under bun** — even with the sanitizer runtimes preloaded they crash at the C++ exception boundary (ADR-0026 §8), so use the Release lib:
+
+```sh
+export SETR_ENGINE_LIB="$PWD/build-release/apps/server/native/libsetr-engine.so"
+```
+
+```sh
+# Serve the seven v0 MCP tools over JSON-RPC 2.0 / stdio (retrieve, trigger_maintain,
+# insert, build, stats, plus the dev-facing admin tools reset and setr_switch).
 # build (like trigger_maintain) requires the Target LLM — pass --llm-base-url:
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}' \
@@ -57,7 +70,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stats"}}' \
   '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"retrieve","arguments":{"prompt":"what does the user work on?","budget":512}}}' \
   '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"insert","arguments":{"assertion":"the user reads Hacker News"}}}' \
-  | ./build/apps/mcp-server/setr-mcp-server --db kb.db --llm-base-url http://localhost:8080/v1
+  | bun apps/server/src/index.ts --db kb.db --llm-base-url http://localhost:8080/v1 mcp
 ```
 
 Note: `kb.db` need not hold a pre-existing tree — a fresh database is populated via the `build` tool (which requires at least 2 assertions; a single-assertion `build` is refused, since such a tree could never grow) or via the first `insert`, which creates an internal root — further `insert` calls succeed. Until it holds a tree, `retrieve` returns an empty context.
@@ -84,7 +97,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 }
 ```
 
-- Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request. See `apps/mcp-server/config.hpp:16` for canonical defaults.
+- Every key is optional; the schema is **strict** — an unknown key anywhere (top level or inside `calibration`) fails the boot, naming the key. A typo must not silently degrade every request. See `apps/server/native/config.hpp` for canonical defaults.
 - `--config <path>` selects the file; without it the server falls back to the `SETR_CONFIG` env var. An **empty** env value counts as "not given"; `--config ""` is a usage error.
 - `beta`/`tau`/`epsilon`/`faithfulness_threshold` must be finite; `epsilon >= 0`, `faithfulness_threshold` is an int in [-100,100] default 60; `default_budget` ≥ 1. `epsilon` is absolute per-child fidelity floor (no baseline scaling); `faithfulness_threshold` is the bottom-up re-summarization gate. Capability is `β·per_level_loss` raw (no `loss_baseline` normalization — ADR-0023).
 - The dynamic baseline is **retired by ADR-0023** — the store no longer has a calibration table; `PerLevelHierarchyState` (per-Clustering-Level HIT-oracle state — per-level `member_ids`/`member_centroids`/`parent_ids`/`leiden_assignment` + kNN adjacency) is persisted atomically with `save_tree_with_hierarchy` as the HIT oracle. Historical `loss_baseline` (median per-level loss) and `save_calibration_baselines`/`refresh_baselines` are retired.
@@ -94,28 +107,31 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ```text
 apps/playground/     demo executable
-apps/mcp-server/     stdio MCP server: wires the v0 tools (retrieve, trigger_maintain, insert, build, stats) to the concrete stack; dev-facing admin tools `reset` and `setr_switch` register together via the combined `register_dev_tools` seam outside the locked v0 surface
+apps/server/         merged Bun+TS app (setr-server): default = read-only DB inspector
+                     (dumps, flat/top/json views); `host` = loopback web UI + chat;
+                     `mcp` = stdio MCP server over the embedded engine
+apps/server/native/  C++ engine shared lib (setr_engine -> libsetr-engine.so): the
+                     former mcp-server wiring (ops, config seam, maintenance worker)
+                     behind the extern-C setr_engine_{create,call,destroy,free} API
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
-apps/inspect/        read-only DB inspector (Bun + TypeScript): dumps tree shape, per-node properties, faithfulness, health diagnostics; `host` mode serves the same data as a web UI (never writes); optional AI chat mode drives a spawned setr-mcp-server (ADR-0025 — the chat itself can mutate the DB)
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
 libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
-libs/mcp/            protocol-pure MCP layer: JSON-RPC 2.0 over stdio, tools injected as handlers
-docs/adr/            decision records 0001–0025
+docs/adr/            decision records 0001–0026
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
 scripts/             asset fetch script
 tests/               zero-dependency test harnesses per target
 ```
 
-The inspector (CLI dumps, loopback web UI, optional AI chat) runs on Bun from `apps/inspect/` and is documented in its own guide: [apps/inspect/README.md](apps/inspect/README.md).
+The app (one-shot inspector, loopback web UI + chat, stdio MCP server) runs on Bun from `apps/server/` and is documented in its own guide: [apps/server/README.md](apps/server/README.md).
 
 ## Documentation
 
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **architecture.md** — module topology, contracts, data flow, latency budget.
-- **docs/adr/0001–0025** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild, inspect chat mode).
+- **docs/adr/0001–0026** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild, inspect chat mode, merge MCP server into apps/server).
 
 ## Acknowledgements
 
@@ -124,4 +140,4 @@ The inspector (CLI dumps, loopback web UI, optional AI chat) runs on Bun from `a
 
 ## Status
 
-v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the stdio MCP server (v0 tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`; dev-facing admin tools `reset` and `setr_switch` outside the locked v0 surface). Four calibration placeholders (τ, β, epsilon, faithfulness_threshold) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.
+v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the merged app (`apps/server` — one-shot inspector, loopback web UI + in-process chat, and the stdio MCP server with the seven tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`; ADR-0026). Four calibration placeholders (τ, β, epsilon, faithfulness_threshold) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.

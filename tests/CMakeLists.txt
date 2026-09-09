@@ -22,8 +22,9 @@ add_subdirectory(store)
 # against an in-process TCP mock server.
 add_subdirectory(maintain)
 
-# MCP tests (slice B4): JSON-RPC 2.0 protocol behavior (protocol_test.cpp) + the
-# v0 tool-surface seam (tools_test.cpp, compiling the app's register_default_tools
-# directly into the test — ADR-0007 keeps tool wiring app-side).
-add_subdirectory(mcp)
+# Engine tests (Phase 4): the C++ engine seams of apps/server/native —
+# op surface (tools_test.cpp), the async maintenance worker, and the config
+# loader, each compiling the app seam source directly (ADR-0007 keeps wiring
+# app-side). The JSON-RPC protocol coverage moved to the bun tests.
+add_subdirectory(engine)
 

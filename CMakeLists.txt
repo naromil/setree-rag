@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The static libs link into the shared engine target (apps/server/native) and
+# need position-independent objects.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
 # Use ccache if available for faster rebuilds
 find_program(CCACHE_PROGRAM ccache)
 if(CCACHE_PROGRAM)

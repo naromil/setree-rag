@@ -1,0 +1,25 @@
+{
+    "name": "setr-server",
+    "version": "0.1.0",
+    "private": true,
+    "type": "module",
+    "description": "The merged SETree app (Bun + TypeScript, package setr-server): one-shot DB inspector, loopback web host with an in-process AI chat, and the stdio MCP server — all over the C++ engine embedded in-process via bun:ffi",
+    "scripts": {
+        "start": "bun run src/index.ts",
+        "dev": "bun --hot run src/index.ts",
+        "check": "bunx tsc --noEmit",
+        "lint": "bunx eslint .",
+        "format": "bunx prettier --write .",
+        "format:check": "bunx prettier --check .",
+        "test": "bun test"
+    },
+    "devDependencies": {
+        "@eslint/js": "^10.0.1",
+        "@types/bun": "1.4.0",
+        "eslint": "^10.9.1",
+        "globals": "^17.12.0",
+        "prettier": "^3.9.6",
+        "typescript": "5.9.3",
+        "typescript-eslint": "^8.69.0"
+    }
+}

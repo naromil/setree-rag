@@ -20,8 +20,8 @@ namespace setr::store {
 // The three SQLite sidecar suffixes for a db file ("-wal", "-shm", "-journal").
 // Reset/switch must remove the sidecars before the db file itself so any real
 // failure leaves the old db intact for reopen. This array is the ONE list
-// shared by apps/mcp-server/mcp_server_tools.cpp and
-// apps/mcp-server/maintenance_worker.cpp (previously triplicated and diverging).
+// shared by apps/server/native/engine_ops.cpp and
+// apps/server/native/maintenance_worker.cpp (previously triplicated and diverging).
 inline constexpr std::array<std::string_view, 3> kSidecarSuffixes = {"-wal", "-shm", "-journal"};
 
 // All sidecar paths for `db_path` (db_path + each suffix in kSidecarSuffixes).

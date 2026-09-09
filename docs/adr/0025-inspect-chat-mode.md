@@ -68,3 +68,14 @@ Chat history lives in memory and is never persisted anywhere; `reset` (CLI `/res
 4. **Errors are user-visible events, not retries.** A failed wire call or aborted turn surfaces in the transcript; nothing is silently re-sent.
 
 Cross-refs: ADR-0016 (host contract extended here), ADR-0007 (app-layer wiring), ADR-0011 (max_tokens scope, retry divergence), ADR-0017 §8 (context_window precedent).
+
+## Amendment 2026-09-09 — in-process engine, no spawned server (ADR-0026)
+
+The chat no longer spawns a `setr-mcp-server` child. The C++ server binary is deleted and its wiring re-homed into the engine shared lib (`apps/server/native/libsetr-engine.so`), embedded in-process via `bun:ffi` (ADR-0026); the chat session drives it through the structural `ChatClient` seam (`EngineClient`). Decisions 3, 6, and 7 above change mechanics, not contracts:
+
+- Decision 3 (one shared server per session) becomes: one `EngineClient` per host/session; `start()` dlopens the engine lib (paths: `SETR_ENGINE_LIB` → `build-release/` → `build/` under apps/server/native; Debug-tree libs are ASan-instrumented and unsupported under bun even with `LD_PRELOAD` — ADR-0026 §8). The engine CREATE is lazy on the first tool CALL (`/tools`, `/tool <name>` schema prints, and web status list the static registry without booting it; `connected` = engine created). `reconfigure` updates the engine config and always closes (destroy) the engine; the client object survives.
+- Decision 1's config schema changes: the `mcp` object now carries the ENGINE option fields (model/vocab/llm_base_url/llm_model/llm_timeout_s/beta/tau/default_budget/max_concurrency/context_window — all optional); `mcp.command`/`mcp.args`/`mcp.init_timeout_s` are retired and fail the load as unknown keys. Completeness is `chat.base_url` only (`config incomplete: chat.base_url is required`); the field editor/settings form gained the engine fields (leave empty → CLI flags/defaults).
+- The env names are `SETR_SERVER_CONFIG` / `SETR_SERVER_LLM_API_KEY` (the `SETR_INSPECT_*` names are gone); the default config path is `apps/server/chat.config.json`.
+- The db wart is gone: the engine's db is always the app's `--db`.
+- Error texts on the chat surfaces are unchanged: tool failures still render `mcp: tool call failed: <message>`; new load/create failures render `mcp: cannot load engine library (tried: <paths>): <detail>` and `mcp: engine failed to start: <detail>`.
+- Consequences 3 changes: the agent loop and guardrails remain app-layer; the spawned-client modules (mcp_client.ts, the echo-server fixture) were deleted and the protocol coverage now lives server-side in the bun suite (ADR-0026 §Consequences 2).
