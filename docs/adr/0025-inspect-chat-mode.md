@@ -1,6 +1,6 @@
 # ADR-0025: Inspect chat mode — AI chat with agentic MCP access in setr-inspect
 
-**Status:** Accepted
+**Status:** Accepted — amended 2026-09-08 (CLI chat is explicit opt-in; see Decision 1)
 **Date:** 2026-09-07
 **Source:** The chat modules in apps/inspect/src/chat/ (config.ts, guardrails.ts, mcp_client.ts, agent.ts, chat_cli.ts), their tests, and the mcp_echo_server.ts wire fixture.
 
@@ -30,7 +30,11 @@ Resolution order: `--chat <path>`, then `SETR_INSPECT_CONFIG` (a non-empty value
 | `mcp.args` | yes | — | argv array |
 | `mcp.init_timeout_s` | no | 120 | initialize handshake bound |
 
-Config is edited interactively from the CLI REPL `/config` command and the web Chat-tab Settings form (`GET /api/chat/config` returns the config with api_key masked as `********`; `POST /api/chat/config` validates and saves). The masked key never round-trips: a blank or `********` api_key on save keeps the existing key. `--chat` conflicts with the inspector formatting flags (`--node`/`--flat`/`--json`/`--full-vectors`/`--top-*`/`--truncate`) and is allowed with `host`. Without any chat config the CLI REPL enters a setup editor that saves `apps/inspect/chat.config.json`. `--db` stays required in all modes and the chat REPL accepts-and-ignores it — the chat talks to the store the MCP server opens from its own config args (documented wart).
+Config is edited interactively from the CLI REPL `/config` command and the web Chat-tab Settings form (`GET /api/chat/config` returns the config with api_key masked as `********`; `POST /api/chat/config` validates and saves). The masked key never round-trips: a blank or `********` api_key on save keeps the existing key. `--chat` conflicts with the inspector formatting flags (`--node`/`--flat`/`--json`/`--full-vectors`/`--top-*`/`--truncate`) and is allowed with `host`.
+
+> **Amendment (2026-09-08):** CLI chat is now explicit opt-in via `--chat [path]` — the flag takes an OPTIONAL config path, so a bare `--chat` walks the unchanged resolution chain (`SETR_INSPECT_CONFIG` non-empty → default `apps/inspect/chat.config.json` when it exists → interactive setup editor that saves the default path mode 0600). Flag-free runs (and an explicit `--truncate 60`) are the one-shot inspector, never the REPL; the earlier implicit-chat entry — a flag-free run or `truncate === 60` routed into the REPL — is removed. Conflict rules now key on the `--chat` flag itself, so the valued and bare forms are rejected identically (the only parser error removed was `missing value for --chat`). Host-mode Chat-tab enablement is unchanged: it stays driven by the config resolution chain. The chat REPL gains `/exit` (alias of `/quit`/`/q`), `/help`, and `/tool <name>` schema-print parity with the web Chat tab (no json-args prints the tool descriptor's input schema instead of running with `{}`).
+
+`--db` stays required in all modes and the chat REPL accepts-and-ignores it — the chat talks to the store the MCP server opens from its own config args (documented wart).
 
 ### 2. LLM guardrails
 

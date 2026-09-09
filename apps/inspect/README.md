@@ -10,7 +10,7 @@ Read-only diagnostics inspector for SETree SQLite databases (Bun + TypeScript; n
 
 Requires [Bun](https://bun.sh); there is no CMake target and no build step — the TypeScript entries run directly. All commands below run from `apps/inspect/` (`bun apps/inspect/src/index.ts ...` from the repo root works too, which is how the e2e snapshot flow invokes it). Two entries share one argument parser (`src/cli.ts`) and one boot/reload closure:
 
-- `src/index.ts` — one-shot dumps, the `host` positional switches it to host mode, and flag-free runs enter the chat REPL.
+- `src/index.ts` — one-shot dumps; the `host` positional switches it to host mode and `--chat` opts into the chat REPL.
 - `src/serve.ts` — always host mode; a trailing `host` token is accepted for C++-shaped `... --db <path> host` invocations.
 
 `--db <path>` is required and non-empty in every mode. Parse errors exit 1 with a `setr-inspect:` prefix and the usage text; `--help` prints the full usage.
@@ -21,7 +21,7 @@ Requires [Bun](https://bun.sh); there is no CMake target and no build step — t
 bun run src/index.ts --db <path> [options]
 ```
 
-A formatting flag makes the run a one-shot inspection. With **no** formatting flag the run is a chat invocation instead (interactive setup when no chat config resolves — see [AI chat mode](#ai-chat-mode)), so pick the output explicitly:
+A formatting flag picks the output shape; a run with **no** formatting flag is the default one-shot inspection — a plain per-node tree dump at the default truncation. Chat is explicit opt-in via `--chat [path]` (see [AI chat mode](#ai-chat-mode)):
 
 | Option                   | Meaning                                                             |
 | ------------------------ | ------------------------------------------------------------------- |
@@ -37,14 +37,15 @@ A formatting flag makes the run a one-shot inspection. With **no** formatting fl
 | `--help`                 | Print the usage text.                                               |
 
 ```sh
-bun run src/index.ts --db kb.db --flat               # one line per node
-bun run src/index.ts --db kb.db --node 42           # one node's properties
+bun run src/index.ts --db kb.db                # flag-free: plain per-node tree dump
+bun run src/index.ts --db kb.db --flat         # one line per node
+bun run src/index.ts --db kb.db --node 42      # one node's properties
 bun run src/index.ts --db kb.db --json --full-vectors
 bun run src/index.ts --db kb.db --top-faithfulness 10
-bun run src/index.ts --db kb.db --truncate 0        # full tree dump, no truncation
+bun run src/index.ts --db kb.db --truncate 0   # full tree dump, no truncation
 ```
 
-Combination rules are enforced, not silently resolved: `--json` and `--flat` are mutually exclusive; both exclude the `--top-*` flags, which are mutually exclusive among themselves; `--node` excludes `--flat` and `--top-*`; `--full-vectors` requires `--json` and excludes `--node`. Node text defaults to 60 characters (`--truncate <n>`; `0` disables truncation) — and because a flag-free run is a chat invocation, an explicit `--truncate <n>` with any n other than the 60 default is what selects the plain per-node tree dump. (An explicit `--truncate 60` is indistinguishable from the default and takes the chat path — an accepted wart.) Text outputs append health warnings when the run finds anomalies.
+Combination rules are enforced, not silently resolved: `--json` and `--flat` are mutually exclusive; both exclude the `--top-*` flags, which are mutually exclusive among themselves; `--node` excludes `--flat` and `--top-*`; `--full-vectors` requires `--json` and excludes `--node`. Node text defaults to 60 characters (`--truncate <n>`; `0` disables truncation), and `--truncate <n>` at any value — including the 60 default — is just an explicit dump width: there is no implicit chat entry, so an explicit `--truncate 60` behaves exactly like the default. Text outputs append health warnings when the run finds anomalies.
 
 The dumps open the database read-only (`bun:sqlite` `readonly: true`) — inspection never writes.
 
@@ -72,12 +73,12 @@ The chat is the one deliberate exception to read-only: it spawns a real `setr-mc
 
 ### Enablement
 
-- **CLI:** `--chat <path>` — or any run with no formatting flag — enters the REPL.
+- **CLI:** `--chat [path]` enters the REPL — chat is explicit opt-in, so a flag-free run stays a one-shot inspection. `--chat <path>` uses that config file; a bare `--chat` starts at the first step of the resolution chain below.
 - **Host:** the Chat tab is agentic when a config resolves; otherwise it shows the settings form (`chat is not configured`) and chat routes answer 404 except `/api/chat/status`.
-- Config resolution order: `--chat <path>` → `SETR_INSPECT_CONFIG` (a non-empty value counts as given; empty = not given) → the default `apps/inspect/chat.config.json` when that file exists.
+- Config resolution order: the `--chat` config path when given → `SETR_INSPECT_CONFIG` (a non-empty value counts as given; empty = not given) → the default `apps/inspect/chat.config.json` when that file exists.
 - When nothing resolves, the CLI walks an interactive field editor (empty input keeps the current value), requires `chat.base_url` and `mcp.command` to be complete, and saves the default path with mode 0600 before starting the session.
 
-REPL commands: `/quit` or `/q` ends the session, `/reset` clears history, `/tools` lists the MCP tools, `/tool <name> <json-args>` runs one tool manually, `/config` edits the config and saves + reloads the session.
+REPL commands: `/exit`, `/quit`, and `/q` end the session (prints `bye`), `/reset` clears history, `/tools` lists the MCP tools (name — description), `/tool <name> [json-args]` runs one tool manually — without json-args it prints the tool's name, description, and input schema instead (parity with the web Chat tab, which pre-builds an args template from each tool's schema), `/config` edits the config and saves + reloads the session, and `/help` prints this command list. The MCP server is never spawned for `/help` or `/exit`; it starts lazily on the first tool use (`/tools` or `/tool`).
 
 ### Config file
 
@@ -101,7 +102,7 @@ The default path `apps/inspect/chat.config.json` is gitignored and may hold a se
 
 ## Development
 
-Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — no CMake target. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/inspect.test.ts`, `tests/json_float.test.ts`, and the chat module tests under `tests/chat/` (agent, config, guardrails, mcp_client, plus the `mcp_echo_server.ts` wire fixture). The four gates, run from this directory:
+Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — no CMake target. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/chat_cli.test.ts`, `tests/inspect.test.ts`, `tests/json_float.test.ts`, and the chat module tests under `tests/chat/` (agent, config, guardrails, mcp_client, plus the `mcp_echo_server.ts` wire fixture). The four gates, run from this directory:
 
 ```sh
 bun test            # the suite

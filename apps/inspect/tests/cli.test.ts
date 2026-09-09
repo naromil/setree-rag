@@ -34,6 +34,7 @@ describe("parseArgs required/empty", () => {
             host: false,
             port: 8123,
             openBrowser: true,
+            chat: false,
         });
     });
 
@@ -203,12 +204,29 @@ describe("parseArgs combination rules", () => {
 });
 
 describe("parseArgs --chat", () => {
-    test("--chat parses a config path", () => {
-        expect(parseArgs(["--db", "x", "--chat", "c.json"]).chatConfigPath).toBe("c.json");
+    test("--chat with a path parses the config path", () => {
+        const opts = parseArgs(["--db", "x", "--chat", "c.json"]);
+        expect(opts.chat).toBe(true);
+        expect(opts.chatConfigPath).toBe("c.json");
     });
 
-    test("--chat missing value throws", () => {
-        expect(() => parseArgs(["--db", "x", "--chat"])).toThrow("missing value for --chat");
+    test("bare --chat enables chat with no config path", () => {
+        const opts = parseArgs(["--db", "x", "--chat"]);
+        expect(opts.chat).toBe(true);
+        expect(opts.chatConfigPath).toBeUndefined();
+    });
+
+    test("--chat does not swallow the host positional", () => {
+        const opts = parseArgs(["--db", "x", "--chat", "host"]);
+        expect(opts.chat).toBe(true);
+        expect(opts.host).toBe(true);
+        expect(opts.chatConfigPath).toBeUndefined();
+    });
+
+    test("--chat does not swallow a following flag", () => {
+        expect(() => parseArgs(["--db", "x", "--chat", "--flat"])).toThrow(
+            "option --flat cannot be combined with --chat",
+        );
     });
 
     test("--chat empty path throws", () => {
@@ -216,7 +234,8 @@ describe("parseArgs --chat", () => {
             "--chat requires a non-empty path",
         );
     });
-    test("--chat conflicts with formatting flags", () => {
+
+    test("--chat conflicts with formatting flags (valued form)", () => {
         expect(() => parseArgs(["--db", "x", "--chat", "c.json", "--node", "1"])).toThrow(
             "option --node cannot be combined with --chat",
         );
@@ -246,11 +265,28 @@ describe("parseArgs --chat", () => {
         );
     });
 
+    test.each([
+        ["--node", ["--node", "1"]],
+        ["--flat", ["--flat"]],
+        ["--json", ["--json"]],
+        ["--full-vectors", ["--full-vectors"]],
+        ["--top-loss", ["--top-loss", "1"]],
+        ["--top-fidelity", ["--top-fidelity", "1"]],
+        ["--top-faithfulness", ["--top-faithfulness", "1"]],
+        ["--truncate", ["--truncate", "60"]],
+    ])("bare --chat rejects %s like the valued form", (flag: string, extra: string[]) => {
+        expect(() => parseArgs(["--db", "x", "--chat", ...extra])).toThrow(
+            `option ${flag} cannot be combined with --chat`,
+        );
+    });
+
     test("--chat with host is allowed", () => {
         expect(parseArgs(["--db", "x", "host", "--chat", "c.json"]).chatConfigPath).toBe("c.json");
     });
 
-    test("chatConfigPath defaults to undefined", () => {
-        expect(parseArgs(["--db", "x"]).chatConfigPath).toBeUndefined();
+    test("chat defaults to false with no config path", () => {
+        const opts = parseArgs(["--db", "x"]);
+        expect(opts.chat).toBe(false);
+        expect(opts.chatConfigPath).toBeUndefined();
     });
 });

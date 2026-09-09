@@ -26,25 +26,6 @@ function fail(message: string, usage: boolean): never {
     process.exit(1);
 }
 
-// A formatting flag is an explicit one-shot inspection request and always wins
-// over env/default-file chat config; the chat REPL engages only with --chat or
-// with no formatting flag at all. NOTE: `truncate === 60` approximates "not
-// explicit" — an explicit `--truncate 60` takes the chat path (accepted wart).
-function isChatInvocation(opts: Options): boolean {
-    // The parser already rejected --chat combined with formatting flags.
-    if (opts.chatConfigPath !== undefined) return true;
-    return (
-        opts.nodeId === undefined &&
-        !opts.flat &&
-        !opts.json &&
-        !opts.fullVectors &&
-        opts.topLoss === undefined &&
-        opts.topFidelity === undefined &&
-        opts.topFaithfulness === undefined &&
-        opts.truncate === 60
-    );
-}
-
 async function main(): Promise<void> {
     let opts: Options;
     try {
@@ -56,11 +37,16 @@ async function main(): Promise<void> {
         process.stdout.write(usageText());
         return;
     }
-    if (!opts.host && !isChatInvocation(opts)) {
-        await runInspector(opts);
+    if (opts.host) {
+        serveHost(opts);
         return;
     }
-    if (!opts.host) {
+    // The chat REPL is explicit opt-in (--chat); every other non-host run —
+    // including flag-free ones at the default truncation — is the one-shot
+    // inspector. A bare --chat resolves SETR_INSPECT_CONFIG, then the
+    // default apps/inspect/chat.config.json, then the interactive setup
+    // editor, all inside runChatCli.
+    if (opts.chat) {
         try {
             await runChatCli(opts);
         } catch (e) {
@@ -68,10 +54,7 @@ async function main(): Promise<void> {
         }
         return;
     }
-    if (opts.host) {
-        serveHost(opts);
-        return;
-    }
+    await runInspector(opts);
 }
 
 async function runInspector(opts: Options): Promise<void> {

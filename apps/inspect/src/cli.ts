@@ -17,6 +17,9 @@ export interface Options {
     host: boolean;
     port: number;
     openBrowser: boolean;
+    // Chat mode is explicit opt-in: true whenever --chat appears (with or
+    // without a config path). chatConfigPath carries the valued form only.
+    chat: boolean;
     chatConfigPath?: string;
 }
 
@@ -65,8 +68,10 @@ export function usageText(): string {
         "  --top-fidelity <n>   top-n nodes by fidelity, n >= 1\n" +
         "  --top-faithfulness <n> top-n nodes by lowest faithfulness, n >= 1\n" +
         "  --truncate <n>       truncate node text to n characters (default: 60)\n" +
-        "  --chat <path>        chat mode config JSON (default: env SETR_INSPECT_CONFIG;\n" +
-        "                       enables the AI chat: CLI REPL without `host`, Chat tab with `host`)\n" +
+        "  --chat [path]        chat mode config JSON; without a path uses\n" +
+        "                       SETR_INSPECT_CONFIG then apps/inspect/chat.config.json;\n" +
+        "                       enables the AI chat REPL — CLI chat is opt-in, flag-free\n" +
+        "                       runs inspect one-shot\n" +
         "  --help               show this usage text\n" +
         "\n" +
         "Rules:\n" +
@@ -94,6 +99,7 @@ export function parseArgs(argv: string[]): Options {
         host: false,
         port: 8123,
         openBrowser: true,
+        chat: false,
     };
     // --truncate has a non-zero default, so explicitness (not the value) is
     // what host-mode rejection must see; same for the host-only
@@ -204,10 +210,20 @@ export function parseArgs(argv: string[]): Options {
         } else if (arg === "host") {
             opts.host = true;
         } else if (arg === "--chat") {
-            const value = valueOf();
-            if (value === null) throw new Error("missing value for --chat");
-            if (value === "") throw new Error("--chat requires a non-empty path");
-            opts.chatConfigPath = value;
+            opts.chat = true;
+            // --chat takes an OPTIONAL value (deliberate deviation from the
+            // C++-parity surface: the `missing value for --chat` error is
+            // removed). The next token is the config path only when it looks
+            // like one — exists, does not start with `-`, and is not the
+            // `host` positional (so `--chat host` is host mode + bare chat,
+            // and `--chat --flat` is a bare --chat that hits the conflict
+            // rule below). The empty-string value keeps its pinned error.
+            const next = i + 1 < argv.length ? argv[i + 1] : undefined;
+            if (next !== undefined && !next.startsWith("-") && next !== "host") {
+                i++;
+                if (next === "") throw new Error("--chat requires a non-empty path");
+                opts.chatConfigPath = next;
+            }
         } else if (arg.startsWith("-")) {
             throw new Error(`unknown option: ${arg}`);
         } else {
@@ -241,7 +257,9 @@ export function parseArgs(argv: string[]): Options {
             throw new Error(`option ${offending} cannot be combined with host mode`);
         }
     }
-    if (opts.chatConfigPath !== undefined) {
+    // Conflict rules key on the chat FLAG (not chatConfigPath): the valued
+    // and bare forms of --chat are rejected identically.
+    if (opts.chat) {
         let chatOffending: string | null = null;
         if (opts.nodeId !== undefined) chatOffending = "--node";
         else if (opts.flat) chatOffending = "--flat";

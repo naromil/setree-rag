@@ -1,7 +1,7 @@
 // Interactive chat CLI (REPL) for setr-inspect.
-// Entry: runChatCli(opts). Assumes chat-or-setup duty: index.ts only calls
-// this for --chat invocations or formatting-flag-free runs; the plain one-shot
-// inspector path lives in index.ts (runInspector).
+// Entry: runChatCli(opts). Assumes chat-or-setup duty: index.ts routes here
+// only for explicit --chat invocations (the flag is opt-in — formatting-
+// flag-free runs are the one-shot inspector, runInspector, in index.ts).
 
 import { writeFileSync } from "node:fs";
 
@@ -144,7 +144,20 @@ export async function runChatCli(opts: Options): Promise<void> {
 
     async function handleLine(line: string): Promise<"quit" | undefined> {
         const trimmed = line.trim();
-        if (trimmed === "/quit" || trimmed === "/q") {
+        if (trimmed === "/help") {
+            process.stdout.write(
+                "chat REPL — type a message to chat with the LLM, or use a command:\n" +
+                    "  /exit, /quit, /q    end the session\n" +
+                    "  /reset              clear chat history\n" +
+                    "  /tools              list the MCP tools\n" +
+                    "  /tool <name> [json-args]\n" +
+                    "                      run one tool manually; without json-args,\n" +
+                    "                      print the tool's input schema instead\n" +
+                    "  /config             edit and reload the config\n",
+            );
+            return undefined;
+        }
+        if (trimmed === "/exit" || trimmed === "/quit" || trimmed === "/q") {
             process.stdout.write("bye\n");
             await session.close();
             return "quit";
@@ -176,23 +189,44 @@ export async function runChatCli(opts: Options): Promise<void> {
             const match = /^(\S+)(?:\s+(\S+)(?:\s+([\s\S]*))?)?$/.exec(trimmed);
             const name = match?.[2];
             if (name === undefined || name === "") {
-                process.stdout.write("usage: /tool <name> <json-args>\n");
+                process.stdout.write("usage: /tool <name> [json-args]\n");
+                process.stdout.write("(without json-args, prints the tool's input schema)\n");
                 return undefined;
             }
             const argsText = match?.[3];
-            let args: unknown = {};
-            if (argsText !== undefined && argsText !== "") {
+            if (argsText === undefined || argsText === "") {
+                // Manual parity with the web Chat tab's pre-built args
+                // template: no json-args prints the tool's input schema
+                // instead of running the tool with {}.
+                let tools: McpToolDescriptor[];
                 try {
-                    args = JSON.parse(argsText);
+                    tools = await session.tools();
                 } catch (e) {
                     const detail = e instanceof Error ? e.message : String(e);
-                    process.stdout.write(`invalid JSON arguments: ${detail}\n`);
+                    process.stdout.write(`[error] ${detail}\n`);
                     return undefined;
                 }
-                if (typeof args !== "object" || args === null || Array.isArray(args)) {
-                    process.stdout.write("arguments must be a JSON object\n");
+                const tool = tools.find((candidate) => candidate.name === name);
+                if (tool === undefined) {
+                    // Same error surface manualTool uses for an unknown name.
+                    process.stdout.write(`[error] unknown tool ${name}\n`);
                     return undefined;
                 }
+                process.stdout.write(`${tool.name} — ${tool.description}\n`);
+                process.stdout.write(JSON.stringify(tool.inputSchema, null, 2) + "\n");
+                return undefined;
+            }
+            let args: unknown;
+            try {
+                args = JSON.parse(argsText);
+            } catch (e) {
+                const detail = e instanceof Error ? e.message : String(e);
+                process.stdout.write(`invalid JSON arguments: ${detail}\n`);
+                return undefined;
+            }
+            if (typeof args !== "object" || args === null || Array.isArray(args)) {
+                process.stdout.write("arguments must be a JSON object\n");
+                return undefined;
             }
             const ev = await session.manualTool(name, args);
             printEvent(ev);
