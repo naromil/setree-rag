@@ -35,6 +35,7 @@ describe("parseArgs required/empty", () => {
             help: false,
             host: false,
             mcp: false,
+            inspect: false,
             port: 8123,
             openBrowser: true,
             chat: false,
@@ -48,17 +49,19 @@ describe("parseArgs required/empty", () => {
 
 describe("parseArgs numeric values", () => {
     test("--node parses a decimal id", () => {
-        expect(parseArgs(["--db", "x", "--node", "7"]).nodeId).toBe(7);
+        expect(parseArgs(["--db", "x", "inspect", "--node", "7"]).nodeId).toBe(7);
     });
 
     test("--node missing value throws", () => {
-        expect(() => parseArgs(["--db", "x", "--node"])).toThrow("missing value for --node");
+        expect(() => parseArgs(["--db", "x", "inspect", "--node"])).toThrow(
+            "missing value for --node",
+        );
     });
 
     test.each(["abc", "-1", "+1", "1.5", "0x10", "12 ", ""])(
         "--node rejects %p",
         (value: string) => {
-            expect(() => parseArgs(["--db", "x", "--node", value])).toThrow(
+            expect(() => parseArgs(["--db", "x", "inspect", "--node", value])).toThrow(
                 `invalid value for --node: ${value}`,
             );
         },
@@ -67,41 +70,43 @@ describe("parseArgs numeric values", () => {
     test("--node accepts up to MAX_SAFE_INTEGER, rejects beyond", () => {
         // JS numbers cannot hold the full u64 id range: cli.ts narrows the
         // C++ parse (which accepts to 2^64-1) at Number.MAX_SAFE_INTEGER.
-        expect(parseArgs(["--db", "x", "--node", "9007199254740991"]).nodeId).toBe(
+        expect(parseArgs(["--db", "x", "inspect", "--node", "9007199254740991"]).nodeId).toBe(
             9007199254740991,
         );
-        expect(() => parseArgs(["--db", "x", "--node", "9007199254740992"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--node", "9007199254740992"])).toThrow(
             "invalid value for --node: 9007199254740992",
         );
-        expect(() => parseArgs(["--db", "x", "--node", "18446744073709551615"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--node", "18446744073709551615"])).toThrow(
             "invalid value for --node: 18446744073709551615",
         );
     });
 
     test("--top-loss requires n >= 1", () => {
-        expect(parseArgs(["--db", "x", "--top-loss", "3"]).topLoss).toBe(3);
-        expect(() => parseArgs(["--db", "x", "--top-loss", "0"])).toThrow(
+        expect(parseArgs(["--db", "x", "inspect", "--top-loss", "3"]).topLoss).toBe(3);
+        expect(() => parseArgs(["--db", "x", "inspect", "--top-loss", "0"])).toThrow(
             "invalid value for --top-loss: 0",
         );
-        expect(() => parseArgs(["--db", "x", "--top-loss"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--top-loss"])).toThrow(
             "missing value for --top-loss",
         );
     });
 
     test("--top-fidelity/--top-faithfulness parse", () => {
-        expect(parseArgs(["--db", "x", "--top-fidelity", "2"]).topFidelity).toBe(2);
-        expect(parseArgs(["--db", "x", "--top-faithfulness", "2"]).topFaithfulness).toBe(2);
-        expect(() => parseArgs(["--db", "x", "--top-fidelity", "0"])).toThrow(
+        expect(parseArgs(["--db", "x", "inspect", "--top-fidelity", "2"]).topFidelity).toBe(2);
+        expect(parseArgs(["--db", "x", "inspect", "--top-faithfulness", "2"]).topFaithfulness).toBe(
+            2,
+        );
+        expect(() => parseArgs(["--db", "x", "inspect", "--top-fidelity", "0"])).toThrow(
             "invalid value for --top-fidelity: 0",
         );
-        expect(() => parseArgs(["--db", "x", "--top-faithfulness", "0"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--top-faithfulness", "0"])).toThrow(
             "invalid value for --top-faithfulness: 0",
         );
     });
 
     test("--truncate 0 disables truncation", () => {
-        expect(parseArgs(["--db", "x", "--truncate", "0"]).truncate).toBe(0);
-        expect(() => parseArgs(["--db", "x", "--truncate", "-1"])).toThrow(
+        expect(parseArgs(["--db", "x", "inspect", "--truncate", "0"]).truncate).toBe(0);
+        expect(() => parseArgs(["--db", "x", "inspect", "--truncate", "-1"])).toThrow(
             "invalid value for --truncate: -1",
         );
     });
@@ -162,47 +167,53 @@ describe("parseArgs host mode (--open/--no-open)", () => {
 
 describe("parseArgs combination rules", () => {
     test("--json and --flat are mutually exclusive", () => {
-        expect(() => parseArgs(["--db", "x", "--json", "--flat"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--json", "--flat"])).toThrow(
             "--json and --flat cannot be combined",
         );
     });
 
     test("top flags cannot combine with --json/--flat", () => {
-        expect(() => parseArgs(["--db", "x", "--top-loss", "1", "--json"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--top-loss", "1", "--json"])).toThrow(
             "--top-loss/--top-fidelity/--top-faithfulness cannot be combined with --json or --flat",
         );
-        expect(() => parseArgs(["--db", "x", "--top-faithfulness", "1", "--flat"])).toThrow(
+        expect(() =>
+            parseArgs(["--db", "x", "inspect", "--top-faithfulness", "1", "--flat"]),
+        ).toThrow(
             "--top-loss/--top-fidelity/--top-faithfulness cannot be combined with --json or --flat",
         );
     });
 
     test("top flags are mutually exclusive", () => {
-        expect(() => parseArgs(["--db", "x", "--top-loss", "1", "--top-fidelity", "1"])).toThrow(
-            "--top-loss, --top-fidelity and --top-faithfulness are mutually exclusive",
-        );
+        expect(() =>
+            parseArgs(["--db", "x", "inspect", "--top-loss", "1", "--top-fidelity", "1"]),
+        ).toThrow("--top-loss, --top-fidelity and --top-faithfulness are mutually exclusive");
     });
 
     test("--node excludes --flat and top flags", () => {
-        expect(() => parseArgs(["--db", "x", "--node", "1", "--flat"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--node", "1", "--flat"])).toThrow(
             "--node cannot be combined with --flat or --top-loss/--top-fidelity/--top-faithfulness",
         );
-        expect(() => parseArgs(["--db", "x", "--node", "1", "--top-loss", "1"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--node", "1", "--top-loss", "1"])).toThrow(
             "--node cannot be combined with --flat or --top-loss/--top-fidelity/--top-faithfulness",
         );
     });
 
     test("--full-vectors requires --json, excludes --node", () => {
-        expect(() => parseArgs(["--db", "x", "--full-vectors"])).toThrow(
+        expect(() => parseArgs(["--db", "x", "inspect", "--full-vectors"])).toThrow(
             "--full-vectors requires --json",
         );
-        expect(() => parseArgs(["--db", "x", "--json", "--full-vectors", "--node", "1"])).toThrow(
-            "--full-vectors cannot be combined with --node",
-        );
+        expect(() =>
+            parseArgs(["--db", "x", "inspect", "--json", "--full-vectors", "--node", "1"]),
+        ).toThrow("--full-vectors cannot be combined with --node");
     });
 
     test("unknown option/argument throws", () => {
-        expect(() => parseArgs(["--db", "x", "--bogus"])).toThrow("unknown option: --bogus");
-        expect(() => parseArgs(["--db", "x", "bogus"])).toThrow("unknown argument: bogus");
+        expect(() => parseArgs(["--db", "x", "inspect", "--bogus"])).toThrow(
+            "unknown option: --bogus",
+        );
+        expect(() => parseArgs(["--db", "x", "inspect", "bogus"])).toThrow(
+            "unknown argument: bogus",
+        );
     });
 });
 
@@ -397,8 +408,9 @@ describe("parseArgs engine flags", () => {
         );
     });
 
-    test("engine flags are allowed in every role (dump, host, chat, mcp)", () => {
+    test("engine flags are allowed in every role (default mcp, inspect, host, chat)", () => {
         expect(parseArgs(["--db", "x", "--beta", "2"]).beta).toBe(2);
+        expect(parseArgs(["--db", "x", "inspect", "--beta", "2"]).beta).toBe(2);
         expect(parseArgs(["--db", "x", "host", "--llm-base-url", "u"]).llmBaseUrl).toBe("u");
         expect(parseArgs(["--db", "x", "--chat", "c.json", "--llm-base-url", "u"]).llmBaseUrl).toBe(
             "u",
@@ -454,6 +466,76 @@ describe("parseArgs mcp role", () => {
         // survived and the role conflict rule rejected the combination.
         expect(() => parseArgs(["--db", "x", "--chat", "mcp"])).toThrow(
             "option --chat cannot be combined with mcp mode",
+        );
+    });
+});
+
+describe("parseArgs inspect role and the default mcp role", () => {
+    test("the inspect positional parses the role", () => {
+        const opts = parseArgs(["--db", "x", "inspect"]);
+        expect(opts.inspect).toBe(true);
+        expect(opts.host).toBe(false);
+        expect(opts.mcp).toBe(false);
+    });
+
+    test("inspect is the only mode accepting the formatting flags", () => {
+        const opts = parseArgs(["--db", "x", "inspect", "--flat", "--truncate", "0"]);
+        expect(opts.flat).toBe(true);
+        expect(opts.truncate).toBe(0);
+    });
+
+    test.each([
+        ["--node", ["--node", "1"]],
+        ["--flat", ["--flat"]],
+        ["--json", ["--json"]],
+        ["--full-vectors", ["--full-vectors"]],
+        ["--top-loss", ["--top-loss", "1"]],
+        ["--top-fidelity", ["--top-fidelity", "1"]],
+        ["--top-faithfulness", ["--top-faithfulness", "1"]],
+        ["--truncate", ["--truncate", "60"]],
+    ])(
+        "the default role (no positional) rejects %s and names inspect",
+        (flag: string, extra: string[]) => {
+            expect(() => parseArgs(["--db", "x", ...extra])).toThrow(
+                `option ${flag} requires inspect mode`,
+            );
+        },
+    );
+
+    test.each([
+        ["host", "host and inspect are mutually exclusive"],
+        ["mcp", "mcp and inspect are mutually exclusive"],
+    ])("inspect is exclusive with %s regardless of order", (role: string, message: string) => {
+        expect(() => parseArgs(["--db", "x", "inspect", role])).toThrow(message);
+        expect(() => parseArgs(["--db", "x", role, "inspect"])).toThrow(message);
+    });
+
+    test("--chat is exclusive with inspect", () => {
+        expect(() => parseArgs(["--db", "x", "--chat", "c.json", "inspect"])).toThrow(
+            "option --chat cannot be combined with inspect mode",
+        );
+    });
+
+    test("--chat does not swallow the inspect positional (the role conflict fires)", () => {
+        // If --chat swallowed `inspect` as its config path, this parse would
+        // succeed with chatConfigPath "inspect"; the throw proves the
+        // positional survived and the exclusivity rule rejected the pair.
+        expect(() => parseArgs(["--db", "x", "--chat", "inspect"])).toThrow(
+            "option --chat cannot be combined with inspect mode",
+        );
+    });
+
+    test("--chat stays opt-in at the default role", () => {
+        expect(parseArgs(["--db", "x", "--chat", "c.json"]).chatConfigPath).toBe("c.json");
+        expect(parseArgs(["--db", "x", "--chat"]).chat).toBe(true);
+    });
+
+    test("--port/--open/--no-open still require host mode in inspect mode", () => {
+        expect(() => parseArgs(["--db", "x", "inspect", "--port", "8123"])).toThrow(
+            "option --port requires host mode",
+        );
+        expect(() => parseArgs(["--db", "x", "inspect", "--no-open"])).toThrow(
+            "option --no-open requires host mode",
         );
     });
 });

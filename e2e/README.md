@@ -83,17 +83,17 @@ printf '%s\n' '/tool stats {}' '/tools' '/exit' | bun apps/server/src/index.ts -
 5. Snapshot — step (e), by the build agent outside chat.
 6. `retrieve`.
 7. `trigger_maintain`.
-8. Compare results across rounds: pass the other round's db to the one-shot inspector (`setr_switch` is only for in-session restoration).
+8. Compare results across rounds: pass the other round's db to `inspect` mode (`setr_switch` is only for in-session restoration).
 
 **(d) The 8-tool-round cap** — each user turn allows at most 8 model→tool round trips. If the 8th round is also a tool call, the turn stops and prints `[system] tool round limit (8) reached; stopping this turn`; send a follow-up line (e.g. `continue inserting the remaining assertions`) to resume. Worked example — a 30-assertion store inserted one `insert` call at a time: 8 inserts, then a continuation for 8 more, another for 8 more, and a third for the remaining 6 plus the agent's answer: 30 inserts = 4 turns. Manual `/tool` runs do not count toward the cap (they are not model→tool round trips).
 
-**(e) Snapshots** — taken by the BUILD agent outside chat with the unchanged one-shot invocation:
+**(e) Snapshots** — taken by the BUILD agent outside chat through the one-shot inspector (`inspect` mode):
 
 ```sh
-bun apps/server/src/index.ts --db e2e/setr.db --json
+bun apps/server/src/index.ts --db e2e/setr.db inspect --json
 ```
 
-Flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. Snapshots can sit in `e2e/` temporarily; afterwards move them into the latest `e2e/v*/` with meaningful naming reflecting the tested case and order (e.g. `insert_30_after_build_2.db`).
+Formatting flags are valid only in `inspect` mode; within it `--node` cannot combine with `--flat`/`--top-*`, `--json` cannot combine with `--flat`, and `--top-*` cannot combine with `--json`/`--flat`. Snapshots can sit in `e2e/` temporarily; afterwards move them into the latest `e2e/v*/` with meaningful naming reflecting the tested case and order (e.g. `insert_30_after_build_2.db`).
 
 **(f) Single-line constraint** — a chat turn is one stdin line, so any inline document must be flattened to one line before piping: collapse paragraph breaks and hard newlines to single spaces. Verify the flattened length stays under the hard-truncate budget of `chat.context_window` (see Setup), or raise `context_window`. This applies to extraction — the document rides in the message, since the agent has no file access.
 
@@ -112,7 +112,7 @@ Flags are exclusive: `--node` cannot combine with `--flat`/`--top-*`, `--json` c
 - **Memory-only history**: history lives in the session process; a fresh process starts blank and `/reset` clears it in-session — run one session per round or re-send context.
 - **EOF ends the session**: stdin EOF closes the engine client (the engine is destroyed; queued mutations are dropped) — pipe a whole step in one shot or run interactively.
 - **No file access**: the agent cannot read `test_doc.txt` — documents travel inline; authenticity is structural.
-- **The store is the app's `--db`**: the engine always works on the chat command's `--db` — keep every command in a round on the same path (snapshots compare other paths via the one-shot inspector).
+- **The store is the app's `--db`**: the engine always works on the chat command's `--db` — keep every command in a round on the same path (compare other paths through `inspect` mode).
 - **Config strictness + secrets**: unknown keys fail the load (the retired `mcp.command`/`mcp.args` keys included); `chat.config.json` may hold a key — mode 0600, never commit (or use `SETR_SERVER_LLM_API_KEY`).
 - **Engine LLM gating**: no `llm_base_url` (CLI or config `mcp.llm_base_url`) → `build`/`trigger_maintain` disabled; the maintenance key comes from `SETR_LLM_API_KEY`.
 - **Engine lib**: without the lib (or with `SETR_ENGINE_LIB` mis-set) tool runs surface `mcp: cannot load engine library (tried: …)` / `mcp: engine failed to start: …` error events; Debug-tree libs are ASan-instrumented and unsupported under bun (even with `LD_PRELOAD` — ADR-0026 §8).

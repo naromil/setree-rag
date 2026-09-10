@@ -1,6 +1,6 @@
 # ADR-0026: Merge MCP server into apps/server — TS MCP layer + FFI-embedded C++ engine
 
-**Status:** Accepted
+**Status:** Accepted — amended 2026-09-10 (default role is the stdio MCP server; the inspector moved behind `inspect`)
 **Date:** 2026-09-09
 **Source:** SETR_SERVER_MERGE_PLAN.md (the phase-by-phase record of this change), the C++ sources it replaced (apps/mcp-server, libs/mcp, apps/inspect), and the bun tests that mirror them (apps/server/tests/mcp/).
 
@@ -70,3 +70,9 @@ The loader tries `build-release/apps/server/native/libsetr-engine.<suffix>` FIRS
 5. **Docs and names.** AGENTS.md/CONTEXT.md/architecture.md/README.md and the e2e workflow describe the merged app; ADR-0016 and ADR-0025 are amended in place (this record supersedes their spawn-era mechanics, not their contracts).
 
 Cross-refs: ADR-0025 (chat semantics; amended for the in-process engine), ADR-0016 (web host; renamed into apps/server), ADR-0007 (apps are wiring points — now the TS app + the engine lib), ADR-0024 (worker/lock-free readers inside the engine), ADR-0023 (incremental rebuild unchanged, engine-side).
+
+## Amendment 2026-09-10 — default role is the stdio MCP server; the inspector moves behind `inspect`
+
+The role contract changed. With **no role positional** the app now serves the **stdio MCP server** — Decision 4's `mcp` behavior unchanged: MCP 2025-06-18 newline-delimited JSON-RPC over stdio, the seven tools in locked order (`retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`), the engine created EAGERLY at boot (create failure `setr-server: fatal: <detail>` + exit 1, warnings on stderr as `setr-server: warning: <w>`), EOF ends the server with exit 0. The one-shot DB inspector moved behind a new **`inspect`** positional (the former default: plain tree dump, `--node`, `--flat`, `--json`, `--full-vectors`, `--top-loss`/`--top-fidelity`/`--top-faithfulness`, `--truncate`). The formatting flags are valid ONLY in `inspect` mode — given without the positional they are a usage error (`option <flag> requires inspect mode`). The explicit `mcp` positional remains accepted as the explicit spelling of the default role (no behavior change), so existing `... mcp` invocations keep working; `host` (`--port`/`--open`/`--no-open` host-only), `--chat [path]` (now exclusive with `inspect` and with `mcp`), the engine options, and `--db` in every role are unchanged.
+
+Rationale: the merged app's primary consumer path is MCP clients, so the agent-facing surface should not require a positional, while the inspector is a diagnostic and can carry one. The Context's "default = one-shot dump" role list and Decision 4's "the `mcp` role" naming describe the pre-amendment contract and stay historical; this amendment records the change.

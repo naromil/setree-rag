@@ -3,7 +3,7 @@
     "version": "0.1.0",
     "private": true,
     "type": "module",
-    "description": "The merged SETree app (Bun + TypeScript, package setr-server): one-shot DB inspector, loopback web host with an in-process AI chat, and the stdio MCP server — all over the C++ engine embedded in-process via bun:ffi",
+    "description": "The merged SETree app (Bun + TypeScript, package setr-server): the stdio MCP server (the default role), the `inspect` one-shot DB diagnostics inspector, and a loopback web host with in-process AI chat — all over the C++ engine embedded in-process via bun:ffi",
     "scripts": {
         "start": "bun run src/index.ts",
         "dev": "bun --hot run src/index.ts",

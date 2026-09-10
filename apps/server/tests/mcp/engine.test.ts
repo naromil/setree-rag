@@ -108,6 +108,7 @@ function kOptions(overrides: Partial<Options> = {}): Options {
         help: false,
         host: false,
         mcp: false,
+        inspect: false,
         port: 8123,
         openBrowser: true,
         chat: false,

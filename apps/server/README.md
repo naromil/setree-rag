@@ -1,10 +1,10 @@
 # setr-server
 
-The merged SETree app (Bun + TypeScript, package `setr-server`): one-shot DB inspector, loopback web host with an in-process AI chat, and the stdio MCP server — all over the C++ engine embedded in-process via `bun:ffi` (see [The engine](#the-engine)). Three role positionals share one argument parser (`src/cli.ts`):
+The merged SETree app (Bun + TypeScript, package `setr-server`): the stdio MCP server (the default role), a one-shot DB inspector, and a loopback web host with an in-process AI chat — all over the C++ engine embedded in-process via `bun:ffi` (see [The engine](#the-engine)). Three role positionals share one argument parser (`src/cli.ts`):
 
-- **default** — one-shot CLI dumps: tree shape, per-node properties, faithfulness, health warnings.
+- **default (no role positional)** — the stdio MCP server (the seven tools), protocol in TS, compute in the engine. The explicit positional `mcp` is the same role.
+- **`inspect`** — one-shot CLI dumps: tree shape, per-node properties, faithfulness, health warnings. The formatting flags are valid only here.
 - **`host`** — a loopback-only HTTP UI over the same data (never writes) plus the Chat tab.
-- **`mcp`** — the stdio MCP server (the seven tools), protocol in TS, compute in the engine.
 
 ## The engine
 
@@ -20,19 +20,30 @@ The loader resolves the lib from the repo build trees (`build-release/` first, t
 export SETR_ENGINE_LIB="$PWD/build-release/apps/server/native/libsetr-engine.so"
 ```
 
-The engine is created lazily inside the first tool call (chat/host); the `mcp` role creates it eagerly at boot and fails fast.
+The engine is created lazily inside the first tool call (chat/host); the default `mcp` role creates it eagerly at boot and fails fast.
 
 ## Running
 
-Requires [Bun](https://bun.sh); no CMake target for the TS side — the entry runs directly. All commands below run from `apps/server/` (`bun apps/server/src/index.ts ...` from the repo root works too). `--db <path>` is required and non-empty in every mode. Parse errors exit 1 with a `setr-server:` prefix and the usage text; `--help` prints the full usage.
+Requires [Bun](https://bun.sh); no CMake target for the TS side — the entry runs directly. All commands below run from `apps/server/` (`bun apps/server/src/index.ts ...` from the repo root works too). `--db <path>` is required and non-empty in every role. Parse errors exit 1 with a `setr-server:` prefix and the usage text; `--help` prints the full usage.
 
-## CLI mode (default role)
+## MCP mode (default role)
 
 ```sh
-bun run src/index.ts --db <path> [options]
+bun run src/index.ts --db kb.db [engine options]        # the default role
+bun run src/index.ts --db kb.db mcp [engine options]    # the explicit spelling
 ```
 
-A formatting flag picks the output shape; a run with **no** formatting flag is the default one-shot inspection — a plain per-node tree dump at the default truncation:
+Serves the MCP 2025-06-18 protocol over stdio (newline-delimited JSON-RPC; see [src/mcp](../../apps/server/src/mcp) and [ADR-0026](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md)): one line in, one line out, EOF ends the server (exit 0). The seven tools, in locked order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`. The engine boots **eagerly** — a create failure is fatal (`setr-server: fatal: <detail>`, exit 1) — and its warnings print to stderr as `setr-server: warning: <w>`.
+
+Engine options (accepted in every role, meaningful wherever the engine boots — `mcp`, host chat, `--chat`): `--model`, `--vocab`, `--llm-base-url`, `--llm-model`, `--llm-api-key` (never echoed), `--llm-timeout`, `--beta`, `--tau`, `--default-budget`, `--max-concurrency`, `--context-window`, `--config` (startup config JSON; env `SETR_CONFIG`; built-in defaults — CLI > file > built-ins). The `mcp` role is exclusive with `--chat`; the formatting flags require `inspect` mode and the host companions (`--port`/`--open`/`--no-open`) require `host` mode.
+
+## Inspect mode (`inspect`)
+
+```sh
+bun run src/index.ts --db <path> inspect [options]
+```
+
+A formatting flag picks the output shape; `inspect` with **no** formatting flag is the plain per-node tree dump at the default truncation:
 
 | Option                   | Meaning                                                             |
 | ------------------------ | ------------------------------------------------------------------- |
@@ -48,15 +59,15 @@ A formatting flag picks the output shape; a run with **no** formatting flag is t
 | `--help`                 | Print the usage text.                                               |
 
 ```sh
-bun run src/index.ts --db kb.db                # flag-free: plain per-node tree dump
-bun run src/index.ts --db kb.db --flat         # one line per node
-bun run src/index.ts --db kb.db --node 42      # one node's properties
-bun run src/index.ts --db kb.db --json --full-vectors
-bun run src/index.ts --db kb.db --top-faithfulness 10
-bun run src/index.ts --db kb.db --truncate 0   # full tree dump, no truncation
+bun run src/index.ts --db kb.db inspect                # no formatting flag: plain per-node tree dump
+bun run src/index.ts --db kb.db inspect --flat         # one line per node
+bun run src/index.ts --db kb.db inspect --node 42      # one node's properties
+bun run src/index.ts --db kb.db inspect --json --full-vectors
+bun run src/index.ts --db kb.db inspect --top-faithfulness 10
+bun run src/index.ts --db kb.db inspect --truncate 0   # full tree dump, no truncation
 ```
 
-Combination rules are enforced, not silently resolved: `--json` and `--flat` are mutually exclusive; both exclude the `--top-*` flags, which are mutually exclusive among themselves; `--node` excludes `--flat` and `--top-*`; `--full-vectors` requires `--json` and excludes `--node`. Node text defaults to 60 characters (`--truncate <n>`; `0` disables truncation). Text outputs append health warnings when the run finds anomalies. The dumps open the database read-only (`bun:sqlite` `readonly: true`) — inspection never writes.
+The formatting flags are valid ONLY in `inspect` mode — passing one without the positional is a usage error (`option <flag> requires inspect mode`), and in `mcp`/host mode it is `option <flag> cannot be combined with <role> mode`. `inspect` is exclusive with `host`, `mcp`, and `--chat`. Within the mode the combination rules are enforced, not silently resolved: `--json` and `--flat` are mutually exclusive; both exclude the `--top-*` flags, which are mutually exclusive among themselves; `--node` excludes `--flat` and `--top-*`; `--full-vectors` requires `--json` and excludes `--node`. Node text defaults to 60 characters (`--truncate <n>`; `0` disables truncation). Text outputs append health warnings when the run finds anomalies. The dumps open the database read-only (`bun:sqlite` `readonly: true`) — inspection never writes.
 
 ## Web host mode
 
@@ -66,19 +77,9 @@ bun run src/index.ts --db kb.db host
 
 - Binds `127.0.0.1` only — loopback, never `0.0.0.0`. Default port 8123 (`--port <n>`, 0–65535; `0` binds an ephemeral port and the real URL is printed). The server runs until SIGINT/SIGTERM (`Serving on <url>`, `press Ctrl-C to stop`).
 - Opens your browser to the served URL by default (`xdg-open` / `open` / `start` per platform); `--no-open` opts out and `--open` is the explicit same-as-default. A failed open never stops the server.
-- Tabs over the same read-only data the CLI dumps: Overview (tree health), Tree (lazy browser — one level per expand), Node, Flat, Top, JSON — plus Chat when a chat config resolves; without one the Chat tab shows a settings form.
+- Tabs over the same read-only data the inspector dumps: Overview (tree health), Tree (lazy browser — one level per expand), Node, Flat, Top, JSON — plus Chat when a chat config resolves; without one the Chat tab shows a settings form.
 - **Reload** re-reads the DB into a fresh snapshot through the same closure boot uses (boot and reload cannot drift apart); a failing reload keeps the old snapshot and answers 500. Reload is explicit only — no polling and no watch on the DB file — and every read opens the DB read-only: the host never writes.
-- Host-mode flags are host-only: `--port`/`--open`/`--no-open` given without host mode are usage errors, and every formatting flag is rejected in host mode.
-
-## MCP mode
-
-```sh
-bun run src/index.ts --db kb.db mcp [engine options]
-```
-
-Serves the MCP 2025-06-18 protocol over stdio (newline-delimited JSON-RPC; see [src/mcp](../../apps/server/src/mcp) and [ADR-0026](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md)): one line in, one line out, EOF ends the server (exit 0). The seven tools, in locked order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`. The engine boots **eagerly** — a create failure is fatal (`setr-server: fatal: <detail>`, exit 1) — and its warnings print to stderr as `setr-server: warning: <w>`.
-
-Engine options (accepted in every role, meaningful wherever the engine boots — host chat, `--chat`, `mcp`): `--model`, `--vocab`, `--llm-base-url`, `--llm-model`, `--llm-api-key` (never echoed), `--llm-timeout`, `--beta`, `--tau`, `--default-budget`, `--max-concurrency`, `--context-window`, `--config` (startup config JSON; env `SETR_CONFIG`; built-in defaults — CLI > file > built-ins). `mcp` mode is exclusive with `--chat`, the formatting flags, and host-mode companions.
+- Host-mode flags are host-only: `--port`/`--open`/`--no-open` given without host mode are usage errors, and every formatting flag (valid only in `inspect` mode) is rejected in host mode.
 
 ## AI chat mode
 
@@ -91,7 +92,7 @@ Chat is the one deliberate exception to read-only: it drives the **in-process en
 
 ### Enablement
 
-- **CLI:** `--chat [path]` enters the REPL — chat is explicit opt-in, so a flag-free run stays a one-shot inspection. `--chat <path>` uses that config file; a bare `--chat` starts at the first step of the resolution chain below.
+- **CLI:** `--chat [path]` enters the REPL — chat is explicit opt-in; `--chat` is exclusive with the `inspect` positional and with `mcp`. `--chat <path>` uses that config file; a bare `--chat` starts at the first step of the resolution chain below.
 - **Host:** the Chat tab is agentic when a config resolves; otherwise it shows the settings form (`chat is not configured`) and chat routes answer 404 except `/api/chat/status`.
 - Config resolution order: the `--chat` config path when given → `SETR_SERVER_CONFIG` (a non-empty value counts as given; empty = not given) → the default `apps/server/chat.config.json` when that file exists.
 - When nothing resolves, the CLI walks an interactive field editor (empty input keeps the current value), requires `chat.base_url` to be complete, and saves the default path with mode 0600 before starting the session.
@@ -126,7 +127,7 @@ The retired spawn keys `mcp.command`/`mcp.args`/`mcp.init_timeout_s` are gone �
 
 ## Development
 
-Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/chat_cli.test.ts`, `tests/inspect.test.ts`, `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
+Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts`, `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
 
 ```sh
 bun test            # the suite
@@ -140,6 +141,6 @@ Prettier governs everything except the `.prettierignore` entries — notably `pu
 ## Pointers
 
 - The root [README.md](../../README.md) — project context: repository layout, quickstarts, glossary, ADR index.
-- [ADR-0026: Merge MCP server into apps/server](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md) — the merge decision (topology, TS protocol port, FFI engine, config/env renames, in-process chat).
+- [ADR-0026: Merge MCP server into apps/server](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md) — the merge decision (topology, TS protocol port, FFI engine, config/env renames, in-process chat) and the default-role amendment.
 - [ADR-0025: Inspect chat mode](../../docs/adr/0025-inspect-chat-mode.md) — chat-mode semantics (amended for the in-process engine).
 - [ADR-0016: Web host](../../docs/adr/0016-web-inspect-host.md) — the web host contract (loopback binding, tab set, snapshot + reload).

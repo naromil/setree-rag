@@ -19,6 +19,10 @@ export interface Options {
     help: boolean;
     host: boolean;
     mcp: boolean;
+    // The `inspect` positional selects the one-shot dumps (the only mode that
+    // accepts the formatting-flag family). Absent role positional = the
+    // default stdio MCP role, which is what `mcp` spells explicitly.
+    inspect: boolean;
     port: number;
     openBrowser: boolean;
     // Chat mode is explicit opt-in: true whenever --chat appears (with or
@@ -105,10 +109,11 @@ function parseLlmTimeout(text: string): number | null {
     return Number(value);
 }
 
-// The formatting-flag family every role mode (host, --chat, mcp) rejects —
-// one scan shared by the three conflict rules so their flag lists cannot
-// drift apart. Returns the first offending flag in the fixed precedence
-// order, or null when the option set carries none.
+// The formatting-flag family every role mode (host, --chat, mcp) rejects and
+// the default MCP role redirects to inspect — one scan shared by the conflict
+// rules so their flag lists cannot drift apart. Returns the first offending
+// flag in the fixed precedence order, or null when the option set carries
+// none.
 function formattingFlagOffense(opts: Options, truncateExplicit: boolean): string | null {
     if (opts.nodeId !== undefined) return "--node";
     if (opts.flat) return "--flat";
@@ -123,14 +128,19 @@ function formattingFlagOffense(opts: Options, truncateExplicit: boolean): string
 
 export function usageText(): string {
     return (
-        "Usage: setr-server --db <path> [host|mcp] [options]\n" +
+        "Usage: setr-server --db <path> [inspect|host|mcp] [options]\n" +
         "\n" +
         "Required:\n" +
         "  --db <path>          SQLite database holding the tree (required, non-empty)\n" +
         "\n" +
-        "Options:\n" +
+        "Roles (positional; without one the stdio MCP server runs):\n" +
+        "  inspect              one-shot CLI dumps (the ONLY mode accepting the\n" +
+        "                       formatting options below)\n" +
         "  host                 serve the tree over HTTP\n" +
-        "  mcp                  run the stdio MCP server (embedded engine)\n" +
+        "  mcp                  run the stdio MCP server (embedded engine) — the\n" +
+        "                       explicit spelling of the default role\n" +
+        "\n" +
+        "Options:\n" +
         "  --port <n>           HTTP port for host mode, 0-65535 (default: 8123)\n" +
         "  --no-open            do not auto-open a browser in host mode\n" +
         "  --node <id>          inspect a single node by id\n" +
@@ -143,8 +153,9 @@ export function usageText(): string {
         "  --truncate <n>       truncate node text to n characters (default: 60)\n" +
         "  --chat [path]        chat mode config JSON; without a path uses\n" +
         "                       SETR_SERVER_CONFIG then apps/server/chat.config.json;\n" +
-        "                       enables the AI chat REPL — CLI chat is opt-in, flag-free\n" +
-        "                       runs inspect one-shot\n" +
+        "                       enables the AI chat REPL — CLI chat is opt-in; a run\n" +
+        "                       without `--chat` and without a role positional is\n" +
+        "                       the stdio MCP server\n" +
         "  --model <path>       ONNX embedding model (default: env\n" +
         "                       SETR_ALL_MINILM_MODEL_PATH or the vendored asset)\n" +
         "  --vocab <path>       tokenizer vocab (default: env\n" +
@@ -173,18 +184,27 @@ export function usageText(): string {
         "  --help               show this usage text\n" +
         "\n" +
         "Rules:\n" +
+        "  The formatting options (--node/--flat/--json/--full-vectors/\n" +
+        "  --top-loss/--top-fidelity/--top-faithfulness/--truncate) are\n" +
+        "  inspect-only: with no role positional they fail as `option <flag>\n" +
+        "  requires inspect mode`, and `mcp` fails as `option <flag> cannot be\n" +
+        "  combined with mcp mode`.\n" +
         "  --json and --flat are mutually exclusive; both are exclusive with\n" +
         "  --top-loss/--top-fidelity/--top-faithfulness, and the three top\n" +
         "  flags are mutually exclusive.\n" +
         "  --node is exclusive with --flat and --top-loss/--top-fidelity/\n" +
         "  --top-faithfulness.\n" +
         "  --full-vectors requires --json and is exclusive with --node.\n" +
+        "  inspect is exclusive with host and mcp, and --chat is exclusive\n" +
+        "  with inspect.\n" +
         "  host mode is exclusive with --node/--flat/--json/--full-vectors/\n" +
         "  --top-loss/--top-fidelity/--top-faithfulness/--truncate.\n" +
         "  --chat is exclusive with --node/--flat/--json/--full-vectors/\n" +
         "  --top-loss/--top-fidelity/--top-faithfulness/--truncate.\n" +
         "  mcp mode is exclusive with --chat, the formatting flags above, and\n" +
-        "  --port/--open/--no-open; host and mcp are mutually exclusive.\n"
+        "  --port/--open/--no-open; host and mcp are mutually exclusive.\n" +
+        "  host and --chat combine into host mode with chat enabled.\n" +
+        "  --port/--open/--no-open require host mode.\n"
     );
 }
 
@@ -198,6 +218,7 @@ export function parseArgs(argv: string[]): Options {
         help: false,
         host: false,
         mcp: false,
+        inspect: false,
         port: 8123,
         openBrowser: true,
         chat: false,
@@ -312,17 +333,26 @@ export function parseArgs(argv: string[]): Options {
             opts.host = true;
         } else if (arg === "mcp") {
             opts.mcp = true;
+        } else if (arg === "inspect") {
+            opts.inspect = true;
         } else if (arg === "--chat") {
             opts.chat = true;
             // --chat takes an OPTIONAL value (deliberate deviation from the
             // C++-parity surface: the `missing value for --chat` error is
             // removed). The next token is the config path only when it looks
-            // like one — exists, does not start with `-`, and is not the
-            // `host` positional (so `--chat host` is host mode + bare chat,
-            // and `--chat --flat` is a bare --chat that hits the conflict
-            // rule below). The empty-string value keeps its pinned error.
+            // like one — exists, does not start with `-`, and is not one of
+            // the role positionals (so `--chat host` is host mode + bare chat,
+            // `--chat inspect` is inspect mode + the conflict error, and
+            // `--chat --flat` is a bare --chat that hits the conflict rule
+            // below). The empty-string value keeps its pinned error.
             const next = i + 1 < argv.length ? argv[i + 1] : undefined;
-            if (next !== undefined && !next.startsWith("-") && next !== "host" && next !== "mcp") {
+            if (
+                next !== undefined &&
+                !next.startsWith("-") &&
+                next !== "host" &&
+                next !== "mcp" &&
+                next !== "inspect"
+            ) {
                 i++;
                 if (next === "") throw new Error("--chat requires a non-empty path");
                 opts.chatConfigPath = next;
@@ -438,6 +468,20 @@ export function parseArgs(argv: string[]): Options {
         throw new Error("--db is required");
     }
 
+    // inspect is the only mode that reads the formatting-flag family, and it
+    // is a role like host/mcp: it never combines with another role, and chat
+    // stays host/CLI-only.
+    if (opts.inspect) {
+        if (opts.host) {
+            throw new Error("host and inspect are mutually exclusive");
+        }
+        if (opts.mcp) {
+            throw new Error("mcp and inspect are mutually exclusive");
+        }
+        if (opts.chat) {
+            throw new Error("option --chat cannot be combined with inspect mode");
+        }
+    }
     if (opts.host) {
         const offending = formattingFlagOffense(opts, truncateExplicit);
         if (offending !== null) {
@@ -465,6 +509,15 @@ export function parseArgs(argv: string[]): Options {
         const mcpOffending = formattingFlagOffense(opts, truncateExplicit);
         if (mcpOffending !== null) {
             throw new Error(`option ${mcpOffending} cannot be combined with mcp mode`);
+        }
+    }
+    // No role positional → the DEFAULT stdio MCP role. It rejects the
+    // formatting flags like an explicit `mcp` does, but the wording names the
+    // fix because the role is implicit (and --chat keeps its own rule above).
+    if (!opts.inspect && !opts.host && !opts.mcp && !opts.chat) {
+        const defaultOffending = formattingFlagOffense(opts, truncateExplicit);
+        if (defaultOffending !== null) {
+            throw new Error(`option ${defaultOffending} requires inspect mode`);
         }
     }
     if (!opts.host && portExplicit) {

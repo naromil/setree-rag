@@ -1,6 +1,6 @@
 # ADR-0025: Inspect chat mode — AI chat with agentic MCP access in setr-inspect
 
-**Status:** Accepted — amended 2026-09-08 (CLI chat is explicit opt-in; see Decision 1)
+**Status:** Accepted — amended 2026-09-08 (CLI chat is explicit opt-in; see Decision 1), 2026-09-10 (default role is the stdio MCP server)
 **Date:** 2026-09-07
 **Source:** The chat modules in apps/inspect/src/chat/ (config.ts, guardrails.ts, mcp_client.ts, agent.ts, chat_cli.ts), their tests, and the mcp_echo_server.ts wire fixture.
 
@@ -79,3 +79,7 @@ The chat no longer spawns a `setr-mcp-server` child. The C++ server binary is de
 - The db wart is gone: the engine's db is always the app's `--db`.
 - Error texts on the chat surfaces are unchanged: tool failures still render `mcp: tool call failed: <message>`; new load/create failures render `mcp: cannot load engine library (tried: <paths>): <detail>` and `mcp: engine failed to start: <detail>`.
 - Consequences 3 changes: the agent loop and guardrails remain app-layer; the spawned-client modules (mcp_client.ts, the echo-server fixture) were deleted and the protocol coverage now lives server-side in the bun suite (ADR-0026 §Consequences 2).
+
+## Amendment 2026-09-10 — `--chat` against a default-MCP app
+
+The app's default role is now the stdio MCP server and the one-shot inspector moved behind the `inspect` positional (ADR-0026, amended 2026-09-10). The 2026-09-08 amendment's "flag-free runs (and an explicit `--truncate 60`) are the one-shot inspector" therefore no longer holds: a flag-free run is the MCP server, and the formatting flags (`--node`/`--flat`/`--json`/`--full-vectors`/`--top-loss`/`--top-fidelity`/`--top-faithfulness`/`--truncate`) are inspect-only — without the positional they are a usage error (`option <flag> requires inspect mode`). `--chat` keeps its opt-in semantics and its exclusivity with the formatting flags, and is now also exclusive with the `inspect` positional and with the `mcp` role. Everything else here (config resolution, the REPL, guardrails, the in-process engine) is unchanged.

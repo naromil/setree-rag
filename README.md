@@ -47,7 +47,7 @@ The run prints a per-rung table plus the HNSW-mandatory decision line and writes
 
 ### MCP server quickstart
 
-The MCP server is the merged app's `mcp` role (`bun apps/server/src/index.ts --db <path> mcp`): the stdio JSON-RPC surface is pure TypeScript (`src/mcp/`), and the compute engine is the C++ shared lib embedded in-process via `bun:ffi` — build it first:
+The MCP server is the merged app's default role (`bun apps/server/src/index.ts --db <path>`; the positional `mcp` is the explicit spelling): the stdio JSON-RPC surface is pure TypeScript (`src/mcp/`), and the compute engine is the C++ shared lib embedded in-process via `bun:ffi` — build it first:
 
 ```sh
 cmake --build build-release --target setr_engine   # -> build-release/apps/server/native/libsetr-engine.so
@@ -107,9 +107,9 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 
 ```text
 apps/playground/     demo executable
-apps/server/         merged Bun+TS app (setr-server): default = read-only DB inspector
-                     (dumps, flat/top/json views); `host` = loopback web UI + chat;
-                     `mcp` = stdio MCP server over the embedded engine
+apps/server/         merged Bun+TS app (setr-server): default (or explicit `mcp`) =
+                     stdio MCP server over the embedded engine; `inspect` = read-only
+                     DB inspector (dumps, flat/top/json views); `host` = loopback web UI + chat
 apps/server/native/  C++ engine shared lib (setr_engine -> libsetr-engine.so): the
                      former mcp-server wiring (ops, config seam, maintenance worker)
                      behind the extern-C setr_engine_{create,call,destroy,free} API
@@ -125,7 +125,7 @@ scripts/             asset fetch script
 tests/               zero-dependency test harnesses per target
 ```
 
-The app (one-shot inspector, loopback web UI + chat, stdio MCP server) runs on Bun from `apps/server/` and is documented in its own guide: [apps/server/README.md](apps/server/README.md).
+The app (stdio MCP server, one-shot inspector, loopback web UI + chat) runs on Bun from `apps/server/` and is documented in its own guide: [apps/server/README.md](apps/server/README.md).
 
 ## Documentation
 
@@ -140,4 +140,4 @@ The app (one-shot inspector, loopback web UI + chat, stdio MCP server) runs on B
 
 ## Status
 
-v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the merged app (`apps/server` — one-shot inspector, loopback web UI + in-process chat, and the stdio MCP server with the seven tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`; ADR-0026). Four calibration placeholders (τ, β, epsilon, faithfulness_threshold) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.
+v0 core complete: build, insert, maintain, retrieve, persistence, embedder, tests, and the merged app (`apps/server` — the stdio MCP server with the seven tools `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`, a one-shot inspector, and the loopback web UI + in-process chat; ADR-0026). Four calibration placeholders (τ, β, epsilon, faithfulness_threshold) await an empirical tuning pass on a real knowledge base. The HNSW scale-up (documented contract) remains the planned next step.

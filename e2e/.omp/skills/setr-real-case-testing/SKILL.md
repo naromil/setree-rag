@@ -22,7 +22,7 @@ Read **`e2e/README.md`** first — it is the canonical workflow document and ove
 1. The build agent drives the chat CLI — `bun apps/server/src/index.ts --db e2e/setr.db --chat e2e/chat.config.json` — with piped stdin lines (each line is one user turn; stdin EOF ends the session) or interactively for exploratory rounds. The build agent never calls the setr tools itself; the chat agent (an external LLM with no file access) does, through the in-process engine (created lazily on the first tool call).
 2. Per-round loop, one step per chat turn or session: `reset` (with `archive_path` when comparing rounds) → `stats` (confirm the store is empty) → build/insert → `stats` → snapshot → `retrieve` → `trigger_maintain` → compare results across rounds.
 3. **8-tool-round cap**: each user turn allows at most 8 model→tool round trips; after the 8th the turn stops with `[system] tool round limit (8) reached; stopping this turn`. Send a follow-up line (e.g. "continue inserting the remaining assertions") to resume. A 30-assertion store inserted one `insert` call at a time needs 4 turns (8 + 8 + 8 + 6).
-4. Snapshots are taken by the BUILD agent outside chat: `bun apps/server/src/index.ts --db e2e/setr.db --json` (flags are exclusive — see the README).
+4. Snapshots are taken by the BUILD agent outside chat in `inspect` mode: `bun apps/server/src/index.ts --db e2e/setr.db inspect --json` (the formatting flags are valid only there — see the README).
 5. Task messages are composed by the build agent from the audited prompts (extract = flattened `e2e/prompts/extract.md` rules + the document inline; store / build / retrieve / maintain patterns in the README).
 
 ## Pitfalls

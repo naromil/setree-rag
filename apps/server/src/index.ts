@@ -1,6 +1,6 @@
 // setr-server entry point (Bun + TypeScript) — the merged app with three
-// roles (default = one-shot dump, `host` = loopback web UI + chat, `mcp` =
-// stdio MCP server over the embedded engine).
+// roles (default = stdio MCP server, `inspect` = one-shot dump, `host` =
+// loopback web UI + chat; `mcp` is the explicit default spelling).
 // Boot order: cheap CLI/help checks first, then the read-only probe, then the
 // store load. Args come from the single cli.ts parser; the host role and the
 // one-shot inspector share the boot/format modules.
@@ -49,11 +49,9 @@ async function main(): Promise<void> {
         serveHost(opts);
         return;
     }
-    // The chat REPL is explicit opt-in (--chat); every other non-host run —
-    // including flag-free ones at the default truncation — is the one-shot
-    // inspector. A bare --chat resolves SETR_SERVER_CONFIG, then the
-    // default apps/server/chat.config.json, then the interactive setup
-    // editor, all inside runChatCli.
+    // The chat REPL is explicit opt-in (--chat); a bare --chat resolves
+    // SETR_SERVER_CONFIG, then the default apps/server/chat.config.json, then
+    // the interactive setup editor, all inside runChatCli.
     if (opts.chat) {
         try {
             await runChatCli(opts);
@@ -62,13 +60,16 @@ async function main(): Promise<void> {
         }
         return;
     }
-    // The stdio MCP server role (embedded engine). Never returns: exits 0 on
-    // EOF, 1 on a fatal engine boot failure.
-    if (opts.mcp) {
-        await runMcpRole(opts);
+    // `inspect` is the one-shot CLI dumps (the only mode the formatting flags
+    // reach).
+    if (opts.inspect) {
+        await runInspector(opts);
         return;
     }
-    await runInspector(opts);
+    // Everything else — the DEFAULT role (no positional) and its explicit
+    // spelling `mcp` — is the stdio MCP server (embedded engine). Never
+    // returns: exits 0 on EOF, 1 on a fatal engine boot failure.
+    await runMcpRole(opts);
 }
 
 async function runInspector(opts: Options): Promise<void> {
