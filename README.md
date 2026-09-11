@@ -114,6 +114,7 @@ apps/server/native/  C++ engine shared lib (setr_engine -> libsetr-engine.so): t
                      former mcp-server wiring (ops, config seam, maintenance worker)
                      behind the extern-C setr_engine_{create,call,destroy,free} API
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
+apps/bench-insert/   insertion-only HIT benchmark (no LLM): insert_leaf + incremental_rebuild timing + G1 patch microbench
 libs/core/           dependency-free core: domain types, interfaces, capability, tree cover, query surface
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
@@ -121,7 +122,7 @@ libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incr
 docs/adr/            decision records 0001–0026
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
-scripts/             asset fetch script
+scripts/             asset fetch scripts (minilm model, benchmark corpus) + locomo/
 tests/               zero-dependency test harnesses per target
 ```
 

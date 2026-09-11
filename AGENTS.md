@@ -35,7 +35,7 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
 ### Naming
 
-- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark}` (apps) + `setr-store-test` (tests/store) — see tests/store/CMakeLists.txt OUTPUT_NAME — plus the engine lib `setr_engine` under apps/server/native, env vars `SETR_*`, include path `libs/*/include/setr/`. apps/server runs via Bun (package `setr-server`).
+- Slug `setr`: CMake project `setr` (v0.1.0), namespaces `setr::*`, targets `setr_*`, binaries `setr-{playground,benchmark,bench-insert}` (apps) + hyphenated test binaries — every one of the 19 test targets sets an `OUTPUT_NAME` (e.g. `setr-core-test`, tests/CMakeLists.txt:11) — plus the engine lib `setr_engine` under apps/server/native, env vars `SETR_*`, include path `libs/*/include/setr/`. apps/server runs via Bun (package `setr-server`).
 - The repo directory keeps its historical name `tree-rag` on purpose (see CONTEXT.md "Code mapping" and ADR-0007).
 - Identifier style (enforced by .clang-tidy, deliberate — do not "fix"): functions/variables `lower_case`, classes/structs `CamelCase`, namespace/class constants `k` + `CamelCase` (e.g. `kPadId`). Local and enum constants are `aNy_CasE`.
 

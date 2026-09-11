@@ -36,7 +36,7 @@ Therefore `emb(P) + fid(P) = mean_i (emb(C_i) + fid(C_i))` **EXACTLY**. Leaves h
 
 ### 2. All summarization is deferred to a single global level-by-level pass
 
-After the hierarchy is built, summarize bottom-up over levels (`depth = 1 .. levels.size()−1`). Each level's nodes are summarized via `summarize_draft` + `commit_summarize(SummarizeDpScope::Subtree)`, batched on the ThreadPool when a level has > 1 node and `max_concurrency > 1`, else serial (ADR-0015 Decision 2). The final root's `commit_summarize(Subtree)` IS the canonical WholeTree DP (fidelity.cpp:137–139), so no separate `compute_fidelity_loss` runs. Then `compute_subtree_depths` + `store.save_tree`.
+After the hierarchy is built, summarize bottom-up over levels (`depth = 1 .. levels.size()−1`). Each level's nodes are summarized via `summarize_draft` + `commit_summarize(SummarizeDpScope::Subtree)`, batched on the ThreadPool when a level has > 1 node and `max_concurrency > 1`, else serial (ADR-0015 Decision 2). The final root's `commit_summarize(Subtree)` IS the canonical WholeTree DP (fidelity.cpp:137–139), so no separate `compute_fidelity_loss` runs. Depths are set at creation (ADR-0023 D5 — the legacy `compute_subtree_depths` whole-tree pass is not run), and the build persists tree + HIT oracle atomically (`detail::save_tree_and_hierarchy` → `save_tree_with_hierarchy`, ADR-0023 D3).
 
 ### 3. Node construction is summarize-free
 

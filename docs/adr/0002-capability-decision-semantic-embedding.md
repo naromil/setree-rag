@@ -102,7 +102,7 @@ This gives a fixed-dimensionality representation (k=5-10) per node, independent 
 
 ### 6. Online invariant: target LLM never invoked at query time
 
-The capability decision uses only cheap features: prompt embedding, node embedding, precomputed PCA basis, precomputed fidelity vector. No forward passes through the target LLM. This is the binding constraint that enables the 1000ms budget.
+The capability decision uses only cheap features: the prompt embedding and each node's stored `own_embedding` / `fidelity` / `loss` (`libs/core/src/capability.cpp:41-57`). No forward passes through the target LLM. This is the binding constraint that enables the 1000ms budget. *(The historical feature list named a precomputed PCA basis and a precomputed fidelity vector — superseded: there is no PCA in v0, ADR-0003 §1.)*
 
 ---
 

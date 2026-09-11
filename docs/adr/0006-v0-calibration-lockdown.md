@@ -32,6 +32,8 @@ The capability score is the **per-child** form (ADR-0017): retrieval is a global
 capability(P, C_i, q) = dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P) / loss_baseline
 ```
 
+*(Superseded by ADR-0023 §1 — `loss_baseline` is retired: the live form is `dot(q_unit, emb(C_i) + fid(C_i) − emb(P)) + β · per_level_loss(P)` with β = 1.0 and `per_level_loss = loss/(subtree_depth+1)`; `libs/core/src/capability.cpp:41-57`, `libs/core/include/setr/core/fidelity.hpp:97`.)*
+
 - Reuses stored quantities only (ADR-0009): `emb(P)` (parent's own embedding), `emb(C_i)` and `fid(C_i)` (child's own embedding and ambient fidelity), `loss(P)` and `subtree_depth(P)` (parent's scalar subtree-deviation and its per-level divisor — the loss term is consumed as `per_level_loss(P) = loss(P) / (subtree_depth(P) + 1)`). No new DP, no new storage.
 - Two-role semantics: the loss term is per-parent "expand here" pressure (constant across the children of P); the directional term is the per-child "expand this one first" signal.
 - **Key mathematical finding:** `fidelity(P) = mean_i [emb(C_i) + fid(C_i) − emb(P)]` (emb(P) is constant across i and factors out of the mean), so the old per-parent directional signal `dot(q_unit, fidelity(P))` equals the MEAN of the per-child directional terms. The per-child formula picks the specific child whose direction the prompt cares about instead of averaging. **Note (superseded):** this relation no longer holds under the spherical recurrence (ADR-0003 §2–§4 amendment) — normalization breaks mean-linearity: `fidelity(P) = m̂(P) − emb(P)` with `m̂(P)` the normalized mean of the children's unit consensuses, so `emb(C_i) + fid(C_i) − emb(P)` is not a summand of `fidelity(P)`.
@@ -45,6 +47,8 @@ At query time, for prompt `q` and node `P`:
 capability(P, q) = dot(q_unit, fidelity(P)) + β · per_level_loss(P) / loss_baseline
 capable iff capability(P, q) < τ
 ```
+
+*(The `/ loss_baseline` denominator is retired by ADR-0023 §1.)*
 
 Where:
 - `q_unit` is the L2-normalised prompt embedding (ADR-0003 §5).

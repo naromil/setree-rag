@@ -4,7 +4,7 @@
 **Date:** 2026-08-06
 **Source:** V0 implementation session (ses_05a7 continuation) — slice-grilling + implementation records
 **Resolves:** ADR-0004 §2's open build-pipeline question (how the deterministic initial build assembles the tree), and ADR-0006's slice-4f amendment (exact kNN for v0; HNSW as the documented scale-up path).
-**Amended by:** ADR-0017 (arity cap removed — natural sub-clustering, new convergence rule); ADR-0019 (centroid-based clustering + deferred global summarization); ADR-0020 (singleton carry-forward — merge removed, wrapper introduced)
+**Amended by:** ADR-0017 (arity cap removed — natural sub-clustering, new convergence rule); ADR-0019 (centroid-based clustering + deferred global summarization); ADR-0020 (singleton carry-forward — merge removed, wrapper introduced); ADR-0023 D3/D5 (tree + HIT oracle persisted atomically via `save_tree_with_hierarchy`; depths set at creation)
 
 ## Context
 
@@ -14,11 +14,11 @@ ADR-0004 §2 locked the hybrid build (TC7): a deterministic clusterer at initial
 
 ### 1. Public API
 
-`build_tree(leaves, embedder, llm, store, opts) → BuildResult{tree, root}` with `LeafInput{text}`, `BuildOptions{resolution=1.0, k_neighbors=32, max_concurrency, summarize}`. All option/input validation happens BEFORE any mutation or LLM call (blank leaf → invalid_argument; resolution ≤ 0, k_neighbors == 0 → invalid_argument; embedder.dim() == 0 → logic_error). The function persists via `store.save_tree(tree)` itself and returns the moved Tree + root so the host can serve queries immediately. The `arity_cap` option and its validation guard were removed by ADR-0017.
+`build_tree(leaves, embedder, llm, store, opts) → BuildResult{tree, root}` with `LeafInput{text}`, `BuildOptions{resolution=1.0, k_neighbors=32, max_concurrency, summarize}`. All option/input validation happens BEFORE any mutation or LLM call (blank leaf → invalid_argument; resolution ≤ 0, k_neighbors == 0 → invalid_argument; embedder.dim() == 0 → logic_error). The function persists via `detail::save_tree_and_hierarchy` → `SqliteTreeStore::save_tree_with_hierarchy` itself (the atomic tree + HIT-oracle path, ADR-0023 D3; `libs/maintain/src/build_tree.cpp:83,100,163`, `libs/maintain/src/detail/persist.hpp:14-21`) and returns the moved Tree + root so the host can serve queries immediately. The `arity_cap` option and its validation guard were removed by ADR-0017.
 
 ### 2. Exact kNN for v0 (HNSW deferred)
 
-The level graph is built by exact brute-force kNN: embeddings L2-normalized once, cosine similarities clamped at 0 (negative similarities are never edges), per-vertex top-k by (similarity desc, id asc), undirected symmetric edges with weight = similarity. k = 32 default. HNSW remains the documented scale-up path (ADR-0006 amendment): when corpus size makes brute-force quadratic cost unacceptable, swap the builder behind the same `knn_graph` contract.
+The level graph is built by exact brute-force kNN: cosine computed on the fly as `dot/(norm_i·norm_j)` in double (no materialized unit vectors; `libs/maintain/src/clustering.cpp:88-91`), cosine similarities clamped at 0 (negative similarities are never edges), per-vertex top-k by (similarity desc, id asc), undirected symmetric edges with weight = similarity. k = 32 default. HNSW remains the documented scale-up path (ADR-0006 amendment): when corpus size makes brute-force quadratic cost unacceptable, swap the builder behind the same `knn_graph` contract.
 
 ### 3. Per-level pipeline — centroid clustering, LLM-free
 
@@ -26,7 +26,7 @@ For each level's vertex set, the level graph clusters over **leaf-centroids** (t
 
 ### 4. Node construction and deferred summarization
 
-Each community of size ≥ 2 becomes ONE internal node via a no-summarize `create_parent`: child_ids in ascending member order, birth own_embedding = the mean of the members' own_embeddings, text initially empty, centroid = mean of the children's centroids (returned, not stored). **All summarization is deferred to a single global level-by-level pass AFTER the hierarchy is built** (ADR-0019): a bottom-up pass over the recorded levels (depth 1 .. root) summarizes each level's nodes via `summarize_draft` + `commit_summarize(SummarizeDpScope::Subtree)`, batched on the ThreadPool when a level has > 1 node and `max_concurrency > 1`, else serial. The final root's Subtree-scope commit IS the canonical whole-tree fidelity DP, so no separate `compute_fidelity_loss` is needed. `compute_subtree_depths` + `store.save_tree` follow. The birth embedding is replaced by the summarizer's re-embed of the draft during the deferred pass. Leaf embeddings are computed exactly once per leaf.
+Each community of size ≥ 2 becomes ONE internal node via a no-summarize `create_parent`: child_ids in ascending member order, birth own_embedding = the mean of the members' own_embeddings, text initially empty, centroid = mean of the children's centroids (returned, not stored). **All summarization is deferred to a single global level-by-level pass AFTER the hierarchy is built** (ADR-0019): a bottom-up pass over the recorded levels (depth 1 .. root) summarizes each level's nodes via `summarize_draft` + `commit_summarize(SummarizeDpScope::Subtree)`, batched on the ThreadPool when a level has > 1 node and `max_concurrency > 1`, else serial. The final root's Subtree-scope commit IS the canonical whole-tree fidelity DP, so no separate `compute_fidelity_loss` is needed. Depths are set at creation (ADR-0023 D5 — no `compute_subtree_depths` pass runs), and the build persists tree + hierarchy atomically (`save_tree_with_hierarchy`, ADR-0023 D3). The birth embedding is replaced by the summarizer's re-embed of the draft during the deferred pass. Leaf embeddings are computed exactly once per leaf.
 
 ### 5. Convergence and the forest handling
 

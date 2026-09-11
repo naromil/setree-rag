@@ -4,7 +4,7 @@
 **Date:** 2026-08-06
 **Source:** V0 implementation session (ses_05a7 continuation) — slice-grilling + implementation records
 **Resolves:** ADR-0003 §3's open data-model question (what exactly each node stores so the additive DP is embedder-free).
-**Amended by:** ADR-0018 §2 (whole-tree fidelity/loss recompute → incremental along the affected path).
+**Amended by:** ADR-0018 §2 (descent rule — retired 2026-08-26; the DP stays whole-tree per §2 below); ADR-0023 D5 (subtree_depth is set at creation — no whole-tree depth pass runs in the maintenance path).
 
 ## Context
 
@@ -22,7 +22,7 @@ Every shape or content change (insert_leaf, a successful summarize, a maintain_s
 
 ### 3. subtree_depth field
 
-`Node.subtree_depth` (uint32): the max root-to-leaf path length below the node (leaf = 0; internal = 1 + max over children). Maintained by `core::compute_subtree_depths(tree)`, a post-order whole-tree pass with the same guard style as the DP (childless internal → std::logic_error; empty tree → no-op). Re-run after every shape change. Persisted in the store (nodes.subtree_depth). Feeds the RC4 depth-anomaly trigger (ADR-0005 §4 amendment).
+`Node.subtree_depth` (uint32): the max root-to-leaf path length below the node (leaf = 0; internal = 1 + max over children). **Set at creation** (ADR-0023 D5): a leaf is 0, the born root of an empty-tree insert and a carried-singleton wrapper are 1, and `create_parent` writes 1 + max(child depths) (`libs/core/include/setr/core/tree_node.hpp:34-41`). Persisted in the store (nodes.subtree_depth). **Superseded by ADR-0023 D5:** the earlier claim that the field is maintained by `core::compute_subtree_depths(tree)` — a post-order whole-tree pass re-run after every shape change — no longer holds; no whole-tree depth pass runs in the maintenance path (insert_leaf, build_tree, maintenance_pass, incremental_rebuild), and the legacy pass survives only for `apps/playground` and the core tests (`libs/core/src/fidelity.cpp:134-193`). The RC4 depth-anomaly trigger it fed (ADR-0005 §4 amendment) is retired with ADR-0021/0023.
 
 ### 4. Fail-fast contract
 

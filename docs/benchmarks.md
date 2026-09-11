@@ -6,7 +6,7 @@
 
 The harness answers two questions on one run:
 
-- **E15 — when does exact kNN force HNSW?** Each rung builds a tree at size `n` (a cumulative corpus prefix) with exact kNN clustering and reports embed/build/total wall time and peak RSS. A rung is flagged when any HNSW-mandatory clause fires; the largest unflagged rung is the exact-kNN ceiling (future-work items 8/16, ADR-0006 slice-4f amendment).
+- **E15 — when does exact kNN force HNSW?** Each rung builds a tree at size `n` (a cumulative corpus prefix) with exact kNN clustering and reports embed/build/total wall time and peak RSS. A rung is flagged when any HNSW-mandatory clause fires; the largest unflagged rung is the exact-kNN ceiling (docs/future-work.md §C.1 (HNSW), ADR-0006 slice-4f amendment).
 - **E14 — the latency proof.** Per rung, held-out queries are embedded once and run through `retrieve` + `assemble_context`; the E14 verdict (PASS iff `query_total` P50 ≤ 100 ms and P99 ≤ 1000 ms) turns the analytic budget (ADR-0005 §5) into a measurement.
 
 Deterministic by construction: the corpus reader, the stub drafts, and `build_tree`'s clustering all tie-break toward the lowest id, so two runs produce identical tree-shape columns (timings vary). By default the Target LLM is a deterministic `StubLlm`; `--llm-base-url` switches to the OpenAI-compatible client.
@@ -74,7 +74,7 @@ Notes:
 
 - **Cumulative prefixes.** Rung `n` uses the first `n` corpus lines as its leaf set — every larger rung reuses the smaller ones' prefix, so scaling is measured on nested corpora, not disjoint samples.
 - **Per-rung pipeline.** Each rung runs: embed pass over the `n` leaves (timed as `embed_s` — raw embedding throughput) → `maintain::build_tree` with ship-default `BuildOptions` except `max_concurrency` (from `--max-concurrency`) into a **fresh** per-size store `tree_<n>.db` (timed as `build_s` — the pipeline, which re-embeds leaves internally; a stale store is removed first so old trees never leak into the timings or the arena) → arena tallies (`nodes`/`leaves`/`internal`/`depth`/`max_arity` plus `llm_calls`) → memory probes → latency loop → one CSV row.
-- **Held-out query pool.** The next `--queries` corpus lines beyond the last built size (on the default ladder over the full 100K corpus: lines 50,000–50,099) — the **same** pool for every rung, so the E14 latency verdicts are comparable across sizes. With no held-out lines left, the latency columns are 0.
+- **Held-out query pool.** The next `--queries` corpus lines beyond the last built size (on the default ladder over the full 100K corpus: 0-based corpus indices 50,000–50,099, i.e. 1-based lines 50,001–50,100) — the **same** pool for every rung, so the E14 latency verdicts are comparable across sizes. With no held-out lines left, the latency columns are 0.
 - **Cold first.** Per query, the first `--repeat` iteration is dropped as cache-warming; percentiles are nearest-rank over the remaining warm repeats. `query_total` = query embed + retrieve + context assembly per repeat; `retrieve_*` excludes the embed.
 - **The 12500 rung.** The superlinear clause compares `t(n)` against `t(n/2)` and `t(n/4)` (t = total_s); 12500 = 50000/4 is what makes the clause evaluable at the top rung (on the default ladder it is evaluable at n=2000 and n=50000). Without it the rule could never be checked at the largest size.
 
@@ -113,11 +113,13 @@ n,embed_s,build_s,total_s,rss_delta_mb,peak_rss_mb,nodes,leaves,internal,depth,m
 
 ## Memory
 
-The exact-kNN kNN graph materializes the **full symmetric similarity matrix**: `pairwise_similarities` in `libs/maintain/src/clustering.cpp` allocates an `n × n` `float` matrix (both triangles — negative similarities clamped to 0, diagonal 0). At the top default rung that is 50000² × 4 bytes ≈ **9.31 GiB** of resident memory before the tree arena, the leaf embeddings, and the ONNX runtime are counted.
+The exact-kNN kNN graph is built **top-k per row, with no materialized matrix**: `knn_graph` in `libs/maintain/src/clustering.cpp` computes cosine on the fly (`dot/(norm_i·norm_j)` in double) and keeps only the top-k neighbours per row, so it holds an **O(n·k)-edge adjacency** and never an `n × n` similarity matrix (`clustering.cpp:88-91` — "no materialized unit vectors, no n×n similarity matrix"). The function `pairwise_similarities` still present at `clustering.cpp:23-33` is `[[maybe_unused]]` dead code with zero callers — it is not on any live path.
+
+**Historical (measured before `e90b932`, 2026-08-26):** the `n × n` matrix account is retained because the recorded ladder below was measured WITH it — the 10.04 GB peak @ 50k (`bench-out/decision.txt`, and the ladder table below) predates the top-k rewrite that removed the matrix. No ladder has been re-measured since, so those RSS figures over-state the current build's memory.
 
 `peak_rss_mb` comes from a background sampler reading `/proc/self/status` `VmRSS` at ~100 ms cadence during each rung's embed + build phases (a read failure warns once, names the excluded metric, and ends sampling — a silent 0 is never acceptable). `rss_delta_mb` is the steady-state delta (after build − before embed).
 
-**Practical consequence:** the full default ladder (up to 50,000 sentences) needs ≥ 16 GB of RAM. On smaller machines, reduce the ladder (`--ladder 100,500,1000,2000,5000`), or benchmark the 10K corpus (`--corpus-dir corpus/eng_news_2025_10K` with a matching ladder).
+**Practical consequence:** the matrix is gone, so the ladder's RSS is no longer driven by an `n × n` allocation — the pre-`e90b932` 10.04 GB peak is the only recorded figure and must be re-measured before it is trusted (the tree arena, leaf embeddings, and ONNX runtime now dominate). On smaller machines, reduce the ladder (`--ladder 100,500,1000,2000,5000`), or benchmark the 10K corpus (`--corpus-dir corpus/eng_news_2025_10K` with a matching ladder).
 
 ## Re-running
 
@@ -134,7 +136,7 @@ cmake --build build-release
 The embedder model asset must be present (`scripts/fetch_all_minilm_l6_v2.sh`) — without it the app fails, and `--smoke` exits 77 so asset-less CI stays green. `--smoke` is the ctest target `setr_benchmark_smoke` (ladder 100,200; queries 10; repeat 5; `--generate 300`; its out dir is removed at exit).
 
 ## Full-ladder run (Phase 5.2) — DONE
-> **Freshness (2026-08-27):** timings below (e.g. 3211.99 s at 50k, peak 10.04 GB) and RSS/build curve predate 9bc6a23 (calibration: fidelity_baseline → faithfulness, absolute epsilon) and e90b932 (gapped-arena remap + children() const-ref perf) — a rerun will shift. Context-window handling is now via BuildOptions/context_window (summarize_draft.cpp truncation; llm.context_window() budget).
+> **Freshness (2026-08-27):** timings below (e.g. 3211.99 s at 50k, peak 10.04 GB) and RSS/build curve predate 9bc6a23 (calibration: fidelity_baseline → faithfulness, absolute epsilon) and e90b932 (gapped-arena remap + children() const-ref perf) — a rerun will shift. Context-window handling is now via `TargetLLM::context_window()` (`libs/maintain/include/setr/maintain/target_llm.hpp:71-72`), consumed by the summarizer's input truncation (`libs/maintain/src/summarize_draft.cpp`).
 
 Full Release ladder on `eng_news_2025_100K`, run 2026-08-09 (rungs 100–25000) and 2026-08-10 (rung 50000) on x86_64 / 12 hw threads / 15.4 GiB, deterministic `StubLlm`. All 9 rungs measured; the table below is the in-repo record of that run. `bench-out/` is git-ignored and its contents are whatever the MOST RECENT run left there — do not read it as the record of this table: as of 2026-09-10 `bench-out/results.csv` holds a later, partial 6-rung run (n = 100..10000, mtime 2026-08-24, different `nodes`/`max_arity` columns than the table below) and no 12500/25000/50000 rows exist, though the large `tree_<n>.db` files from the 2026-08 run are still present. Re-running the full ladder is a future-work item (docs/future-work.md §E). `query_total` = query embed + retrieve + context assembly (the E14 verdict columns):
 

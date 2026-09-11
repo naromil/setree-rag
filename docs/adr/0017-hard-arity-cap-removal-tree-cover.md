@@ -34,6 +34,8 @@ This replaces `select_tree_cut`'s recursive DFS entirely. The online invariant i
 capability(P, C_i, q) = dot(emb(C_i) + fid(C_i) − emb(P), q_unit) + β · per_level_loss(P) / loss_baseline
 ```
 
+*(Superseded by ADR-0023 §1 — `loss_baseline` is retired: the live form is `dot(emb(C_i) + fid(C_i) − emb(P), q_unit) + β · per_level_loss(P)`, β = 1.0, `per_level_loss = loss/(subtree_depth+1)`; `libs/core/src/capability.cpp:41-57`.)*
+
 - Uses `per_level_loss(P)` (NOT `loss(C_i)`): clean two-role semantics — the loss term is per-parent "expand here" pressure (constant across the children of P); the directional term is the per-child "expand this one first" signal.
 - `q_unit` = L2-normalized prompt embedding.
 
@@ -66,7 +68,7 @@ capability(P, C_i, q) = dot(emb(C_i) + fid(C_i) − emb(P), q_unit) + β · per_
 ### 7. Arity cap removal — FOUR code sites
 
 1. **`enforce_arity_cap` (build-time clustering, `libs/maintain/src/clustering.cpp`):** keep Leiden sub-clustering, REMOVE forced similarity-greedy bisection + the cap check. Replace with "naturally sub-cluster": recursively Leiden-sub-cluster while Leiden makes progress, stop when it doesn't (regardless of size). A community of 500 that Leiden splits into 3 → 3 children; a community of 500 that Leiden doesn't split → 1 node with 500 children (flat, but genuinely one category).
-2. **`insert_leaf` (`libs/maintain/src/insert_leaf.cpp`):** REMOVE the `is_full` check and the entire split mechanism. A frame always accepts if no better internal child. Insert never creates internal nodes (only build does). Remove `arity_cap` from `InsertOptions`. `DescentResult.split_needed` field and `SplitCandidate` struct become dead. (ADR-0018 §7 replaced the descent formula with the absolute-space cosine rule and, via its 2026-08-21 amendment, removed the γ-fail rule — so insert never creates internal nodes, restoring this section's position.)
+2. **`insert_leaf` (`libs/maintain/src/insert_leaf.cpp`):** REMOVE the `is_full` check and the entire split mechanism. A frame always accepts if no better internal child. Insert never creates internal nodes (only build does), apart from the two ADR-0024 §1 cases: the born root of an empty-tree insert and the leaf-root wrap of a legacy leaf root. Remove `arity_cap` from `InsertOptions`. `DescentResult.split_needed` field and `SplitCandidate` struct become dead. (ADR-0018 §7 replaced the descent formula with the absolute-space cosine rule and, via its 2026-08-21 amendment, removed the γ-fail rule — so insert never creates internal nodes, restoring this section's position — with those same two ADR-0024 §1 exceptions.)
 3. **`build_tree` convergence (`libs/maintain/src/build_tree.cpp`):** REMOVE the literal `<= 7` early-exit and the literal `7` in the degenerate guard. New rule: `1 community → root; > 1 → recurse`, with the existing 16-level cap (`kMaxLevels = 16`) as the degenerate guard. Also remove `opts.arity_cap` from `BuildOptions` and the `opts.arity_cap == 0` guard.
 4. **`maintain_subtree`:** REMOVE the arity leg from the `needs_maintenance` gate. REMOVE step 2 entirely (arity anomaly regroup). REMOVE cap guards from steps 1 and 3. Remove `arity_cap` from `MaintainOptions`.
 
@@ -82,7 +84,7 @@ Shared constant to remove: `kDefaultArityCap = 7` in `libs/maintain/include/setr
 ### 9. Calibration & API
 
 - `Calibration.tau` → `std::optional<float> tau{std::nullopt}`. Default: no quality floor (budget-only stopping). When present: per-child capability threshold.
-- `capability_score` → per-child: `float capability_score(const Node &parent, const Node &child, const Embedding &q_unit, const Calibration &cal)`. Formula: `dot(q_unit, emb(child) + fid(child) − emb(parent)) + β · per_level_loss(parent) / loss_baseline`. The old per-parent `capability_score(node, q_unit, cal)` is removed.
+- `capability_score` → per-child: `float capability_score(const Node &parent, const Node &child, const Embedding &q_unit, const Calibration &cal)`. Formula: `dot(q_unit, emb(child) + fid(child) − emb(parent)) + β · per_level_loss(parent) / loss_baseline`. The old per-parent `capability_score(node, q_unit, cal)` is removed. *(The `/ loss_baseline` term is superseded by ADR-0023 §1 — β = 1.0, raw `per_level_loss`.)*
 - `is_capable` → removed. The quality-floor check is a one-liner in the heap loop.
 - `select_tree_cut` → `select_tree_cover`, returns `TreeCover`.
 - `retrieve` → returns `TreeCover`.

@@ -36,7 +36,7 @@ A `vector<float>` serializes as: u64 LE element count + that many 4-byte LE IEEE
 
 ### 6. Integration details
 
-SQLite is linked via pkg-config (`PkgConfig::SQLITE3`) because Arch ships no CMake config module. Prepared statements are RAII-guarded; every reused statement is sqlite3_reset after STEP→DONE (avoiding SQLITE_MISUSE); all SQLite failures surface as std::runtime_error with sqlite3_errmsg. Text/blob binds use SQLITE_TRANSIENT (safe copy). The store writes happen inside the maintenance-side functions (insert_leaf, run_maintenance_pass, trigger_maintain, build_tree) — core is store-agnostic; the caller owns the TreeStore instance.
+SQLite is linked via pkg-config (`PkgConfig::SQLITE3`) because Arch ships no CMake config module. Prepared statements are RAII-guarded; every reused statement is sqlite3_reset after STEP→DONE (avoiding SQLITE_MISUSE); all SQLite failures surface as std::runtime_error with sqlite3_errmsg. Text/blob binds use SQLITE_STATIC, not SQLITE_TRANSIENT — no copy is made at bind time, so every caller must keep the bound buffer alive until the statement is finalized (the node/hierarchy writers declare their scratch buffers BEFORE the Prepared statements, and node text lives in the caller's tree, which outlives the statement; `libs/store/src/sqlite_tree_store.cpp:78-94`). That lifetime obligation is load-bearing: reordering those declarations ahead of the statements would be a use-after-free. The store writes happen inside the maintenance-side functions (insert_leaf, run_maintenance_pass, trigger_maintain, build_tree) — core is store-agnostic; the caller owns the TreeStore instance.
 
 ## Consequences
 
@@ -47,6 +47,6 @@ SQLite is linked via pkg-config (`PkgConfig::SQLITE3`) because Arch ships no CMa
 
 ## Amendment 2026-09-10 — calibration table retired; schema and citations
 
-- The `calibration(key, value)` table described in Decision 1 no longer exists for new databases (`create_schema` pruned it — ADR-0023, future-work F3); old databases' calibration rows are ignored on load and dropped on the next save. The schema is the three tree tables plus `hierarchy_state`.
+- The `calibration(key, value)` table described in Decision 1 no longer exists for new databases (`create_schema` pruned it — ADR-0023, future-work F3); old databases' calibration rows are never read, but **nothing drops them** — no `DROP TABLE calibration` and no `DELETE FROM calibration` exists, so an upgraded DB keeps the table (a 5th table) indefinitely. The save paths delete only `nodes`/`edges`/`root`/`hierarchy_state` (`libs/store/src/sqlite_tree_store.cpp:586-608`, `:1084-1098`). The schema is the three tree tables plus `hierarchy_state`.
 - The `tree_store.hpp:33` citations in Decisions 1 and 5 point at the deleted `save_calibration_baselines`/`load_calibration_baselines` accessors: `libs/core/include/setr/core/tree_store.hpp` (now 30 lines) declares only `save_tree`/`load_tree`. The path is correct, the API is not.
 - Everything else stands: little-endian blob serialization, replace-all transactional saves, and the gapped-arena remap (now the shared `dense_remap`/`stored_node_ids` helper pair, applied to the `hierarchy_state` oracle ids as well — `sqlite_tree_store.cpp:449-471`).

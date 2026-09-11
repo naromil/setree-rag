@@ -4,7 +4,7 @@ The merged SETree app (Bun + TypeScript, package `setr-server`): the stdio MCP s
 
 - **default (no role positional)** — the stdio MCP server (the seven tools), protocol in TS, compute in the engine. The explicit positional `mcp` is the same role.
 - **`inspect`** — one-shot CLI dumps: tree shape, per-node properties, faithfulness, health warnings. The formatting flags are valid only here.
-- **`host`** — a loopback-only HTTP UI over the same data (never writes) plus the Chat tab.
+- **`host`** — a loopback-only HTTP UI over the same data (read-only except the Chat tab, which can call the mutating tools — ADR-0025 §1).
 
 ## The engine
 
@@ -33,7 +33,7 @@ bun run src/index.ts --db kb.db [engine options]        # the default role
 bun run src/index.ts --db kb.db mcp [engine options]    # the explicit spelling
 ```
 
-Serves the MCP 2025-06-18 protocol over stdio (newline-delimited JSON-RPC; see [src/mcp](../../apps/server/src/mcp) and [ADR-0026](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md)): one line in, one line out, EOF ends the server (exit 0). The seven tools, in locked order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`. The engine boots **eagerly** — a create failure is fatal (`setr-server: fatal: <detail>`, exit 1) — and its warnings print to stderr as `setr-server: warning: <w>`.
+Serves the MCP 2025-06-18 protocol over stdio (newline-delimited JSON-RPC; see [src/mcp](../../apps/server/src/mcp) and [ADR-0026](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md)): at most one response line per input line — notifications, blank lines, and CRLF-only lines are silent — EOF ends the server (exit 0). The seven tools, in locked order: `retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`. The engine boots **eagerly** — a create failure is fatal (`setr-server: fatal: <detail>`, exit 1) — and its warnings print to stderr as `setr-server: warning: <w>`.
 
 Engine options (accepted in every role, meaningful wherever the engine boots — `mcp`, host chat, `--chat`): `--model`, `--vocab`, `--llm-base-url`, `--llm-model`, `--llm-api-key` (never echoed), `--llm-timeout`, `--beta`, `--tau`, `--default-budget`, `--max-concurrency`, `--context-window`, `--config` (startup config JSON; env `SETR_CONFIG`; built-in defaults — CLI > file > built-ins). The `mcp` role is exclusive with `--chat`; the formatting flags require `inspect` mode and the host companions (`--port`/`--open`/`--no-open`) require `host` mode.
 
@@ -155,7 +155,7 @@ The retired spawn keys `mcp.command`/`mcp.args`/`mcp.init_timeout_s` are gone �
 
 ## Development
 
-Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts` (format/faithfulness parity plus the store-load and walk edges), `tests/store.test.ts` (remap, corrupt blobs, empty store), `tests/host.test.ts` (the loopback HTTP contract on an ephemeral port), `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
+Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/stdout.test.ts` (the chunked stdout writer's backpressure contract), `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts` (format/faithfulness parity plus the store-load and walk edges), `tests/store.test.ts` (remap, corrupt blobs, empty store), `tests/host.test.ts` (the loopback HTTP contract on an ephemeral port), `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
 
 ```sh
 bun test            # the suite

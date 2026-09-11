@@ -41,10 +41,10 @@ struct ClusterHierarchyResult {
 
 // The deterministic multi-level clustering loop of the build recipe (ADR-0004
 // §2a / TC4, ADR-0006 §7, ADR-0017 §7, ADR-0019, ADR-0020), extracted into a
-// shared primitive (ADR-0021 Decision 9) so the initial build and the component
-// rebuild cluster the same vertices with the same recipe. Given the leaves of
-// one level and their LLM-free centroids, it materializes the hierarchy into
-// `tree` and returns the root id plus the per-level node lists.
+// shared primitive (ADR-0021 Decision 9) so the initial build and the incremental
+// rebuild (ADR-0023) cluster the same vertices with the same recipe. Given the
+// leaves of one level and their LLM-free centroids, it materializes the hierarchy
+// into `tree` and returns the root id plus the per-level node lists.
 //
 // Clustering is LLM-free: per level, exact-kNN + Leiden + natural
 // sub-clustering over the level's centroids; every community of size >= 2
