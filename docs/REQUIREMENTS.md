@@ -36,9 +36,9 @@ SETree is an agentic RAG algorithm for LLMs that constructs context from a knowl
 
 ## Build & Insertion & Maintenance
 
-- Each insertion call itself should finish fast so the consumer LLM will not wait. It can be **queued and compressed together** if the maintenance worker is running.
-- Insertion should trigger the maintenance.
-- The maintenance should be run as an **multithreaded worker**. Its thread will modify the tree **alternatively** with server-side modifications.
+- The insertion call itself should finish fast so the consumer will not wait.
+- Insertion and should always trigger the maintenance.
+- The maintenance should not cause the insertion and any other user interaction to be stalled long.
 - The maintenance will maintain the tree **incrementally** for the changed parts only each time. Maintenance will try to make the tree have a quality **close to being fully rebuilt**.
 
 ---
@@ -54,3 +54,8 @@ SETree is an agentic RAG algorithm for LLMs that constructs context from a knowl
 
 - reflect how much of P's summary is **not wrong** (can be synthetic or generalized but not wrong or ambiguous) when projected to the summaries of all P's leaves. Scaled from -100% to 100%, natural to read and understand for the LLM that consume the `retrieval`.
 - Most normal nodes should have relatively high confidence, and the difference from 100% should be only due to LLM's non-deterministical errors during summarization or children set change after summarization.
+
+## Server
+
+- The server will be a unified typescript application that hosts both MCP stdio server and inspection CLI & web client.
+- The server will do the orchestration of tasks and command the C++ engine, so the user will feel smooth interacting with the server.

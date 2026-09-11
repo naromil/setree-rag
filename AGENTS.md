@@ -6,10 +6,10 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 - Use well-formatted markdown; Use headers, bullet points and charts where adequate; Avoid long paragraphs.
 - Remind the user of the impact of their architectural decisions; Suggest better ideas and fixes where adequate.
 
-### docs/algorithm.md
+### docs/REQUIREMENTS.md
 
-- `algorithm.md` is the original requirements and design drafts maintained by the user, never by AI agent (the agent can remind the user to complete or update). It is the ultimate direction that represents the user.
-- Always check if the code behaves exactly as required by it. Remind the user when it is conflicting with the user's new instructions. Remind the user if there are logical gaps or internal conflicts in `algorithm.md`.
+- `REQUIREMENTS.md` is the original requirements and design drafts maintained by the user, never by AI agent (the agent can remind the user to complete or update). It is the ultimate direction that represents the user.
+- Always check if the code behaves exactly as required by it. Remind the user when it is conflicting with the user's new instructions. Remind the user if there are logical gaps or internal conflicts in `REQUIREMENTS.md`.
 - Some sections might not be present in it, but each present section should be complete. It records what the user currently actively knows and controls.
 
 ## Documentation literacy
