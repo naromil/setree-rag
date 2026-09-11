@@ -2,7 +2,8 @@
 // Mirrors the SqliteTreeStore load path (libs/store/src/sqlite_tree_store.cpp):
 // nodes SELECT ORDER BY id, little-endian blob vectors (u64 LE count followed
 // by float32 LE values), dense id remap, edges ORDER BY parent_id/child_order,
-// root row (default 0 when absent). Opened with readonly:true; never writes.
+// root row (a missing row while nodes exist is corrupt). Opened with
+// readonly:true; never writes.
 
 import { Database } from "bun:sqlite";
 
@@ -210,10 +211,16 @@ export function loadTree(db: Database): LoadedTree {
         nodes[remapped(edge.parent_id, "edge")]!.childIds.push(remapped(edge.child_id, "edge"));
     }
 
-    let root = 0;
+    // The nodes table is non-empty (checked above), so a missing root row is a
+    // corrupt store: throwing (the C++ load's shape) beats handing back the
+    // arena's default root 0, which the inspector and retrieve would report as a
+    // plausible one-node tree.
     const rootRow = db.query("SELECT node_id FROM root LIMIT 1").get() as RootRow | null;
-    if (rootRow !== null && rootRow !== undefined) {
-        root = remapped(rootRow.node_id, "root row");
+    if (rootRow === null || rootRow === undefined) {
+        throw new Error(
+            `SqliteTreeStore: corrupt root row: store holds ${nodes.length} node(s) but no root row`,
+        );
     }
+    const root = remapped(rootRow.node_id, "root row");
     return { nodes, root };
 }

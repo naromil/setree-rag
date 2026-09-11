@@ -142,6 +142,8 @@ export function usageText(): string {
         "\n" +
         "Options:\n" +
         "  --port <n>           HTTP port for host mode, 0-65535 (default: 8123)\n" +
+        "  --open               explicitly open the browser in host mode (same as the\n" +
+        "                       default)\n" +
         "  --no-open            do not auto-open a browser in host mode\n" +
         "  --node <id>          inspect a single node by id\n" +
         "  --flat               flat listing of all nodes\n" +

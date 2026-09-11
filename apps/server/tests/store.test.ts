@@ -1,7 +1,8 @@
 // Store-load behavior tests (src/store.ts): the SqliteTreeStore mirror load.
 // They pin the observable contract of a load — dense id remap over gapped
 // stored ids, the empty-store message, and the fail-fast errors on corrupt
-// blobs / dangling edges — none of which the CLI happy path exercises.
+// blobs / dangling edges / a missing root row — none of which the CLI happy
+// path exercises.
 //
 // The fixture writes the schema the C++ store writes (nodes/edges/root) with
 // u64-LE-count-prefixed float32-LE vector blobs. Every store lives in a fresh
@@ -156,7 +157,7 @@ describe("loadTree", () => {
         );
     });
 
-    test("a missing root row loads node 0 as the root", () => {
+    test("a missing root row fails fast naming the node count", () => {
         withStore(
             (db) => {
                 const insert = insertNodes(db);
@@ -165,7 +166,11 @@ describe("loadTree", () => {
                 db.run("INSERT INTO edges VALUES (0, 1, 0)");
             },
             (path) => {
-                expect(loadFrom(path).root).toBe(0);
+                // The C++ load throws the same shape: nodes present but no root row
+                // is a corrupt store, not a one-node tree rooted at 0.
+                expect(() => loadFrom(path)).toThrow(
+                    "SqliteTreeStore: corrupt root row: store holds 2 node(s) but no root row",
+                );
             },
         );
     });
@@ -231,9 +236,9 @@ describe("probeReadonlyDb", () => {
     });
 
     test("an existing store with an EMPTY root table probes ok but without a root row", () => {
-        // The load still succeeds (a missing root row falls back to node 0, see
-        // the loadTree case above), so the probe must not conflate "no root row"
-        // with "not a store": rootRowPresent is what the caller warns on.
+        // The probe must not conflate "no root row" with "not a store":
+        // rootRowPresent is what the caller warns on. The load itself rejects the
+        // store (see the loadTree case above).
         withStore(
             (db) => {
                 insertNodes(db).run(0, "root", 1, floatBlob([]), 0, 0, floatBlob([]));
@@ -242,7 +247,9 @@ describe("probeReadonlyDb", () => {
                 const probe = probeReadonlyDb(path);
                 expect(probe.status).toBe("ok");
                 expect(probe.rootRowPresent).toBe(false);
-                expect(loadFrom(path).root).toBe(0);
+                expect(() => loadFrom(path)).toThrow(
+                    "SqliteTreeStore: corrupt root row: store holds 1 node(s) but no root row",
+                );
             },
         );
     });
