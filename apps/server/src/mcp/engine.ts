@@ -28,11 +28,11 @@ import { runTool, ToolCallError, kInternalError, type ToolRunner } from "./proto
 
 export type EngineLibSymbols = {
     // Each method returns the malloc'd JSON result text (already cloned and
-    // freed); `handle` is the engine handle as an integer pointer value (Bun
-    // converts pointer args from JS numbers).
+    // freed); `handle` is the engine pointer as a bigint — the C++ side hands
+    // it back as decimal text and a uintptr need not fit in a double.
     setrEngineCreate(configJson: string): string;
-    setrEngineCall(handle: number, op: string, argsJson: string): string;
-    setrEngineDestroy(handle: number): void;
+    setrEngineCall(handle: bigint, op: string, argsJson: string): string;
+    setrEngineDestroy(handle: bigint): void;
 };
 
 // The real dlopen adapter — the ONLY place bun:ffi is used. Pointer string
@@ -41,6 +41,9 @@ export type EngineLibSymbols = {
 function toCString(text: string): Uint8Array {
     return new TextEncoder().encode(text + "\0");
 }
+
+/** A result pointer that never arrived: the engine could not allocate one. */
+export const kNullResultPointerMessage = "engine returned a null result pointer";
 
 function openEngineLib(path: string): EngineLibSymbols {
     type RawSymbols = {
@@ -51,15 +54,25 @@ function openEngineLib(path: string): EngineLibSymbols {
     };
     const opened = dlopen(path, {
         setr_engine_create: { args: ["ptr"], returns: "ptr" },
-        setr_engine_call: { args: ["ptr", "ptr", "ptr"], returns: "ptr" },
-        setr_engine_destroy: { args: ["ptr"], returns: "void" },
+        // The handle slot is declared u64, NOT ptr: bun:ffi refuses a bigint
+        // for a "ptr" argument ("Unable to convert <n> to a pointer") and a
+        // Number would silently round a uintptr above 2^53. An integer in the
+        // pointer's argument register is ABI-identical on the platforms this
+        // lib ships for, and the full 64 bits stay exact.
+        setr_engine_call: { args: ["u64", "ptr", "ptr"], returns: "ptr" },
+        setr_engine_destroy: { args: ["u64"], returns: "void" },
         setr_engine_free: { args: ["ptr"], returns: "void" },
         // Boundary cast: bun:ffi's generic symbol typing cannot express the
         // extern-C signatures above; the object shape is fixed by dlopen.
     }) as unknown as { symbols: RawSymbols };
     const symbols = opened.symbols;
     // Clones the malloc'd C string and hands the buffer back to the engine.
+    // A null return (allocation failure inside the engine) is a transport
+    // failure, NOT an empty response — reading it would silently yield "".
     const takeString = (raw: unknown): string => {
+        if (raw === null || raw === undefined || raw === 0 || raw === 0n) {
+            throw new Error(kNullResultPointerMessage);
+        }
         const text = new CString(raw as number).toString();
         symbols.setr_engine_free(raw);
         return text;
@@ -68,10 +81,10 @@ function openEngineLib(path: string): EngineLibSymbols {
         setrEngineCreate(configJson: string): string {
             return takeString(symbols.setr_engine_create(toCString(configJson)));
         },
-        setrEngineCall(handle: number, op: string, argsJson: string): string {
+        setrEngineCall(handle: bigint, op: string, argsJson: string): string {
             return takeString(symbols.setr_engine_call(handle, toCString(op), toCString(argsJson)));
         },
-        setrEngineDestroy(handle: number): void {
+        setrEngineDestroy(handle: bigint): void {
             symbols.setr_engine_destroy(handle);
         },
     };
@@ -191,8 +204,8 @@ export class EngineClient implements ChatClient {
     private engineCfg: EngineConfig | undefined;
     private lib: EngineLibSymbols | null = null;
     private startPromise: Promise<void> | null = null;
-    private handle: number | null = null;
-    private createPromise: Promise<number> | null = null;
+    private handle: bigint | null = null;
+    private createPromise: Promise<bigint> | null = null;
 
     constructor(cli: EngineCliOptions, deps: EngineClientDeps = {}) {
         this.cli = cli;
@@ -304,7 +317,7 @@ export class EngineClient implements ChatClient {
 
     // Single-flight create; returns the engine handle. Any failure is cached
     // per create attempt only — a later call retries the create.
-    private ensureEngine(): Promise<number> {
+    private ensureEngine(): Promise<bigint> {
         if (this.handle !== null) return Promise.resolve(this.handle);
         if (this.createPromise === null) {
             this.createPromise = this.doCreate().finally(() => {
@@ -314,11 +327,18 @@ export class EngineClient implements ChatClient {
         return this.createPromise;
     }
 
-    private async doCreate(): Promise<number> {
+    private async doCreate(): Promise<bigint> {
         await this.start();
         const lib = this.lib;
         if (lib === null) throw new Error("mcp: engine library not loaded");
-        const text = lib.setrEngineCreate(this.createConfig());
+        let text: string;
+        try {
+            text = lib.setrEngineCreate(this.createConfig());
+        } catch (err) {
+            throw new Error(`mcp: engine failed to start: ${(err as Error).message}`, {
+                cause: err,
+            });
+        }
         const result = parseResult<EngineCreateResult>(text, "create");
         if (!result.ok) {
             throw new Error(`mcp: engine failed to start: ${result.error}`);
@@ -326,8 +346,18 @@ export class EngineClient implements ChatClient {
         for (const warning of result.warnings) {
             this.warn(`setr-server: warning: ${warning}`);
         }
-        this.handle = Number(result.handle);
-        return this.handle;
+        // The handle crosses the ABI as decimal text; keep it exact (a uintptr
+        // above 2^53 would be truncated by Number). A malformed/absent handle
+        // is the same class of failure as a non-JSON result — report it through
+        // the create contract instead of leaking a raw SyntaxError/TypeError.
+        let handle: bigint;
+        try {
+            handle = BigInt(result.handle);
+        } catch {
+            throw new Error(`mcp: engine failed to start: invalid handle ${result.handle}`);
+        }
+        this.handle = handle;
+        return handle;
     }
 
     // The ToolRunner face (protocol server + runTool): validates nothing here —
@@ -344,7 +374,14 @@ export class EngineClient implements ChatClient {
         const handle = await this.ensureEngine();
         const lib = this.lib;
         if (lib === null) throw new Error("mcp: engine library not loaded");
-        const text = lib.setrEngineCall(handle, name, JSON.stringify(args ?? {}));
+        let text: string;
+        try {
+            text = lib.setrEngineCall(handle, name, JSON.stringify(args ?? {}));
+        } catch {
+            // A null result pointer (engine allocation failure) is an internal
+            // failure on the tool path, like an unparseable result.
+            throw new ToolCallError(kInternalError, "Internal error");
+        }
         let result: EngineCallResult;
         try {
             result = parseResult<EngineCallResult>(text, "call");
@@ -378,6 +415,17 @@ export class EngineClient implements ChatClient {
     // Destroys the engine and resets the lifecycle; safe anytime (the db is
     // current between worker drains; worker.stop() drops queued mutations —
     // parity with the old process kill). A later start() re-runs dlopen.
+    //
+    // INVARIANT this relies on (chat reconfigure calls it fire-and-forget, while
+    // a turn may hold a live engine): the handle/createPromise clears below are
+    // only correct because no `await` can be interleaved between ensureEngine()
+    // and doCreate's `this.handle = ...` assignment — doCreate's single await is
+    // this.start(), and doStart's body is synchronous (a loop of dlopen calls
+    // that either returns or throws), so it settles within the same microtask
+    // chain. If doStart ever gains a genuinely async step, doCreate can resume
+    // AFTER this method ran and set this.handle on a client that is supposed to
+    // be closed, leaking that engine until the next close(); a generation guard
+    // (or awaiting in-flight creates here) becomes required at that point.
     async close(): Promise<void> {
         const handle = this.handle;
         this.handle = null;

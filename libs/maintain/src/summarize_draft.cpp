@@ -445,6 +445,19 @@ SummarizeDraft summarize_draft(const Tree &tree, const setr::core::Embedder &emb
         tree, P, d_emb, opts, truncated_child_texts.empty() ? nullptr : &truncated_child_texts);
     m_sent = user.m_sent;
 
+    // Degenerate guard: the M_raw check above keys to estimate_tokens over EVERY
+    // child (floored at 1), while every use below (the budget line's requirement
+    // clause, the (E4) comparison, the hard-truncate floor) keys to the SENT total
+    // M_sent, which counts only children with non-empty text. When every child is
+    // still an Empty node — e.g. all its children's drafts failed earlier in the
+    // same pass — M_sent is 0, so the ask would be "≤ 0 tokens", the (E4) size
+    // check would fire unconditionally, and hard_truncate would commit a
+    // ≤3-character fragment as P's summary. Fail the draft instead: the pass
+    // counts the error and P is left untouched (Empty, retried next pass).
+    if (m_sent == 0) {
+        throw std::runtime_error("summarize_subtree: no children with content to summarize");
+    }
+
     // (C1-cap) Soft OUTPUT budget (future-work item 12): opts.summary_token_cap
     // is an ASK, not an input truncation. Children are sent full (or truncated
     // only by the context window, ADR-0017 §8, or dropped by the node cap) and
@@ -561,10 +574,11 @@ void commit_summarize(Tree &tree, NodeId P, SummarizeDraft &&draft, std::size_t 
     // (PD1) Propagate via the canonical DP recompute over the requested scope:
     // the whole tree (compute_fidelity_loss) or P's subtree
     // (compute_subtree_fidelity_loss) — one tested copy of the ADR-0003 §3-§4
-    // recurrence either way.
+    // recurrence either way. Deferred writes nothing: the caller runs one
+    // whole-tree DP after its batch (see the header's staleness contract).
     if (scope == SummarizeDpScope::WholeTree) {
         setr::core::compute_fidelity_loss(tree, d_emb);
-    } else {
+    } else if (scope == SummarizeDpScope::Subtree) {
         setr::core::compute_subtree_fidelity_loss(tree, P, d_emb);
     }
 }

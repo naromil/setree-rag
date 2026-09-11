@@ -21,11 +21,10 @@ namespace setr::maintain {
 // Leiden partition (needed for exact unchanged-community matching),
 // `per_level_members` the current member list of each loop iteration (the
 // parents plus the carried singletons — the full clustering input, aligning
-// with per_level_graphs/per_level_partitions), `per_level_parents` the parents
-// materialized at the level (new_nodes, ascending community id order), and
-// `per_level_centroids` the clustering centroids of the level's members. The
-// final root level (a single node) has an empty graph entry, the trivial {0}
-// partitions, member list {root}, parents {root}, and the root's centroid.
+// with per_level_graphs/per_level_partitions), and `per_level_centroids` the
+// clustering centroids of the level's members. The final root level (a single
+// node) has an empty graph entry, the trivial {0} partitions, member list
+// {root}, and the root's centroid.
 // These let build_hierarchy_state reuse the clustering-time oracle instead of
 // rerunning the deterministic Leiden + natural_subcluster (ADR-0023 Decision 4;
 // structural-gap closure extends the oracle with the per-level incremental
@@ -37,7 +36,6 @@ struct ClusterHierarchyResult {
     std::vector<std::vector<std::size_t>> per_level_partitions;
     std::vector<std::vector<std::size_t>> per_level_leiden;
     std::vector<std::vector<setr::core::NodeId>> per_level_members;
-    std::vector<std::vector<setr::core::NodeId>> per_level_parents;
     std::vector<std::vector<setr::core::Embedding>> per_level_centroids;
 };
 

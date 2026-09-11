@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 19 targets; the ONNX and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 20 targets; the ONNX-dependent and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
 
@@ -131,7 +131,7 @@ The app (stdio MCP server, one-shot inspector, loopback web UI + chat) runs on B
 
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **architecture.md** — module topology, contracts, data flow, latency budget.
-- **docs/adr/0001–0026** — the decision records (fidelity formulation, capability approach, leaf granularity, maintenance model, calibration, module structure, embedder stack, node model, persistence, client contract, summarizer delivery, Leiden contract, build orchestration, concurrent summarization, web inspect host, hard arity cap removal, centroid-based clustering + deferred summarization, singleton carry-forward, event-driven component-rebuild maintenance, constrained full-dissolution rebuild, incremental HIT-oracle rebuild, inspect chat mode, merge MCP server into apps/server).
+- **docs/adr/0001–0026** — the decision records, one per number: 0001 fidelity formulation (per-node PCA), 0002 capability decision (semantic embedding approach), 0003 fidelity restate (ambient vector, loss scalar, capability score) with the spherical fidelity recurrence, 0004 leaf granularity / clustering / maintenance model, 0005 maintenance state machine and latency budget, 0006 v0 calibration lockdown, 0007 module structure and library topology, 0008 embedder stack (all-MiniLM-L6-v2, WordPiece, CPU ONNX), 0009 node model (own-embedding, whole-tree DP), 0010 persistence (SQLite replace-all), 0011 TargetLLM client contract, 0012 summarizer delivery contract (E4), 0013 Leiden community-detection contract, 0014 initial build orchestration (build_tree), 0015 concurrent summarization, 0016 web inspect host, 0017 hard arity cap removal, 0018 layer invariant and absolute-space descent for insert (superseded), 0019 centroid-based clustering + deferred summarization, 0020 singleton carry-forward, 0021 event-driven component-rebuild maintenance, 0022 constrained full-dissolution rebuild, 0023 incremental HIT-oracle rebuild, 0024 lock-free readers + MPSC mutation queue + leaf-root wrap, 0025 inspect chat mode, 0026 merge MCP server into apps/server.
 
 ## Acknowledgements
 

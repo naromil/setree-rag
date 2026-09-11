@@ -61,14 +61,14 @@ fetch_atomic() { # fetch_atomic <url> <dest> — atomic via mktemp + mv (mirrors
 
 mkdir -p "${ASSET_DIR}"
 
-if [[ -f "${VOCAB_FILE}" ]]; then
+if [[ -s "${VOCAB_FILE}" ]]; then
     echo "vocab already present: ${VOCAB_FILE}"
 else
     echo "downloading vocab.txt -> ${VOCAB_FILE}"
-    fetch "${VOCAB_URL}" "${VOCAB_FILE}"
+    fetch_atomic "${VOCAB_URL}" "${VOCAB_FILE}"
 fi
 
-if [[ -f "${MODEL_FILE}" ]]; then
+if [[ -s "${MODEL_FILE}" ]]; then
     echo "model already present: ${MODEL_FILE}"
 else
     echo "downloading model.onnx -> ${MODEL_FILE}"

@@ -4,9 +4,10 @@
 # extern-C API (engine_api.{hpp,cpp}); no binary of its own. The engine ops
 # are the former apps/mcp-server tool handlers refactored to free functions
 # (engine_ops.{hpp,cpp}); config.cpp is the startup config loader seam.
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
-find_package(Threads REQUIRED)
+# Dependencies (nlohmann_json for the config/result documents, Threads for the
+# maintenance worker) come from the shared module — never re-declared here.
+include(${CMAKE_SOURCE_DIR}/cmake/setr_deps.cmake)
+
 add_library(setr_engine SHARED
     config.cpp
     engine_api.cpp

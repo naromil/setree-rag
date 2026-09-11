@@ -142,6 +142,24 @@ void run_patch_parity() {
     CHECK(graph_equal(patched4, full4), "unchanged patch must equal full recompute",
           "g1-unchanged");
 
+    // (4b) a short/absent old adjacency cannot be patched: a clean vertex whose old
+    // row is missing would silently contribute NO edges, so the guard must fall
+    // back to the full recompute (same as the old_pos_of_new size guard).
+    {
+        maintain::Graph short_graph = old_g;
+        short_graph.adj.pop_back();  // 4 rows for 5 old centroids
+        const maintain::Graph patched_short =
+            maintain::patch_knn_graph(short_graph, old_cents, new_cents, old_pos, k);
+        CHECK(graph_equal(patched_short, full),
+              "a short old adjacency must fall back to the full recompute", "g1-short-adj");
+
+        const maintain::Graph empty_graph;
+        const maintain::Graph patched_empty =
+            maintain::patch_knn_graph(empty_graph, old_cents, new_cents, old_pos, k);
+        CHECK(graph_equal(patched_empty, full),
+              "an absent old adjacency must fall back to the full recompute", "g1-empty-adj");
+    }
+
     // (5) deterministic random cases: additions + removals + replacements +
     // unchanged members mixed together (fixed seed)
     constexpr std::size_t kDim = 8;
@@ -222,7 +240,8 @@ void run_dirty_propagation() {
     bopts.max_concurrency = 1;
     auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
     core::Tree tree = built.tree;
-    auto hs = sql_store.load_hierarchy_state();
+    // The arena build_tree just persisted: its ids ARE the stored ids.
+    auto hs = sql_store.load_hierarchy_state(tree, store::OracleIdSpace::SavedArena);
     CHECK(!hs.empty(), "hierarchy must be non-empty after build", "g2-hs");
     CHECK(hs.levels.size() >= 1, "at least one level", "g2-levels");
     CHECK(hs.levels[0].community_assignment.size() == 8, "L0 assignment size == leaf count",
@@ -335,7 +354,7 @@ void run_interval_carry() {
     auto res = maintain::build_tree(leaves, emb, llm, sql_store, opts);
     CHECK(res.tree.node(res.root).subtree_depth == 3, "root depth 3 with multilevel carry",
           "g3-depth");
-    auto hs = sql_store.load_hierarchy_state();
+    auto hs = sql_store.load_hierarchy_state(res.tree, store::OracleIdSpace::SavedArena);
     CHECK(hs.levels.size() >= 2, "multilevel hierarchy at least 2 levels", "g3-hs");
     // Height 0 singleton s1 should be present at L0 and carried; verify L0 has 21 members
     CHECK(hs.levels[0].community_assignment.size() == 21, "L0 size 21 leaves", "g3-l0");
@@ -474,7 +493,8 @@ void run_natural_subcluster() {
         bopts2.max_concurrency = 1;
         auto built2 = maintain::build_tree(leaves2, emb2, llm2, sql_store2, bopts2);
         core::Tree tree2 = built2.tree;
-        maintain::HierarchyState hs2 = sql_store2.load_hierarchy_state();
+        maintain::HierarchyState hs2 =
+            sql_store2.load_hierarchy_state(tree2, store::OracleIdSpace::SavedArena);
         const maintain::HierarchyState old_hs = hs2;
         // Level-1 members = [P_A, P_B]; find P_B (the b-cluster parent).
         core::NodeId p_b2 = std::numeric_limits<core::NodeId>::max();
@@ -586,7 +606,7 @@ void run_faithfulness_reuse() {
     bopts.resolution = 1.0F;
     auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
     core::Tree tree = built.tree;
-    auto hs = sql_store.load_hierarchy_state();
+    auto hs = sql_store.load_hierarchy_state(tree, store::OracleIdSpace::SavedArena);
     // Mutate one leaf to trigger rebuild and keep old parents as reuse candidates
     core::Node extra;
     extra.text = "extra";
@@ -693,13 +713,19 @@ void run_hierarchy_roundtrip() {
     const TempDb db;
     {
         store::SqliteTreeStore sql_store(db.path);
+        // root(0) -> parents {5, 6} -> leaves {1..4}. The oracle below references
+        // member_ids/parent_ids that MUST exist in the persisted nodes table: the
+        // store translates stored ids through the load remap (the loader builds a
+        // dense arena) and treats an oracle referencing a node that is not among
+        // the saved rows as untranslatable, returning an EMPTY state
+        // (sqlite_tree_store.cpp, load_hierarchy_state).
         core::Tree t;
         core::Node r;
         r.text = "root";
         r.is_leaf = false;
         r.own_embedding = make_emb({0.1F, 0.2F});
         r.fidelity = {0.0F, 0.0F};
-        r.subtree_depth = 1;
+        r.subtree_depth = 2;
         t.add_node(std::move(r));
         for (int i = 0; i < 4; ++i) {
             core::Node leaf;
@@ -708,8 +734,20 @@ void run_hierarchy_roundtrip() {
             leaf.own_embedding = make_emb({float(i), float(i) * 0.5F});
             leaf.subtree_depth = 0;
             t.add_node(std::move(leaf));
-            t.node(0).child_ids.push_back(static_cast<core::NodeId>(i + 1));
         }
+        for (int i = 0; i < 2; ++i) {
+            core::Node parent;
+            parent.text = "P" + std::to_string(i + 1);
+            parent.is_leaf = false;
+            parent.own_embedding =
+                make_emb(i == 0 ? std::vector<float>{0.3F, 0.1F} : std::vector<float>{0.2F, 0.4F});
+            parent.fidelity = {0.0F, 0.0F};
+            parent.subtree_depth = 1;
+            t.add_node(std::move(parent));
+        }
+        t.node(0).child_ids = {5, 6};
+        t.node(5).child_ids = {1, 2};
+        t.node(6).child_ids = {3, 4};
         t.set_root(0);
 
         maintain::HierarchyState hs;
@@ -735,7 +773,7 @@ void run_hierarchy_roundtrip() {
 
         sql_store.save_tree_with_hierarchy(t, hs);
 
-        auto loaded_hs = sql_store.load_hierarchy_state();
+        auto loaded_hs = sql_store.load_hierarchy_state(t, store::OracleIdSpace::SavedArena);
         CHECK(loaded_hs.levels.size() == 2, "roundtrip levels size 2", "g6-size");
         CHECK(loaded_hs.levels[0].community_assignment == hs.levels[0].community_assignment,
               "community_assignment bit-exact", "g6-comm");
@@ -774,7 +812,7 @@ void run_hierarchy_roundtrip() {
 
         // Reopen and verify
         store::SqliteTreeStore reader(db.path);
-        auto hs2 = reader.load_hierarchy_state();
+        auto hs2 = reader.load_hierarchy_state(t, store::OracleIdSpace::SavedArena);
         CHECK(hs2.levels.size() == 2, "reopen levels 2", "g6-reopen");
         auto tree2 = reader.load_tree();
         CHECK(tree2.size() == t.size(), "tree roundtrip size", "g6-tree");
@@ -795,7 +833,7 @@ void run_hierarchy_roundtrip() {
         bool threw = false;
         maintain::HierarchyState hs;
         try {
-            hs = reader.load_hierarchy_state();
+            hs = reader.load_hierarchy_state(t, store::OracleIdSpace::SavedArena);
         } catch (...) {
             threw = true;
         }
@@ -804,7 +842,7 @@ void run_hierarchy_roundtrip() {
         // Empty save/load
         maintain::HierarchyState empty;
         writer.save_hierarchy_state(empty);
-        auto hs3 = writer.load_hierarchy_state();
+        auto hs3 = writer.load_hierarchy_state(t, store::OracleIdSpace::SavedArena);
         CHECK(hs3.empty(), "empty hierarchy roundtrip empty", "g6-empty");
     }
 }
@@ -1109,7 +1147,8 @@ void run_clean_skip() {
     bopts.resolution = 1.0F;
     auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
     core::Tree tree = built.tree;
-    maintain::HierarchyState hs = sql_store.load_hierarchy_state();
+    maintain::HierarchyState hs =
+        sql_store.load_hierarchy_state(tree, store::OracleIdSpace::SavedArena);
     CHECK(hs.levels[0].knn_adjacency.size() == 8, "built hierarchy level-0 has 8 members",
           "g9-hs0");
     const std::string before = snapshot_tree(tree);
@@ -1194,7 +1233,8 @@ void run_error_contracts() {
                 {"ea0"}, {"ea1"}, {"ea2"}, {"ea3"}, {"eb0"}, {"eb1"}, {"eb2"}, {"eb3"}},
             emb3, llm3, sql_store, bopts3);
         core::Tree tree3 = built3.tree;
-        maintain::HierarchyState hs3 = sql_store.load_hierarchy_state();
+        maintain::HierarchyState hs3 =
+            sql_store.load_hierarchy_state(tree3, store::OracleIdSpace::SavedArena);
         // Corrupt the record: member_ids unchanged but assignment misaligned.
         hs3.levels[0].community_assignment.resize(3);
         // The member set differs from the old member_ids only if a leaf changed;
@@ -1249,7 +1289,8 @@ void run_preservation_after_single_insert() {
     bopts.max_concurrency = 1;
     auto built = maintain::build_tree(leaves, emb, llm, sql_store, bopts);
     core::Tree tree = built.tree;
-    maintain::HierarchyState hs = sql_store.load_hierarchy_state();
+    maintain::HierarchyState hs =
+        sql_store.load_hierarchy_state(tree, store::OracleIdSpace::SavedArena);
     const maintain::HierarchyState old_hs = hs;
     // Level-1 members = [P_A, P_B]; identify P_B (children are the b leaves).
     core::NodeId p_b = std::numeric_limits<core::NodeId>::max();
@@ -1337,7 +1378,8 @@ void run_determinism_incremental() {
             std::vector<maintain::LeafInput>{
                 {"da0"}, {"da1"}, {"da2"}, {"da3"}, {"db0"}, {"db1"}, {"db2"}, {"db3"}},
             emb, llm, sql_store, bopts);
-        return std::make_pair(built.tree, sql_store.load_hierarchy_state());
+        return std::make_pair(built.tree, sql_store.load_hierarchy_state(
+                                              built.tree, store::OracleIdSpace::SavedArena));
     };
     const auto [tree_a0, hs_a0] = build_base();
     const auto [tree_b0, hs_b0] = build_base();

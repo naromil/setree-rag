@@ -11,12 +11,16 @@ import { describe, expect, test } from "bun:test";
 import {
     computeFaithfulness,
     fmtFloat,
+    formatJson,
+    loadInspection,
+    nodeToJson,
     sanitizeUtf8,
     topIndices,
     truncateText,
     type Inspection,
     type NodeInfo,
 } from "../src/inspect.ts";
+import type { LoadedNode, LoadedTree } from "../src/store.ts";
 
 const fffd = "�";
 
@@ -230,5 +234,214 @@ describe("topIndices", () => {
     test("n larger than the node count returns everything", () => {
         const ins = mkInspection([mkNode(0, { loss: 1 })]);
         expect(topIndices(ins, "loss", 10)).toEqual([0]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// loadInspection: the pre-order walk, its warnings, and the --node lookup.
+// ---------------------------------------------------------------------------
+function mkLoadedNode(id: number, partial: Partial<LoadedNode> = {}): LoadedNode {
+    return {
+        id,
+        text: `node ${id}`,
+        isLeaf: true,
+        fidelity: [],
+        loss: 0,
+        subtreeDepth: 0,
+        embedding: [],
+        childIds: [],
+        ...partial,
+    };
+}
+
+function mkTree(nodes: LoadedNode[], root = 0): LoadedTree {
+    return { nodes, root };
+}
+
+describe("loadInspection walk", () => {
+    test("counts, depths, parents and arity follow the pre-order walk", () => {
+        const tree = mkTree([
+            mkLoadedNode(0, { isLeaf: false, childIds: [1, 2], subtreeDepth: 1 }),
+            mkLoadedNode(1, { childIds: [] }),
+            mkLoadedNode(2, { isLeaf: false, childIds: [3], subtreeDepth: 1 }),
+            mkLoadedNode(3, {}),
+        ]);
+        const ins = loadInspection(tree, undefined, true);
+        expect(ins.nodes.map((info) => info.id)).toEqual([0, 1, 2, 3]);
+        expect(ins.nodes.map((info) => info.depth)).toEqual([0, 1, 1, 2]);
+        expect(ins.nodes.map((info) => info.parent)).toEqual([null, 0, 0, 2]);
+        expect(ins.nodeCount).toBe(4);
+        expect(ins.leafCount).toBe(2);
+        expect(ins.internalCount).toBe(2);
+        expect(ins.maxDepth).toBe(2);
+        expect(ins.maxArity).toBe(2);
+        expect(ins.warnings).toEqual([]);
+    });
+
+    test("a node reachable twice is reported once and warns about a cycle", () => {
+        // 2 is a child of both 0 and 1: the walk revisits it.
+        const tree = mkTree([
+            mkLoadedNode(0, { isLeaf: false, childIds: [1, 2] }),
+            mkLoadedNode(1, { isLeaf: false, childIds: [2] }),
+            mkLoadedNode(2, {}),
+        ]);
+        const ins = loadInspection(tree, undefined, true);
+        expect(ins.nodes.map((info) => info.id)).toEqual([0, 1, 2]);
+        expect(ins.nodeCount).toBe(3);
+        expect(ins.warnings).toEqual(["[cycle] node 2 revisited"]);
+        // The push-time parent overwrite: the last edge pushed wins.
+        expect(ins.nodes[2]!.parent).toBe(1);
+    });
+
+    test("a missing root row warns and walks from node 0", () => {
+        const ins = loadInspection(mkTree([mkLoadedNode(0)]), undefined, false);
+        expect(ins.warnings).toEqual(["no root row; walking from node 0"]);
+        expect(ins.nodeCount).toBe(1);
+    });
+
+    test("a node outside the root subtree is only reported when requested", () => {
+        const tree = mkTree([
+            mkLoadedNode(0, { isLeaf: false, childIds: [1] }),
+            mkLoadedNode(1, {}),
+            mkLoadedNode(2, { text: "orphan" }),
+        ]);
+        const walked = loadInspection(tree, undefined, true);
+        expect(walked.nodes.map((info) => info.id)).toEqual([0, 1]);
+        expect(walked.nodeCount).toBe(2);
+
+        const wanted = loadInspection(tree, 2, true);
+        expect(wanted.nodes.map((info) => info.id)).toEqual([0, 1, 2]);
+        expect(wanted.nodes[2]!.text).toBe("orphan");
+        expect(wanted.nodes[2]!.parent).toBeNull();
+    });
+
+    test("an unknown --node id throws instead of dumping a partial tree", () => {
+        expect(() => loadInspection(mkTree([mkLoadedNode(0)]), 5, true)).toThrow(
+            "unknown node id 5",
+        );
+    });
+
+    test("low faithfulness and dimension mismatches warn per node", () => {
+        const tree = mkTree([
+            mkLoadedNode(0, { isLeaf: false, childIds: [1, 2] }),
+            // emb (-1, 0), centroid (0,0)? no: fidelity (-1,0) makes cos -1.
+            mkLoadedNode(1, { embedding: [1, 0], fidelity: [-2, 0] }),
+            mkLoadedNode(2, { embedding: [1, 0], fidelity: [1] }),
+        ]);
+        const ins = loadInspection(tree, undefined, true);
+        expect(ins.warnings).toEqual([
+            "node 1 low faithfulness -100%",
+            "node 2 faithfulness unknown (embedding/fidelity dim mismatch)",
+        ]);
+    });
+
+    test("an empty node list yields an empty inspection", () => {
+        const ins = loadInspection({ nodes: [], root: 0 }, undefined, true);
+        expect(ins.nodeCount).toBe(0);
+        expect(ins.nodes).toEqual([]);
+        expect(ins.warnings).toEqual([]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// formatJson / nodeToJson: the two JSON shapes share one field projection, and
+// the host route's bytes are the CLI's minus the ".0" float rendering.
+// ---------------------------------------------------------------------------
+describe("formatJson and nodeToJson node shapes", () => {
+    const ins = mkInspection([
+        mkNode(0, { fidelityNorm: 0.5, parent: null, depth: 0 }),
+        mkNode(1, {
+            isLeaf: false,
+            loss: 2,
+            depth: 1,
+            parent: 0,
+            childIds: [0],
+            fidelity: [0.25, 0],
+            embedding: [1, 0, 0],
+            embeddingHead: [1, 0, 0],
+            embeddingDim: 3,
+            faithfulness: null,
+        }),
+    ]);
+
+    test("the CLI node shape keeps nlohmann float rendering and sorted keys", () => {
+        const text = formatJson(ins, false, 1);
+        expect(text.endsWith("\n")).toBe(true);
+        // Whole numbers carry ".0"; keys are sorted at every level.
+        expect(text).toContain('"loss": 2.0');
+        expect(text).toContain('"fidelity": [\n      0.25,\n      0.0\n    ]');
+        expect(text).toContain('"faithfulness": null');
+        const parsed: Record<string, unknown> = JSON.parse(text);
+        expect(Object.keys(parsed)).toEqual(["meta", "node"]);
+        const node = parsed["node"] as Record<string, unknown>;
+        expect(Object.keys(node)).toEqual([
+            "arity",
+            "child_ids",
+            "depth",
+            "embedding_dim",
+            "embedding_head",
+            "faithfulness",
+            "fidelity",
+            "fidelity_norm",
+            "id",
+            "loss",
+            "parent",
+            "subtree_depth",
+            "text",
+            "type",
+        ]);
+        expect(node["child_ids"]).toEqual([0]);
+        expect(node["embedding_head"]).toEqual([1, 0, 0]);
+        expect(node["own_embedding"]).toBeUndefined();
+    });
+
+    test("--json --node --full-vectors adds own_embedding only", () => {
+        const node = (JSON.parse(formatJson(ins, true, 1)) as Record<string, unknown>)[
+            "node"
+        ] as Record<string, unknown>;
+        expect(node["own_embedding"]).toEqual([1, 0, 0]);
+        expect(Object.keys(node)).toContain("own_embedding");
+    });
+
+    test("the list dump omits the per-node detail fields unless full vectors are on", () => {
+        const plain = JSON.parse(formatJson(ins, false, undefined)) as {
+            nodes: Array<Record<string, unknown>>;
+        };
+        expect(plain.nodes.map((node) => "child_ids" in node)).toEqual([false, false]);
+        expect(plain.nodes.map((node) => "own_embedding" in node)).toEqual([false, false]);
+        const full = JSON.parse(formatJson(ins, true, undefined)) as {
+            nodes: Array<Record<string, unknown>>;
+        };
+        expect(full.nodes.map((node) => "own_embedding" in node)).toEqual([true, true]);
+        expect(full.nodes[1]!["fidelity"]).toEqual([0.25, 0]);
+    });
+
+    test("an unknown --node id throws rather than emitting an empty node", () => {
+        expect(() => formatJson(ins, false, 42)).toThrow("unknown node id 42");
+    });
+
+    test("nodeToJson mirrors the CLI field set with JSON.stringify floats", () => {
+        const node = nodeToJson(ins.nodes[1]!, true);
+        expect(Object.keys(node)).toEqual([
+            "arity",
+            "child_ids",
+            "depth",
+            "embedding_dim",
+            "embedding_head",
+            "faithfulness",
+            "fidelity",
+            "fidelity_norm",
+            "id",
+            "loss",
+            "own_embedding",
+            "parent",
+            "subtree_depth",
+            "text",
+            "type",
+        ]);
+        // Whole numbers stay bare on the host routes (documented divergence).
+        expect(node["loss"]).toBe(2);
+        expect(JSON.stringify({ loss: node["loss"] })).toBe('{"loss":2}');
+        expect(node["own_embedding"]).toEqual([1, 0, 0]);
     });
 });

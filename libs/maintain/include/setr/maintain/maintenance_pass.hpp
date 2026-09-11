@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "setr/core/capability.hpp"
@@ -13,7 +14,10 @@
 
 namespace setr::store {
 class SqliteTreeStore;
-}
+// Declared here (fixed underlying type) so this header stays free of sqlite3.h;
+// the definition and its full contract live in sqlite_tree_store.hpp.
+enum class OracleIdSpace : std::uint8_t;
+}  // namespace setr::store
 
 // Two-phase drain (ADR-0023 structural-gap closure): incremental_rebuild
 // (per-level dirty evaluation against the persisted oracle, G1 kNN patch at
@@ -67,8 +71,19 @@ struct MaintainPassResult {
 // hierarchy_state) else generic TreeStore uses save_tree which leaves hierarchy stale by
 // design per sqlite_tree_store.hpp:69-73; empty tree -> empty HierarchyState (no
 // per_level_graphs), 1-leaf -> 1 level {0}. Faithfulness unknown when empty or r<1e-6.
-MaintainPassResult run_maintenance_pass(core::Tree &tree, const core::Embedder &embedder,
+// Oracle id space for the overloads that LOAD the persisted HierarchyState
+// themselves (the ones without a `HierarchyState &hierarchy` out-parameter):
+// `oracle_space` must describe the id space of the very `tree` being passed,
+// because the rebuilt oracle is compared against that tree's arena ids.
+//   * an engine/worker arena that the pass itself persists -> SavedArena;
+//   * an arena that came from `SqliteTreeStore::load_tree()` -> LoadedTree.
+// Stating the wrong space makes the dirty-level comparison and the
+// parent-reuse match address other nodes, silently (see OracleIdSpace). The
+// store verifies the claim against `tree` and throws instead of returning
+// misaddressed ids.
+MaintainPassResult run_maintenance_pass(core::Tree &tree, const setr::core::Embedder &embedder,
                                         const TargetLLM &llm, core::TreeStore &store,
+                                        ::setr::store::OracleIdSpace oracle_space,
                                         const core::Calibration &cal, const MaintainOptions &opts);
 MaintainPassResult run_maintenance_pass(core::Tree &tree, const core::Embedder &embedder,
                                         const TargetLLM &llm, core::TreeStore &store,
@@ -80,8 +95,10 @@ MaintainPassResult run_maintenance_pass(core::Tree &tree, const core::Embedder &
                                         const MaintainOptions &opts);
 // trigger_maintain: one-shot MCP entry — same contracts as run_maintenance_pass.
 // Persists via same atomic/legacy path; keep overloads for HierarchyState callers.
-MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embedder,
+// `oracle_space` follows the run_maintenance_pass rule above.
+MaintainPassResult trigger_maintain(core::Tree &tree, const setr::core::Embedder &embedder,
                                     const TargetLLM &llm, core::TreeStore &store,
+                                    ::setr::store::OracleIdSpace oracle_space,
                                     const core::Calibration &cal, const MaintainOptions &opts);
 MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embedder,
                                     const TargetLLM &llm, core::TreeStore &store,
@@ -89,8 +106,10 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
                                     const MaintainOptions &opts);
 
 // Faithfulness re-summarization leg: bottom-up, gate faithfulness < threshold or unknown.
-// DP precondition: caller must have run compute_fidelity_loss so centroid is fresh; each
-// successful summarize_subtree recomputes whole-tree DP for parent gates. Per-node
+// DP precondition: caller must have run compute_fidelity_loss so centroid is fresh; the
+// commits use SummarizeDpScope::Deferred and ONE whole-tree DP runs after each level's
+// commit loop, so the next level's gate/drafts read fresh fidelity at Θ(depth·N·d)
+// instead of one whole-tree DP per committed node. Per-node
 // std::runtime_error isolated (untouched, counted in errors, retried next pass); no
 // persistence; no structural action (structure owned by incremental_rebuild).
 // Faithfulness unknown when empty or r<1e-6; argmax tie -> lowest NodeId. Wrappers

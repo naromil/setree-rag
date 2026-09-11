@@ -33,6 +33,10 @@ compile_commands.json
 .DS_Store
 Thumbs.db
 
+# Python bytecode (scripts/locomo/ is run in place — porter.py is imported)
+__pycache__/
+*.pyc
+
 # Vendored model asset (fetched by scripts/fetch_all_minilm_l6_v2.sh; vocab.txt
 # IS committed, model.onnx is not).
 libs/embed/assets/all-minilm-l6-v2/model.onnx

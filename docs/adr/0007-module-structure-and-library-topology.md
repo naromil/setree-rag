@@ -134,3 +134,24 @@ ADR-0004 §1b originally placed "synthesize a nuanced assertion / temporal marke
 - ADR-0002 §6: online invariant — structurally enforced here.
 - ADR-0004 §1b: leaf granularity / refuting facts — amended here (conflict resolution).
 - MCP (Model Context Protocol): the wrapper protocol for `setr_mcp`.
+
+## Amendment 2026-09-10 — path map (ADR-0026 merge)
+
+The `apps/mcp-server/...` and `libs/mcp` citations above are historical. Current locations:
+
+| Cited path | Current path |
+| --- | --- |
+| `apps/mcp-server/config.{hpp,cpp}` (Decision 5 loader) | `apps/server/native/config.{hpp,cpp}` |
+| `apps/mcp-server` registration site (Decision 11) | `apps/server/src/mcp/registry.ts` (the static 7-tool registry) + `apps/server/native/engine_ops.{hpp,cpp}` (the handlers) |
+| `libs/mcp` (the protocol library) | `apps/server/src/mcp/protocol.ts` (faithful TS port) |
+| `mcp-server/` in the Decision 1 layout sketch | `apps/server/` — one Bun app carrying the stdio MCP role, the `inspect` role and the `host` role |
+
+The topology decisions themselves stand: apps are the sole wiring points, `core` still depends on nothing, and the 7-tool surface keeps its locked registration order. The `setr_engine` SHARED lib under `apps/server/native/` is the new wiring point at the C++ boundary.
+
+### Correction 2026-09-10 — the `tree_store.hpp:33` citation above no longer resolves
+
+Decision 6's dynamic-baseline bullet cites `libs/core/include/setr/core/tree_store.hpp:33` for the single-float `loss_baseline` persistence. That API is **deleted**: `TreeStore` (now 30 lines) declares only `save_tree`/`load_tree`, and `save_calibration_baselines`/`load_calibration_baselines`, the SQLite `calibration` table and the `loss_baseline` row are all retired by ADR-0023 (see future-work F3). The path in the citation is still right; the line and the accessors are gone. The topology decisions here are otherwise unaffected — `TreeStore` is still the abstract persistence hook in core.
+
+### Correction 2026-09-10 — `maintenance_pass.hpp` line map (Decision 6)
+
+Decision 6's config-key-set bullet cites `maintenance_pass.hpp:27` for "λ_loss = 2.0 stays locked in MaintainOptions defaults" and `:30` for `faithfulness_threshold = 60`. After ADR-0023, `MaintainOptions` declares only `epsilon` (`:37`), `k_anchor` (`:38`), `faithfulness_threshold` (`:39`), `resolution` (`:41`), `k_neighbors` (`:42`) and `max_concurrency` (`:43-44`) — **λ_loss/λ_l is gone entirely** (the loss-leg gate is retired), so that half of the sentence no longer has a referent. `faithfulness_threshold = 60` is still correct and now lives at `:39`.

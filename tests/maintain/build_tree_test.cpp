@@ -528,7 +528,9 @@ void run_two_clusters_multi_level() {
               "the root's subtree depth must be 2 (root -> level-1 -> leaves)", "clusters");
         // ADR-0023: HierarchyState persisted
         {
-            auto hs = store.load_hierarchy_state();
+            // `res.tree` is the arena build_tree just wrote, so the stored ids
+            // ARE its ids.
+            auto hs = store.load_hierarchy_state(res.tree, store::OracleIdSpace::SavedArena);
             CHECK(!hs.empty(), "hierarchy must be non-empty after build", "clusters-hs");
             CHECK(hs.levels.size() >= 1, "hierarchy at least one level", "clusters-hs2");
             CHECK(hs.levels[0].community_assignment.size() == 12,

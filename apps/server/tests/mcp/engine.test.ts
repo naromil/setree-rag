@@ -12,6 +12,7 @@ import type { Options } from "../../src/cli.ts";
 import {
     EngineClient,
     engineCliFromOptions,
+    kNullResultPointerMessage,
     resolveEngineLibPaths,
     type EngineLibSymbols,
 } from "../../src/mcp/engine.ts";
@@ -20,6 +21,8 @@ import { kTools } from "../../src/mcp/registry.ts";
 interface FakeEngineLib extends EngineLibSymbols {
     creates: number;
     calls: Array<{ op: string; argsJson: string }>;
+    /** The handles observed per call, in call order (precision assertions). */
+    handles: unknown[];
     destroys: number;
 }
 
@@ -31,14 +34,16 @@ function makeFakeLib(overrides: Partial<EngineLibSymbols> = {}): FakeEngineLib {
     const lib: FakeEngineLib = {
         creates: 0,
         calls: [],
+        handles: [],
         destroys: 0,
         setrEngineCreate(configJson: string): string {
             lib.creates += 1;
             if (customCreate !== undefined) return customCreate(configJson);
             return JSON.stringify({ ok: true, handle: "42", warnings: [] });
         },
-        setrEngineCall(handle: number, op: string, argsJson: string): string {
+        setrEngineCall(handle: bigint, op: string, argsJson: string): string {
             lib.calls.push({ op, argsJson });
+            lib.handles.push(handle);
             if (customCall !== undefined) return customCall(handle, op, argsJson);
             return JSON.stringify({ ok: true, content: `ran ${op}`, isError: false });
         },
@@ -348,6 +353,62 @@ describe("EngineClient lifecycle and mapping", () => {
         await expect(failing.start()).rejects.toThrow("mcp: cannot load engine library");
         // A failed start must not wedge the client: a second start retries.
         await expect(failing.start()).rejects.toThrow("mcp: cannot load engine library");
+    });
+
+    test("the handle round-trips as a bigint, including values above 2^53", async () => {
+        // A 64-bit pointer need not fit in a double: Number() would round it
+        // and every later call would pass a wrong pointer.
+        const huge = "18446744073709551615";
+        const { client, lib } = makeClient({
+            setrEngineCreate: () => JSON.stringify({ ok: true, handle: huge, warnings: [] }),
+        });
+        await client.callTool("stats", {});
+        expect(client.connected).toBe(true);
+        await client.callTool("stats", {});
+        expect(lib.handles).toEqual([
+            BigInt(huge),
+            BigInt(huge), // unchanged: no double rounding on the way back in
+        ]);
+    });
+
+    test("a malformed handle is reported as a create failure, not a raw conversion error", async () => {
+        // The handle arrives as decimal text; anything else must not escape as
+        // a bare SyntaxError from however BigInt() happens to complain.
+        const { client } = makeClient({
+            setrEngineCreate: () =>
+                JSON.stringify({ ok: true, handle: "not-a-number", warnings: [] }),
+        });
+        await expect(client.create()).rejects.toThrow(
+            "mcp: engine failed to start: invalid handle not-a-number",
+        );
+        expect(client.connected).toBe(false);
+    });
+
+    test("a null result pointer is a transport failure, not an empty response", async () => {
+        // create: the engine could not allocate the result string.
+        const { client } = makeClient({
+            setrEngineCreate: () => {
+                throw new Error(kNullResultPointerMessage);
+            },
+        });
+        await expect(client.create()).rejects.toThrow(
+            `mcp: engine failed to start: ${kNullResultPointerMessage}`,
+        );
+        // call: the same failure on the tool path is an internal tool error.
+        const onCall = makeClient({
+            setrEngineCall: () => {
+                throw new Error(kNullResultPointerMessage);
+            },
+        });
+        await expect(onCall.client.engineRunner.callTool("stats", {})).rejects.toMatchObject({
+            name: "ToolCallError",
+            code: -32603,
+            message: "Internal error",
+        });
+        // The chat face wraps it in the documented spawned-client text.
+        await expect(onCall.client.callTool("stats", {})).rejects.toThrow(
+            "mcp: tool call failed: Internal error",
+        );
     });
 
     test("eager create() (the mcp-role boot) creates the engine and reports warnings", async () => {

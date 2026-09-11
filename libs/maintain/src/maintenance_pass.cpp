@@ -48,6 +48,45 @@ void collect_internal_nodes_by_depth(const Tree &tree, NodeId P,
     nodes_by_depth[depth].push_back(P);
 }
 
+// The ADR-0003 DP preconditions, checked over the reachable arena BEFORE this
+// pass mutates anything. `compute_fidelity_loss` (fidelity.cpp's dp_walk) throws
+// std::logic_error when a reachable internal node has no children, when an
+// internal node's own_embedding is unset or of the wrong dimension, or when any
+// child's own_embedding has the wrong dimension. The level-end DP below runs
+// AFTER the commits, so a tree violating them would abort the pass with the
+// arena already written — and `run_maintenance_pass` persists only on a normal
+// return, which would leave memory ahead of the database. Checking first turns
+// that into a failure BEFORE the first mutation, when nothing has changed yet.
+// The check mirrors dp_walk's own conditions exactly (children's dimensions are
+// checked by their parent, an internal node's own by itself, and a leaf root
+// like dp_walk is not inspected) so it can never reject a tree the DP accepts.
+void require_dp_ready(const Tree &tree, NodeId id, std::size_t d_emb) {
+    const Node &node = tree.node(id);
+    if (!node.is_leaf) {
+        if (node.child_ids.empty()) {
+            throw std::logic_error(
+                "re_summarize_faithfulness_pass: internal node id=" + std::to_string(id) +
+                " has no children (compute_fidelity_loss would reject it)");
+        }
+        if (node.own_embedding.values.size() != d_emb) {
+            throw std::logic_error(
+                "re_summarize_faithfulness_pass: internal node id=" + std::to_string(id) +
+                " own_embedding dimension " + std::to_string(node.own_embedding.values.size()) +
+                " != d_emb=" + std::to_string(d_emb) + " (compute_fidelity_loss would reject it)");
+        }
+    }
+    for (const NodeId child : node.child_ids) {
+        if (tree.node(child).own_embedding.values.size() != d_emb) {
+            throw std::logic_error(
+                "re_summarize_faithfulness_pass: child id=" + std::to_string(child) +
+                " own_embedding dimension " +
+                std::to_string(tree.node(child).own_embedding.values.size()) +
+                " != d_emb=" + std::to_string(d_emb) + " (compute_fidelity_loss would reject it)");
+        }
+        require_dp_ready(tree, child, d_emb);
+    }
+}
+
 // The faithfulness gate, byte-identical to the legacy per-node check: a node is
 // re-summarized when its summary text is empty, its own_embedding is unset, its
 // faithfulness is unknown (empty or r<1e-6), or faithfulness < threshold.
@@ -131,11 +170,14 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
 
 MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &embedder,
                                         const TargetLLM &llm, setr::core::TreeStore &store,
+                                        setr::store::OracleIdSpace oracle_space,
                                         const Calibration &cal, const MaintainOptions &opts) {
     HierarchyState hierarchy;
-    // Try to load existing hierarchy if store is Sqlite
+    // Try to load existing hierarchy if store is Sqlite. The load is in the id
+    // space the CALLER declares for `tree` — the oracle it returns is compared
+    // against this very arena, so a wrong space would misaddress every id.
     if (auto *sqlite = dynamic_cast<setr::store::SqliteTreeStore *>(&store)) {
-        hierarchy = sqlite->load_hierarchy_state();
+        hierarchy = sqlite->load_hierarchy_state(tree, oracle_space);
         return run_maintenance_pass(tree, embedder, llm, *sqlite, hierarchy, cal, opts);
     }
     return run_maintenance_pass(tree, embedder, llm, store, hierarchy, cal, opts);
@@ -143,8 +185,9 @@ MaintainPassResult run_maintenance_pass(Tree &tree, const setr::core::Embedder &
 
 MaintainPassResult trigger_maintain(Tree &tree, const setr::core::Embedder &embedder,
                                     const TargetLLM &llm, setr::core::TreeStore &store,
-                                    const Calibration &cal, const MaintainOptions &opts) {
-    return run_maintenance_pass(tree, embedder, llm, store, cal, opts);
+                                    setr::store::OracleIdSpace oracle_space, const Calibration &cal,
+                                    const MaintainOptions &opts) {
+    return run_maintenance_pass(tree, embedder, llm, store, oracle_space, cal, opts);
 }
 
 MaintainPassResult trigger_maintain(Tree &tree, const setr::core::Embedder &embedder,
@@ -165,6 +208,12 @@ std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedde
     const std::size_t d_emb = embedder.dim();
     const SummarizeOptions summarize_opts{.epsilon = opts.epsilon, .k_anchor = opts.k_anchor};
     std::size_t re_summarized = 0;
+
+    // Fail before the first mutation if the arena cannot satisfy the level-end
+    // DP (see require_dp_ready): the DP sits after the commits, so a malformed
+    // node would otherwise abort the pass with the tree already rewritten and
+    // nothing persisted.
+    require_dp_ready(tree, tree.root(), d_emb);
 
     // Bottom-up level-by-level walk in exact DFS (post-order) visit order: one
     // DFS buckets internal nodes per depth; levels are processed deepest-first,
@@ -231,9 +280,18 @@ std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedde
             }
         }
 
-        // (3) COMMIT phase — sequential, in DFS order: the whole-tree DP
-        // recompute after each commit reproduces the legacy per-node fidelity
-        // propagation, so parents' gates and drafts read identical values. Draft
+        // (3) COMMIT phase — sequential, in DFS order: commits write P.text and
+        // P.own_embedding only (SummarizeDpScope::Deferred), and ONE whole-tree
+        // DP runs after the level's commit loop. Output-identical to the retired
+        // DP-per-commit: nothing in this loop reads a node's fidelity/loss
+        // (the drafts were all produced above and committed in order), and
+        // fidelity/loss are a pure function of the tree's texts, own_embeddings
+        // and structure — so the values this level's single DP leaves behind are
+        // exactly those the last of the per-commit DPs left behind, while the
+        // per-candidate DP cost (Θ(N·d) each, with two d-vectors allocated per
+        // internal node) drops from one per commit to one per level. The DP runs
+        // unconditionally, even when every commit in the level threw: the
+        // isolation is per node, and an unchanged tree makes it a no-op. Draft
         // failures and commit failures are isolated exactly like the legacy
         // per-node try/catch around summarize_subtree.
         for (std::size_t i = 0; i < candidates.size(); ++i) {
@@ -243,12 +301,20 @@ std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedde
             }
             try {
                 commit_summarize(tree, candidates[i], std::move(drafts[i]), d_emb,
-                                 SummarizeDpScope::WholeTree);
+                                 SummarizeDpScope::Deferred);
                 ++re_summarized;
             } catch (const std::runtime_error &) {
                 ++errors;
             }
         }
+        // The level-end DP cannot throw: require_dp_ready validated every
+        // precondition dp_walk checks over the whole reachable arena before the
+        // first commit, the commit loop changes no structure and writes only
+        // own_embeddings of the ambient d_emb (commit_summarize's
+        // require_embed_dim), and fidelity/loss are recomputed from exactly
+        // those values. So this call always returns, and the pass cannot abort
+        // between a commit and its persistence.
+        setr::core::compute_fidelity_loss(tree, d_emb);
     }
     return re_summarized;
 }

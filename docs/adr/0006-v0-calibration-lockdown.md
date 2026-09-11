@@ -226,3 +226,31 @@ None at the ADR level. The empirical placeholders (`epsilon, faithfulness_thresh
 - ADR-0005 §5 — query-time latency budget (the clean-state baseline refresh here is the cheaper tier — arithmetic-only, no LLM; the maintenance cadence is the expensive tier; both consistent with L4).
 - ADR-0004 §2b — arity ≤ 7 hard cap (removed by ADR-0017; the merge floor it bounded is removed by ADR-0020).
 - RUMS (Fisher et al., arXiv 2604.14473, 2026) — Pearson ceiling warning; motivates the conservative threshold-model choice (G2 rather than (G4) scale-free).
+
+## Amendment 2026-09-10 — path map (ADR-0026 merge)
+
+Every `apps/mcp-server/...` citation in the text above is a historical reference to the deleted C++ MCP server. Current locations:
+
+| Cited path | Current path |
+| --- | --- |
+| `apps/mcp-server/config.{hpp,cpp}` | `apps/server/native/config.{hpp,cpp}` (the engine-side startup config loader, cross-checked against the chat config's `mcp.*` fields) |
+| `apps/mcp-server/main.cpp` | `apps/server/native/engine_api.cpp` (engine boot) + `apps/server/src/cli.ts` (CLI grammar and overrides) |
+
+The calibration semantics recorded here (absolute ε, `faithfulness_threshold`, the retired `fidelity_baseline`/`alpha_1` pair) are unchanged by the merge — only the file paths moved. The ε value now lives in `apps/server/native/config.hpp`; ADR-0023 supersedes the `loss_baseline` refresh that §3 and the pool table below still describe.
+
+### Correction 2026-09-10 — the `tree_store.hpp:33` citations above no longer resolve
+
+Every citation of `libs/core/include/setr/core/tree_store.hpp:33` in this ADR (the `Amended by:` line, the §2a ε amendment, the amendment note, and the pool table) points at a **retired** declaration. `TreeStore` (`libs/core/include/setr/core/tree_store.hpp`, now 30 lines) declares exactly `save_tree` and `load_tree` — the calibration accessors (`save_calibration_baselines` / `load_calibration_baselines`) and the single-float `loss_baseline` row they persisted were deleted with the calibration table (ADR-0023; see future-work F3). The file path is still correct; only the line and the API it named are gone. Live calibration state is `ServerConfig` in `apps/server/native/config.hpp` (startup placeholders) plus `PerLevelHierarchyState` for the oracle — there is no calibration API left on `TreeStore` to cite.
+
+### Correction 2026-09-10 — `maintenance_pass.hpp` line map
+
+`MaintainOptions` (`libs/maintain/include/setr/maintain/maintenance_pass.hpp`) moved when λ_l/`min_component_size` were retired by ADR-0023, so the constant citations in the §2a amendment, §3 pool rows and the amendment pool table point at the wrong lines. Current map:
+
+| Cited | Was | Now |
+| --- | --- | --- |
+| `maintenance_pass.hpp:24` | `epsilon` | `:37` |
+| `maintenance_pass.hpp:27` | λ_l = 2.0 (loss-leg gate) | **removed** — no λ field exists in `MaintainOptions` |
+| `maintenance_pass.hpp:30` | `faithfulness_threshold` = 60 | `:39` |
+| `maintenance_pass.hpp:35` | `min_component_size` = 5 | **removed** — the component machinery is retired (ADR-0023) |
+
+The parameter *semantics* this ADR locked (absolute ε, `faithfulness_threshold` 60, `k_anchor` 3) are unchanged; `k_anchor` is at `:38`. Only the line references and the two retired fields are stale.

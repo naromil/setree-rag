@@ -958,6 +958,84 @@ void run_carry_model() {
 }
 
 // -----------------------------------------------------------------------------------
+// (p2) Cover order and depth: the cover emits the non-carried selected nodes in tree
+//     order, each with its TRUE tree depth. The collection walk prunes unselected
+//     subtrees (it only descends into selected nodes), so both properties must survive
+//     the pruning. All scores are equal (Builder loss 1.0), so the heap tie-breaks by
+//     ascending child id.
+// -----------------------------------------------------------------------------------
+void run_cover_order_and_depth() {
+    // (a) root(1) -> {A(1) -> {p1(1), p2(1)}, W(a 5-token leaf)}, budget 3:
+    //     select root (1); A (2); W would cost 2−1+5 = 6 > 3 and is discarded, so the
+    //     root is NOT carried; p1 (3) and p2 (which newly carries A, 3) are committed.
+    //     Emitted: root(0), p1(2), p2(2) — A is carried and hidden between them.
+    {
+        Builder b;
+        const core::NodeId root = b.internal(1, 1.0F);
+        const core::NodeId A = b.internal(1, 1.0F);
+        const core::NodeId p1 = b.leaf(1);
+        const core::NodeId p2 = b.leaf(1);
+        const core::NodeId W = b.leaf(5);
+        b.link(root, {A, W});
+        b.link(A, {p1, p2});
+        b.tree.set_root(root);
+        TestEmbedder emb;
+        const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
+        const core::Calibration cal{1.0F, std::nullopt};
+
+        const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 3);
+        CHECK(cover.nodes.size() == 3 && cover.nodes[0].id == root && cover.nodes[1].id == p1 &&
+                  cover.nodes[2].id == p2,
+              "the visible root and the two depth-2 leaves, in tree order (A carried)",
+              "cover-order");
+        CHECK(cover.nodes[0].depth == 0 && cover.nodes[1].depth == 2 && cover.nodes[2].depth == 2,
+              "emitted depths must be the true tree depths (root 0, leaves 2)", "cover-depth");
+        CHECK(cover.token_count == 3, "the carried A contributes no tokens", "cover-tokens");
+
+        // Independent depth re-derivation over the arena (never reads the cover).
+        std::vector<std::size_t> depth_of(b.tree.size(), 0);
+        std::function<void(core::NodeId, std::size_t)> walk = [&](core::NodeId id, std::size_t d) {
+            depth_of[id] = d;
+            for (const core::NodeId c : b.tree.node(id).child_ids) {
+                walk(c, d + 1);
+            }
+        };
+        walk(root, 0);
+        bool depths_match = true;
+        for (const core::SelectedNode &s : cover.nodes) {
+            if (depth_of[s.id] != s.depth) {
+                depths_match = false;
+            }
+        }
+        CHECK(depths_match, "every emitted depth must equal the arena's edge distance",
+              "cover-depth2");
+    }
+
+    // (b) root(1) -> {A(1), B(1)} over 100-token leaves, budget 2: committing B newly
+    //     carries the root (both children selected), so the root is hidden and the two
+    //     depth-1 children are emitted in tree order.
+    {
+        Builder b;
+        const core::NodeId root = b.internal(1, 1.0F);
+        const core::NodeId A = b.internal(1, 1.0F);
+        const core::NodeId B = b.internal(1, 1.0F);
+        b.link(root, {A, B});
+        b.link(A, {b.leaf(100)});
+        b.link(B, {b.leaf(100)});
+        b.tree.set_root(root);
+        TestEmbedder emb;
+        const core::Embedding q_unit{std::vector<float>(kDim, 0.0F)};
+        const core::Calibration cal{1.0F, std::nullopt};
+
+        const core::TreeCover cover = core::select_tree_cover(b.tree, emb, q_unit, cal, 2);
+        CHECK(cover.nodes.size() == 2 && cover.nodes[0].id == A && cover.nodes[1].id == B,
+              "a carried root is hidden and its children stay in tree order", "cover-carried");
+        CHECK(cover.nodes[0].depth == 1 && cover.nodes[1].depth == 1,
+              "carried-root children keep their true depth", "cover-carried-depth");
+    }
+}
+
+// -----------------------------------------------------------------------------------
 // (q) Tie-break: equal scores select children in child_id ASCENDING order (ADR-0017 §10,
 //     Leiden "lowest id wins"). root->A,B,C leaves, all 1 token, max=10.
 //     Heap trace: all scores 1.0 -> pop A, B, C in id order. Result {A, B, C}.
@@ -1570,6 +1648,7 @@ int main() {
     run_assemble_context_budget_guard();
     run_assemble_context_faithfulness_prefix();
     run_carry_model();
+    run_cover_order_and_depth();
     run_tie_break();
     run_overlap();
     run_carry_delta_smaller_child();

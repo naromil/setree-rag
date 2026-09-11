@@ -10,11 +10,9 @@
 
 #include "setr/core/embedding.hpp"
 #include "setr/core/fidelity.hpp"
-#include "setr/core/tree_walk.hpp"
 
 #include "detail/text_util.hpp"
 
-#include <unordered_map>
 #include <unordered_set>
 namespace setr::maintain {
 
@@ -181,67 +179,80 @@ InsertResult insert_leaf(setr::core::Tree &tree, const setr::core::Embedder &emb
             }
             descent_path = std::move(root_first);
         } else {
-            const std::vector<setr::core::NodeId> ids = setr::core::collect_all_ids(tree);
-            std::unordered_map<setr::core::NodeId, setr::core::NodeId> parent_of;
-            parent_of.reserve(ids.size() * 2);
-            for (const setr::core::NodeId pid : ids) {
-                for (const setr::core::NodeId cid : tree.node(pid).child_ids) {
-                    parent_of.try_emplace(cid, pid);
-                }
-            }
+            // Global placement rule (ADR-0023 Decision 2): ONE explicit-stack
+            // pre-order DFS over the reachable arena, carrying the current
+            // root-to-node path, so the winning leaf's accepting parent AND its
+            // ancestor chain [accepting_parent..root] fall out of the same walk —
+            // no id list, no parent map, no per-node hashing. The visit order
+            // (pre-order, children in stored order) and the tie-break (equal
+            // cosine -> lowest leaf NodeId) are exactly those of the retired
+            // collect_all_ids + parent-map scan, so placement is bit-identical.
+            // The visited map keeps a malformed cyclic arena from looping forever
+            // (same guard as collect_all_ids).
+            std::vector<char> visited(tree.size(), 0);
+            std::vector<setr::core::NodeId> path;  // the current root..node chain
+            path.reserve(16);
+            std::vector<std::pair<setr::core::NodeId, bool>> stack;  // (id, expanded)
+            stack.reserve(32);
+            stack.emplace_back(tree.root(), false);
             setr::core::NodeId best_leaf = std::numeric_limits<setr::core::NodeId>::max();
             float best_similarity = std::numeric_limits<float>::lowest();
-            for (const setr::core::NodeId id : ids) {
-                const setr::core::Node &node = tree.node(id);
-                if (!node.is_leaf) continue;
-                require_own_embedding(node, d_emb, "leaf candidate");
-                const float s = setr::core::cosine_similarity(leaf_embedding, node.own_embedding);
-                if (s > best_similarity || (s == best_similarity && id < best_leaf)) {
-                    best_similarity = s;
-                    best_leaf = id;
+            std::vector<setr::core::NodeId> best_path;  // root..parent(best_leaf)
+            while (!stack.empty()) {
+                const auto [id, expanded] = stack.back();
+                stack.pop_back();
+                if (expanded) {
+                    path.pop_back();
+                    continue;
+                }
+                const setr::core::Node &node = tree.node(id);  // bounds-checked
+                if (visited[id] != 0) {
+                    continue;  // malformed arena only: never re-enter a visited node
+                }
+                visited[id] = 1;
+                path.push_back(id);
+                stack.emplace_back(id, true);
+                if (node.is_leaf) {
+                    require_own_embedding(node, d_emb, "leaf candidate");
+                    const float s =
+                        setr::core::cosine_similarity(leaf_embedding, node.own_embedding);
+                    if (s > best_similarity || (s == best_similarity && id < best_leaf)) {
+                        best_similarity = s;
+                        best_leaf = id;
+                        // The path's last entry is the leaf itself; drop it so
+                        // back() is the accepting parent.
+                        best_path.assign(path.begin(), path.end() - 1);
+                    }
+                    continue;
+                }
+                const std::vector<setr::core::NodeId> &children = node.child_ids;
+                for (auto it = children.rbegin(); it != children.rend(); ++it) {
+                    stack.emplace_back(*it, false);
                 }
             }
             if (best_leaf == std::numeric_limits<setr::core::NodeId>::max()) {
                 malformed("insert_leaf: no leaf found in non-empty tree (corrupt: internal-only)");
             }
-            const auto pit = parent_of.find(best_leaf);
-            if (pit == parent_of.end()) {
+            if (best_path.empty()) {
                 malformed("insert_leaf: parent of leaf id=" + std::to_string(best_leaf) +
                           " not found (corrupt tree or leaf is root)");
             }
-            accepting_parent = pit->second;
+            accepting_parent = best_path.back();
             const setr::core::Node &parent_node = tree.node(accepting_parent);
             if (parent_node.is_leaf) {
                 malformed("insert_leaf: parent of leaf id=" + std::to_string(best_leaf) +
                           " is a leaf (corrupt: leaf child of leaf)");
             }
             require_leaf_parent_children(tree, accepting_parent);
-            std::vector<setr::core::NodeId> root_first;
-            root_first.reserve(16);
-            std::unordered_set<setr::core::NodeId> seen;
-            seen.reserve(16);
-            const setr::core::NodeId root = tree.root();
-            setr::core::NodeId cur = accepting_parent;
-            root_first.push_back(cur);
-            seen.insert(cur);
-            require_ancestor_ready(tree.node(cur), d_emb);
-            while (cur != root) {
-                const auto it = parent_of.find(cur);
-                if (it == parent_of.end()) {
-                    malformed("insert_leaf: parent of node id=" + std::to_string(cur) +
-                              " not found (corrupt tree or node is root)");
-                }
-                const setr::core::NodeId parent = it->second;
-                if (!seen.insert(parent).second) {
-                    malformed("insert_leaf: cyclic child pointer — ancestor walk re-visited id=" +
-                              std::to_string(parent));
-                }
-                require_ancestor_ready(tree.node(parent), d_emb);
-                root_first.push_back(parent);
-                cur = parent;
+            // Ancestor contract (the ADR-0003 DP must have run): validate
+            // [accepting_parent..root], leaf-to-root, exactly as the retired
+            // parent-map walk did.
+            for (auto it = best_path.rbegin(); it != best_path.rend(); ++it) {
+                require_ancestor_ready(tree.node(*it), d_emb);
             }
-            std::reverse(root_first.begin(), root_first.end());
-            descent_path = std::move(root_first);
+            // descent_path is root-first ([root, ..., accepting_parent]); the
+            // caller reverses it into the reported affected_path.
+            descent_path = std::move(best_path);
         }
     }
     if (descent_path.empty()) descent_path.push_back(accepting_parent);

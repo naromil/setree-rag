@@ -36,9 +36,23 @@ MaintenanceWorker::MaintenanceWorker(core::Tree &tree, const core::Embedder &emb
       mutation_mutex_(mutation_mutex), resolution_(resolution), k_neighbors_(k_neighbors),
       snapshot_(snapshot) {
     // Startup single-threaded, no lock needed; drain_once holds mutation_mutex_
-    // for whole drain.
+    // for whole drain. `tree_` is whatever arena the caller owns; the engine
+    // passes the one `load_tree` produced, so the oracle is read in the
+    // LoadedTree id space (see OracleIdSpace) — the store checks the claim's
+    // shape against `tree_` and throws rather than returning misaddressed ids.
+    //
+    // POLICY (deliberate, and the reason this catch is broader than the store's
+    // philosophy): the STORE throws on a caller/space contradiction because that
+    // is a bug the caller must fix; the WORKER catches it and degrades to an
+    // empty oracle because a worker that died at boot would take the whole engine
+    // with it, and the degraded outcome is safe and self-correcting — no oracle
+    // means the next pass full-rebuilds and rewrites the table. The claim is also
+    // correct by construction here (this is the arena load_tree just produced, so
+    // the sizes agree whenever an oracle exists), so the degrade path is expected
+    // to be unreachable rather than routine; it exists so that being wrong is
+    // survivable. The same policy governs the two reload sites below.
     try {
-        hierarchy_ = store_.load_hierarchy_state();
+        hierarchy_ = store_.load_hierarchy_state(tree_, store::OracleIdSpace::LoadedTree);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "MaintenanceWorker: failed to load hierarchy: %s\n", e.what());
         hierarchy_ = core::HierarchyState{};
@@ -153,6 +167,7 @@ std::size_t MaintenanceWorker::drain_once() {
 
     std::size_t insert_applied = 0;
     bool build_applied = false;
+    bool reset_applied = false;
     MutationNode *cur = fifo;
     while (cur != nullptr) {
         MutationNode *next = cur->next.load(std::memory_order_relaxed);
@@ -201,6 +216,7 @@ std::size_t MaintenanceWorker::drain_once() {
                 tree_ = core::Tree{};
                 hierarchy_ = core::HierarchyState{};
                 build_applied = false;
+                reset_applied = true;
             } catch (const std::exception &e) {
                 std::fprintf(stderr, "maintenance worker: reset failed: %s\n", e.what());
             }
@@ -229,9 +245,14 @@ std::size_t MaintenanceWorker::drain_once() {
                 maintain::BuildResult result =
                     maintain::build_tree(leaves, embedder_, *llm_, store_, opts);
                 tree_ = std::move(result.tree);
-                // Reload hierarchy after build (build_tree already persisted it)
+                // Reload hierarchy after build (build_tree already persisted it).
+                // `tree_` is the arena build_tree just wrote, so the stored ids
+                // ARE its ids: SavedArena (the report for a load_tree image — a
+                // LoadedTree claim — would also hold here, since the fresh arena
+                // is dense, but the truthful statement is this one).
                 try {
-                    hierarchy_ = store_.load_hierarchy_state();
+                    hierarchy_ =
+                        store_.load_hierarchy_state(tree_, store::OracleIdSpace::SavedArena);
                 } catch (const std::exception &e) {
                     std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: %s\n",
                                  e.what());
@@ -249,6 +270,14 @@ std::size_t MaintenanceWorker::drain_once() {
         cur = next;
     }
 
+    // Publishing a snapshot means deep-copying the whole arena (nodes, text,
+    // embeddings, fidelity), so it happens only when the drain actually changed
+    // the tree: an applied insert/build/reset, or a pass that rebuilt levels or
+    // re-summarized nodes. A drain that only ran the maintenance clean skip
+    // (levels_rebuilt == 0, nothing re-summarized) leaves the arena
+    // byte-identical, and skipping the publish is safe because the previous
+    // snapshot IS the current tree.
+    bool mutated = insert_applied > 0 || build_applied || reset_applied;
     if (llm_ != nullptr && (insert_applied > 0 || build_applied || maintain_was_requested)) {
         try {
             maintain::MaintainOptions opts;
@@ -258,30 +287,46 @@ std::size_t MaintenanceWorker::drain_once() {
             opts.k_neighbors = k_neighbors_;
             opts.max_concurrency = max_concurrency_;
             // Use hierarchy-aware overload with atomic save
-            maintain::run_maintenance_pass(tree_, embedder_, *llm_, store_, hierarchy_, calib_,
-                                           opts);
+            const maintain::MaintainPassResult pass = maintain::run_maintenance_pass(
+                tree_, embedder_, *llm_, store_, hierarchy_, calib_, opts);
+            mutated = mutated || pass.levels_rebuilt > 0 || pass.nodes_re_summarized > 0;
         } catch (const std::exception &e) {
+            // The pass threw mid-way: structural changes may already have landed
+            // on the tree, so publish conservatively.
+            mutated = true;
             std::fprintf(stderr, "maintenance worker: maintenance pass failed: %s\n", e.what());
         }
     }
 
     draining_.store(false, std::memory_order_release);
-    publish_snapshot();
+    if (mutated) {
+        publish_snapshot();
+    }
     return drained;
 }
 
 void MaintenanceWorker::publish_snapshot() {
     // Publish at the END of the drain, AFTER the maintenance pass and
-    // persistence, so readers see a fully-consistent tree. Published even when
-    // the pass threw (structural changes still applied) and after reset/build.
-    if (snapshot_ != nullptr) {
+    // persistence, so readers see a fully-consistent tree. Called only for a
+    // drain that mutated the tree (see drain_once's `mutated`), including one
+    // whose pass threw (structural changes still apply). A failed copy — a
+    // bad_alloc on a large arena — logs and keeps the previous snapshot: a
+    // publish failure must never escape run_loop and terminate the process.
+    if (snapshot_ == nullptr) {
+        return;
+    }
+    try {
         snapshot_->store(std::make_shared<const core::Tree>(tree_));
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "maintenance worker: snapshot publish failed: %s\n", e.what());
     }
 }
 
 void MaintenanceWorker::reload_hierarchy() {
+    // Called after setr_switch replaced `tree_` with the NEW store's load_tree
+    // result, so the oracle is read in the LoadedTree id space.
     try {
-        hierarchy_ = store_.load_hierarchy_state();
+        hierarchy_ = store_.load_hierarchy_state(tree_, store::OracleIdSpace::LoadedTree);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "MaintenanceWorker: reload hierarchy failed: %s\n", e.what());
         hierarchy_ = core::HierarchyState{};

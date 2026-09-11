@@ -2,8 +2,9 @@
 
 // Store-side filesystem helpers for the destructive reset/switch sequence.
 // Single source of truth for the SQLite sidecar suffix list (ADR-0010).
-// Apps (mcp-server) and store tests share this header; libs remain deep
-// modules (ADR-0007) — the header is pure filesystem, no new dependencies.
+// Apps (apps/server/native — engine_ops.cpp and maintenance_worker.cpp) and the
+// store tests share this header; libs remain deep modules (ADR-0007) — the
+// header is pure filesystem, no new dependencies.
 
 #include <array>
 #include <filesystem>

@@ -60,6 +60,16 @@ class OnnxEmbedder final : public setr::core::Embedder {
     // Returns the 384-dim, L2-normalized sentence embedding.
     std::vector<float> embed(std::string_view text) const override;
 
+    // Pays the embedder's one-time lazy costs NOW instead of inside the first
+    // query: one inference over a fixed sentinel string materializes whatever
+    // ONNX Runtime defers past Session construction (the intra-op thread pool,
+    // the CPU arena, first-touch of the weight pages). embed() is <10 ms warm on
+    // CPU, so the constant is negligible; leaving it unpaid would put it inside
+    // the query path's latency budget (ADR-0005 §5) for whoever embeds first.
+    // Throws whatever embed() throws — a warm-up failure is a boot failure.
+    // Safe to call more than once; the cost is paid again, the state is not.
+    void warm_up() const;
+
     // 384 (all-MiniLM-L6-v2 hidden_size).
     std::size_t dim() const override { return 384; }
 

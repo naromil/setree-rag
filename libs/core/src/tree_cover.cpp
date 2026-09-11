@@ -139,13 +139,27 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
     // nodes, collecting the non-carried selected nodes. This single walk also validates
     // fidelity dimensions (PERF 1: merged into collect, no separate full-tree walk, no
     // std::function recursion, no per-node allocation via children() by value).
+    // Only SELECTED children are pushed, so the walk costs O(|cover| +
+    // children-of-selected) instead of O(tree.size()): `selected` is a connected
+    // component from the root (seeded with the root, extended only at a selected
+    // parent), so no selected node hangs below an unselected one and pruning at an
+    // unselected node prunes only unselected subtrees. The visit order (pre-order DFS,
+    // children in stored order) and each emitted node's depth are therefore exactly
+    // those of a full-arena walk.
+    // CONSEQUENCE for validation: the dimension check below runs for the nodes this
+    // walk visits — the root and every SELECTED node — NOT the whole reachable arena.
+    // An unselected subtree's stored fidelity is left unchecked by design: it cannot
+    // reach the cover, and every node that is actually scored is validated by
+    // capability_score, which enforces this same dimension condition before it reads
+    // the vector. The check is a defensive guard on a corrupt contract (a node with a
+    // foreign-dim fidelity vector), not a whole-tree audit.
     // `token_count` is the sum of the non-carried tokens (ADR-0017 §5c) — carried nodes
     // never appear in the struct.
     TreeCover cover;
     cover.nodes.reserve(selected.size());
     const std::size_t d_emb = embedder.dim();
     std::vector<std::pair<NodeId, std::size_t>> stack;
-    stack.reserve(tree.size());
+    stack.reserve(selected.size());
     stack.emplace_back(root_id, 0);
     while (!stack.empty()) {
         const auto [id, depth] = stack.back();
@@ -155,13 +169,15 @@ TreeCover select_tree_cover(const Tree &tree, const Embedder &embedder, const Em
             throw std::logic_error(
                 "select_tree_cover: stored fidelity dimension != embedder dimension");
         }
-        if (selected.count(id) && !carried.count(id)) {
+        if (!carried.count(id)) {
             cover.nodes.push_back(SelectedNode{id, &n, depth});
             cover.token_count += estimate_tokens(n.text);
         }
         const std::vector<NodeId> &children = tree.children(id);
         for (auto it = children.rbegin(); it != children.rend(); ++it) {
-            stack.emplace_back(*it, depth + 1);
+            if (selected.count(*it) != 0) {
+                stack.emplace_back(*it, depth + 1);
+            }
         }
     }
 

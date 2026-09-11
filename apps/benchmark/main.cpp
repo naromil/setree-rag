@@ -893,7 +893,10 @@ int main(int argc, char *argv[]) {
                                  : static_cast<const maintain::TargetLLM &>(stub_llm);
         bench::CountingLlm llm(llm_impl);
 
-        // Ship-default calibration: beta 1.0, tau 0.5, baselines 1.0.
+        // Ship-default calibration: beta 1.0 with the quality floor OFF (tau is
+        // std::nullopt — Calibration's default). The loss/fidelity baselines were
+        // retired by ADR-0023 (no loss_baseline normalization), so every rung's
+        // cap-DP uses raw per_level_loss.
         const core::Calibration calib;
 
         std::ofstream csv(opts.out_dir / "results.csv");

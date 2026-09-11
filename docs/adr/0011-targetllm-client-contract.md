@@ -49,3 +49,7 @@ One `OpenAiCompatibleLlm` instance is constructed per maintenance pass (the 5-mi
 2. The bounded-retry contract makes all maintenance callers simple and deterministic.
 3. The client is tested against an in-process POSIX-socket TCP mock server (8 tests: golden request shape, auth/omitted-model variants, 4xx no-retry, 5xx retry-then-success, retry exhaustion, malformed JSON, connection-refused retry) — no external network in ctest.
 4. Timeouts and retries protect the maintenance pass against a dead or slow model server without blocking the 5-minute cadence indefinitely.
+
+## Amendment 2026-09-10 — path map (ADR-0026 merge)
+
+`apps/mcp-server` no longer exists; its `--llm-timeout <seconds>` flag and its env-first `SETR_LLM_API_KEY` handling now live in the merged app — the flag grammar in `apps/server/src/cli.ts`, the client construction and env read in `apps/server/native/engine_api.cpp`. The contract itself is unchanged: `timeout_s` remains a constructor parameter (`kDefaultLlmTimeoutS` = 600 in `libs/maintain/include/setr/maintain/openai_compatible_llm.hpp`), the body is still `{model, messages, temperature}`, and the timeout is still a wall-clock bound rather than a size bound.

@@ -18,16 +18,19 @@
 //                                      max_depth, max_arity, root_id, warnings}
 //   GET  /api/root                 -> {node} (null when the store is empty)
 //   GET  /api/node/<id>            -> {node} (?full=1 adds own_embedding)
-//   GET  /api/node/<id>/children   -> {node_id, children[]}
+//   GET  /api/node/<id>/children   -> {node_id, children[]} (?full=1 is 400 —
+//                                      the list route never carries vectors)
 //   GET  /api/flat                 -> {truncate, rows[]} (?truncate=N, default 60)
 //   GET  /api/top                  -> {by, n, truncate, rows[]}
 //                                      (?by=loss|fidelity|faithfulness, ?n>=1)
-//   GET  /api/json                 -> format_json dump (?full=1|0|absent)
+//   GET  /api/json                 -> format_json dump (?full=1|0|absent;
+//                                      ?full=1 is 400 above the node cap)
 //   POST /api/reload               -> re-reads the DB via reload(); {ok:true}
 //   GET  /api/chat/status          -> {enabled, configured, connected, tools[]} (always 200)
 //   GET  /api/chat/transcript      -> {events[]} (always 200)
 //   GET  /api/chat/config          -> {ok:true, config} (404 when unconfigured)
-//   POST /api/chat/turn            -> {text} to {events[]} (400 without text)
+//   POST /api/chat/turn            -> {text} to {events[]} (400 without text;
+//                                      a concurrent turn is a 200 error event)
 //   POST /api/chat/reset|stop      -> {ok:true}
 //   POST /api/chat/tool            -> {name, arguments?} to {event} (unknown tool is a 200 error event)
 //   POST /api/chat/config          -> validates+saves mode-0600 ({ok:true}; 400 on errors)
@@ -83,6 +86,14 @@ export interface HostHandle {
 }
 
 const kDefaultTruncate = 60;
+
+// Upper bound for GET /api/json?full=1 (see routeJsonDump). Documented in
+// apps/server/README.md.
+const kMaxFullVectorNodes = 2000;
+const kFullVectorCapMessage = `full vectors unavailable above ${kMaxFullVectorNodes} nodes`;
+// The children route is a LIST route and never carries full vectors; asking is
+// refused rather than silently ignored (see routeNode).
+const kChildFullVectorMessage = "full vectors unavailable on the children route";
 
 const kJsonHeaders = {
     "content-type": "application/json; charset=utf-8",
@@ -165,24 +176,20 @@ function nodeObject(ins: Inspection, id: number, fullVectors: boolean): Record<s
 }
 
 // One flat row in the documented row_json shape, projected from the core
-// NodeInfo with the core truncator. Keys are sorted like nodeToJson so the
-// re-serialized row bytes match the C++ key order as closely as node routes.
+// NodeInfo with the core truncator. Keys are inserted in sorted order (what a
+// per-row Object.keys().sort() used to produce), so the re-serialized row
+// bytes keep the C++ key order without a sort per row.
 function rowObject(info: Inspection["nodes"][number], truncate: number): Record<string, unknown> {
-    const row: Record<string, unknown> = {
-        id: info.id,
-        type: info.isLeaf ? "leaf" : "internal",
-        loss: info.loss,
-        fidelity_norm: info.fidelityNorm,
-        faithfulness: info.faithfulness,
-        depth: info.depth,
+    return {
         arity: info.arity,
+        depth: info.depth,
+        faithfulness: info.faithfulness,
+        fidelity_norm: info.fidelityNorm,
+        id: info.id,
+        loss: info.loss,
         text: truncateText(info.text, truncate),
+        type: info.isLeaf ? "leaf" : "internal",
     };
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(row).sort()) {
-        sorted[key] = row[key];
-    }
-    return sorted;
 }
 
 /** Starts the loopback host. Throws on bind failure, naming the port. */
@@ -202,8 +209,19 @@ export function startHostServer(
         const found = current.nodes.find((info) => info.id === id);
         if (found === undefined) return error(404, `unknown node id ${id}`);
         if (childrenRoute) {
+            // The children payload is a LIST of node objects, so full vectors
+            // here would be the same unbounded cost shape the /api/json cap
+            // guards (and no consumer wants them): asking for them is refused
+            // instead of silently dropped, mirroring how /api/json refuses the
+            // one request it cannot serve. Anything else (absent, "0", other
+            // values) behaves exactly as before — this route never validated
+            // `full`, unlike /api/json.
+            const full = firstQuery(rawQuery, "full");
+            if (full === "1") {
+                return error(400, kChildFullVectorMessage);
+            }
             // Node objects for every child through the same formatJson seam
-            // (no full vectors on children — own_embedding only via full=1).
+            // (own_embedding only on the single-node route, ?full=1).
             // One id→node map per request so fanout stays O(n), not O(n²).
             const byId = new Map(current.nodes.map((info) => [info.id, info] as const));
             const children = found.childIds.map((childId) => {
@@ -262,6 +280,13 @@ export function startHostServer(
         if (fullValue !== null) {
             if (fullValue === "1") fullVectors = true;
             else if (fullValue !== "0") return error(400, "invalid full value");
+        }
+        // Full vectors are bounded: the dump renders every float through the
+        // nlohmann-parity formatter, so a big store costs minutes and gigabytes
+        // inside this handler (and the host is single-threaded). Single-node
+        // full vectors stay available through /api/node/<id>?full=1.
+        if (fullVectors && current.nodeCount > kMaxFullVectorNodes) {
+            return error(400, kFullVectorCapMessage);
         }
         // Byte-identical to the CLI's --json output: the same seam, same dump.
         return new Response(formatJson(current, fullVectors, undefined), {
@@ -414,11 +439,11 @@ export function startHostServer(
                         return json(200, { events: chat.transcript() });
                     }
                     if (path === "/api/chat/config") {
-                        const current = chat.config();
-                        if (!current.configured) {
+                        const chatCfg = chat.config();
+                        if (!chatCfg.configured) {
                             return json(404, { ok: false, error: "chat is not configured" });
                         }
-                        return json(200, { ok: true, config: current.cfg });
+                        return json(200, { ok: true, config: chatCfg.cfg });
                     }
                     if (path === "/api/flat") return routeFlat(rawQuery);
                     if (path === "/api/top") return routeTop(rawQuery);
@@ -441,8 +466,10 @@ export function startHostServer(
             },
         });
     } catch (e) {
+        // Bare message: the CLI entry owns the `setr-server: ` prefix (and the
+        // exit code), exactly like the boot errors.
         throw new Error(
-            `setr-server host: cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`,
+            `cannot bind 127.0.0.1:${opts.port} (${e instanceof Error ? e.message : String(e)}) — try --port 0`,
             { cause: e },
         );
     }

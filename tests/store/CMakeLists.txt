@@ -9,4 +9,4 @@ target_link_libraries(setr_store_test PRIVATE setr_store setr_maintain)
 set_target_properties(setr_store_test PROPERTIES
     OUTPUT_NAME "setr-store-test")
 setr_configure_target(setr_store_test)
-add_test(NAME setr_store_test COMMAND setr_store_test)
+setr_add_test(setr_store_test)

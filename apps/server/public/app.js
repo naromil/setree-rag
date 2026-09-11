@@ -856,14 +856,31 @@ async function loadJson() {
   });
 }
 
+// Measured cost of one node's full vectors in the JSON dump: ~18.8 KB (each
+// of the two vectors is 384 doubles rendered at their shortest round-trip
+// decimal length, plus separators and indentation). The server refuses
+// ?full=1 above its node cap with 400, so the warning names the cap instead
+// of guessing "several megabytes".
+const FULL_VECTOR_BYTES_PER_NODE = 19200;
+const FULL_VECTOR_NODE_CAP = 2000;
+
 function updateSizeWarning() {
-  const big = state.json.full && state.stats && state.stats.node_count > 1000;
+  const nodes = state.stats ? state.stats.node_count : 0;
+  const big = state.json.full && nodes > 1000;
   const warning = $("json-size-warning");
   warning.hidden = !big;
-  warning.textContent = big
-    ? "! Large payload — full vectors on a store of " + state.stats.node_count +
-      " nodes can be several megabytes. Copying and rendering may take a moment."
-    : "";
+  if (!big) {
+    warning.textContent = "";
+    return;
+  }
+  if (nodes > FULL_VECTOR_NODE_CAP) {
+    warning.textContent = "! Full vectors are unavailable above " + FULL_VECTOR_NODE_CAP +
+      " nodes (this store has " + nodes + ") — open a single node for its own vectors.";
+    return;
+  }
+  const megabytes = Math.max(1, Math.round((nodes * FULL_VECTOR_BYTES_PER_NODE) / (1024 * 1024)));
+  warning.textContent = "! Large payload — full vectors here are roughly " + megabytes +
+    " MB of JSON. Copying and rendering may take a moment.";
 }
 
 async function handleJsonFullChange() {
@@ -967,8 +984,9 @@ function placeholder_for_type(type) {
 // properties). Required keys come first in schema-required order, then the
 // optional keys in schema-properties order: a default-declaring optional key
 // uses its default, any other optional key gets a type placeholder so the
-// full argument surface stays visible. Drop keys you don't want before Run
-// (additionalProperties=false rejects unknown keys on the wire).
+// full argument surface stays visible. Drop keys you don't want before Run —
+// the server IGNORES unknown extras (the `additionalProperties: false` in a
+// schema is documentation; the dispatch layer only checks declared types).
 function build_args_template(inputSchema) {
   const schema = inputSchema && typeof inputSchema === "object" ? inputSchema : {};
   const props = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)

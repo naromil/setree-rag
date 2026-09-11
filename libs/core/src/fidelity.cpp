@@ -144,7 +144,7 @@ void depth_walk(Tree &tree, NodeId id) {
         return;
     }
 
-    const std::vector<NodeId> child_ids = tree.children(id);
+    const std::vector<NodeId> &child_ids = tree.children(id);
     if (child_ids.empty()) {
         throw std::logic_error("compute_subtree_depths: internal node has no children");
     }

@@ -1,8 +1,9 @@
 # ADR-0022: Constrained Full-Dissolution Rebuild via Must-Link Constraints
 
-**Status:** Accepted
+**Status:** Accepted — **Superseded by ADR-0023 for the structural repair path** — the constrained full-dissolution rebuild (endpoint dissolution, forced-grouping reproduction and the `forced_groups`/`forced_self_weights` fields it added to the Leiden contract) is retired; the live mechanism is the per-Clustering-Level incremental HIT-oracle rebuild (ADR-0023). The `loss_baseline`/`fidelity_baseline` calibration and the component machinery it builds on are retired with it (see ADR-0021's status note).
 **Date:** 2026-08-24
 **Source:** Phase 8 — resolving the ADR-0021 endpoint-atomicity limitation (ADR-0021 Open items; future-work.md C.7)
+**Superseded by:** ADR-0023 (Decisions 2/5 — the per-level dirty loop with parent preservation replaces the constrained full-dissolution rebuild; see its References)
 **Amends:** ADR-0021 (Decision 9 — endpoints are no longer atomic vertices; the acceptance criterion is removed); ADR-0013 (Leiden contract — `forced_groups` / `forced_self_weights`); ADR-0019 (the build recipe's per-level loop gains an endpoint-aware path)
 
 ## Context

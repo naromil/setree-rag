@@ -44,3 +44,9 @@ SQLite is linked via pkg-config (`PkgConfig::SQLITE3`) because Arch ships no CMa
 2. Replace-all keeps the store simple and provably consistent; write cost scales with tree size, acceptable offline.
 3. The DB is the shared handoff between online (read-only) and offline (write) sides of the module seam (ADR-0007): the online side never writes.
 4. The gapped-arena remap (e90b932) is load-bearing: stored ids are reachable arena ids at save time, not dense arena indices — `load_tree` remaps every id through `id→new-id` so `NodeId` stays stable across save/load despite dead nodes in the append-only arena.
+
+## Amendment 2026-09-10 — calibration table retired; schema and citations
+
+- The `calibration(key, value)` table described in Decision 1 no longer exists for new databases (`create_schema` pruned it — ADR-0023, future-work F3); old databases' calibration rows are ignored on load and dropped on the next save. The schema is the three tree tables plus `hierarchy_state`.
+- The `tree_store.hpp:33` citations in Decisions 1 and 5 point at the deleted `save_calibration_baselines`/`load_calibration_baselines` accessors: `libs/core/include/setr/core/tree_store.hpp` (now 30 lines) declares only `save_tree`/`load_tree`. The path is correct, the API is not.
+- Everything else stands: little-endian blob serialization, replace-all transactional saves, and the gapped-arena remap (now the shared `dense_remap`/`stored_node_ids` helper pair, applied to the `hierarchy_state` oracle ids as well — `sqlite_tree_store.cpp:449-471`).

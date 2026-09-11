@@ -7,7 +7,7 @@ budget and — with --gen — answer generation against an OpenAI-compatible
 chat/completions endpoint, scored with the official LoCoMo metrics.
 
 Setup (one time):
-    scripts/fetch_locomo.sh                 # downloads locomo10.json
+    scripts/locomo/fetch_locomo.sh          # downloads locomo10.json
     scripts/locomo/convert.py               # materializes per-conversation inputs
     cmake --build build-release --target setr_engine
                                             # builds the embedded engine lib
@@ -657,7 +657,7 @@ def main() -> int:
     manifest_path = args.converted_dir / "manifest.json"
     if not manifest_path.exists():
         print(f"error: {manifest_path} missing — run "
-              f"scripts/fetch_locomo.sh && scripts/locomo/convert.py first",
+              f"scripts/locomo/fetch_locomo.sh && scripts/locomo/convert.py first",
               file=sys.stderr)
         return 1
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

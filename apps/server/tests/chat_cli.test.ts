@@ -9,9 +9,11 @@
 // cannot leak in.
 
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { kDefaultChatConfigPath } from "../src/chat/config.ts";
 
 const kAppRoot = join(import.meta.dir, "..");
 
@@ -82,6 +84,38 @@ describe("runChatCli via the real entry (--chat)", () => {
             );
             // The REPL survives the error and /exit still closes cleanly.
             expect(stdout).toContain("bye");
+        } finally {
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }, 20_000);
+
+    test("/config saves to the RESOLVED path, never the default one", async () => {
+        const dir = mkdtempSync(join(tmpdir(), "setr-server-chat-save-"));
+        try {
+            const cfg = writeChatConfig(dir);
+            const defaultExists = existsSync(kDefaultChatConfigPath);
+            const defaultBefore = defaultExists ? statSync(kDefaultChatConfigPath).mtimeMs : 0;
+            // /config walks the 18-field editor in kChatConfigFields order:
+            // keep base_url, set Model, keep the remaining 16 fields.
+            const editor = "\n" + "my-model\n" + "\n".repeat(16);
+            const { code, stdout } = await runCli(
+                ["--db", "x", "--chat", cfg],
+                `/config\n${editor}/exit\n`,
+            );
+            expect(code).toBe(0);
+            expect(stdout).toContain(`config saved to ${cfg} + reloaded`);
+            // The user's file got the edit; the app default was not touched
+            // (and never created when it did not exist).
+            if (defaultExists) {
+                expect(statSync(kDefaultChatConfigPath).mtimeMs).toBe(defaultBefore);
+            } else {
+                expect(existsSync(kDefaultChatConfigPath)).toBe(false);
+            }
+            const saved = JSON.parse(await Bun.file(cfg).text()) as {
+                chat: { base_url: string; model?: string };
+            };
+            expect(saved.chat.base_url).toBe("http://127.0.0.1:1/v1");
+            expect(saved.chat.model).toBe("my-model");
         } finally {
             rmSync(dir, { recursive: true, force: true });
         }

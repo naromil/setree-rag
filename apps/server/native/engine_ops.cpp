@@ -161,7 +161,8 @@ op_trigger_maintain(core::Tree &tree, const core::Embedder &embedder, core::Tree
                     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
                     const core::Calibration &calib, float epsilon, int faithfulness_threshold,
                     std::size_t max_concurrency, float resolution, std::size_t k_neighbors,
-                    MaintenanceWorker *worker, const nlohmann::json &) {
+                    store::OracleIdSpace &oracle_space, MaintenanceWorker *worker,
+                    const nlohmann::json &) {
     // Guard — the LLM gate, UNCONDITIONAL: every pass requires the Target
     // LLM for summarization. The engine deliberately boots without LLM
     // config (retrieve works); trigger_maintain is one of the surfaces
@@ -171,7 +172,8 @@ op_trigger_maintain(core::Tree &tree, const core::Embedder &embedder, core::Tree
     }
     // With a worker wired, request an asynchronous pass and ack immediately;
     // the worker runs incremental rebuild with hierarchy persistence
-    // (baseline reload retired per ADR-0023).
+    // (baseline reload retired per ADR-0023). The worker holds its own oracle
+    // across drains, so it never re-derives an id space.
     if (worker != nullptr) {
         worker->request_maintain();
         return EngineOpResult{"maintenance requested", /*is_error=*/false};
@@ -186,7 +188,28 @@ op_trigger_maintain(core::Tree &tree, const core::Embedder &embedder, core::Tree
                                          .k_neighbors = k_neighbors,
                                          .max_concurrency = max_concurrency};
     const maintain::MaintainPassResult pass =
-        maintain::trigger_maintain(tree, embedder, llm->get(), store, calib, opts);
+        maintain::trigger_maintain(tree, embedder, llm->get(), store, oracle_space, calib, opts);
+    // The flip below happens ONLY on the success path, and that ordering is
+    // deliberate rather than incidental:
+    //
+    //   * On success the pass persisted `tree` (save_tree_with_hierarchy), so
+    //     this arena's ids now DEFINE the store's node ids and the identity
+    //     reading is the truthful one. Flipping before the pass instead would be
+    //     a LIE for the first pass after boot, whose arena is a load_tree image
+    //     of a possibly gapped store — exactly the mismatch OracleIdSpace exists
+    //     to catch.
+    //   * On a throw after incremental_rebuild mutated the arena (store
+    //     unwritten), the space stays as it was. That is safe when it was
+    //     already SavedArena: the arena is append-only and ids are never reused,
+    //     so the store's older ids remain valid ids of the same nodes and every
+    //     one is still < the grown arena.size(). When it was still LoadedTree
+    //     (a first pass that failed), the store's row count no longer matches
+    //     the grown arena, so the next load THROWS the "use SavedArena" error
+    //     rather than silently ranking ids into the wrong nodes — a loud failure
+    //     in preference to the pre-fix silent misread. Reachable only through
+    //     this no-worker test seam; the production engine always wires a worker,
+    //     whose oracle lives in memory across drains.
+    oracle_space = store::OracleIdSpace::SavedArena;
     return EngineOpResult{describe_pass(pass), /*is_error=*/false};
 }
 

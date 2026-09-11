@@ -91,13 +91,11 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
         std::vector<std::vector<std::size_t>> per_level_partitions;
         std::vector<std::vector<std::size_t>> per_level_leiden;
         std::vector<std::vector<NodeId>> per_level_members;
-        std::vector<std::vector<NodeId>> per_level_parents;
         std::vector<std::vector<Embedding>> per_level_centroids;
         per_level_graphs.reserve(kMaxLevels + 1);
         per_level_partitions.reserve(kMaxLevels + 1);
         per_level_leiden.reserve(kMaxLevels + 1);
         per_level_members.reserve(kMaxLevels + 1);
-        per_level_parents.reserve(kMaxLevels + 1);
         per_level_centroids.reserve(kMaxLevels + 1);
         per_level_members.push_back(current);
         per_level_centroids.push_back(centroids);
@@ -159,10 +157,6 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                 per_level_partitions.push_back({0});
                 per_level_leiden.push_back({0});
                 per_level_members.push_back({parent.id});
-                // The guard iteration materialized no new_nodes list: its parent
-                // record is empty; the final root-level entry is {root}.
-                per_level_parents.push_back({});
-                per_level_parents.push_back({parent.id});
                 per_level_centroids.push_back({parent.centroid});
                 built = true;
                 break;
@@ -212,7 +206,6 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
             // community_count >= node_count, so community_count < node_count implies
             // at least one community has >= 2 members (a parent each).
             levels.push_back(new_nodes);
-            per_level_parents.push_back(new_nodes);
 
             // d. 1 community -> that node is the root (community_count counts
             // singletons, so == 1 means no singletons were carried).
@@ -224,7 +217,6 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                 per_level_partitions.push_back({0});
                 per_level_leiden.push_back({0});
                 per_level_members.push_back({root});
-                per_level_parents.push_back({root});
                 per_level_centroids.push_back({new_centroids.front()});
                 built = true;
                 break;
@@ -248,7 +240,6 @@ ClusterHierarchyResult cluster_hierarchy(Tree &tree, std::vector<NodeId> members
                                       std::move(per_level_partitions),
                                       std::move(per_level_leiden),
                                       std::move(per_level_members),
-                                      std::move(per_level_parents),
                                       std::move(per_level_centroids)};
     }
 }

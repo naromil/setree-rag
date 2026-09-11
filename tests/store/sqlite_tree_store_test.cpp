@@ -262,6 +262,274 @@ void run_gapped_arena_round_trip() {
           "ascending stored-id order must be preserved", "gapped arena");
 }
 
+// A gapped arena WITH an oracle: save_tree_with_hierarchy persists the live
+// nodes' arena ids (non-dense when the arena holds unreachable orphans, which
+// every incremental rebuild leaves behind) AND the oracle's member_ids/
+// parent_ids in that same space. load_tree renumbers the nodes densely, so the
+// oracle ids must be translated through the same map — otherwise the persisted
+// oracle addresses nodes that no longer exist (the consumer then either rebuilds
+// everything or reads a wrong node's embedding).
+void run_gapped_arena_hierarchy_round_trip() {
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+
+    core::Tree t;
+    // Dead nodes 0..2: in the arena, never reachable from the root.
+    for (int i = 0; i < 3; ++i) {
+        core::Node dead;
+        dead.text = "dead" + std::to_string(i);
+        dead.is_leaf = true;
+        t.add_node(std::move(dead));
+    }
+    // Live subtree: root 3 -> [4, 5]; 4 -> [6, 7]. Stored ids are non-dense.
+    core::Node root;
+    root.text = "root summary";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({0.5F, 0.5F});
+    const core::NodeId r = t.add_node(std::move(root));  // id 3
+    core::Node a;
+    a.text = "A summary";
+    a.is_leaf = false;
+    a.own_embedding = make_emb({0.4F, 0.4F});
+    const core::NodeId a_id = t.add_node(std::move(a));  // id 4
+    core::Node b;
+    b.text = "B summary";
+    b.is_leaf = false;
+    b.own_embedding = make_emb({0.6F, 0.6F});
+    const core::NodeId b_id = t.add_node(std::move(b));  // id 5
+    core::Node l1;
+    l1.text = "l1 fact";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({0.1F, 0.0F});
+    const core::NodeId l1_id = t.add_node(std::move(l1));  // id 6
+    core::Node l2;
+    l2.text = "l2 fact";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({0.0F, 0.1F});
+    const core::NodeId l2_id = t.add_node(std::move(l2));  // id 7
+    t.node(r).child_ids = {a_id, b_id};
+    t.node(a_id).child_ids = {l1_id, l2_id};
+    t.set_root(r);
+
+    // The level-0 oracle in STORED ids: the sorted leaves {6, 7} and the
+    // next level's members {4, 5} (both internal).
+    maintain::HierarchyState hs;
+    maintain::PerLevelHierarchyState l0;
+    l0.community_assignment = {0, 0};
+    l0.knn_adjacency = {{{1, 0.5F}}, {{0, 0.5F}}};
+    l0.height = 1;
+    l0.member_ids = {l1_id, l2_id};
+    l0.parent_ids = {a_id, b_id};
+    l0.leiden_assignment = {0, 0};
+    hs.levels.push_back(std::move(l0));
+
+    store.save_tree_with_hierarchy(t, hs);
+    const core::Tree loaded = store.load_tree();
+    CHECK(loaded.size() == 5, "the loaded tree holds only the reachable nodes", "gapped oracle");
+    // The arena is load_tree's output, so the stored (gapped) ids must be
+    // translated to their rank — the SavedArena reading would address nodes 3..7
+    // of a 5-node arena and is rejected outright by the store.
+    const maintain::HierarchyState loaded_hs =
+        store.load_hierarchy_state(loaded, store::OracleIdSpace::LoadedTree);
+    CHECK(loaded_hs.levels.size() == 1, "the oracle must survive the gapped load", "gapped oracle");
+    // The remap is ascending stored-id -> dense arena id: 3->0, 4->1, 5->2,
+    // 6->3, 7->4.
+    const std::vector<core::NodeId> leaves = [&loaded] {
+        std::vector<core::NodeId> out;
+        for (std::size_t i = 0; i < loaded.size(); ++i) {
+            const core::NodeId id = static_cast<core::NodeId>(i);
+            if (loaded.node(id).is_leaf) {
+                out.push_back(id);
+            }
+        }
+        return out;
+    }();
+    CHECK(loaded_hs.levels[0].member_ids == leaves,
+          "the oracle member_ids must be the loaded tree's sorted leaves", "gapped oracle");
+    CHECK(loaded_hs.levels[0].parent_ids == (std::vector<core::NodeId>{1, 2}),
+          "the oracle parent_ids must be translated through the same remap", "gapped oracle");
+    for (const core::NodeId pid : loaded_hs.levels[0].parent_ids) {
+        CHECK(pid < loaded.size() && !loaded.node(pid).is_leaf,
+              "every translated parent id must be a live non-leaf node", "gapped oracle");
+    }
+}
+
+// An oracle referencing an id that the nodes table does not hold (an oracle saved
+// apart from its arena) must load as EMPTY, never untranslated.
+void run_stale_oracle_ids_load_empty() {
+    const TempDb db;
+    store::SqliteTreeStore store(db.path);
+    store.save_tree(make_tree());
+    maintain::HierarchyState stale;
+    maintain::PerLevelHierarchyState l0;
+    l0.community_assignment = {0};
+    l0.knn_adjacency = {{{0, 0.0F}}};
+    l0.height = 0;
+    l0.member_ids = {99};  // not among the saved nodes
+    l0.parent_ids = {98};
+    l0.leiden_assignment = {0};
+    stale.levels.push_back(std::move(l0));
+    store.save_hierarchy_state(stale);
+    // `make_tree()` is the arena the save wrote, so its ids are the stored ids.
+    CHECK(store.load_hierarchy_state(make_tree(), store::OracleIdSpace::SavedArena).empty(),
+          "an oracle whose ids are not in the nodes table must load as empty", "stale oracle");
+}
+
+// A non-empty nodes table with no root row is a corrupt store: load_tree must
+// fail loudly instead of handing back the arena's default root id 0 (which
+// stats/retrieve/inspect would report as a plausible one-node tree).
+void run_missing_root_row_throws() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        store.save_tree(make_tree());
+    }
+    sqlite3 *raw = nullptr;
+    CHECK(sqlite3_open(db.path.c_str(), &raw) == SQLITE_OK, "open raw connection", "missing root");
+    CHECK(sqlite3_exec(raw, "DELETE FROM root", nullptr, nullptr, nullptr) == SQLITE_OK,
+          "delete the root row", "missing root");
+    sqlite3_close(raw);
+
+    store::SqliteTreeStore reader(db.path);
+    bool threw = false;
+    std::string message;
+    try {
+        (void)reader.load_tree();
+    } catch (const std::runtime_error &ex) {
+        threw = true;
+        message = ex.what();
+    }
+    CHECK(threw, "a non-empty nodes table with no root row must throw runtime_error",
+          "missing root");
+    CHECK(message.find("corrupt root row") != std::string::npos,
+          "the throw must name the missing root row", "missing root");
+}
+
+// A blob whose declared float count does not fit the remaining bytes must fail
+// at the count guard (before reserving the claimed count) rather than after
+// reading the first truncated float.
+void run_corrupt_blob_count_guard() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);  // creates the schema
+    }
+    sqlite3 *raw = nullptr;
+    CHECK(sqlite3_open(db.path.c_str(), &raw) == SQLITE_OK, "open raw connection", "blob guard");
+
+    // fidelity declares 300 floats (1200 bytes) but carries 400 bytes: 300 <= the
+    // blob length (old bound accepted it) yet 300 > 400/4 (the real remaining
+    // capacity).
+    std::vector<std::byte> corrupt(8 + 400, std::byte{0});
+    const std::uint64_t declared = 300;
+    for (int i = 0; i < 8; ++i) {
+        corrupt[static_cast<std::size_t>(i)] =
+            static_cast<std::byte>((declared >> (8 * i)) & 0xFFu);
+    }
+    std::vector<std::byte> empty_embedding(8, std::byte{0});  // u64 count = 0
+
+    sqlite3_stmt *ins = nullptr;
+    CHECK(sqlite3_prepare_v2(raw,
+                             "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
+                             "own_embedding) VALUES(0, 'x', 1, ?1, 0.0, 0, ?2)",
+                             -1, &ins, nullptr) == SQLITE_OK,
+          "prepare corrupt-row insert", "blob guard");
+    sqlite3_bind_blob(ins, 1, corrupt.data(), static_cast<int>(corrupt.size()), SQLITE_STATIC);
+    sqlite3_bind_blob(ins, 2, empty_embedding.data(), static_cast<int>(empty_embedding.size()),
+                      SQLITE_STATIC);
+    CHECK(sqlite3_step(ins) == SQLITE_DONE, "insert the corrupt node row", "blob guard");
+    sqlite3_finalize(ins);
+    CHECK(sqlite3_exec(raw, "INSERT INTO root(node_id) VALUES(0)", nullptr, nullptr, nullptr) ==
+              SQLITE_OK,
+          "insert the root row", "blob guard");
+    sqlite3_close(raw);
+
+    store::SqliteTreeStore reader(db.path);
+    bool threw = false;
+    std::string message;
+    try {
+        (void)reader.load_tree();
+    } catch (const std::runtime_error &ex) {
+        threw = true;
+        message = ex.what();
+    }
+    CHECK(threw, "a blob with an implausible float count must throw", "blob guard");
+    CHECK(message.find("implausible float count") != std::string::npos,
+          "the count guard must fail before reserving the claimed count", "blob guard");
+}
+
+// A kNN blob whose vertex count and degrees are plausible but which names a
+// NEIGHBOUR outside [0, n) is rejected at load. Neighbour indices are vertex
+// indices of the level's member list, and every consumer indexes per-vertex
+// scratch with them (Leiden's accumulator tables) — an out-of-range index there
+// is an out-of-bounds WRITE at a blob-controlled offset, not a bad read.
+void run_corrupt_knn_neighbor_range_guard() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore store(db.path);
+        store.save_tree(make_tree());
+    }
+    // Little-endian appender: `bytes` is 4 for u32/f32, 8 for u64.
+    const auto put = [](std::vector<std::byte> &out, std::uint64_t v, int bytes) {
+        for (int i = 0; i < bytes; ++i) {
+            out.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFFu));
+        }
+    };
+    // knn_adjacency over n = 2 vertices: vertex 0's only neighbour is index 2,
+    // which is >= n. Labeled u64 n, then per vertex u32 degree + (u32 v, f32 w).
+    std::vector<std::byte> bad_knn;
+    put(bad_knn, 2, 8);  // n = 2
+    put(bad_knn, 1, 4);  // vertex 0: degree 1
+    put(bad_knn, 2, 4);  // ... its neighbour index -> OUT OF RANGE
+    put(bad_knn, 0, 4);  // weight 0.0f
+    put(bad_knn, 0, 4);  // vertex 1: degree 0
+    // community_assignment {0, 0} / leiden_assignment {0, 0}: u64 count + u32 ids.
+    std::vector<std::byte> ca;
+    put(ca, 2, 8);
+    put(ca, 0, 4);
+    put(ca, 0, 4);
+    // member_ids {2, 3} (stored leaves of make_tree()), parent_ids {}.
+    std::vector<std::byte> mids;
+    put(mids, 2, 8);
+    put(mids, 2, 8);
+    put(mids, 3, 8);
+    std::vector<std::byte> empty_ids(8, std::byte{0});  // u64 count = 0
+    std::vector<std::byte> no_centroids(8, std::byte{0});
+
+    sqlite3 *raw = nullptr;
+    CHECK(sqlite3_open(db.path.c_str(), &raw) == SQLITE_OK, "open raw connection", "knn range");
+    sqlite3_stmt *ins = nullptr;
+    CHECK(sqlite3_prepare_v2(
+              raw,
+              "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height, "
+              "member_ids, member_centroids, parent_ids, leiden_assignment) "
+              "VALUES(0, ?1, ?2, 0, ?3, ?4, ?5, ?6)",
+              -1, &ins, nullptr) == SQLITE_OK,
+          "prepare corrupt knn row", "knn range");
+    sqlite3_bind_blob(ins, 1, ca.data(), static_cast<int>(ca.size()), SQLITE_STATIC);
+    sqlite3_bind_blob(ins, 2, bad_knn.data(), static_cast<int>(bad_knn.size()), SQLITE_STATIC);
+    sqlite3_bind_blob(ins, 3, mids.data(), static_cast<int>(mids.size()), SQLITE_STATIC);
+    sqlite3_bind_blob(ins, 4, no_centroids.data(), static_cast<int>(no_centroids.size()),
+                      SQLITE_STATIC);
+    sqlite3_bind_blob(ins, 5, empty_ids.data(), static_cast<int>(empty_ids.size()), SQLITE_STATIC);
+    sqlite3_bind_blob(ins, 6, ca.data(), static_cast<int>(ca.size()), SQLITE_STATIC);
+    CHECK(sqlite3_step(ins) == SQLITE_DONE, "insert the corrupt knn row", "knn range");
+    sqlite3_finalize(ins);
+    sqlite3_close(raw);
+
+    store::SqliteTreeStore reader(db.path);
+    bool threw = false;
+    std::string message;
+    try {
+        (void)reader.load_hierarchy_state(make_tree(), store::OracleIdSpace::SavedArena);
+    } catch (const std::runtime_error &ex) {
+        threw = true;
+        message = ex.what();
+    }
+    CHECK(threw, "a kNN blob naming a neighbour outside [0, n) must throw", "knn range");
+    CHECK(message.find("out of range") != std::string::npos,
+          "the throw must name the out-of-range neighbour", "knn range2");
+}
+
 void run_hierarchy_state_roundtrip() {
     // Empty save/load
     {
@@ -269,7 +537,8 @@ void run_hierarchy_state_roundtrip() {
         store::SqliteTreeStore sql_store(db.path);
         maintain::HierarchyState empty;
         sql_store.save_hierarchy_state(empty);
-        auto loaded = sql_store.load_hierarchy_state();
+        auto loaded =
+            sql_store.load_hierarchy_state(core::Tree{}, store::OracleIdSpace::SavedArena);
         CHECK(loaded.empty(), "empty hierarchy must round-trip empty", "hierarchy empty");
         CHECK(loaded.levels.empty(), "empty hierarchy levels empty", "hierarchy empty2");
     }
@@ -293,22 +562,27 @@ void run_hierarchy_state_roundtrip() {
         l0.knn_adjacency[6] = {};
         l0.height = 2;
         // Per-level incremental oracle fields (ADR-0023 structural-gap closure).
+        // These are STORED node ids: the level-0 members are make_tree()'s seven
+        // nodes (0..6, the sorted leaves being 2,3,5,6 were the real oracle's
+        // level 0 — but this round-trip only pins the translation), and the level
+        // -0 parent_ids are the next level's members — the two non-leaf nodes
+        // (1 = A, 4 = B).
         l0.member_ids = {0, 1, 2, 3, 4, 5, 6};
-        l0.parent_ids = {7, 8};  // the level-1 members
+        l0.parent_ids = {1, 4};  // the level-1 members
         l0.leiden_assignment = {0, 0, 1, 1, 0, 1, 0};
         // Level 0's member_centroids stay empty (derived from the tree).
         maintain::PerLevelHierarchyState l1;
         l1.community_assignment = {0, 1};
         l1.knn_adjacency = {{{1, 0.5F}}, {{0, 0.5F}}};
         l1.height = 1;
-        l1.member_ids = {7, 8};
-        l1.parent_ids = {0};  // the final root level = {root}
+        l1.member_ids = {1, 4};  // == l0.parent_ids
+        l1.parent_ids = {0};     // the final root level = {root}
         l1.leiden_assignment = {0, 1};
         l1.member_centroids = {make_emb({0.1F, 0.2F}), make_emb({0.3F, 0.4F})};
         hs.levels.push_back(std::move(l0));
         hs.levels.push_back(std::move(l1));
         sql_store.save_hierarchy_state(hs);
-        auto loaded = sql_store.load_hierarchy_state();
+        auto loaded = sql_store.load_hierarchy_state(t, store::OracleIdSpace::SavedArena);
         CHECK(loaded.levels.size() == 2, "hierarchy 2 levels", "hierarchy size");
         CHECK(loaded.levels[0].community_assignment == hs.levels[0].community_assignment,
               "community_assignment bit-exact", "hierarchy comm");
@@ -359,7 +633,7 @@ void run_hierarchy_state_roundtrip() {
         ll0.height = 0;
         hs2.levels.push_back(std::move(ll0));
         sql_store.save_tree_with_hierarchy(t, hs2);
-        auto loaded2 = sql_store.load_hierarchy_state();
+        auto loaded2 = sql_store.load_hierarchy_state(t, store::OracleIdSpace::SavedArena);
         CHECK(loaded2.levels.size() == 1, "save_tree_with_hierarchy 1 level", "hierarchy atomic");
         // Verify the tree itself round-trips correctly alongside hierarchy
         CHECK(nodes_equal(t, sql_store.load_tree()), "tree must round-trip with hierarchy",
@@ -368,12 +642,12 @@ void run_hierarchy_state_roundtrip() {
         core::Tree t2 = make_tree();
         t2.node(0).text = "modified root";
         sql_store.save_tree(t2);
-        auto still_hs = sql_store.load_hierarchy_state();
+        auto still_hs = sql_store.load_hierarchy_state(t2, store::OracleIdSpace::SavedArena);
         CHECK(still_hs.levels.size() == 1, "save_tree must not clobber hierarchy_state",
               "hierarchy not clobbered");
         // Reopen
         store::SqliteTreeStore reader(db.path);
-        auto loaded3 = reader.load_hierarchy_state();
+        auto loaded3 = reader.load_hierarchy_state(t2, store::OracleIdSpace::SavedArena);
         CHECK(loaded3.levels.size() == 1, "reopen hierarchy size", "hierarchy reopen");
     }
     // Legacy DB with tree but no hierarchy -> empty without throw
@@ -387,7 +661,9 @@ void run_hierarchy_state_roundtrip() {
         bool threw = false;
         maintain::HierarchyState hs;
         try {
-            hs = reader.load_hierarchy_state();
+            // No hierarchy rows: the reader still needs an arena + space (the
+            // empty oracle makes the claim moot, and it must not throw).
+            hs = reader.load_hierarchy_state(make_tree(), store::OracleIdSpace::SavedArena);
         } catch (...) {
             threw = true;
         }
@@ -425,7 +701,7 @@ void run_hierarchy_state_migration() {
         sqlite3_close(raw);
 
         // load: ALTER applied + EMPTY state returned (legacy-row sentinel).
-        auto hs = sql_store.load_hierarchy_state();
+        auto hs = sql_store.load_hierarchy_state(core::Tree{}, store::OracleIdSpace::SavedArena);
         CHECK(hs.empty(), "legacy rows yield empty hierarchy", "mig-empty");
 
         // Verify ALTER added the four new columns.
@@ -463,7 +739,7 @@ void run_hierarchy_state_migration() {
         l0.leiden_assignment = {0, 0};
         hs2.levels.push_back(std::move(l0));
         sql_store.save_tree_with_hierarchy(make_tree(), hs2);
-        auto loaded = sql_store.load_hierarchy_state();
+        auto loaded = sql_store.load_hierarchy_state(make_tree(), store::OracleIdSpace::SavedArena);
         CHECK(loaded.levels.size() == 1, "new format persisted", "mig-roundtrip");
         CHECK(loaded.levels[0].member_ids == hs2.levels[0].member_ids, "member_ids round-trip",
               "mig-mids");
@@ -488,8 +764,8 @@ void run_durability_across_connection() {
     const core::Tree loaded = reader.load_tree();
     CHECK(nodes_equal(make_tree(), loaded), "durable tree must survive a fresh connection",
           "durability");
-    CHECK(reader.load_hierarchy_state().empty(), "fresh tree must have empty hierarchy",
-          "durability hierarchy");
+    CHECK(reader.load_hierarchy_state(loaded, store::OracleIdSpace::LoadedTree).empty(),
+          "fresh tree must have empty hierarchy", "durability hierarchy");
 }
 
 void run_empty_throws() {
@@ -574,7 +850,7 @@ void run_read_only_open() {
         const core::Tree loaded = reader.load_tree();
         CHECK(nodes_equal(make_tree(), loaded),
               "read-only store must load the saved tree identically", "read-only open");
-        CHECK(reader.load_hierarchy_state().empty(),
+        CHECK(reader.load_hierarchy_state(loaded, store::OracleIdSpace::LoadedTree).empty(),
               "read-only store must see empty hierarchy initially", "read-only open hierarchy");
     }
 
@@ -607,10 +883,11 @@ void run_close_reopen_round_trip() {
           "db_path/read_only must still be queryable after close", "close/reopen");
 
     store.reopen();
-    CHECK(nodes_equal(make_tree(), store.load_tree()),
+    const core::Tree reopened = store.load_tree();
+    CHECK(nodes_equal(make_tree(), reopened),
           "the saved tree must round-trip across close()/reopen()", "close/reopen");
-    CHECK(store.load_hierarchy_state().empty(), "hierarchy must survive close()/reopen() empty",
-          "close/reopen hierarchy");
+    CHECK(store.load_hierarchy_state(reopened, store::OracleIdSpace::LoadedTree).empty(),
+          "hierarchy must survive close()/reopen() empty", "close/reopen hierarchy");
 }
 
 void run_reopen_after_delete() {
@@ -698,11 +975,81 @@ void run_journal_mode_delete() {
           "the default journal mode must be 'delete' (rollback journal)", "journal mode");
 }
 
+// A READ-ONLY store over a LEGACY (pre-oracle-format) hierarchy_state table must
+// report the oracle as absent instead of throwing. The migration path cannot
+// ALTER on a read-only connection, and the new-format SELECT would fail with
+// "no such column: member_ids" — which the "no such table" catch deliberately
+// does NOT swallow, so the read-only early return is the only thing keeping this
+// load alive. It also must NOT write: the legacy table's columns are asserted
+// unchanged afterwards.
+void run_read_only_legacy_table_reports_absent() {
+    const TempDb db;
+    {
+        store::SqliteTreeStore writer(db.path);
+        writer.save_tree(make_tree());
+        // Swap in the OLD 3-column format + one row (as an ancient build wrote).
+        sqlite3 *raw = nullptr;
+        CHECK(sqlite3_open(db.path.c_str(), &raw) == SQLITE_OK, "open raw connection", "ro-legacy");
+        CHECK(sqlite3_exec(raw, "DROP TABLE hierarchy_state", nullptr, nullptr, nullptr) ==
+                  SQLITE_OK,
+              "drop hierarchy_state", "ro-legacy");
+        const char *old_ddl =
+            "CREATE TABLE hierarchy_state(level INTEGER PRIMARY KEY, community_assignment BLOB "
+            "NOT NULL, knn_adjacency BLOB NOT NULL, height INTEGER NOT NULL)";
+        CHECK(sqlite3_exec(raw, old_ddl, nullptr, nullptr, nullptr) == SQLITE_OK,
+              "create old-format table", "ro-legacy");
+        CHECK(
+            sqlite3_exec(raw,
+                         "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, "
+                         "height) VALUES(0, x'0000000000000000', x'0000000000000000', 0)",
+                         nullptr, nullptr, nullptr) == SQLITE_OK,
+            "insert old-format row", "ro-legacy");
+        sqlite3_close(raw);
+    }
+
+    store::SqliteTreeStore reader(db.path, /*read_only=*/true);
+    const core::Tree loaded = reader.load_tree();
+    bool threw = false;
+    std::string message;
+    try {
+        const maintain::HierarchyState hs =
+            reader.load_hierarchy_state(loaded, store::OracleIdSpace::LoadedTree);
+        CHECK(hs.empty(), "a read-only legacy oracle must report ABSENT, not throw", "ro-legacy");
+    } catch (const std::exception &e) {
+        threw = true;
+        message = e.what();
+    }
+    CHECK(!threw, ("a read-only store must not throw on a legacy table: " + message).c_str(),
+          "ro-legacy-no-throw");
+
+    // No write happened: the table still has exactly its four pre-oracle columns
+    // (level, community_assignment, knn_adjacency, height).
+    sqlite3 *check = nullptr;
+    CHECK(sqlite3_open(db.path.c_str(), &check) == SQLITE_OK, "open raw connection 2", "ro-legacy");
+    sqlite3_stmt *st = nullptr;
+    int cols = -1;
+    if (sqlite3_prepare_v2(check, "PRAGMA table_info(hierarchy_state)", -1, &st, nullptr) ==
+        SQLITE_OK) {
+        cols = 0;
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            ++cols;
+        }
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(check);
+    CHECK(cols == 4, "the read-only load must NOT ALTER the legacy table", "ro-legacy-nowrite");
+}
+
 }  // namespace
 
 int main() {
     run_round_trip_same_connection();
     run_gapped_arena_round_trip();
+    run_gapped_arena_hierarchy_round_trip();
+    run_stale_oracle_ids_load_empty();
+    run_missing_root_row_throws();
+    run_corrupt_blob_count_guard();
+    run_corrupt_knn_neighbor_range_guard();
     run_hierarchy_state_roundtrip();
     run_hierarchy_state_migration();
     run_durability_across_connection();
@@ -714,6 +1061,7 @@ int main() {
     run_double_close_noop();
     run_read_only_preserved_across_reopen();
     run_journal_mode_delete();
+    run_read_only_legacy_table_reports_absent();
 
     if (g_failures == 0) {
         std::printf("setr-store-test: ALL CHECKS PASSED\n");

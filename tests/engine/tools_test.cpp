@@ -326,6 +326,11 @@ struct ServerFixture {
     std::mutex tree_mutex;
     std::size_t default_budget_{4096};
     float epsilon_{1.0F};
+    // The id space of `tree` for the SYNCHRONOUS trigger_maintain seam, which
+    // loads the persisted oracle for it. The ctor saves this very arena
+    // (store.save_tree(tree)), so the stored ids ARE its ids: SavedArena. The op
+    // keeps it at SavedArena after each successful pass. See store::OracleIdSpace.
+    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
 
     // `cal` is the calibration the engine serves with; `script` scripts the
     // FakeLLM when the LLM is engaged; `epsilon` is the ε passed to the ops
@@ -353,8 +358,8 @@ struct ServerFixture {
     app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
         return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, epsilon_,
                                         /*faithfulness_threshold=*/60, /*max_concurrency=*/0,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, nullptr,
-                                        arguments);
+                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
+                                        nullptr, arguments);
     }
     app::EngineOpResult insert(const nlohmann::json &arguments) {
         return app::op_insert(tree, embedder, store, tree_mutex, nullptr, arguments);
@@ -471,6 +476,11 @@ struct EpsilonFixture {
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
     std::mutex tree_mutex;
     float epsilon_{1.0F};
+    // The id space of `tree` for the SYNCHRONOUS trigger_maintain seam, which
+    // loads the persisted oracle for it. The ctor saves this very arena
+    // (store.save_tree(tree)), so the stored ids ARE its ids: SavedArena. The op
+    // keeps it at SavedArena after each successful pass. See store::OracleIdSpace.
+    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
 
     EpsilonFixture(const core::Calibration &cal, bool engage_llm, std::vector<std::string> script,
                    float epsilon)
@@ -487,8 +497,8 @@ struct EpsilonFixture {
     app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
         return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, epsilon_,
                                         /*faithfulness_threshold=*/60, /*max_concurrency=*/0,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, nullptr,
-                                        arguments);
+                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
+                                        nullptr, arguments);
     }
 };
 
@@ -659,6 +669,12 @@ template <typename EmbedderT> struct EmptyStoreFixture {
     std::mutex tree_mutex;
     std::size_t default_budget_{4096};
     std::size_t max_concurrency_{0};
+    // The id space of `tree` for the SYNCHRONOUS trigger_maintain seam. The ctor
+    // leaves both the store and the arena empty (so no oracle exists and the
+    // claim is moot), and the sync build/insert this fixture drives persist the
+    // arena they create: SavedArena is the truthful label throughout.
+    // See store::OracleIdSpace.
+    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
 
     EmptyStoreFixture(bool engage_llm, std::vector<std::string> script,
                       std::optional<std::size_t> throw_on_call = std::nullopt,
@@ -678,8 +694,8 @@ template <typename EmbedderT> struct EmptyStoreFixture {
     app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
         return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, /*epsilon=*/1.0F,
                                         /*faithfulness_threshold=*/60, max_concurrency_,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, nullptr,
-                                        arguments);
+                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
+                                        nullptr, arguments);
     }
     app::EngineOpResult insert(const nlohmann::json &arguments) {
         return app::op_insert(tree, embedder, store, tree_mutex, nullptr, arguments);
@@ -724,6 +740,12 @@ struct AsyncFixture {
     std::mutex tree_mutex;
     std::size_t default_budget_{4096};
     std::size_t max_concurrency_{0};
+    // Unused on this fixture's path: a worker is wired, so op_trigger_maintain
+    // returns the ack WITHOUT loading an oracle (the worker owns its own oracle
+    // across drains). Kept truthful rather than arbitrary — after a drain `tree`
+    // is the arena the worker's build/insert persisted, i.e. SavedArena.
+    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
+
     // The published-tree snapshot, wired like main.cpp.
     std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
     std::unique_ptr<setr::app::MaintenanceWorker> worker;
@@ -748,8 +770,8 @@ struct AsyncFixture {
     app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
         return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, /*epsilon=*/1.0F,
                                         /*faithfulness_threshold=*/60, max_concurrency_,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, worker.get(),
-                                        arguments);
+                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
+                                        worker.get(), arguments);
     }
     app::EngineOpResult insert(const nlohmann::json &arguments) {
         return app::op_insert(tree, embedder, store, tree_mutex, worker.get(), arguments);
@@ -1598,6 +1620,11 @@ struct ConcurrencyBuildFixture {
     std::mutex tree_mutex;
     std::size_t default_budget_{4096};
     std::size_t max_concurrency_{0};
+    // Unused on this fixture's path: a worker is wired, so op_trigger_maintain
+    // returns the ack WITHOUT loading an oracle (the worker owns its own oracle
+    // across drains). Kept truthful rather than arbitrary — after a drain `tree`
+    // is the arena the worker's build/insert persisted, i.e. SavedArena.
+    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
 
     explicit ConcurrencyBuildFixture(std::size_t max_concurrency)
         : store(db.path), calib(kRetrieveCal) {
@@ -1612,8 +1639,8 @@ struct ConcurrencyBuildFixture {
     app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
         return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, /*epsilon=*/1.0F,
                                         /*faithfulness_threshold=*/60, max_concurrency_,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, nullptr,
-                                        arguments);
+                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
+                                        nullptr, arguments);
     }
     app::EngineOpResult insert(const nlohmann::json &arguments) {
         return app::op_insert(tree, embedder, store, tree_mutex, nullptr, arguments);

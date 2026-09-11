@@ -294,6 +294,143 @@ void run_per_node_error_isolation() {
     CHECK(tree.node(4).text == "draftB", "the non-erroring node must be re-summarized", "iso");
 }
 // -----------------------------------------------------------------------------------
+// G3b — a parent whose children ALL have empty text: the SENT children total
+// M_sent is 0 (only non-empty child texts are sent to the model), so
+// summarize_draft refuses the draft with std::runtime_error instead of asking for
+// a "≤ 0 tokens" summary and committing a hard-truncated fragment. The pass
+// isolates the refusal exactly like an LLM failure: the node is left Empty
+// (retried next pass) and the error is counted. No LLM call happens.
+// -----------------------------------------------------------------------------------
+void run_no_content_children_isolated() {
+    core::Tree tree;
+    core::Node parent;
+    parent.text = "";  // Empty node: the faithfulness gate triggers on empty text
+    parent.is_leaf = false;
+    parent.own_embedding = make_emb({0.5F, 0.5F});
+    parent.subtree_depth = 1;
+    tree.add_node(std::move(parent));
+    for (int i = 0; i < 2; ++i) {
+        core::Node leaf;
+        leaf.text = "";  // nothing to send: M_sent stays 0
+        leaf.is_leaf = true;
+        leaf.own_embedding = make_emb({1.0F, 0.0F});
+        leaf.subtree_depth = 0;
+        const core::NodeId id = tree.add_node(std::move(leaf));
+        tree.node(0).child_ids.push_back(id);
+    }
+    tree.set_root(0);
+    core::compute_fidelity_loss(tree, 2);
+
+    FakeEmbedder emb(2);
+    FakeLLM llm({"would-be summary"});
+    const core::Calibration cal{1.0F, 1.0F};
+    maintain::MaintainOptions opts{.faithfulness_threshold = 60};
+
+    std::size_t errors = 0;
+    const std::size_t count =
+        maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal, errors);
+
+    CHECK(count == 0, "no node is re-summarized when every child text is empty", "no-content");
+    CHECK(errors == 1, "the refused draft is counted as an isolated error", "no-content-err");
+    CHECK(tree.node(0).text.empty(), "the node stays Empty (retried on the next pass)",
+          "no-content-text");
+    CHECK(llm.call_count() == 0, "the refusal happens before any LLM call", "no-content-llm");
+}
+
+// -----------------------------------------------------------------------------------
+// G3c — the pass leaves a CANONICAL whole-tree DP behind. Commits use the deferred
+// DP scope and ONE whole-tree DP runs after each level's commit loop, so after the
+// pass every stored fidelity/loss must equal a freshly recomputed whole-tree DP —
+// including a level where some commits threw (the isolation is per node, not per
+// level). Omitting the level-end DP (or running it before the commits) leaves the
+// ancestors of a committed node stale and fails this check.
+// -----------------------------------------------------------------------------------
+void run_level_dp_canonical_after_pass() {
+    core::Tree tree = make_three_level_tree();
+    core::compute_fidelity_loss(tree, 2);
+    // A (id 1) and B (id 4) both trip the gate (centroid r<1e-6 => unknown); A's
+    // summarize throws (isolated), B's succeeds. Both are at the same depth, so
+    // they commit in the same level — the level whose end must still run the DP.
+    tree.node(1).fidelity = {1.0F, 0.0F};
+    tree.node(4).fidelity = {-1.0F, 0.0F};
+    tree.node(0).own_embedding = make_emb({-1.0F, 1.0F});
+    FakeEmbedder emb(2);
+    emb.overrides["draftB"] = {0.0F, 0.0F};
+    FakeLLM llm({"!!!THROW!!!", "draftB"});
+    const core::Calibration cal{1.0F, 1.0F};
+    maintain::MaintainOptions opts{.faithfulness_threshold = 60};
+    opts.max_concurrency = 1;
+
+    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
+    CHECK(count == 1, "one node re-summarized, the throwing one isolated", "dp-canonical");
+
+    core::Tree canonical = tree;
+    core::compute_fidelity_loss(canonical, 2);
+    bool identical = true;
+    for (std::size_t id = 0; id < tree.size(); ++id) {
+        if (tree.node(id).fidelity != canonical.node(id).fidelity ||
+            tree.node(id).loss != canonical.node(id).loss) {
+            identical = false;
+        }
+    }
+    CHECK(identical, "the pass must leave a canonical whole-tree DP behind (level-end DP ran)",
+          "dp-canonical-fresh");
+}
+
+// -----------------------------------------------------------------------------------
+// G3d — the pass refuses a tree whose DP preconditions do not hold BEFORE writing
+//     anything. `compute_fidelity_loss` runs at the end of each level, i.e. AFTER
+//     that level's commits, so a tree it would reject must be rejected up front;
+//     otherwise the pass aborts with the arena already rewritten and nothing
+//     persisted (run_maintenance_pass saves only on a normal return), breaking the
+//     mutate-then-persist pair.
+// -----------------------------------------------------------------------------------
+void run_dp_preconditions_checked_before_mutation() {
+    core::Tree tree = make_three_level_tree();
+    // A (id 1) keeps an UNSET own_embedding — dp_walk rejects it — and its leaves
+    // carry no text, so A's own draft fails (the all-Empty guard) and A stays
+    // untouched. B (id 4) is a normal gated candidate at the SAME depth whose
+    // draft succeeds, so pre-fix the level committed B and only then reached the
+    // level-end DP, which threw over A: the arena was written with nothing
+    // persisted (run_maintenance_pass saves only on a normal return).
+    tree.node(1).own_embedding = core::Embedding{};
+    tree.node(2).text.clear();
+    tree.node(3).text.clear();
+    tree.node(4).fidelity = {-1.0F, 0.0F};
+
+    std::vector<std::string> texts_before;
+    texts_before.reserve(tree.size());
+    for (std::size_t id = 0; id < tree.size(); ++id) {
+        texts_before.push_back(tree.node(id).text);
+    }
+
+    FakeEmbedder emb(2);
+    emb.overrides["draftB"] = {0.0F, 0.0F};
+    FakeLLM llm({"draftB"});
+    const core::Calibration cal{1.0F, 1.0F};
+    maintain::MaintainOptions opts{.faithfulness_threshold = 60};
+    opts.max_concurrency = 1;
+
+    bool threw_logic = false;
+    try {
+        (void)maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
+    } catch (const std::logic_error &) {
+        threw_logic = true;
+    }
+    CHECK(threw_logic, "a tree the level-end DP would reject must fail as logic_error", "dp-pre");
+    bool unchanged = true;
+    for (std::size_t id = 0; id < tree.size(); ++id) {
+        if (tree.node(id).text != texts_before[id]) {
+            unchanged = false;
+        }
+    }
+    CHECK(unchanged, "the refusal must happen BEFORE the first commit (no partial mutation)",
+          "dp-pre-unchanged");
+    CHECK(llm.call_count() == 0, "no draft may be requested for a tree the DP will reject",
+          "dp-pre-llm");
+}
+
+// -----------------------------------------------------------------------------------
 
 void run_stale_ancestor() {
     core::Tree tree = make_stale_ancestor_tree();
@@ -402,6 +539,9 @@ int main() {
     run_fidelity_leg_gating();
     run_leaf_parent_handling();
     run_per_node_error_isolation();
+    run_no_content_children_isolated();
+    run_level_dp_canonical_after_pass();
+    run_dp_preconditions_checked_before_mutation();
     run_stale_ancestor();
     run_empty_tree();
     run_empty_node_phase3();

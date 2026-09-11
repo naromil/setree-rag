@@ -57,6 +57,13 @@ struct EngineOpResult {
 // stats, build's empty-tree guard) serve lock-free when a worker is wired; it
 // must be non-null whenever `worker` is non-null. `mutation_mutex` is the
 // WRITER-ONLY lock (never held by readers).
+//
+// CALLER CONTRACT — single thread: these ops assume ONE calling thread for the
+// whole engine lifetime (the FFI host's rule, engine_api.hpp). The enqueue paths
+// take no lock, so a second thread calling concurrently with the same engine
+// would race the worker's queue and the writer-only mutex discipline; the
+// lock-free reader snapshot only makes readers safe against the WORKER, not
+// against another caller.
 
 // retrieve(prompt, budget?) -> context. `budget` is the Context Budget in
 // TOKENS; absent -> `default_budget`. core::retrieve/core::assemble_context
@@ -73,12 +80,20 @@ EngineOpResult op_retrieve(setr::core::Tree &tree, const setr::core::Embedder &e
 // maintain::trigger_maintain synchronously under the calibration passed in.
 // Requires the Target LLM: when `llm` is disengaged the op returns the pinned
 // kTargetLlmNotConfigured isError result.
+//
+// `oracle_space` describes `tree`'s id space and is IN/OUT: it is the space the
+// synchronous pass loads the persisted oracle in, and the op sets it to
+// `SavedArena` after a successful synchronous pass (that pass persists `tree`,
+// so `tree`'s ids now define the store's). The async path ignores it — the
+// worker owns its own oracle. See store::OracleIdSpace for the contract and for
+// what a wrong space silently does.
 EngineOpResult op_trigger_maintain(
     setr::core::Tree &tree, const setr::core::Embedder &embedder, setr::core::TreeStore &store,
     const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
     const setr::core::Calibration &calib, float epsilon, int faithfulness_threshold,
     std::size_t max_concurrency, float resolution, std::size_t k_neighbors,
-    MaintenanceWorker *worker, const nlohmann::json &arguments);
+    setr::store::OracleIdSpace &oracle_space, MaintenanceWorker *worker,
+    const nlohmann::json &arguments);
 
 // insert(assertion) -> ack / inserted summary. With a worker wired, enqueues
 // the leaf insertion ("insert queued", never takes a lock); without one,

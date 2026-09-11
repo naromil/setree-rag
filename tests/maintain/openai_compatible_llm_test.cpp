@@ -533,6 +533,61 @@ void run_golden_extract_and_request_shape() {
           "the request body must NOT carry a max_tokens key (no wire cap)", "golden");
 }
 
+// A knowledge-base text is only as valid as its source: a Latin-1-sourced corpus
+// carries mojibake. The request serializer must never fail on the PAYLOAD —
+// nlohmann's strict dump raises type_error.316 on invalid UTF-8, and that is NOT
+// a std::runtime_error, so it would escape the maintenance pass's per-node
+// isolation and abort the whole pass (one corrupt node text would stop every
+// summarization). The invalid sequence is replaced by U+FFFD, which is the only
+// representable answer on a JSON text wire.
+void run_invalid_utf8_payload_serializes() {
+    MockServer server({ok_response("ok")});
+    maintain::OpenAiCompatibleLlmConfig base;
+    base.max_retries = 1;
+    maintain::OpenAiCompatibleLlm llm(client_config(server, base), /*timeout_s=*/5);
+
+    // 0xE9 begins a 3-byte sequence and 0x20 is not a continuation byte.
+    maintain::ChatParams params;
+    params.messages = {{"system", "sys"},
+                       {"user", std::string("Child 1: hi \xE9\x20 there\nbudget: 3")}};
+    bool threw = false;
+    std::string message;
+    try {
+        const maintain::ChatResult res = llm.complete(params);
+        CHECK(res.content == "ok", "a mojibake payload must still complete", "utf8-complete");
+    } catch (const std::exception &e) {
+        threw = true;
+        message = e.what();
+    }
+    CHECK(!threw, ("a payload with invalid UTF-8 must not fail the request: " + message).c_str(),
+          "utf8-no-throw");
+
+    const std::vector<CapturedRequest> reqs = server.wait_for_requests(1);
+    CHECK(reqs.size() == 1, "the mojibake request must reach the wire", "utf8-sent");
+    if (reqs.size() != 1) {
+        return;
+    }
+    // A strict parse of the bytes actually sent: it fails on invalid UTF-8, so
+    // this proves the wire body is well-formed. (nlohmann validates the input
+    // encoding of a std::string source.)
+    bool parsed = false;
+    json_ns::json body;
+    try {
+        body = json_ns::json::parse(reqs[0].body);
+        parsed = true;
+    } catch (const std::exception &) {
+    }
+    CHECK(parsed, "the request body on the wire must be valid UTF-8 JSON", "utf8-valid");
+    if (!parsed) {
+        return;
+    }
+    const std::string sent = body["messages"][1]["content"].get<std::string>();
+    CHECK(sent.find("\xEF\xBF\xBD") != std::string::npos,
+          "the invalid byte must be replaced by U+FFFD, not dropped or fatal", "utf8-replaced");
+    CHECK(sent.find("hi ") != std::string::npos && sent.find("budget: 3") != std::string::npos,
+          "the valid text around the corrupt byte must survive unchanged", "utf8-surrounding");
+}
+
 void run_serialize_omits_max_tokens() {
     // THE wire-contract pin (user-mandated): the client NEVER sends a hard
     // max_tokens in the request body — the length constraint is ONLY the soft
@@ -874,6 +929,7 @@ void run_concurrent_instances_no_leak() {
 int main() {
     run_config_validation();
     run_golden_extract_and_request_shape();
+    run_invalid_utf8_payload_serializes();
     run_serialize_omits_max_tokens();
     run_reasoning_content_capture();
     run_no_auth_and_model_omitted();

@@ -8,7 +8,7 @@
 
 The repo shipped three consumer surfaces with overlapping roles: the C++ stdio MCP server (`apps/mcp-server`, `setr-mcp-server`), the Bun diagnostics app (`apps/inspect`, `setr-inspect` — one-shot dumps, loopback web host, chat that SPAWNED the C++ binary), and `libs/mcp` (the C++ protocol library). The chat's spawn contract (config `mcp.command`/`mcp.args`, a child process per session, `--db` accepted-and-ignored) was a standing wart, and the protocol lived twice (C++ server, TS client).
 
-Decision: merge everything into ONE Bun app `apps/server` (package `setr-server`) with role positionals — default = one-shot dump, `host` = loopback web UI + chat, `mcp` = stdio MCP server — and embed the C++ compute engine in-process via `bun:ffi` as a shared lib under `apps/server/native/`. `libs/mcp` and the C++ `apps/mcp-server` binary are deleted; the C++ protocol suite is replaced by bun tests mirroring it 1:1; the engine-semantics C++ suites retarget onto the engine lib (`tests/engine`: `setr_engine_{ops,worker,config}_test`). ctest goes 20 → 19 targets.
+Decision: merge everything into ONE Bun app `apps/server` (package `setr-server`) with role positionals — default = one-shot dump, `host` = loopback web UI + chat, `mcp` = stdio MCP server — and embed the C++ compute engine in-process via `bun:ffi` as a shared lib under `apps/server/native/`. `libs/mcp` and the C++ `apps/mcp-server` binary are deleted; the C++ protocol suite is replaced by bun tests mirroring it 1:1; the engine-semantics C++ suites retarget onto the engine lib (`tests/engine`: `setr_engine_{ops,worker,config}_test`). ctest goes 20 → 19 targets (back to 20 on 2026-09-10 with the added `setr_engine_api_test`).
 
 ## Decisions
 
@@ -25,7 +25,7 @@ void  setr_engine_free(void* p);
 }
 ```
 
-`setr_engine_create` receives `{"config_file": "<path>"|"", "overrides": {...}}` and replicates the deleted binary's boot order; overrides are validated TS-side (grammar/bounds mirror the C++ CLI parse rules). Create results carry `warnings`; call results are `{ok, content, isError}` or `{ok:false, kind: "handler"|"internal"}` (handler = the C++ allowlist → isError tool result; internal → -32603). N-API was rejected: it would need vendored Node headers (repo rule: no new dependencies); `bun:ffi` is a Bun builtin.
+`setr_engine_create` receives `{"config_file": "<path>"|"", "overrides": {...}}` and replicates the deleted binary's boot order; overrides are validated TS-side (grammar/bounds mirror the C++ CLI parse rules). Create results carry `warnings`; call results are `{ok, content, isError}` or `{ok:false, kind: "handler"|"internal"}` (handler = the C++ allowlist → isError tool result, always carrying `text`; internal → -32603). An unexpected internal failure adds the optional `text` field with its cause (`engine_api.cpp:94-96`, used at `:500`), so the client sees a diagnosable `-32603` instead of a bare kind; a bad handle/op/args yields the text-less internal shape. N-API was rejected: it would need vendored Node headers (repo rule: no new dependencies); `bun:ffi` is a Bun builtin.
 
 ### 2. FFI sync calls: bounded stalls accepted
 
@@ -64,7 +64,7 @@ The loader tries `build-release/apps/server/native/libsetr-engine.<suffix>` FIRS
 ## Consequences
 
 1. **One process, one db path.** Chat and the mcp role mutate the same store the inspector reads, through the engine; no child process, no spawn contract, no `--db` wart. The 7-tool surface and the wire semantics are unchanged for clients (a client cannot tell the server was reimplemented — byte-identical responses).
-2. **Protocol coverage moved to bun tests.** `tests/mcp/protocol_test.cpp` was deleted with `libs/mcp`; its groups are mirrored 1:1 in `apps/server/tests/mcp/protocol.test.ts` (identical request strings; a subset additionally pins full wire bytes), and the registry is pinned byte-for-byte by `tests/mcp/registry.test.ts`. `tests/engine/` carries the C++ engine-semantics suites (`setr_engine_{ops,worker,config}_test`), 19 ctest targets total.
+2. **Protocol coverage moved to bun tests.** `tests/mcp/protocol_test.cpp` was deleted with `libs/mcp`; its groups are mirrored 1:1 in `apps/server/tests/mcp/protocol.test.ts` (identical request strings; a subset additionally pins full wire bytes), and the registry is pinned byte-for-byte by `tests/mcp/registry.test.ts`. `tests/engine/` carries the C++ engine-semantics suites (`setr_engine_{ops,worker,config}_test`) plus the C-ABI suite `setr_engine_api_test` (added 2026-09-10, restoring the total to 20); the merge itself took ctest from 20 to 19 targets.
 3. **bun test never dlopens the engine lib.** The loader is an injected seam; the adapter level (`EngineLibSymbols`) returns plain strings, so the engine adapter's pure logic (config precedence, result mapping, error texts) is unit-tested with fakes. Real-lib verification is end-to-end (mcp-role wire check, chat REPL) with the lib guaranteed present.
 4. **Chat enablement shrank to `chat.base_url`.** The interactive setup editor and the web settings form no longer ask for a server command — the engine fields are optional (leave empty → CLI flags/defaults).
 5. **Docs and names.** AGENTS.md/CONTEXT.md/architecture.md/README.md and the e2e workflow describe the merged app; ADR-0016 and ADR-0025 are amended in place (this record supersedes their spawn-era mechanics, not their contracts).
@@ -76,3 +76,15 @@ Cross-refs: ADR-0025 (chat semantics; amended for the in-process engine), ADR-00
 The role contract changed. With **no role positional** the app now serves the **stdio MCP server** — Decision 4's `mcp` behavior unchanged: MCP 2025-06-18 newline-delimited JSON-RPC over stdio, the seven tools in locked order (`retrieve`, `trigger_maintain`, `insert`, `build`, `stats`, `reset`, `setr_switch`), the engine created EAGERLY at boot (create failure `setr-server: fatal: <detail>` + exit 1, warnings on stderr as `setr-server: warning: <w>`), EOF ends the server with exit 0. The one-shot DB inspector moved behind a new **`inspect`** positional (the former default: plain tree dump, `--node`, `--flat`, `--json`, `--full-vectors`, `--top-loss`/`--top-fidelity`/`--top-faithfulness`, `--truncate`). The formatting flags are valid ONLY in `inspect` mode — given without the positional they are a usage error (`option <flag> requires inspect mode`). The explicit `mcp` positional remains accepted as the explicit spelling of the default role (no behavior change), so existing `... mcp` invocations keep working; `host` (`--port`/`--open`/`--no-open` host-only), `--chat [path]` (now exclusive with `inspect` and with `mcp`), the engine options, and `--db` in every role are unchanged.
 
 Rationale: the merged app's primary consumer path is MCP clients, so the agent-facing surface should not require a positional, while the inspector is a diagnostic and can carry one. The Context's "default = one-shot dump" role list and Decision 4's "the `mcp` role" naming describe the pre-amendment contract and stay historical; this amendment records the change.
+
+## Clarification 2026-09-10 — where the retired pieces live now
+
+The `Source:` and Context sections above name `apps/mcp-server`, `apps/inspect` and `libs/mcp` as the replaced sources — correct historically, but those paths no longer exist. Post-merge locations:
+
+| Retired | Current home |
+| --- | --- |
+| `apps/mcp-server` (C++ binary) | deleted; its wiring is `apps/server/native/` (`engine_api.{hpp,cpp}` boot, `engine_ops.{hpp,cpp}` handlers, `maintenance_worker.{hpp,cpp}`, `config.{hpp,cpp}`, `archive_helpers.hpp`), its CLI grammar `apps/server/src/cli.ts` |
+| `libs/mcp` (C++ protocol library) | deleted; ported to `apps/server/src/mcp/protocol.ts` + `registry.ts` |
+| `apps/inspect` (Bun diagnostics app) | deleted; merged into `apps/server/` (`src/index.ts` roles, `src/host.ts`, `src/inspect.ts`, `src/chat/`, `public/`) |
+
+`tests/engine/` hosts the retargeted C++ engine-semantics suites (`setr_engine_{ops,worker,config}_test`) and the Bun suite in `apps/server/tests/` mirrors the deleted C++ protocol tests 1:1.

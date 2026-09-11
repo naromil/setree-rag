@@ -40,6 +40,10 @@ export interface ChatTurnEvent {
 // Hard cap on model->tool round trips per user turn; exceeded -> system event.
 export const kMaxToolRounds = 8;
 
+// A second concurrent turn on one session is rejected with this error event
+// (the session's history and abort handle are single-turn state).
+export const kTurnInFlightMessage = "a turn is already running";
+
 export async function completeChat(
     llm: ChatLlmConfig,
     messages: ChatMessage[],
@@ -139,7 +143,6 @@ interface ChatSessionDeps {
 
 export class ChatSession {
     private llm: ChatLlmConfig;
-    private mcpCfg: EngineConfig;
     private readonly deps: ChatSessionDeps;
     private client: ChatClient | null = null;
     private startPromise: Promise<void> | null = null;
@@ -149,11 +152,13 @@ export class ChatSession {
     private turnController: AbortController | null = null;
     private abortRequested = false;
     private reconfigureRequested = false;
+    private turnInFlight = false;
 
-    constructor(llm: ChatLlmConfig, mcpCfg: EngineConfig, deps?: ChatSessionDeps) {
+    // The engine config is NOT session state: it rides on the injected client
+    // (EngineClient.updateEngineConfig), which is the only consumer.
+    constructor(llm: ChatLlmConfig, deps: ChatSessionDeps) {
         this.llm = llm;
-        this.mcpCfg = mcpCfg;
-        if (deps === undefined || deps.client === undefined) {
+        if (deps.client === undefined) {
             throw new Error("mcp: chat session requires an engine client (internal wiring error)");
         }
         this.deps = deps;
@@ -175,15 +180,27 @@ export class ChatSession {
 
     // Starts the in-process client once; concurrent callers share the
     // in-flight start. On first success the tool list is cached (registry
-    // descriptors — no engine create yet).
+    // descriptors — no engine create yet). A FAILED start must not wedge the
+    // session (the engine lib can be missing mid-build and appear later):
+    // the cached promise is dropped so the next caller retries, mirroring
+    // EngineClient.start's single-flight guard.
     private async ensureStarted(): Promise<void> {
         if (this.client === null) {
             this.client = this.deps.client;
         }
         if (this.startPromise === null) {
-            this.startPromise = this.client.start().then(async () => {
+            const started = this.client.start().then(async () => {
                 this.toolCache = (await this.client?.listTools()) ?? [];
             });
+            const wrapped = started.catch((err: unknown) => {
+                if (this.startPromise === wrapped) {
+                    this.startPromise = null;
+                    this.client = null;
+                    this.toolCache = null;
+                }
+                throw err;
+            });
+            this.startPromise = wrapped;
         }
         await this.startPromise;
     }
@@ -199,75 +216,89 @@ export class ChatSession {
 
     async turn(userText: string, onEvent?: (e: ChatTurnEvent) => void): Promise<ChatTurnEvent[]> {
         const events: ChatTurnEvent[] = [];
-        try {
-            await this.ensureStarted();
-        } catch (err) {
-            this.push(events, { kind: "error", text: (err as Error).message }, onEvent);
+        if (this.turnInFlight) {
+            // Two overlapping turns would interleave into one history and
+            // overwrite the abort handle; answer as an error event instead.
+            const busy: ChatTurnEvent = { kind: "error", text: kTurnInFlightMessage };
+            this.transcriptEvents.push(busy);
+            events.push(busy);
+            onEvent?.(busy);
             return events;
         }
-        this.ensureSystemMessage();
-        this.history.push({ role: "user", content: userText });
-        this.transcriptEvents.push({ kind: "user", text: userText });
-        const controller = new AbortController();
-        this.turnController = controller;
-        const complete = this.deps.complete ?? completeChat;
+        this.turnInFlight = true;
         try {
-            for (let round = 0; round < kMaxToolRounds; ++round) {
-                const sent = fitHistoryToWindow(this.history, this.llm.contextWindow);
-                let raw: string;
-                try {
-                    raw = await complete(this.llm, sent, controller.signal);
-                } catch (err) {
-                    const message = (err as Error).message;
-                    const text = this.reconfigureRequested
-                        ? "chat reconfigured"
-                        : this.abortRequested
-                          ? "aborted"
-                          : message;
-                    this.reconfigureRequested = false;
-                    this.abortRequested = false;
-                    this.push(events, { kind: "error", text }, onEvent);
-                    return events;
+            try {
+                await this.ensureStarted();
+            } catch (err) {
+                this.push(events, { kind: "error", text: (err as Error).message }, onEvent);
+                return events;
+            }
+            this.ensureSystemMessage();
+            this.history.push({ role: "user", content: userText });
+            this.transcriptEvents.push({ kind: "user", text: userText });
+            const controller = new AbortController();
+            this.turnController = controller;
+            const complete = this.deps.complete ?? completeChat;
+            try {
+                for (let round = 0; round < kMaxToolRounds; ++round) {
+                    const sent = fitHistoryToWindow(this.history, this.llm.contextWindow);
+                    let raw: string;
+                    try {
+                        raw = await complete(this.llm, sent, controller.signal);
+                    } catch (err) {
+                        const message = (err as Error).message;
+                        const text = this.reconfigureRequested
+                            ? "chat reconfigured"
+                            : this.abortRequested
+                              ? "aborted"
+                              : message;
+                        this.reconfigureRequested = false;
+                        this.abortRequested = false;
+                        this.push(events, { kind: "error", text }, onEvent);
+                        return events;
+                    }
+                    this.history.push({ role: "assistant", content: raw });
+                    const call = extractToolCall(raw);
+                    if (call === null) {
+                        this.push(events, { kind: "assistant", text: raw }, onEvent);
+                        return events;
+                    }
+                    this.push(
+                        events,
+                        {
+                            kind: "tool_call",
+                            text: `-> tool ${call.name} ${JSON.stringify(call.arguments ?? {})}`,
+                        },
+                        onEvent,
+                    );
+                    let res: McpCallResult;
+                    try {
+                        // ensureStarted() above guarantees a live client (the
+                        // constructor requires deps.client); a mid-turn reconfigure
+                        // aborts at the pending complete() await instead of here.
+                        // callTool always resolves or throws — no "server exited"
+                        // case exists in the in-process design.
+                        res = await this.client!.callTool(call.name, call.arguments ?? {});
+                    } catch (err) {
+                        this.push(events, { kind: "error", text: (err as Error).message }, onEvent);
+                        return events;
+                    }
+                    const resultText = `(tool result ${call.name} isError=${res.isError})\n${res.content}`;
+                    this.push(events, { kind: "tool_result", text: resultText }, onEvent);
+                    this.history.push({ role: "user", content: resultText });
                 }
-                this.history.push({ role: "assistant", content: raw });
-                const call = extractToolCall(raw);
-                if (call === null) {
-                    this.push(events, { kind: "assistant", text: raw }, onEvent);
-                    return events;
-                }
+                // Every round produced a tool call: stop the turn with a system note.
                 this.push(
                     events,
-                    {
-                        kind: "tool_call",
-                        text: `-> tool ${call.name} ${JSON.stringify(call.arguments ?? {})}`,
-                    },
+                    { kind: "system", text: "tool round limit (8) reached; stopping this turn" },
                     onEvent,
                 );
-                let res: McpCallResult;
-                try {
-                    // ensureStarted() above guarantees a live client (the
-                    // constructor requires deps.client); a mid-turn reconfigure
-                    // aborts at the pending complete() await instead of here.
-                    // callTool always resolves or throws — no "server exited"
-                    // case exists in the in-process design.
-                    res = await this.client!.callTool(call.name, call.arguments ?? {});
-                } catch (err) {
-                    this.push(events, { kind: "error", text: (err as Error).message }, onEvent);
-                    return events;
-                }
-                const resultText = `(tool result ${call.name} isError=${res.isError})\n${res.content}`;
-                this.push(events, { kind: "tool_result", text: resultText }, onEvent);
-                this.history.push({ role: "user", content: resultText });
+                return events;
+            } finally {
+                if (this.turnController === controller) this.turnController = null;
             }
-            // Every round produced a tool call: stop the turn with a system note.
-            this.push(
-                events,
-                { kind: "system", text: "tool round limit (8) reached; stopping this turn" },
-                onEvent,
-            );
-            return events;
         } finally {
-            if (this.turnController === controller) this.turnController = null;
+            this.turnInFlight = false;
         }
     }
 
@@ -336,7 +367,6 @@ export class ChatSession {
 
     reconfigure(next: ChatConfig): void {
         this.llm = next.llm;
-        this.mcpCfg = next.mcp;
         // The injected client keeps the engine config current, then is always
         // closed (parity with the old close-and-respawn-on-save: the engine is
         // destroyed and rebuilt on next use).
@@ -423,6 +453,7 @@ function wireToFileBody(masked: unknown): Record<string, unknown> {
 function validateAndWriteConfig(
     masked: ChatConfig,
     existingKey: string | undefined,
+    configPath: string,
 ): { ok: true; cfg: ChatConfig } | { ok: false; error: string } {
     let parsed: ChatConfig;
     try {
@@ -437,17 +468,24 @@ function validateAndWriteConfig(
     } catch (err) {
         return { ok: false, error: (err as Error).message };
     }
-    writeFileSync(kDefaultChatConfigPath, serializeChatConfig(parsed), { mode: 0o600 });
+    writeFileSync(configPath, serializeChatConfig(parsed), { mode: 0o600 });
     return { ok: true, cfg: parsed };
 }
 
-export function createChatHost(cfg: ChatConfig, engineCli: EngineCliOptions): ChatHostDeps {
+// configPath is the RESOLVED chat config file (--chat / SETR_SERVER_CONFIG /
+// the default path) — the file every save writes, so a session started from a
+// custom path keeps editing that file instead of the default one.
+export function createChatHost(
+    cfg: ChatConfig,
+    engineCli: EngineCliOptions,
+    configPath: string = kDefaultChatConfigPath,
+): ChatHostDeps {
     let current = cfg;
     // ONE EngineClient per host: the session holds it across reconfigure
     // cycles (close destroys the engine; the client object survives).
     const client = new EngineClient(engineCli);
     client.updateEngineConfig(cfg.mcp);
-    const session = new ChatSession(cfg.llm, cfg.mcp, { client });
+    const session = new ChatSession(cfg.llm, { client });
     return {
         status: () => ({ enabled: true, configured: true, ...session.status() }),
         tools: () => session.tools(),
@@ -458,7 +496,7 @@ export function createChatHost(cfg: ChatConfig, engineCli: EngineCliOptions): Ch
         manualTool: (name: string, args: unknown) => session.manualTool(name, args),
         config: () => ({ configured: true as const, cfg: maskChatConfig(current) }),
         saveConfig: async (masked: ChatConfig) => {
-            const r = validateAndWriteConfig(masked, current.llm.apiKey);
+            const r = validateAndWriteConfig(masked, current.llm.apiKey, configPath);
             if (!r.ok) return r;
             current = r.cfg;
             session.reconfigure(r.cfg);
@@ -468,7 +506,10 @@ export function createChatHost(cfg: ChatConfig, engineCli: EngineCliOptions): Ch
     };
 }
 
-export function createUnconfiguredChatHost(engineCli: EngineCliOptions): ChatHostDeps {
+export function createUnconfiguredChatHost(
+    engineCli: EngineCliOptions,
+    configPath: string = kDefaultChatConfigPath,
+): ChatHostDeps {
     const notConfigured = "chat is not configured — open Settings";
     let inner: ChatHostDeps | null = null;
     return {
@@ -485,9 +526,9 @@ export function createUnconfiguredChatHost(engineCli: EngineCliOptions): ChatHos
             Promise.resolve({ kind: "error" as const, text: notConfigured }),
         config: () => inner?.config() ?? { configured: false as const },
         saveConfig: async (masked: ChatConfig) => {
-            const r = validateAndWriteConfig(masked, undefined);
+            const r = validateAndWriteConfig(masked, undefined, configPath);
             if (!r.ok) return r;
-            inner = createChatHost(loadChatConfig(kDefaultChatConfigPath), engineCli);
+            inner = createChatHost(loadChatConfig(configPath), engineCli, configPath);
             return { ok: true as const };
         },
         close: () => inner?.close() ?? Promise.resolve(),

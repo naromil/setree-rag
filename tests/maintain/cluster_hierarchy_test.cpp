@@ -313,12 +313,29 @@ void run_depths_set_at_creation() {
     // The extended oracle records align with the recorded levels.
     CHECK(ch.per_level_members.size() == ch.levels.size(), "per_level_members aligns with levels",
           "oracle-align");
-    CHECK(ch.per_level_parents.size() == ch.levels.size(), "per_level_parents aligns with levels",
+    CHECK(ch.per_level_graphs.size() == ch.levels.size(), "per_level_graphs aligns with levels",
           "oracle-align2");
+    CHECK(ch.per_level_partitions.size() == ch.levels.size(),
+          "per_level_partitions aligns with levels", "oracle-align2b");
     CHECK(ch.per_level_leiden.size() == ch.levels.size(), "per_level_leiden aligns with levels",
           "oracle-align3");
     CHECK(ch.per_level_centroids.size() == ch.levels.size(),
           "per_level_centroids aligns with levels", "oracle-align4");
+    // Every recorded graph covers exactly the level's members — except the final
+    // root level, whose one-member record deliberately carries an empty graph (no
+    // kNN is computed for it). A misalignment here is otherwise silent:
+    // build_hierarchy_state would recompute the whole level instead of failing.
+    bool graphs_cover_members = true;
+    for (std::size_t lvl = 0; lvl + 1 < ch.levels.size(); ++lvl) {
+        if (ch.per_level_graphs[lvl].adj.size() != ch.per_level_members[lvl].size()) {
+            graphs_cover_members = false;
+        }
+    }
+    CHECK(graphs_cover_members,
+          "per_level_graphs[i].adj.size() == per_level_members[i].size() (non-root levels)",
+          "oracle-align5");
+    CHECK(ch.per_level_graphs.back().adj.empty() && ch.per_level_members.back().size() == 1,
+          "the final root level records an empty graph over {root}", "oracle-align6");
     // The final root-level record is the single root node.
     CHECK(ch.per_level_members.back().size() == 1 && ch.per_level_members.back()[0] == ch.root,
           "final member record is {root}", "oracle-root");

@@ -97,6 +97,20 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
     if (m <= 0.0F) {
         return renumber(comm);  // no positive-weight edges: singletons
     }
+    // Reusable per-vertex scratch (PERF 5b): kvc_acc is indexed by community id
+    // (comm values stay dense in [0, n)), kvc_touched lists exactly the ids written
+    // since the last reset, and cand_ids is the ascending candidate list. Sized
+    // ONCE for the whole call, so no hash map or candidate vector is allocated per
+    // vertex per pass. The accumulation order (edges ascending, one float add per
+    // edge), the candidate order (ascending community id) and the gains are
+    // unchanged — bit-identical to the map-based version. A community with no
+    // incident edge reads 0, exactly as the map's default-constructed entry did.
+    std::vector<float> kvc_acc(n, 0.0F);
+    std::vector<char> kvc_touched_flag(n, 0);
+    std::vector<std::size_t> kvc_touched;
+    std::vector<std::size_t> cand_ids;
+    kvc_touched.reserve(n);
+    cand_ids.reserve(n);
     for (int pass = 0; pass < 128; ++pass) {
         bool any_move = false;
         for (std::size_t v = 0; v < n; ++v) {
@@ -104,27 +118,35 @@ std::vector<std::size_t> local_moving(const std::vector<std::vector<std::size_t>
                 continue;  // isolated vertices never move
             }
             const std::size_t cur = comm[v];
-            std::unordered_map<std::size_t, float> kvc;
             for (std::size_t e = 0; e < nbrs[v].size(); ++e) {
-                kvc[comm[nbrs[v][e]]] += wts[v][e];
+                const std::size_t c = comm[nbrs[v][e]];
+                if (kvc_touched_flag[c] == 0) {
+                    kvc_touched_flag[c] = 1;
+                    kvc_touched.push_back(c);
+                }
+                kvc_acc[c] += wts[v][e];
             }
-            const float kvc_cur = kvc[cur];
+            const float kvc_cur = kvc_acc[cur];
             std::size_t best = cur;
             float best_gain = 0.0F;  // staying has zero gain
-            std::vector<std::pair<std::size_t, float>> cands(kvc.begin(), kvc.end());
-            std::sort(cands.begin(), cands.end());
-            for (const auto &entry : cands) {
-                const std::size_t c = entry.first;
+            cand_ids.assign(kvc_touched.begin(), kvc_touched.end());
+            std::sort(cand_ids.begin(), cand_ids.end());
+            for (const std::size_t c : cand_ids) {
                 if (c == cur) {
                     continue;  // skip self
                 }
                 const float gain =
-                    move_gain(entry.second, kvc_cur, deg[v], tot[cur], tot[c], gamma, m);
+                    move_gain(kvc_acc[c], kvc_cur, deg[v], tot[cur], tot[c], gamma, m);
                 if (gain > best_gain) {
                     best = c;
                     best_gain = gain;
                 }
             }
+            for (const std::size_t c : kvc_touched) {
+                kvc_acc[c] = 0.0F;
+                kvc_touched_flag[c] = 0;
+            }
+            kvc_touched.clear();
             if (best != cur) {
                 tot[cur] -= deg[v];
                 tot[best] += deg[v];
@@ -261,6 +283,20 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
             conn_stack.reserve(sz);
             std::vector<std::size_t> cur_members;
             cur_members.reserve(sz);
+            // Reusable per-vertex scratch (PERF 5b): kvc_acc is indexed by
+            // sub-community id (sub values stay dense in [0, sz)), kvc_touched the
+            // ids written since the last reset, cand_ids the ascending candidate
+            // list. Sized ONCE per community, so no hash map or candidate vector
+            // is allocated per vertex per pass; accumulation and candidate order
+            // are unchanged (bit-identical). cur_members is loop-invariant across
+            // a vertex's candidates (sub and cur do not change in the loop), so it
+            // is built lazily on the first positive gain instead of per candidate.
+            std::vector<float> kvc_acc(sz, 0.0F);
+            std::vector<char> kvc_touched_flag(sz, 0);
+            std::vector<std::size_t> kvc_touched;
+            std::vector<std::size_t> cand_ids;
+            kvc_touched.reserve(sz);
+            cand_ids.reserve(sz);
             for (int pass = 0; pass < 128; ++pass) {
                 bool any_move = false;
                 for (std::size_t i = 0; i < sz; ++i) {
@@ -268,30 +304,37 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
                         continue;  // isolated vertices never move
                     }
                     const std::size_t cur = sub[i];
-                    std::unordered_map<std::size_t, float> kvc;
                     for (std::size_t e = 0; e < ln[i].size(); ++e) {
-                        kvc[sub[ln[i][e]]] += lw[i][e];
+                        const std::size_t c = sub[ln[i][e]];
+                        if (kvc_touched_flag[c] == 0) {
+                            kvc_touched_flag[c] = 1;
+                            kvc_touched.push_back(c);
+                        }
+                        kvc_acc[c] += lw[i][e];
                     }
-                    const float kvc_cur = kvc[cur];
+                    const float kvc_cur = kvc_acc[cur];
                     std::size_t best = cur;
                     float best_gain = 0.0F;
-                    std::vector<std::pair<std::size_t, float>> cands(kvc.begin(), kvc.end());
-                    std::sort(cands.begin(), cands.end());
-                    for (const auto &entry : cands) {
-                        const std::size_t c = entry.first;
+                    cand_ids.assign(kvc_touched.begin(), kvc_touched.end());
+                    std::sort(cand_ids.begin(), cand_ids.end());
+                    bool cur_members_ready = false;
+                    for (const std::size_t c : cand_ids) {
                         if (c == cur) {
                             continue;  // skip self
                         }
                         const float gain =
-                            move_gain(entry.second, kvc_cur, deg[i], tot[cur], tot[c], gamma, m);
+                            move_gain(kvc_acc[c], kvc_cur, deg[i], tot[cur], tot[c], gamma, m);
                         if (gain <= best_gain) {
                             continue;
                         }
-                        cur_members.clear();
-                        for (std::size_t j = 0; j < sz; ++j) {
-                            if (sub[j] == cur) {
-                                cur_members.push_back(j);
+                        if (!cur_members_ready) {
+                            cur_members.clear();
+                            for (std::size_t j = 0; j < sz; ++j) {
+                                if (sub[j] == cur) {
+                                    cur_members.push_back(j);
+                                }
                             }
+                            cur_members_ready = true;
                         }
                         if (cur_members.size() > 1 &&
                             !connected_without(ln, cur_members, i, in_set, seen, conn_stack)) {
@@ -300,6 +343,11 @@ std::vector<std::size_t> refine(const std::vector<std::vector<std::size_t>> &nbr
                         best = c;
                         best_gain = gain;
                     }
+                    for (const std::size_t c : kvc_touched) {
+                        kvc_acc[c] = 0.0F;
+                        kvc_touched_flag[c] = 0;
+                    }
+                    kvc_touched.clear();
                     if (best != cur) {
                         tot[cur] -= deg[i];
                         tot[best] += deg[i];

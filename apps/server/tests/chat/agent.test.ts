@@ -11,6 +11,7 @@ import {
     buildSystemPrompt,
     ChatSession,
     kMaxToolRounds,
+    kTurnInFlightMessage,
 } from "../../src/chat/agent.ts";
 import type { ChatLlmConfig, EngineConfig } from "../../src/chat/config.ts";
 import type { ChatMessage } from "../../src/chat/guardrails.ts";
@@ -99,6 +100,26 @@ class FakeClient implements ChatClient {
     }
 }
 
+// A client that fails to start `failures` times and then behaves normally:
+// the engine library can be missing on the first attempt and appear later.
+class FlakyStartClient extends FakeClient {
+    startCount = 0;
+
+    constructor(private readonly failures: number) {
+        super();
+    }
+
+    override start(): Promise<void> {
+        this.startCount += 1;
+        if (this.startCount <= this.failures) {
+            return Promise.reject(new Error(kStartFailure));
+        }
+        return super.start();
+    }
+}
+
+const kStartFailure = "mcp: cannot load engine library (tried: /missing.so): no such file";
+
 function injected(
     complete: (
         llm: ChatLlmConfig,
@@ -156,7 +177,7 @@ describe("ChatSession.turn with fake deps", () => {
     test("plain answer: single assistant event; client started, no tool calls", async () => {
         const fake = makeFakeComplete(["42"]);
         const client = new FakeClient();
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("hi");
         expect(events).toEqual([{ kind: "assistant", text: "42" }]);
         expect(client.started).toBe(1);
@@ -166,7 +187,7 @@ describe("ChatSession.turn with fake deps", () => {
     test("turn records the user text in the transcript only", async () => {
         const fake = makeFakeComplete(["42"]);
         const client = new FakeClient();
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("hi");
         expect(session.transcript()[0]).toEqual({ kind: "user", text: "hi" });
         expect(events.some((e) => e.kind === "user")).toBe(false);
@@ -177,7 +198,7 @@ describe("ChatSession.turn with fake deps", () => {
     test("one tool round: tool_call -> tool_result -> assistant; result re-enters history", async () => {
         const fake = makeFakeComplete([toolCallReply("stats", {}), "5 nodes total"]);
         const client = new FakeClient({ content: "stats: nodes=5", isError: false });
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("count nodes");
         expect(events.map((e) => e.kind)).toEqual(["tool_call", "tool_result", "assistant"]);
         expect(events[0]).toEqual({ kind: "tool_call", text: "-> tool stats {}" });
@@ -203,7 +224,7 @@ describe("ChatSession.turn with fake deps", () => {
             { content: "r1", isError: false },
             { content: "r2", isError: true },
         );
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("go");
         expect(events.map((e) => e.kind)).toEqual([
             "tool_call",
@@ -223,7 +244,7 @@ describe("ChatSession.turn with fake deps", () => {
         const raw = "```tool_call\n{broken\n```";
         const fake = makeFakeComplete([raw]);
         const client = new FakeClient();
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("hi");
         expect(events).toEqual([{ kind: "assistant", text: raw }]);
         expect(client.calls).toEqual([]);
@@ -232,7 +253,7 @@ describe("ChatSession.turn with fake deps", () => {
     test("tool-call on an unknown tool surfaces the client error text", async () => {
         const fake = makeFakeComplete([toolCallReply("nope", {})]);
         const client = new FakeClient(new Error("unknown tool nope"));
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("hi");
         expect(events[1]).toEqual({ kind: "error", text: "unknown tool nope" });
     });
@@ -240,7 +261,7 @@ describe("ChatSession.turn with fake deps", () => {
     test("round cap: eight tool rounds end with the system limit event", async () => {
         const fake = makeFakeComplete(Array.from({ length: 9 }, () => toolCallReply("stats", {})));
         const client = new FakeClient();
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const events = await session.turn("hi");
         expect(events.at(-1)).toEqual({
             kind: "system",
@@ -252,7 +273,7 @@ describe("ChatSession.turn with fake deps", () => {
 
     test("complete() rejection becomes an error event and ends the turn", async () => {
         const client = new FakeClient();
-        const session = new ChatSession(kLlm(), kMcp(), {
+        const session = new ChatSession(kLlm(), {
             ...injected(async () => {
                 throw new Error("llm: HTTP 500: boom");
             }, client),
@@ -266,7 +287,7 @@ describe("ChatSession.manualTool", () => {
     test("pushes a manual_tool_result event and agent-visible history", async () => {
         const fake = makeFakeComplete(["post-manual answer"]);
         const client = new FakeClient({ content: "stats: nodes=5", isError: false });
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         const event = await session.manualTool("stats", { deep: false });
         expect(event).toEqual({
             kind: "manual_tool_result",
@@ -284,7 +305,6 @@ describe("ChatSession.manualTool", () => {
         const client = new FakeClient();
         const session = new ChatSession(
             kLlm(),
-            kMcp(),
             injected(async () => "x", client),
         );
         const event = await session.manualTool("nope", {});
@@ -297,7 +317,7 @@ describe("ChatSession lifecycle", () => {
     test("reset clears transcript and history; client stays started", async () => {
         const fake = makeFakeComplete(["a1", "a2"]);
         const client = new FakeClient();
-        const session = new ChatSession(kLlm(), kMcp(), injected(fake.complete, client));
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
         await session.turn("one");
         expect(session.transcript().length).toBeGreaterThan(0);
         session.reset();
@@ -311,11 +331,52 @@ describe("ChatSession lifecycle", () => {
         ]);
     });
 
+    test("a failed start is retried on the next turn instead of wedging the session", async () => {
+        const fake = makeFakeComplete(["answer"]);
+        const client = new FlakyStartClient(1);
+        const session = new ChatSession(kLlm(), injected(fake.complete, client));
+
+        const first = await session.turn("one");
+        expect(first).toEqual([{ kind: "error", text: kStartFailure }]);
+        expect(client.startCount).toBe(1);
+
+        const second = await session.turn("two");
+        expect(client.startCount).toBe(2);
+        expect(second.map((event) => event.kind)).toEqual(["assistant"]);
+    });
+
+    test("a second concurrent turn is rejected as an error event and the first still completes", async () => {
+        const begun = Promise.withResolvers<void>();
+        const gate = Promise.withResolvers<string>();
+        const session = new ChatSession(kLlm(), {
+            complete: () => {
+                begun.resolve();
+                return gate.promise;
+            },
+            client: new FakeClient(),
+        });
+
+        const pending = session.turn("first");
+        await begun.promise;
+        // The in-flight turn still owns the session's single-turn state.
+        const busy = await session.turn("second");
+        expect(busy).toEqual([{ kind: "error", text: kTurnInFlightMessage }]);
+        expect(session.transcript().some((event) => event.text === kTurnInFlightMessage)).toBe(
+            true,
+        );
+
+        gate.resolve("first answer");
+        expect(await pending).toEqual([{ kind: "assistant", text: "first answer" }]);
+        // The guard released: a later turn runs normally.
+        const third = await session.turn("third");
+        expect(third.map((event) => event.kind)).toEqual(["assistant"]);
+    });
+
     test("abort during complete() reports exactly 'aborted'", async () => {
         // The fake complete rejects only when its abort signal fires; the
         // begun gate makes the abort land after the controller exists.
         const begun = Promise.withResolvers<void>();
-        const session = new ChatSession(kLlm(), kMcp(), {
+        const session = new ChatSession(kLlm(), {
             complete: (_llm, _messages, signal) => {
                 const { promise, reject } = Promise.withResolvers<string>();
                 signal?.addEventListener("abort", () =>
@@ -356,7 +417,7 @@ describe("ChatSession lifecycle", () => {
             return promise;
         };
         const client = new FakeClient();
-        const session = new ChatSession(kLlm({ model: "old-model" }), kMcp(), {
+        const session = new ChatSession(kLlm({ model: "old-model" }), {
             complete,
             client,
         });
@@ -386,7 +447,6 @@ describe("ChatSession lifecycle", () => {
         const client = new FakeClient();
         const session = new ChatSession(
             kLlm({ contextWindow: 64 }),
-            kMcp(),
             injected(fake.complete, client),
         );
         await session.turn("short");

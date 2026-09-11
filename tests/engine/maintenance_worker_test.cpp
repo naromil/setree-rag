@@ -200,12 +200,18 @@ struct WorkerFixture {
     core::Calibration calib;
     std::optional<FakeLLM> llm;
     std::mutex tree_mutex;
+    // The published reader snapshot the worker republishes after a MUTATING
+    // drain; wired only when `wire_snapshot` is set (the other groups pass
+    // nullptr, so publishing is skipped for them exactly as before).
+    std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
     std::unique_ptr<setr::app::MaintenanceWorker> worker;
 
     // `engage_llm` wires a FakeLLM (the worker's TargetLLM pointer); `epsilon` is
-    // the ε ratio; `max_concurrency` is plumbed into the build's BuildOptions.
+    // the ε ratio; `max_concurrency` is plumbed into the build's BuildOptions;
+    // `wire_snapshot` passes the published-snapshot atomic to the worker.
     WorkerFixture(bool engage_llm, std::vector<std::string> script, float epsilon = 1.0F,
-                  int faithfulness_threshold = 60, std::size_t max_concurrency = 0)
+                  int faithfulness_threshold = 60, std::size_t max_concurrency = 0,
+                  bool wire_snapshot = false)
         : store(db.path), calib(kCal) {
         if (engage_llm) {
             llm.emplace(std::move(script));
@@ -213,7 +219,7 @@ struct WorkerFixture {
         const maintain::TargetLLM *llm_ptr = llm.has_value() ? &*llm : nullptr;
         worker = std::make_unique<setr::app::MaintenanceWorker>(
             tree, embedder, llm_ptr, store, calib, epsilon, faithfulness_threshold, max_concurrency,
-            tree_mutex);
+            tree_mutex, 1.0F, 32, wire_snapshot ? &snapshot : nullptr);
     }
 };
 
@@ -554,10 +560,10 @@ void run_reset_applies_fresh_store() {
     }
     CHECK(threw, "the store must be a fresh empty store after the reset", "reset apply");
     // Hierarchy must also be reset (empty).
-    CHECK(reader.load_hierarchy_state().empty(), "hierarchy must be empty after reset",
-          "reset hierarchy");
-    CHECK(fx.store.load_hierarchy_state().empty(), "worker store hierarchy empty after reset",
-          "reset hierarchy2");
+    CHECK(reader.load_hierarchy_state(fx.tree, store::OracleIdSpace::SavedArena).empty(),
+          "hierarchy must be empty after reset", "reset hierarchy");
+    CHECK(fx.store.load_hierarchy_state(fx.tree, store::OracleIdSpace::SavedArena).empty(),
+          "worker store hierarchy empty after reset", "reset hierarchy2");
 
     // beta/tau are in-memory placeholders and must survive the reset untouched.
     CHECK(fx.calib.beta == 2.5F && fx.calib.tau.has_value() && floats_close(*fx.calib.tau, 0.75F),
@@ -651,6 +657,45 @@ void run_max_concurrency_pass_through() {
           "the serial path must land the scripted drafts on the pinned nodes", "max concurrency");
 }
 
+// -----------------------------------------------------------------------------------
+// (15) The published snapshot is republished only by a MUTATING drain
+// -----------------------------------------------------------------------------------
+
+void run_snapshot_publish_only_on_mutation() {
+    // A no-op drain (empty queue, no pass) must leave the published snapshot
+    // pointer untouched: republishing would deep-copy the whole arena for
+    // nothing, and readers already hold the current tree.
+    WorkerFixture fx(/*engage_llm=*/false, {}, /*epsilon=*/1.0F,
+                     /*faithfulness_threshold=*/60, /*max_concurrency=*/0,
+                     /*wire_snapshot=*/true);
+
+    // A drain that applies an insert MUST publish: readers would otherwise serve
+    // a stale tree forever.
+    const std::shared_ptr<const core::Tree> initial = fx.snapshot.load();
+    CHECK(initial != nullptr, "precondition: the fixture publishes an initial snapshot",
+          "snapshot noop");
+    fx.worker->enqueue_insert("alpha fact");
+    CHECK(fx.worker->drain_once() == 1, "the insert must drain", "snapshot noop");
+    const std::shared_ptr<const core::Tree> after_insert = fx.snapshot.load();
+    CHECK(after_insert != nullptr && !after_insert->empty(),
+          "a mutating drain must publish the mutated tree", "snapshot noop");
+    CHECK(after_insert != initial, "a mutating drain must leave a NEW snapshot behind",
+          "snapshot noop");
+
+    // Nothing queued, nothing requested: the drain changes nothing, so the
+    // published pointer must be identical (no arena copy, no republish).
+    CHECK(fx.worker->drain_once() == 0, "the empty drain must drain nothing", "snapshot noop");
+    CHECK(fx.snapshot.load() == after_insert, "a no-op drain must not republish the snapshot",
+          "snapshot noop");
+
+    // A reset mutates (to the empty tree) and must republish.
+    fx.worker->enqueue_reset(std::nullopt);
+    CHECK(fx.worker->drain_once() == 1, "the reset must drain", "snapshot noop");
+    const std::shared_ptr<const core::Tree> after_reset = fx.snapshot.load();
+    CHECK(after_reset != after_insert && after_reset->empty(),
+          "a reset drain must publish the (empty) reset tree", "snapshot noop");
+}
+
 }  // namespace
 
 // NOLINTNEXTLINE(bugprone-exception-escape) -- test main throws by design
@@ -665,6 +710,7 @@ int main() {
     run_calib_reloaded_after_drain();
     run_failure_isolation();
     run_max_concurrency_pass_through();
+    run_snapshot_publish_only_on_mutation();
     run_reset_applies_fresh_store();
     run_is_idle_transitions();
     run_failed_insert_skips_pass_gate();

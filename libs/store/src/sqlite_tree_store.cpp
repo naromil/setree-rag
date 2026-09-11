@@ -75,9 +75,15 @@ void bind_double(sqlite3_stmt *stmt, int idx, double v, const char *what, sqlite
     }
 }
 
+// bind_text/bind_blob use SQLITE_STATIC, not SQLITE_TRANSIENT: every caller keeps
+// the bound buffer alive until the statement is finalized — the node/hierarchy
+// writers declare their scratch buffers BEFORE the Prepared statements, so the
+// statements finalize first, and node text lives in the caller's tree, which
+// outlives the statement. SQLite therefore copies nothing at bind time (a
+// SQLITE_TRANSIENT bind copies every blob and text a second time).
 void bind_text(sqlite3_stmt *stmt, int idx, const std::string &v, const char *what, sqlite3 *db) {
     const int len = static_cast<int>(v.size());
-    if (sqlite3_bind_text(stmt, idx, v.data(), len, SQLITE_TRANSIENT) != SQLITE_OK) {
+    if (sqlite3_bind_text(stmt, idx, v.data(), len, SQLITE_STATIC) != SQLITE_OK) {
         throw_sqlite(what, db);
     }
 }
@@ -85,7 +91,7 @@ void bind_text(sqlite3_stmt *stmt, int idx, const std::string &v, const char *wh
 void bind_blob(sqlite3_stmt *stmt, int idx, const std::vector<std::byte> &v, const char *what,
                sqlite3 *db) {
     const int len = static_cast<int>(v.size());
-    if (sqlite3_bind_blob(stmt, idx, v.data(), len, SQLITE_TRANSIENT) != SQLITE_OK) {
+    if (sqlite3_bind_blob(stmt, idx, v.data(), len, SQLITE_STATIC) != SQLITE_OK) {
         throw_sqlite(what, db);
     }
 }
@@ -108,6 +114,22 @@ void step_to_done(sqlite3_stmt *stmt, const char *what, sqlite3 *db) {
         throw_sqlite(what, db);
     }
     (void)sqlite3_reset(stmt);
+}
+
+// Best-effort ROLLBACK for the catch blocks of the save transactions. When the
+// failure being handled IS a failed COMMIT, SQLite has usually already ended the
+// transaction, so ROLLBACK would throw "cannot rollback - no transaction is
+// active" — thrown from inside the catch block, that would REPLACE the real
+// error with the rollback's. Swallowing the rollback failure keeps the original
+// exception as the one the caller sees; the atomicity guarantee is unchanged
+// (leaving no transaction open is what matters, and a COMMIT failure already
+// left none).
+void rollback_quiet(sqlite3 *db) noexcept {
+    char *errmsg = nullptr;
+    (void)sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, &errmsg);
+    if (errmsg != nullptr) {
+        sqlite3_free(errmsg);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -135,16 +157,14 @@ void append_f32(std::vector<std::byte> &out, float f) {
 }
 
 void append_floats(std::vector<std::byte> &out, const std::vector<float> &floats) {
+    // Reserve the exact final size up front: a 384-dim embedding blob is 1544
+    // bytes, so growing byte-at-a-time would reallocate ~12 times per blob (twice
+    // per node) on every replace-all save.
+    out.reserve(out.size() + kU64Bytes + floats.size() * kF32Bytes);
     append_u64(out, static_cast<std::uint64_t>(floats.size()));
     for (const float f : floats) {
         append_f32(out, f);
     }
-}
-
-std::vector<std::byte> serialize_floats(const std::vector<float> &floats) {
-    std::vector<std::byte> out;
-    append_floats(out, floats);
-    return out;
 }
 // Little-endian scalar readers. `p` points at the LSB-first bytes.
 std::uint64_t read_u64(const std::byte *p) {
@@ -209,7 +229,11 @@ class BlobReader {
 
     std::vector<float> take_floats() {
         const std::uint64_t count = take_u64();
-        if (count > len_) {
+        // The count must fit the REMAINING bytes (4 per float): the previous
+        // `count > len_` bound accepted 4x the blob's bytes and let a corrupt
+        // blob reserve that much before failing on the first truncated read.
+        // take_u64() has already advanced pos_ past the checked count prefix.
+        if (count > (len_ - pos_) / kF32Bytes) {
             fail("implausible float count");
         }
         std::vector<float> floats;
@@ -242,8 +266,13 @@ class BlobReader {
 // community_assignment: u64 LE count, then count * u32 LE (community ids).
 // knn_adjacency: u64 LE N (vertices), then for each u: u32 LE count, then
 //   count * (u32 LE v, f32 LE w) pairs. Both N and per-vertex lists are sorted
-std::vector<std::byte> serialize_community_assignment(const std::vector<std::size_t> &assignment) {
-    std::vector<std::byte> out;
+// Every serialize_*_into CLEARS `out` and writes the canonical blob into it. The
+// caller owns the buffer so it can be reused across rows (no per-row allocation)
+// and outlive the statement that binds it (SQLITE_STATIC).
+void serialize_community_assignment_into(std::vector<std::byte> &out,
+                                         const std::vector<std::size_t> &assignment) {
+    out.clear();
+    out.reserve(kU64Bytes + assignment.size() * kU32Bytes);
     append_u64(out, static_cast<std::uint64_t>(assignment.size()));
     for (std::size_t c : assignment) {
         if (c > std::numeric_limits<std::uint32_t>::max()) {
@@ -252,12 +281,18 @@ std::vector<std::byte> serialize_community_assignment(const std::vector<std::siz
         assert(c <= std::numeric_limits<std::uint32_t>::max());
         append_u32(out, static_cast<std::uint32_t>(c));
     }
-    return out;
 }
 
-std::vector<std::byte>
-serialize_knn_adjacency(const std::vector<std::vector<std::pair<std::size_t, float>>> &adj) {
-    std::vector<std::byte> out;
+void serialize_knn_adjacency_into(
+    std::vector<std::byte> &out,
+    const std::vector<std::vector<std::pair<std::size_t, float>>> &adj) {
+    out.clear();
+    // Each vertex costs a u32 degree; each neighbor a u32 + an f32.
+    std::size_t neighbor_count = 0;
+    for (const auto &list : adj) {
+        neighbor_count += list.size();
+    }
+    out.reserve(kU64Bytes + adj.size() * kU32Bytes + neighbor_count * (kU32Bytes + kF32Bytes));
     append_u64(out, static_cast<std::uint64_t>(adj.size()));
     for (const auto &neighbors : adj) {
         if (neighbors.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -273,7 +308,6 @@ serialize_knn_adjacency(const std::vector<std::vector<std::pair<std::size_t, flo
             append_f32(out, pr.second);
         }
     }
-    return out;
 }
 
 std::vector<std::size_t> deserialize_community_assignment(const void *data, std::size_t len,
@@ -323,6 +357,17 @@ deserialize_knn_adjacency(const void *data, std::size_t len, const char *what) {
         for (std::uint32_t k = 0; k < cnt; ++k) {
             const std::uint32_t v = r.take_u32();
             const float w = r.take_f32();
+            // A neighbour is a VERTEX INDEX of this level, and every consumer
+            // indexes per-vertex scratch with it (Leiden's kvc_acc, the
+            // community assignment's vertex ids). A blob carrying v >= n would
+            // otherwise be stored and index OUT OF BOUNDS on the first pass
+            // (writes, not just reads) — reject it here, at the boundary.
+            if (static_cast<std::uint64_t>(v) >= n) {
+                throw std::runtime_error(std::string("SqliteTreeStore: corrupt ") + what +
+                                         ": neighbour vertex " + std::to_string(v) +
+                                         " out of range for a graph of " + std::to_string(n) +
+                                         " vertices");
+            }
             neighbors.emplace_back(static_cast<std::size_t>(v), w);
         }
         out.push_back(std::move(neighbors));
@@ -333,13 +378,14 @@ deserialize_knn_adjacency(const void *data, std::size_t len, const char *what) {
 // Node id lists (member_ids / parent_ids): u64 LE count, then count * u64 LE
 // arena node ids. Bounds-checked on read with the same plausibility guards as
 // the other blobs.
-std::vector<std::byte> serialize_node_ids(const std::vector<setr::core::NodeId> &ids) {
-    std::vector<std::byte> out;
+void serialize_node_ids_into(std::vector<std::byte> &out,
+                             const std::vector<setr::core::NodeId> &ids) {
+    out.clear();
+    out.reserve(kU64Bytes + ids.size() * kU64Bytes);
     append_u64(out, static_cast<std::uint64_t>(ids.size()));
     for (const setr::core::NodeId id : ids) {
         append_u64(out, static_cast<std::uint64_t>(id));
     }
-    return out;
 }
 
 std::vector<setr::core::NodeId> deserialize_node_ids(const void *data, std::size_t len,
@@ -364,13 +410,18 @@ std::vector<setr::core::NodeId> deserialize_node_ids(const void *data, std::size
 
 // Member centroids: u64 LE count of embeddings, then per embedding the standard
 // own_embedding blob format (u64 LE float count + f32 LE values).
-std::vector<std::byte> serialize_member_centroids(const std::vector<setr::core::Embedding> &cents) {
-    std::vector<std::byte> out;
+void serialize_member_centroids_into(std::vector<std::byte> &out,
+                                     const std::vector<setr::core::Embedding> &cents) {
+    out.clear();
+    std::size_t values = 0;
+    for (const setr::core::Embedding &e : cents) {
+        values += e.values.size();
+    }
+    out.reserve(kU64Bytes + cents.size() * kU64Bytes + values * kF32Bytes);
     append_u64(out, static_cast<std::uint64_t>(cents.size()));
     for (const setr::core::Embedding &e : cents) {
         append_floats(out, e.values);
     }
-    return out;
 }
 
 std::vector<setr::core::Embedding> deserialize_member_centroids(const void *data, std::size_t len,
@@ -393,7 +444,47 @@ std::vector<setr::core::Embedding> deserialize_member_centroids(const void *data
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// On-disk-id -> arena-id translation (ONE definition, shared by load_tree and
+// load_hierarchy_state).
+//
+// save_tree/save_tree_with_hierarchy persist the ARENA ids of the nodes
+// reachable from the root, so after an incremental rebuild the stored ids have
+// gaps (superseded internals stay unreferenced in the append-only arena). The
+// loader rebuilds a dense arena and hands out 0..N-1 in the order it reads the
+// rows (SELECT ... ORDER BY id), so the k-th stored id becomes arena id k.
+// Every id-bearing table must be translated through the same map: the edges and
+// the root row on load, and the hierarchy_state oracle ids (member_ids /
+// parent_ids) whose consumer compares them against the live arena's node ids
+// (libs/maintain/src/incremental_rebuild.cpp).
+std::unordered_map<NodeId, NodeId> dense_remap(const std::vector<NodeId> &stored_ids_ascending) {
+    std::unordered_map<NodeId, NodeId> remap;
+    remap.reserve(stored_ids_ascending.size());
+    for (std::size_t i = 0; i < stored_ids_ascending.size(); ++i) {
+        remap.emplace(stored_ids_ascending[i], static_cast<NodeId>(i));
+    }
+    return remap;
+}
+
+// The stored node ids in the order load_tree adds them (ascending stored id).
+std::vector<NodeId> stored_node_ids(sqlite3 *db) {
+    Prepared st(db, "SELECT id FROM nodes ORDER BY id", "select node ids");
+    std::vector<NodeId> ids;
+    while (true) {
+        const int rc = sqlite3_step(st.get());
+        if (rc == SQLITE_DONE) {
+            break;
+        }
+        if (rc != SQLITE_ROW) {
+            throw_sqlite("select node ids", db);
+        }
+        ids.push_back(static_cast<NodeId>(sqlite3_column_int64(st.get(), 0)));
+    }
+    return ids;
+}
+
 }  // namespace
+
 // ---------------------------------------------------------------------------
 // SqliteTreeStore
 // ---------------------------------------------------------------------------
@@ -495,74 +586,86 @@ void SqliteTreeStore::create_schema() {
 
 void SqliteTreeStore::save_tree(const Tree &tree) {
     // Atomic replacement: BEGIN IMMEDIATE + DELETE nodes/edges/root, then
-    // re-insert reachable nodes. This mirrors save_tree_with_hierarchy's
-    // transactional pattern (BEGIN IMMEDIATE for consistency) but intentionally
-    // leaves hierarchy_state untouched — it is stale after a plain save_tree.
-    // Callers that need atomic tree+hierarchy persistence must use
-    // save_tree_with_hierarchy, which replaces nodes/edges/root AND
-    // hierarchy_state in a single transaction. All DELETEs are unconditional —
-    // create_schema ensures the tables exist (no sqlite_master probe needed).
-    // save_tree does not touch hierarchy_state.
+    // re-insert reachable nodes (write_tree_rows — the ONE node/edge/root
+    // writer, shared with save_tree_with_hierarchy). This mirrors
+    // save_tree_with_hierarchy's transactional pattern (BEGIN IMMEDIATE for
+    // consistency) but intentionally leaves hierarchy_state untouched — it is
+    // stale after a plain save_tree. Callers that need atomic tree+hierarchy
+    // persistence must use save_tree_with_hierarchy, which replaces
+    // nodes/edges/root AND hierarchy_state in a single transaction. All DELETEs
+    // are unconditional — create_schema ensures the tables exist (no
+    // sqlite_master probe needed). save_tree does not touch hierarchy_state.
     exec("BEGIN IMMEDIATE", "begin save_tree transaction");
     try {
         exec("DELETE FROM nodes", "clear nodes");
         exec("DELETE FROM edges", "clear edges");
         exec("DELETE FROM root", "clear root");
-
-        // An empty tree persists an empty set (no nodes/edges/root rows). The DFS
-        // below cannot run on an empty arena because there is no root to visit.
-        // DFS-from-root is deliberate: it enumerates only nodes reachable from
-        // root(), so a corrupt tree with orphaned nodes never persists them.
-        if (!tree.empty()) {
-            std::vector<NodeId> ids = collect_all_ids(tree);
-            const char *insert_node =
-                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
-                "own_embedding) "
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-            const char *insert_edge =
-                "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
-            const char *insert_root = "INSERT INTO root(node_id) VALUES(?1)";
-
-            Prepared st_node(db_, insert_node, "insert node");
-            Prepared st_edge(db_, insert_edge, "insert edge");
-            Prepared st_root(db_, insert_root, "insert root");
-
-            for (const NodeId id : ids) {
-                const Node &n = tree.node(id);
-                const std::vector<std::byte> fidelity = serialize_floats(n.fidelity);
-                const std::vector<std::byte> own = serialize_floats(n.own_embedding.values);
-
-                bind_int64(st_node.get(), 1, static_cast<std::int64_t>(id), "bind node id", db_);
-                bind_text(st_node.get(), 2, n.text, "bind node text", db_);
-                bind_int64(st_node.get(), 3, n.is_leaf ? 1 : 0, "bind node leaf", db_);
-                bind_blob(st_node.get(), 4, fidelity, "bind node fidelity", db_);
-                bind_double(st_node.get(), 5, static_cast<double>(n.loss), "bind node loss", db_);
-                bind_int64(st_node.get(), 6, static_cast<std::int64_t>(n.subtree_depth),
-                           "bind node subtree_depth", db_);
-                bind_blob(st_node.get(), 7, own, "bind node own_embedding", db_);
-                step_to_done(st_node.get(), "insert node", db_);
-
-                const std::vector<NodeId> child_ids = tree.children(id);
-                for (std::size_t order = 0; order < child_ids.size(); ++order) {
-                    bind_int64(st_edge.get(), 1, static_cast<std::int64_t>(id), "bind edge parent",
-                               db_);
-                    bind_int64(st_edge.get(), 2, static_cast<std::int64_t>(child_ids[order]),
-                               "bind edge child", db_);
-                    bind_int64(st_edge.get(), 3, static_cast<std::int64_t>(order),
-                               "bind edge order", db_);
-                    step_to_done(st_edge.get(), "insert edge", db_);
-                }
-            }
-
-            bind_int64(st_root.get(), 1, static_cast<std::int64_t>(tree.root()), "bind root", db_);
-            step_to_done(st_root.get(), "insert root", db_);
-        }
-
+        write_tree_rows(tree);
         exec("COMMIT", "commit save_tree transaction");
     } catch (...) {
-        exec("ROLLBACK", "rollback save_tree transaction");
+        rollback_quiet(db_);
         throw;
     }
+}
+
+void SqliteTreeStore::write_tree_rows(const Tree &tree) {
+    // An empty tree persists an empty set (no nodes/edges/root rows). The DFS
+    // below cannot run on an empty arena because there is no root to visit.
+    // DFS-from-root is deliberate: it enumerates only nodes reachable from
+    // root(), so a corrupt tree with orphaned nodes never persists them.
+    if (tree.empty()) {
+        return;
+    }
+
+    std::vector<NodeId> ids = collect_all_ids(tree);
+    const char *insert_node =
+        "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, own_embedding) "
+        "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+    const char *insert_edge =
+        "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
+    const char *insert_root = "INSERT INTO root(node_id) VALUES(?1)";
+
+    // The blob buffers are declared BEFORE the Prepared statements (so the
+    // statements finalize first, while the buffers are still alive — the
+    // SQLITE_STATIC lifetime contract) and live for the WHOLE loop (cleared and
+    // refilled per node) so the node loop allocates no blob buffer per row.
+    // `n.text` likewise outlives the statement (the tree is the caller's).
+    std::vector<std::byte> fidelity;
+    std::vector<std::byte> own;
+
+    Prepared st_node(db_, insert_node, "insert node");
+    Prepared st_edge(db_, insert_edge, "insert edge");
+    Prepared st_root(db_, insert_root, "insert root");
+
+    for (const NodeId id : ids) {
+        const Node &n = tree.node(id);
+        fidelity.clear();
+        own.clear();
+        append_floats(fidelity, n.fidelity);
+        append_floats(own, n.own_embedding.values);
+
+        bind_int64(st_node.get(), 1, static_cast<std::int64_t>(id), "bind node id", db_);
+        bind_text(st_node.get(), 2, n.text, "bind node text", db_);
+        bind_int64(st_node.get(), 3, n.is_leaf ? 1 : 0, "bind node leaf", db_);
+        bind_blob(st_node.get(), 4, fidelity, "bind node fidelity", db_);
+        bind_double(st_node.get(), 5, static_cast<double>(n.loss), "bind node loss", db_);
+        bind_int64(st_node.get(), 6, static_cast<std::int64_t>(n.subtree_depth),
+                   "bind node subtree_depth", db_);
+        bind_blob(st_node.get(), 7, own, "bind node own_embedding", db_);
+        step_to_done(st_node.get(), "insert node", db_);
+
+        const std::vector<NodeId> child_ids = tree.children(id);
+        for (std::size_t order = 0; order < child_ids.size(); ++order) {
+            bind_int64(st_edge.get(), 1, static_cast<std::int64_t>(id), "bind edge parent", db_);
+            bind_int64(st_edge.get(), 2, static_cast<std::int64_t>(child_ids[order]),
+                       "bind edge child", db_);
+            bind_int64(st_edge.get(), 3, static_cast<std::int64_t>(order), "bind edge order", db_);
+            step_to_done(st_edge.get(), "insert edge", db_);
+        }
+    }
+
+    bind_int64(st_root.get(), 1, static_cast<std::int64_t>(tree.root()), "bind root", db_);
+    step_to_done(st_root.get(), "insert root", db_);
 }
 
 Tree SqliteTreeStore::load_tree() const {
@@ -642,11 +745,22 @@ Tree SqliteTreeStore::load_tree() const {
     }
 
     Tree tree;
-    std::unordered_map<NodeId, NodeId> remap;
-    remap.reserve(rows.size());
+    std::vector<NodeId> stored_ids;
+    stored_ids.reserve(rows.size());
+    for (const NodeRow &row : rows) {
+        stored_ids.push_back(row.stored_id);
+    }
+    // The ONE on-disk -> arena translation (shared with load_hierarchy_state):
+    // the rows are read in ascending stored-id order, so the k-th stored id lands
+    // on arena id k.
+    const std::unordered_map<NodeId, NodeId> remap = dense_remap(stored_ids);
     for (NodeRow &row : rows) {
         const NodeId new_id = tree.add_node(std::move(row.node));
-        remap.emplace(row.stored_id, new_id);
+        // The remap and the arena's id assignment must agree; if the load order
+        // ever changes, this catches the divergence in Debug instead of silently
+        // translating the oracle ids wrong.
+        assert(new_id == remap.at(row.stored_id));
+        (void)new_id;
     }
 
     // Translate a stored id through the remap; an edge/root referencing a node
@@ -689,6 +803,14 @@ Tree SqliteTreeStore::load_tree() const {
             remapped(static_cast<NodeId>(sqlite3_column_int64(st_root.get(), 0)), "root row"));
     } else if (rc != SQLITE_DONE) {
         throw_sqlite("select root", db_);
+    } else {
+        // rc == SQLITE_DONE: no root row. `total` was checked non-zero above, so
+        // the store is corrupt — returning here would hand back a tree with the
+        // arena's default root id 0 (a leaf after any rebuild), which the
+        // inspector and retrieve would then report as a plausible one-node tree
+        // instead of failing loudly (a dangling edge id already throws).
+        throw std::runtime_error("SqliteTreeStore: corrupt root row: store holds " +
+                                 std::to_string(total) + " node(s) but no root row");
     }
 
     return tree;
@@ -698,44 +820,55 @@ void SqliteTreeStore::save_hierarchy_state(const setr::core::HierarchyState &sta
     exec("BEGIN IMMEDIATE", "begin save_hierarchy_state transaction");
     try {
         exec("DELETE FROM hierarchy_state", "clear hierarchy_state");
-        if (!state.levels.empty()) {
-            const char *insert =
-                "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height, "
-                "member_ids, member_centroids, parent_ids, leiden_assignment) "
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
-            Prepared st(db_, insert, "insert hierarchy_state");
-            for (std::size_t lvl = 0; lvl < state.levels.size(); ++lvl) {
-                const auto &per = state.levels[lvl];
-                const std::vector<std::byte> ca =
-                    serialize_community_assignment(per.community_assignment);
-                const std::vector<std::byte> knn = serialize_knn_adjacency(per.knn_adjacency);
-                const std::vector<std::byte> member_ids = serialize_node_ids(per.member_ids);
-                const std::vector<std::byte> centroids =
-                    serialize_member_centroids(per.member_centroids);
-                const std::vector<std::byte> parent_ids = serialize_node_ids(per.parent_ids);
-                const std::vector<std::byte> leiden =
-                    serialize_community_assignment(per.leiden_assignment);
-                bind_int64(st.get(), 1, static_cast<std::int64_t>(lvl), "bind hierarchy level",
-                           db_);
-                bind_blob(st.get(), 2, ca, "bind community_assignment", db_);
-                bind_blob(st.get(), 3, knn, "bind knn_adjacency", db_);
-                bind_int64(st.get(), 4, static_cast<std::int64_t>(per.height),
-                           "bind hierarchy height", db_);
-                bind_blob(st.get(), 5, member_ids, "bind member_ids", db_);
-                bind_blob(st.get(), 6, centroids, "bind member_centroids", db_);
-                bind_blob(st.get(), 7, parent_ids, "bind parent_ids", db_);
-                bind_blob(st.get(), 8, leiden, "bind leiden_assignment", db_);
-                step_to_done(st.get(), "insert hierarchy_state", db_);
-            }
-        }
+        write_hierarchy_rows(state);
         exec("COMMIT", "commit save_hierarchy_state transaction");
     } catch (...) {
-        exec("ROLLBACK", "rollback save_hierarchy_state transaction");
+        rollback_quiet(db_);
         throw;
     }
 }
 
-setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
+void SqliteTreeStore::write_hierarchy_rows(const setr::core::HierarchyState &state) {
+    if (state.levels.empty()) {
+        return;
+    }
+    const char *insert =
+        "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height, "
+        "member_ids, member_centroids, parent_ids, leiden_assignment) "
+        "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+    // Buffers BEFORE the statement (the SQLITE_STATIC lifetime contract) and
+    // reused across levels, so a save allocates no blob buffer per level.
+    std::vector<std::byte> ca;
+    std::vector<std::byte> knn;
+    std::vector<std::byte> member_ids;
+    std::vector<std::byte> centroids;
+    std::vector<std::byte> parent_ids;
+    std::vector<std::byte> leiden;
+
+    Prepared st(db_, insert, "insert hierarchy_state");
+    for (std::size_t lvl = 0; lvl < state.levels.size(); ++lvl) {
+        const auto &per = state.levels[lvl];
+        serialize_community_assignment_into(ca, per.community_assignment);
+        serialize_knn_adjacency_into(knn, per.knn_adjacency);
+        serialize_node_ids_into(member_ids, per.member_ids);
+        serialize_member_centroids_into(centroids, per.member_centroids);
+        serialize_node_ids_into(parent_ids, per.parent_ids);
+        serialize_community_assignment_into(leiden, per.leiden_assignment);
+        bind_int64(st.get(), 1, static_cast<std::int64_t>(lvl), "bind hierarchy level", db_);
+        bind_blob(st.get(), 2, ca, "bind community_assignment", db_);
+        bind_blob(st.get(), 3, knn, "bind knn_adjacency", db_);
+        bind_int64(st.get(), 4, static_cast<std::int64_t>(per.height), "bind hierarchy height",
+                   db_);
+        bind_blob(st.get(), 5, member_ids, "bind member_ids", db_);
+        bind_blob(st.get(), 6, centroids, "bind member_centroids", db_);
+        bind_blob(st.get(), 7, parent_ids, "bind parent_ids", db_);
+        bind_blob(st.get(), 8, leiden, "bind leiden_assignment", db_);
+        step_to_done(st.get(), "insert hierarchy_state", db_);
+    }
+}
+
+setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state(const setr::core::Tree &arena,
+                                                                 OracleIdSpace space) const {
     setr::core::HierarchyState out;
     // If the table does not exist (legacy DB) return empty rather than throwing.
     // Check via sqlite_master to avoid parsing error messages.
@@ -759,9 +892,11 @@ setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
     // oracle columns (member_ids, member_centroids, parent_ids,
     // leiden_assignment) may be absent from a table created by an older build.
     // Probe PRAGMA table_info and ALTER in the missing columns (all nullable
-    // BLOB). A read-only store cannot ALTER; the NULL/empty member_ids check
-    // below then treats the legacy rows as absent (returns an empty state).
-    {
+    // BLOB). A read-only store cannot ALTER, so it reports the legacy oracle as
+    // absent instead — inside the same guarded block as the SELECT below, whose
+    // catch also treats a missing table as "no oracle". Migration is the ONE
+    // write a load performs, and it only ever runs on a writable connection.
+    try {
         static constexpr const char *kNewColumns[] = {"member_ids", "member_centroids",
                                                       "parent_ids", "leiden_assignment"};
         Prepared st_info(db_, "PRAGMA table_info(hierarchy_state)", "probe hierarchy_state schema");
@@ -783,9 +918,9 @@ setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
             if (std::find(present.begin(), present.end(), column) == present.end()) {
                 if (read_only_) {
                     // Legacy table on a read-only store: ALTER is impossible and
-                    // the new-format SELECT below would fail — treat the legacy
-                    // oracle as absent (an empty state; the next writable pass
-                    // migrates and rewrites the table).
+                    // the new-format SELECT below would fail — report the legacy
+                    // oracle as absent (the next writable pass migrates and
+                    // rewrites the table).
                     return out;
                 }
                 exec(("ALTER TABLE hierarchy_state ADD COLUMN " + std::string(column) + " BLOB")
@@ -793,12 +928,72 @@ setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
                      "migrate hierarchy_state schema");
             }
         }
-    }
-    try {
+
         const char *select =
             "SELECT level, community_assignment, knn_adjacency, height, member_ids, "
             "member_centroids, parent_ids, leiden_assignment FROM hierarchy_state ORDER BY level";
         Prepared st(db_, select, "select hierarchy_state");
+        // The oracle's member_ids/parent_ids are the node ids of the arena the
+        // last save wrote. Two id spaces exist, and the CALLER states which one
+        // `arena` is in (see OracleIdSpace). The claim is checked against the
+        // arena ONCE, at the first row that actually carries node ids — an empty
+        // or absent oracle hands out nothing, so its space claim cannot mislead
+        // anyone (and a fresh store paired with a hand-built arena must keep
+        // working), while any oracle that IS returned has had its shape checked
+        // first. The check is a COUNT/RANGE predicate, not a proof that `arena`
+        // is this store's tree: a same-size different arena passes `LoadedTree`
+        // and a larger one passes `SavedArena`. See the OracleIdSpace header
+        // comment for what that leaves to the caller and why it is safe in-repo.
+        const std::vector<NodeId> stored = stored_node_ids(db_);
+        const std::unordered_map<NodeId, NodeId> remap = dense_remap(stored);
+        bool space_verified = false;
+        const auto verify_space_claim = [&space_verified, &stored, &arena, space]() {
+            if (space_verified) {
+                return;
+            }
+            space_verified = true;
+            if (space == OracleIdSpace::LoadedTree) {
+                // load_tree rebuilds a dense arena holding exactly one node per row.
+                if (stored.size() != arena.size()) {
+                    throw std::runtime_error(
+                        "SqliteTreeStore: load_hierarchy_state: OracleIdSpace::LoadedTree requires "
+                        "a load_tree arena (" +
+                        std::to_string(stored.size()) + " stored row(s) vs arena size " +
+                        std::to_string(arena.size()) +
+                        "); use OracleIdSpace::SavedArena for the arena a save wrote");
+                }
+                return;
+            }
+            // The identity translation can only address `arena` if every stored
+            // id is inside it (an append-only arena keeps earlier ids valid, so a
+            // larger arena than the store's snapshot is a legal — not a stale —
+            // state; only an id past the end is a contradiction).
+            for (const NodeId id : stored) {
+                if (id >= arena.size()) {
+                    throw std::runtime_error(
+                        "SqliteTreeStore: load_hierarchy_state: OracleIdSpace::SavedArena but "
+                        "stored node id " +
+                        std::to_string(id) + " is outside the arena (size " +
+                        std::to_string(arena.size()) +
+                        "); this arena was renumbered by load_tree — use "
+                        "OracleIdSpace::LoadedTree");
+                }
+            }
+        };
+        // `false` = an id the store does not hold (a stale oracle saved apart
+        // from its arena): the record is unusable, not corrupt.
+        const auto translate_ids = [&remap, space](std::vector<NodeId> &ids) {
+            for (NodeId &id : ids) {
+                const auto it = remap.find(id);
+                if (it == remap.end()) {
+                    return false;
+                }
+                if (space == OracleIdSpace::LoadedTree) {
+                    id = it->second;  // identity for SavedArena
+                }
+            }
+            return true;
+        };
         std::vector<setr::core::PerLevelHierarchyState> levels;
         while (true) {
             const int rc = sqlite3_step(st.get());
@@ -835,9 +1030,14 @@ setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
             // Legacy-row sentinel: any row without the new-format member_ids
             // (NULL or empty — pre-migration rows, or an old DB on a read-only
             // store where ALTER was skipped) means the oracle predates the
-            // per-level incremental format. Return an EMPTY HierarchyState: the
+            // per-level incremental format. Report the oracle as ABSENT: the
             // next pass full-rebuilds and rewrites the table in the new format.
             if (member_ids_data == nullptr || member_ids_len == 0) {
+                std::fprintf(stderr,
+                             "SqliteTreeStore: hierarchy_state holds a pre-incremental-format row "
+                             "(level %lld, no member_ids) — treating the oracle as absent; the "
+                             "next maintenance pass full-rebuilds it\n",
+                             static_cast<long long>(lvl));
                 return setr::core::HierarchyState{};
             }
             setr::core::PerLevelHierarchyState per;
@@ -853,6 +1053,21 @@ setr::core::HierarchyState SqliteTreeStore::load_hierarchy_state() const {
                 deserialize_node_ids(parent_ids_data, parent_ids_len, "parent_ids blob");
             per.leiden_assignment =
                 deserialize_community_assignment(leiden_data, leiden_len, "leiden_assignment blob");
+            // This row carries node ids, so the caller's space claim is about to
+            // matter: check it against `arena` before translating anything.
+            verify_space_claim();
+            // A record whose ids do not all name a node the store holds (an
+            // oracle saved apart from its arena) is unusable: report the whole
+            // oracle as ABSENT and say so, exactly like the legacy sentinel
+            // above — never return a partially translated record.
+            if (!translate_ids(per.member_ids) || !translate_ids(per.parent_ids)) {
+                std::fprintf(stderr,
+                             "SqliteTreeStore: hierarchy_state level %lld references node ids the "
+                             "store does not hold — treating the oracle as absent; the next "
+                             "maintenance pass full-rebuilds it\n",
+                             static_cast<long long>(lvl));
+                return setr::core::HierarchyState{};
+            }
             levels.push_back(std::move(per));
         }
         out.levels = std::move(levels);
@@ -874,78 +1089,11 @@ void SqliteTreeStore::save_tree_with_hierarchy(const setr::core::Tree &tree,
         exec("DELETE FROM edges", "clear edges");
         exec("DELETE FROM root", "clear root");
         exec("DELETE FROM hierarchy_state", "clear hierarchy_state");
-        if (!tree.empty()) {
-            std::vector<NodeId> ids = collect_all_ids(tree);
-            const char *insert_node =
-                "INSERT INTO nodes(id, text, is_leaf, fidelity, loss, subtree_depth, "
-                "own_embedding) "
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-            const char *insert_edge =
-                "INSERT INTO edges(parent_id, child_id, child_order) VALUES(?1, ?2, ?3)";
-            const char *insert_root = "INSERT INTO root(node_id) VALUES(?1)";
-            Prepared st_node(db_, insert_node, "insert node");
-            Prepared st_edge(db_, insert_edge, "insert edge");
-            Prepared st_root(db_, insert_root, "insert root");
-            for (const NodeId id : ids) {
-                const Node &n = tree.node(id);
-                const std::vector<std::byte> fidelity = serialize_floats(n.fidelity);
-                const std::vector<std::byte> own = serialize_floats(n.own_embedding.values);
-                bind_int64(st_node.get(), 1, static_cast<std::int64_t>(id), "bind node id", db_);
-                bind_text(st_node.get(), 2, n.text, "bind node text", db_);
-                bind_int64(st_node.get(), 3, n.is_leaf ? 1 : 0, "bind node leaf", db_);
-                bind_blob(st_node.get(), 4, fidelity, "bind node fidelity", db_);
-                bind_double(st_node.get(), 5, static_cast<double>(n.loss), "bind node loss", db_);
-                bind_int64(st_node.get(), 6, static_cast<std::int64_t>(n.subtree_depth),
-                           "bind node subtree_depth", db_);
-                bind_blob(st_node.get(), 7, own, "bind node own_embedding", db_);
-                step_to_done(st_node.get(), "insert node", db_);
-                const std::vector<NodeId> child_ids = tree.children(id);
-                for (std::size_t order = 0; order < child_ids.size(); ++order) {
-                    bind_int64(st_edge.get(), 1, static_cast<std::int64_t>(id), "bind edge parent",
-                               db_);
-                    bind_int64(st_edge.get(), 2, static_cast<std::int64_t>(child_ids[order]),
-                               "bind edge child", db_);
-                    bind_int64(st_edge.get(), 3, static_cast<std::int64_t>(order),
-                               "bind edge order", db_);
-                    step_to_done(st_edge.get(), "insert edge", db_);
-                }
-            }
-            bind_int64(st_root.get(), 1, static_cast<std::int64_t>(tree.root()), "bind root", db_);
-            step_to_done(st_root.get(), "insert root", db_);
-        }
-        if (!state.levels.empty()) {
-            const char *insert_h =
-                "INSERT INTO hierarchy_state(level, community_assignment, knn_adjacency, height, "
-                "member_ids, member_centroids, parent_ids, leiden_assignment) "
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
-            Prepared st_h(db_, insert_h, "insert hierarchy_state");
-            for (std::size_t lvl = 0; lvl < state.levels.size(); ++lvl) {
-                const auto &per = state.levels[lvl];
-                const std::vector<std::byte> ca =
-                    serialize_community_assignment(per.community_assignment);
-                const std::vector<std::byte> knn = serialize_knn_adjacency(per.knn_adjacency);
-                const std::vector<std::byte> member_ids = serialize_node_ids(per.member_ids);
-                const std::vector<std::byte> centroids =
-                    serialize_member_centroids(per.member_centroids);
-                const std::vector<std::byte> parent_ids = serialize_node_ids(per.parent_ids);
-                const std::vector<std::byte> leiden =
-                    serialize_community_assignment(per.leiden_assignment);
-                bind_int64(st_h.get(), 1, static_cast<std::int64_t>(lvl), "bind hierarchy level",
-                           db_);
-                bind_blob(st_h.get(), 2, ca, "bind community_assignment", db_);
-                bind_blob(st_h.get(), 3, knn, "bind knn_adjacency", db_);
-                bind_int64(st_h.get(), 4, static_cast<std::int64_t>(per.height),
-                           "bind hierarchy height", db_);
-                bind_blob(st_h.get(), 5, member_ids, "bind member_ids", db_);
-                bind_blob(st_h.get(), 6, centroids, "bind member_centroids", db_);
-                bind_blob(st_h.get(), 7, parent_ids, "bind parent_ids", db_);
-                bind_blob(st_h.get(), 8, leiden, "bind leiden_assignment", db_);
-                step_to_done(st_h.get(), "insert hierarchy_state", db_);
-            }
-        }
+        write_tree_rows(tree);
+        write_hierarchy_rows(state);
         exec("COMMIT", "commit save_tree_with_hierarchy transaction");
     } catch (...) {
-        exec("ROLLBACK", "rollback save_tree_with_hierarchy transaction");
+        rollback_quiet(db_);
         throw;
     }
 }

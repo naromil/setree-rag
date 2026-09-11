@@ -10,8 +10,12 @@ file(MAKE_DIRECTORY "${SETR_EMBED_CONFIG_DIR}")
 
 # Absolute asset directory for all-MiniLM-L6-v2 (vocab.txt vendored here;
 # model.onnx fetched to the same dir by scripts/fetch_all_minilm_l6_v2.sh).
+# A CACHE variable so -DSETR_ALL_MINILM_ASSET_DIR=<dir> at configure time is
+# honored instead of being overwritten (the runtime env var of the same name is
+# the third resolution layer in src/onnx_embedder.cpp).
 set(SETR_ALL_MINILM_ASSET_DIR
-    "${CMAKE_CURRENT_SOURCE_DIR}/assets/all-minilm-l6-v2")
+    "${CMAKE_CURRENT_SOURCE_DIR}/assets/all-minilm-l6-v2"
+    CACHE STRING "Directory holding the all-MiniLM-L6-v2 assets (vocab.txt + model.onnx)")
 
 configure_file(
     cmake/embed_config.h.in

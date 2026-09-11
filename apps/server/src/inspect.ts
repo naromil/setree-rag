@@ -472,65 +472,108 @@ function jsonFloat(v: number): string {
     return formatJsonFloat(v);
 }
 
-function isFloatBox(value: { float: number } | { [key: string]: JsonValue }): value is {
-    float: number;
-} {
+// A float box is a one-key object holding a number — shared by the JSON
+// writer (which renders it) and the host unboxer (which unwraps it). The
+// `"float" in value` check is not redundant with the `typeof` below: it is
+// what narrows `object` so the field can be read at all in this predicate.
+function isFloatBox(value: unknown): value is { float: number } {
+    if (typeof value !== "object" || value === null) {
+        return false;
+    }
+    const keys = Object.keys(value);
     return (
-        Object.keys(value).length === 1 &&
-        Object.keys(value)[0] === "float" &&
+        keys.length === 1 &&
+        keys[0] === "float" &&
+        "float" in value &&
         typeof value.float === "number"
     );
 }
 
-function writeJsonValue(value: JsonValue, level: number): string {
+// Emits one JSON value as a chunk stream, byte-identical to the recursive
+// string writer it replaces: 2-space indent, object keys sorted at every
+// level, floats through jsonFloat. Chunking matters because the full-vector
+// dump of a large store is tens of megabytes — the CLI writes the chunks
+// straight out instead of building (and copying) one string.
+function* jsonChunks(value: JsonValue, level: number): Generator<string> {
     if (value === null) {
-        return "null";
+        yield "null";
+        return;
     }
     if (typeof value === "string") {
-        return JSON.stringify(value);
+        yield JSON.stringify(value);
+        return;
     }
     if (typeof value === "number") {
-        return String(value);
+        yield String(value);
+        return;
     }
     if (Array.isArray(value)) {
         if (value.length === 0) {
-            return "[]";
+            yield "[]";
+            return;
         }
         const inner = "  ".repeat(level + 1);
         const outer = "  ".repeat(level);
-        return (
-            "[\n" +
-            value.map((item) => inner + writeJsonValue(item, level + 1)).join(",\n") +
-            "\n" +
-            outer +
-            "]"
-        );
+        yield "[\n";
+        for (let i = 0; i < value.length; i++) {
+            if (i > 0) yield ",\n";
+            yield inner;
+            yield* jsonChunks(value[i]!, level + 1);
+        }
+        yield "\n" + outer + "]";
+        return;
     }
     if (isFloatBox(value)) {
-        return jsonFloat(value.float);
+        yield jsonFloat(value.float);
+        return;
     }
     const keys = Object.keys(value).sort();
     if (keys.length === 0) {
-        return "{}";
+        yield "{}";
+        return;
     }
     const inner = "  ".repeat(level + 1);
     const outer = "  ".repeat(level);
-    return (
-        "{\n" +
-        keys
-            .map(
-                (key) =>
-                    `${inner}${JSON.stringify(key)}: ${writeJsonValue(value[key]!, level + 1)}`,
-            )
-            .join(",\n") +
-        "\n" +
-        outer +
-        "}"
-    );
+    yield "{\n";
+    for (let i = 0; i < keys.length; i++) {
+        if (i > 0) yield ",\n";
+        const key = keys[i]!;
+        yield inner + JSON.stringify(key) + ": ";
+        yield* jsonChunks(value[key]!, level + 1);
+    }
+    yield "\n" + outer + "}";
 }
 
-function nodeJsonBase(info: NodeInfo): { [key: string]: JsonValue } {
-    return {
+// Unboxes the float boxes and array elements of a node projection into plain
+// JSON data for the host routes (JSON.stringify's shortest round-trip). The
+// boxed values are already shortest-round-trip doubles, so unboxing can never
+// change a value — it only drops the CLI's ".0" rendering.
+function unboxFloats(value: JsonValue): unknown {
+    if (Array.isArray(value)) {
+        return value.map((item) => unboxFloats(item));
+    }
+    if (isFloatBox(value)) {
+        return value.float;
+    }
+    if (typeof value === "object" && value !== null) {
+        const out: Record<string, unknown> = {};
+        for (const key of Object.keys(value)) {
+            out[key] = unboxFloats(value[key]!);
+        }
+        return out;
+    }
+    return value;
+}
+
+// The ONE node-field projection behind every JSON node shape: the CLI dump
+// (formatJson) and the host node routes (nodeToJson) both come from here, so a
+// new NodeInfo field is added once. `detail` adds the per-node vector fields
+// only the single-node shapes carry (child_ids / fidelity / embedding_head).
+function nodeJsonShape(
+    info: NodeInfo,
+    opts: { detail: boolean; fullVectors: boolean },
+): { [key: string]: JsonValue } {
+    const node: { [key: string]: JsonValue } = {
         id: info.id,
         parent: info.parent,
         depth: info.depth,
@@ -543,45 +586,38 @@ function nodeJsonBase(info: NodeInfo): { [key: string]: JsonValue } {
         text: sanitizeUtf8(Buffer.from(info.text, "utf8")).toString("utf8"),
         embedding_dim: info.embeddingDim,
     };
-}
-// Direct node object for the host routes: the same fields formatJson's node
-// branch renders (the same core seam the CLI prints), built straight from
-// NodeInfo instead of a format-then-parse round-trip. Floats here are already
-// shortest-round-trip doubles, so parsing the rendered text could never
-// change a value. Keys are sorted because writeJsonValue sorts object keys;
-// that keeps the re-serialized route bytes identical.
-export function nodeToJson(info: NodeInfo, fullVectors: boolean): Record<string, unknown> {
-    const node: Record<string, unknown> = {
-        id: info.id,
-        parent: info.parent,
-        depth: info.depth,
-        type: info.isLeaf ? "leaf" : "internal",
-        loss: info.loss,
-        fidelity_norm: info.fidelityNorm,
-        faithfulness: info.faithfulness,
-        subtree_depth: info.subtreeDepth,
-        arity: info.arity,
-        text: sanitizeUtf8(Buffer.from(info.text, "utf8")).toString("utf8"),
-        embedding_dim: info.embeddingDim,
-        child_ids: [...info.childIds],
-        fidelity: [...info.fidelity],
-        embedding_head: [...info.embeddingHead],
-    };
-    if (fullVectors) {
-        node["own_embedding"] = [...info.embedding];
+    if (opts.detail) {
+        node["child_ids"] = [...info.childIds];
+        node["fidelity"] = info.fidelity.map(flt);
+        node["embedding_head"] = info.embeddingHead.map(flt);
+    } else if (opts.fullVectors) {
+        node["fidelity"] = info.fidelity.map(flt);
     }
+    if (opts.fullVectors) {
+        node["own_embedding"] = info.embedding.map(flt);
+    }
+    return node;
+}
+
+// Direct node object for the host routes: the same fields the CLI's node
+// branch renders, unboxed and key-sorted so the re-serialized route bytes are
+// unchanged (the documented ".0"-less row/node route rendering).
+export function nodeToJson(info: NodeInfo, fullVectors: boolean): Record<string, unknown> {
+    const shape = nodeJsonShape(info, { detail: true, fullVectors });
     const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(node).sort()) {
-        sorted[key] = node[key];
+    for (const key of Object.keys(shape).sort()) {
+        sorted[key] = unboxFloats(shape[key]!);
     }
     return sorted;
 }
 
-export function formatJson(
+// The JSON dump as a chunk stream — the CLI entry writes these straight to
+// stdout (see index.ts), so the document never exists as one string.
+export function* formatJsonChunks(
     ins: Inspection,
     fullVectors: boolean,
     nodeOnly: number | undefined,
-): string {
+): Generator<string> {
     const meta: { [key: string]: JsonValue } = {
         node_count: ins.nodeCount,
         leaf_count: ins.leafCount,
@@ -597,26 +633,21 @@ export function formatJson(
         if (found === undefined) {
             throw new Error(`unknown node id ${nodeOnly}`);
         }
-        const node = nodeJsonBase(found);
-        node["child_ids"] = found.childIds;
-        node["fidelity"] = found.fidelity.map(flt);
-        node["embedding_head"] = found.embeddingHead.map(flt);
-        if (fullVectors) {
-            node["own_embedding"] = found.embedding.map(flt);
-        }
-        output = { meta, node };
+        output = { meta, node: nodeJsonShape(found, { detail: true, fullVectors }) };
     } else {
         output = {
             meta,
-            nodes: ins.nodes.map((info) => {
-                const node = nodeJsonBase(info);
-                if (fullVectors) {
-                    node["fidelity"] = info.fidelity.map(flt);
-                    node["own_embedding"] = info.embedding.map(flt);
-                }
-                return node;
-            }),
+            nodes: ins.nodes.map((info) => nodeJsonShape(info, { detail: false, fullVectors })),
         };
     }
-    return writeJsonValue(output, 0) + "\n";
+    yield* jsonChunks(output, 0);
+    yield "\n";
+}
+
+export function formatJson(
+    ins: Inspection,
+    fullVectors: boolean,
+    nodeOnly: number | undefined,
+): string {
+    return [...formatJsonChunks(ins, fullVectors, nodeOnly)].join("");
 }

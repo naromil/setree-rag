@@ -92,8 +92,11 @@ class MaintenanceWorker {
     float resolution_;
     std::size_t k_neighbors_;
     // The published read-only tree snapshot the tool handlers serve lock-free:
-    // an atomic shared_ptr, republished by the worker at the end of every drain.
-    // null when no reader wiring exists (tests) — publishing is skipped then.
+    // an atomic shared_ptr, republished by the worker at the end of a drain that
+    // MUTATED the tree (an insert/build/reset, or a pass that rebuilt levels or
+    // re-summarized nodes) — a drain that changed nothing leaves the previous
+    // snapshot in place, which is still the current tree. null when no reader
+    // wiring exists (tests) — publishing is skipped then.
     std::atomic<std::shared_ptr<const core::Tree>> *snapshot_;
     // Lock-free MPSC mutation queue (single consumer = the worker thread).
     std::atomic<MutationNode *> head_{nullptr};

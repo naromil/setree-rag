@@ -10,7 +10,7 @@ set_target_properties(setr_core_test PROPERTIES OUTPUT_NAME "setr-core-test")
 
 setr_configure_target(setr_core_test)
 
-add_test(NAME setr_core_test COMMAND setr_core_test)
+setr_add_test(setr_core_test)
 
 # Embed tests (slice 3): WordPiece tokenizer golden tests + gated OnnxEmbedder smoke.
 add_subdirectory(embed)

@@ -83,3 +83,17 @@ The chat no longer spawns a `setr-mcp-server` child. The C++ server binary is de
 ## Amendment 2026-09-10 — `--chat` against a default-MCP app
 
 The app's default role is now the stdio MCP server and the one-shot inspector moved behind the `inspect` positional (ADR-0026, amended 2026-09-10). The 2026-09-08 amendment's "flag-free runs (and an explicit `--truncate 60`) are the one-shot inspector" therefore no longer holds: a flag-free run is the MCP server, and the formatting flags (`--node`/`--flat`/`--json`/`--full-vectors`/`--top-loss`/`--top-fidelity`/`--top-faithfulness`/`--truncate`) are inspect-only — without the positional they are a usage error (`option <flag> requires inspect mode`). `--chat` keeps its opt-in semantics and its exclusivity with the formatting flags, and is now also exclusive with the `inspect` positional and with the `mcp` role. Everything else here (config resolution, the REPL, guardrails, the in-process engine) is unchanged.
+
+## Clarification 2026-09-10 — path map (ADR-0026 merge)
+
+The `Source:` line and Decision 2's resolution chain name the pre-merge app. Current locations:
+
+| Named in the text above | Actual current path |
+| --- | --- |
+| `apps/inspect/src/chat/{config,guardrails,agent,chat_cli}.ts` | `apps/server/src/chat/{config,guardrails,agent}.ts` + `apps/server/src/chat_cli.ts` |
+| `apps/inspect/src/chat/mcp_client.ts` | **deleted** — the chat drives the in-process engine through the `ChatClient` seam (`EngineClient` in `apps/server/src/mcp/engine.ts`) |
+| `SETR_INSPECT_CONFIG` | `SETR_SERVER_CONFIG` |
+| default `apps/inspect/chat.config.json` | `apps/server/chat.config.json` |
+| `mcp.command`/`mcp.args`/`mcp.init_timeout_s` | retired — the `mcp` object now carries the engine option fields (`model`/`vocab`/`llm_base_url`/`llm_model`/`llm_timeout_s`/`beta`/`tau`/`default_budget`/`max_concurrency`/`context_window`) |
+
+The chat *contract* is unchanged: opt-in `--chat [path]`, one tool-using agent loop, a manual tool runner, memory-only history with `reset` as the escape hatch, and the config's strict unknown-key rejection.

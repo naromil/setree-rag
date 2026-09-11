@@ -131,6 +131,33 @@ describe("role dispatch via the real entry", () => {
         }
     }, 20_000);
 
+    test("a host bind failure is a one-line setr-server error, not a raw stack trace", async () => {
+        const dir = mkdtempSync(join(tmpdir(), "setr-server-roles-bind-"));
+        // Hold the port so the host role must fail to bind deterministically.
+        const blocker = Bun.serve({
+            hostname: "127.0.0.1",
+            port: 0,
+            fetch: () => new Response(""),
+        });
+        try {
+            const db = writeStore(dir);
+            const { code, stdout, stderr } = await runCli(
+                ["--db", db, "host", "--port", String(blocker.port), "--no-open"],
+                "",
+            );
+            expect(code).toBe(1);
+            expect(stdout).toBe("");
+            expect(stderr).toContain(`setr-server: cannot bind 127.0.0.1:${blocker.port}`);
+            expect(stderr).toContain("try --port 0");
+            // fail() renders one line; a leaked throw would print a stack.
+            expect(stderr).not.toContain("at startHostServer");
+            expect(stderr.trimEnd().split("\n").length).toBe(1);
+        } finally {
+            blocker.stop(true);
+            rmSync(dir, { recursive: true, force: true });
+        }
+    }, 20_000);
+
     test("a formatting flag without inspect mode fails with the inspect hint", async () => {
         const dir = mkdtempSync(join(tmpdir(), "setr-server-roles-guard-"));
         try {

@@ -41,7 +41,9 @@ This is the Selective Expansion Tree (SETree) — a C++20 CMake project.
 
 ### Build & verify
 
-CMake >= 3.20, C++20 (extensions OFF), ccache auto-detected. `setr_configure_target` applies `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` to every target, plus `-fsanitize=address,undefined` in Debug or `-O3 -march=native` in Release. ENABLE_SANITIZERS defaults ON in Debug — never benchmark against a Debug build.
+CMake >= 3.20, C++20 (extensions OFF), ccache auto-detected. `setr_configure_target` applies `-Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion` to every target, plus `-fsanitize=address,undefined` in Debug or `-O3` in Release. ENABLE_SANITIZERS defaults ON in Debug — never benchmark against a Debug build. Root CMakeLists defaults `CMAKE_BUILD_TYPE` to `Debug` when unset (single-config generators only), so a bare `cmake -S . -B build` still gets the sanitizers instead of a config-less build; `SETR_NATIVE_ARCH` (default ON) gates `-march=native` in Release — turn it OFF (`-DSETR_NATIVE_ARCH=OFF`) for a `libsetr-engine.so` that must run on an older CPU than the build host, at some cost to benchmark parity.
+
+Third-party discovery lives in `cmake/setr_deps.cmake` (libcurl >= 7.84, nlohmann_json, Threads as guarded GLOBAL imported targets): add `include(${CMAKE_SOURCE_DIR}/cmake/setr_deps.cmake)` instead of repeating `pkg_check_modules`. It is included by libs/maintain, apps/server/native, tests/engine and tests/embed only — never by libs/core, which must stay dependency-free. `Threads::Threads` is promoted to an IMPORTED_GLOBAL target there, so a sibling directory inherits it rather than calling `find_package(Threads)` again.
 
 ```bash
 ./scripts/fetch_all_minilm_l6_v2.sh   # ~90MB embedding model, NOT committed; idempotent
@@ -82,11 +84,13 @@ Some findings are deliberate:
 
 ### Tests
 
-19 ctest targets total: 18 registered in tests/ + setr_benchmark_smoke from apps/benchmark.
+20 ctest targets total: 19 registered in tests/ + setr_benchmark_smoke from apps/benchmark.
 
-- Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (SKIP_RETURN_CODE 77): setr_embed_onnx_smoke and the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
+- Model-gated tests SKIP with exit 77 when the all-MiniLM asset is absent (`SKIP_RETURN_CODE 77`): the three ONNX-dependent targets `setr_embed_onnx_smoke`, `setr_embed_concurrency_test` and `setr_engine_api_test`, plus the benchmark smoke. Run `./scripts/fetch_all_minilm_l6_v2.sh` first. `model.onnx` is gitignored (never committed); `vocab.txt` IS committed.
 - LLM tests need NO API key: the OpenAiCompatibleLlm test exercises the real libcurl+JSON wire path against an in-process TCP mock server (loopback only, no external network).
+- `setr_engine_api_test` (tests/engine/engine_api_test.cpp) is the C-ABI suite: it drives `setr_engine_{create,call,destroy,free}` the way bun:ffi does (the one boundary `bun test` cannot reach — EngineClient never dlopens the lib). It pins the create/call error shapes, the empty-tree retrieve vs `budget 0` isError, the LLM-gate isError, and destroy idempotence. Only the checks that boot the engine run in every configuration (`run_asset_path_precedence` + `run_error_shapes_without_asset`); everything after the asset probe — the handle lifecycle, the embedder-materialized-at-create check AND the mojibake/UTF-8 round trip — needs `model.onnx` and skip-exits 77 without it. So in a model-less run the engine-side UTF-8 defence (`error_handler_t::replace`, the mojibake payload path) is **not exercised at all** — fetch the asset before trusting a green asset-less ctest run as coverage of it.
 - Single test: `ctest --test-dir build -R <name>` (e.g. `-R setr_embed_onnx_smoke`).
+- **Per-test timeout: every target has one, via `setr_add_test`** (root CMakeLists, beside `setr_configure_target`). The helper is STRICTLY one argument: `setr_add_test(<target>)` does `add_test(NAME <target> COMMAND <target>)` + `set_tests_properties(<target> PROPERTIES TIMEOUT ${SETR_TEST_TIMEOUT})`, with `SETR_TEST_TIMEOUT 300` — so all 20 ctest targets are bounded and a deadlocked suite (the in-process TCP mock LLM server, the maintenance-worker drain loop) fails instead of hanging the run. It must be called from the registering directory: `set_tests_properties` is directory-scoped, so a root-level sweep is impossible (it errors on unknown test names). A target whose command is NOT its own name (today: only `setr_benchmark_smoke`, a `bash -c` script) registers its command DIRECTLY with `add_test` and takes only the TIMEOUT value from the root — never route such a command through a function argument, because CMake function `${ARGN}` is a LIST and re-splits the script on `;`, so `bash -c` receives only the first fragment and the test silently degrades to a 0.00 s no-op that "passes" (`apps/benchmark/CMakeLists.txt`). Targets needing extra properties add them alongside with an explicit `set_tests_properties` (the asset-gated ones set `SKIP_RETURN_CODE 77` that way).
 
 ### Env & config
 

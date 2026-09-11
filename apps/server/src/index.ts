@@ -7,10 +7,11 @@
 
 import { parseArgs, usageText, type Options } from "./cli.ts";
 import { checkStoreFile, makeBuildInspection } from "./boot.ts";
+import { writeJsonChunks } from "./stdout.ts";
 import {
     formatDump,
     formatFlat,
-    formatJson,
+    formatJsonChunks,
     formatNodeText,
     formatTop,
     formatWarnings,
@@ -46,7 +47,14 @@ async function main(): Promise<void> {
         return;
     }
     if (opts.host) {
-        serveHost(opts);
+        // serveHost binds the port immediately and throws on failure (address
+        // in use, privileged port); report it like every other role instead of
+        // letting the throw escape main() as a raw stack trace.
+        try {
+            serveHost(opts);
+        } catch (e) {
+            fail(e instanceof Error ? e.message : String(e), false);
+        }
         return;
     }
     // The chat REPL is explicit opt-in (--chat); a bare --chat resolves
@@ -86,7 +94,7 @@ async function runInspector(opts: Options): Promise<void> {
             const tree = loadTree(db);
             const inspection = loadInspection(tree, opts.nodeId, probe.rootRowPresent);
             if (opts.json) {
-                process.stdout.write(formatJson(inspection, opts.fullVectors, opts.nodeId));
+                await writeJsonChunks(formatJsonChunks(inspection, opts.fullVectors, opts.nodeId));
             } else if (opts.nodeId !== undefined) {
                 process.stdout.write(formatNodeText(inspection, opts.nodeId));
                 process.stdout.write(formatWarnings(inspection));
@@ -176,10 +184,12 @@ function serveHost(opts: Options): void {
     const chatPath = resolveChatConfigPath(opts); // undefined only when nothing set AND default file absent
     let chat: ChatHostDeps;
     try {
+        // The RESOLVED path is the session's save target: a --chat/SETR_SERVER_CONFIG
+        // file is the one the settings form and the REPL keep editing.
         chat =
             chatPath !== undefined
-                ? createChatHost(loadChatConfig(chatPath), engineCli)
-                : createUnconfiguredChatHost(engineCli);
+                ? createChatHost(loadChatConfig(chatPath), engineCli, chatPath)
+                : createUnconfiguredChatHost(engineCli, chatPath);
     } catch (e) {
         fail(e instanceof Error ? e.message : String(e), false);
     }

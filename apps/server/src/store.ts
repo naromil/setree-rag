@@ -11,24 +11,41 @@ import { Database } from "bun:sqlite";
 export const kEmptyStoreMessage =
     "SqliteTreeStore::load_tree: store holds no nodes (empty or never saved)";
 
-export type ProbeStatus = "ok" | "not-sqlite" | "missing-table";
+export type ProbeStatus = "ok" | "not-sqlite" | "missing-table" | "cannot-open";
 
 export interface ProbeResult {
     status: ProbeStatus;
     missingTable: string;
     rootRowPresent: boolean;
+    /** The sqlite detail behind a "cannot-open" failure (empty otherwise). */
+    detail: string;
 }
 
 // Pre-flight probe mirroring probe_readonly_db: open read-only, require the
 // nodes/edges/root tables, report whether the root table holds a row.
+// A file that cannot be OPENED (permissions, a locked db) is distinguished
+// from one that opens but is not a SQLite database — the two need different
+// diagnostics.
 export function probeReadonlyDb(path: string): ProbeResult {
     let db: Database;
     try {
         db = new Database(path, { readonly: true });
-    } catch {
-        return { status: "not-sqlite", missingTable: "", rootRowPresent: false };
+    } catch (e) {
+        return {
+            status: "cannot-open",
+            missingTable: "",
+            rootRowPresent: false,
+            detail: e instanceof Error ? e.message : String(e),
+        };
     }
     try {
+        // A bad header only fails once a statement runs, so probe with one:
+        // "file is not a database" is the not-a-SQLite signal.
+        try {
+            db.query("PRAGMA schema_version").get();
+        } catch {
+            return { status: "not-sqlite", missingTable: "", rootRowPresent: false, detail: "" };
+        }
         for (const table of ["nodes", "edges", "root"]) {
             let row: unknown;
             try {
@@ -36,22 +53,33 @@ export function probeReadonlyDb(path: string): ProbeResult {
                     .query("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
                     .get(table);
             } catch {
-                return { status: "not-sqlite", missingTable: "", rootRowPresent: false };
+                return {
+                    status: "not-sqlite",
+                    missingTable: "",
+                    rootRowPresent: false,
+                    detail: "",
+                };
             }
             if (row === null || row === undefined) {
-                return { status: "missing-table", missingTable: table, rootRowPresent: false };
+                return {
+                    status: "missing-table",
+                    missingTable: table,
+                    rootRowPresent: false,
+                    detail: "",
+                };
             }
         }
         let rootRow: unknown;
         try {
             rootRow = db.query("SELECT node_id FROM root LIMIT 1").get();
         } catch {
-            return { status: "not-sqlite", missingTable: "", rootRowPresent: false };
+            return { status: "not-sqlite", missingTable: "", rootRowPresent: false, detail: "" };
         }
         return {
             status: "ok",
             missingTable: "",
             rootRowPresent: rootRow !== null && rootRow !== undefined,
+            detail: "",
         };
     } finally {
         db.close();

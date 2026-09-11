@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -108,9 +109,9 @@ Graph graph_from_adjacency(const std::vector<std::vector<std::pair<std::size_t, 
 
 // A level record is usable as the incremental oracle iff it carries the full
 // per-level format: member_ids, aligned community_assignment and
-// leiden_assignment, non-empty parent_ids, and (for levels >= 1) aligned
-// member_centroids. Level 0's member_centroids are deliberately empty (derived
-// from the tree), so the size check is skipped there.
+// leiden_assignment, non-empty parent_ids, an adjacency with one row per member,
+// and (for levels >= 1) aligned member_centroids. Level 0's member_centroids are
+// deliberately empty (derived from the tree), so the size check is skipped there.
 bool valid_record(const PerLevelHierarchyState &per, std::size_t level) {
     if (per.member_ids.empty()) {
         return false;
@@ -122,6 +123,12 @@ bool valid_record(const PerLevelHierarchyState &per, std::size_t level) {
         return false;
     }
     if (per.parent_ids.empty()) {
+        return false;
+    }
+    // A short/absent adjacency would make patch_knn_graph fall back to a full
+    // recompute (and the persisted record is unusable as a patch base): treat the
+    // whole record as unusable so the level is rebuilt cleanly.
+    if (per.knn_adjacency.size() != per.member_ids.size()) {
         return false;
     }
     if (level != 0 && per.member_centroids.size() != per.member_ids.size()) {
@@ -373,6 +380,14 @@ MaterializedLevel materialize_level(Tree &tree, const std::vector<NodeId> &membe
 // Flipping the flag to true restores the full original Decision 6 candidate
 // set (former parents + fast-path competing by argmax faithfulness, tie ->
 // lowest NodeId). Remove the flag when the full mechanism is re-enabled.
+//
+// CONSEQUENCE OF LEAVING IT FALSE (deliberate, pending user sign-off): a rebuild-
+// created parent whose children are (nearly) the same as a former parent's —
+// the common incremental case — always takes the Empty path, so it costs a fresh
+// LLM round-trip plus an embedding in the faithfulness pass and is counted in
+// `empty_nodes`, even when the former parent's summary would have passed the
+// gate. Re-enabling changes real behavior (reuse != fresh summarization), hence
+// the flag rather than a silent flip.
 constexpr bool kFormerParentReuseEnabled = false;  // TEMPORARY
 
 // Faithfulness-gated reuse for every new internal node (ADR-0023 Decision 6).
@@ -562,6 +577,13 @@ Graph patch_knn_graph(const Graph &old_graph, const std::vector<Embedding> &old_
     if (old_pos_of_new.size() != n) {
         // Contract violation: old_pos_of_new must map one entry per new vertex;
         // fallback to a full recompute to preserve bit-identical correctness.
+        return knn_graph(new_centroids, k_neighbors);
+    }
+    if (old_graph.adj.size() != old_centroids.size()) {
+        // A short/absent old adjacency (a partial or legacy oracle record) cannot
+        // be patched: every clean vertex whose old row is missing would silently
+        // contribute NO edges, breaking the bit-identical-to-knn_graph guarantee.
+        // Fall back to the full recompute, exactly like the position-map guard.
         return knn_graph(new_centroids, k_neighbors);
     }
     // Complete graph path: k >= n-1 is O(n²) anyway, delegate to knn_graph for
@@ -869,38 +891,42 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
         return result;
     }
 
-    // Snapshot old internal candidates for reuse gate (before structural mutation).
-    // Also builds old_parent_of (child id -> parent id, from reachable internals'
-    // child_ids) for the ADR-0023 Decision 6 restricted candidate set.
-    std::vector<NodeId> old_internals;
+    // Former-parent reuse snapshot (ADR-0023 Decision 6) — consumed ONLY by the
+    // flag-gated former-parent candidate set in run_reuse_gate (the identical-
+    // children fast-path reads the live tree instead). With
+    // kFormerParentReuseEnabled == false (the shipped configuration) the whole
+    // snapshot is compiled out: nothing reads these maps, and materializing them
+    // would copy every internal node's summary string and d_emb-dim embedding
+    // (three hash maps of the whole internal arena) on every dirty pass.
+    // Flipping the flag restores it.
     std::unordered_map<NodeId, std::string> old_text;
     std::unordered_map<NodeId, Embedding> old_emb;
     std::unordered_map<NodeId, NodeId> old_parent_of;
-    try {
-        for (NodeId id : setr::core::collect_all_ids(tree)) {
-            const Node &n = tree.node(id);
-            if (!n.is_leaf) {
-                old_internals.push_back(id);
-                old_text[id] = n.text;
-                old_emb[id] = n.own_embedding;
-                for (const NodeId cid : n.child_ids) {
-                    old_parent_of[cid] = id;
+    if constexpr (kFormerParentReuseEnabled) {
+        try {
+            for (NodeId id : setr::core::collect_all_ids(tree)) {
+                const Node &n = tree.node(id);
+                if (!n.is_leaf) {
+                    old_text[id] = n.text;
+                    old_emb[id] = n.own_embedding;
+                    for (const NodeId cid : n.child_ids) {
+                        old_parent_of[cid] = id;
+                    }
                 }
             }
+        } catch (const std::out_of_range &) {
+            // Corrupt arena (an out-of-range id reached through child_ids): the
+            // snapshot is unavailable, so degrade to no reuse candidates — the
+            // structural rebuild repairs the tree. ONLY this documented
+            // corruption is swallowed; bad_alloc, logic_error and any future
+            // failure propagate.
+            std::fprintf(stderr, "incremental_rebuild: former-parent snapshot unavailable "
+                                 "(out-of-range arena id); rebuilding with no reuse candidates\n");
+            old_text.clear();
+            old_emb.clear();
+            old_parent_of.clear();
         }
-    } catch (...) {
-        // snapshot failure: treat as no reuse candidates (corrupt tree will be rebuilt)
-        // Intentionally swallowed: fidelity pass will still throw on true corruption;
-        // incremental path degrades to all-Empty rebuild when snapshot unavailable.
-        old_internals.clear();
-        old_text.clear();
-        old_emb.clear();
-        old_parent_of.clear();
     }
-    // De-duplicate and sort for deterministic tie break
-    std::sort(old_internals.begin(), old_internals.end());
-    old_internals.erase(std::unique(old_internals.begin(), old_internals.end()),
-                        old_internals.end());
 
     // Compute leaf centroids
     std::vector<Embedding> leaf_centroids;
@@ -1020,6 +1046,12 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
         // c. Early clean stop: level > 0 with no affected member — the member set
         // and every centroid are unchanged, so this level and everything above it
         // are unchanged (deterministic clustering): copy the old records and stop.
+        // NOT REACHABLE for insert-driven passes today: a dirty level 0 always
+        // materializes at least one fresh arena id into level 1 (the piece holding
+        // the new leaf is re-created, or the leaf is carried as a singleton), and
+        // each level above carries that fresh id upward, so `affected` is never
+        // empty above level 0. Kept for future mutation kinds (e.g. deletion or
+        // persisted-centroid churn) where an upper level can go clean.
         if (level > 0 && old != nullptr &&
             std::none_of(affected.begin(), affected.end(), [](bool b) { return b; })) {
             for (std::size_t i = level; i < hierarchy.levels.size(); ++i) {
@@ -1080,15 +1112,15 @@ IncrementalRebuildResult incremental_rebuild(Tree &tree, setr::core::HierarchySt
 
         // g. Degenerate guards, mirroring cluster_hierarchy's all-leaf loop
         // EXACTLY: no progress (community count did not decrease) OR the level
-        // cap. The height+16 belt-and-suspenders cap keeps the recorded height
-        // load-bearing (a carried singleton cannot drive the loop beyond the
-        // members' max depth by more than kMaxLevels without the no-progress
-        // guard firing first). A final root over ALL current members (leaf
+        // cap. The cap is the single fixed kMaxLevels (16) on the CLUSTERING LEVEL
+        // index: it fires at level kMaxLevels - 1 regardless of the members'
+        // subtree_depth, so it is the only bound that can ever decide (an
+        // additional `level > height + kMaxLevels` arm could never be reached
+        // first, and was removed). A final root over ALL current members (leaf
         // members wrapped iff the set mixes leaves and internals) is created,
         // made the arena root, and recorded as the final root level.
         const bool no_progress = community_count >= members.size();
-        const bool cap_reached = (level + 1 == kMaxLevels) ||
-                                 (level > static_cast<std::size_t>(per.height) + kMaxLevels);
+        const bool cap_reached = level + 1 == kMaxLevels;
         if (no_progress || cap_reached) {
             std::vector<NodeId> root_children = members;
             std::vector<Embedding> root_child_centroids = centroids;

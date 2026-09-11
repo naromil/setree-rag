@@ -25,6 +25,11 @@ export function checkStoreFile(dbPath: string): ProbeResult {
         throw new Error(`no such file: ${dbPath}`);
     }
     const probe = probeReadonlyDb(dbPath);
+    if (probe.status === "cannot-open") {
+        // The file exists but sqlite could not open it (permissions, a locked
+        // database, a missing parent directory) — not a format problem.
+        throw new Error(`cannot open ${dbPath} read-only: ${probe.detail}`);
+    }
     if (probe.status === "not-sqlite") {
         throw new Error(`not a SQLite database: ${dbPath}`);
     }

@@ -30,10 +30,17 @@ setr_configure_target(setr_benchmark)
 # poisons future smokes (mirrors the benchmark corpus fetch atomic rename).
 # When the model asset is absent the app exits 77 → SKIP_RETURN_CODE 77
 # (mirrors tests/embed/onnx_smoke wiring), so asset-less CI stays green;
-# TIMEOUT 300 guards the embed + build phases on slow machines.
+# TIMEOUT is taken from SETR_TEST_TIMEOUT (the single definition in the root
+# CMakeLists) and guards the embed + build phases on slow machines.
+#
+# Registered DIRECTLY, not through setr_add_test: the command is a `bash -c`
+# script, and routing it through a function argument would re-split the
+# semicolon-separated script on `;` (ARGN is a list), silently reducing the test
+# to a no-op. Only the TIMEOUT value is shared.
 add_test(
     NAME setr_benchmark_smoke
     COMMAND bash -c
             "tmp=$(mktemp -d \"${CMAKE_CURRENT_BINARY_DIR}/smoke-out.XXXXXX\"); trap 'rm -rf \"$tmp\"' EXIT; \"$1\" --smoke --generate 300 --out \"$tmp\""
             bash "$<TARGET_FILE:setr_benchmark>")
-set_tests_properties(setr_benchmark_smoke PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+set_tests_properties(setr_benchmark_smoke PROPERTIES TIMEOUT ${SETR_TEST_TIMEOUT}
+                                                SKIP_RETURN_CODE 77)

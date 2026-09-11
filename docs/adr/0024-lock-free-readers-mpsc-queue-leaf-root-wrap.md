@@ -1,5 +1,9 @@
 # ADR-0024: Lock-Free Readers, Lock-Free MPSC Mutation Queue, Leaf-Root Wrap, and Worker-Side Reset Archive
 
+**Status:** Accepted
+**Date:** 2026-09-01
+**Source:** The e2e real-case round through the merged server — `setr_stats`/`setr_retrieve` stalling behind the worker's drain
+
 The maintenance worker is the sole writer of the in-memory `core::Tree`; previously every tool handler (readers included) took the same `tree_mutex` the worker holds for its ENTIRE drain (mutations + LLM maintenance pass), so `setr_retrieve`/`setr_stats` could block for minutes behind a pass. We replace the reader-side locking with a published const-tree snapshot served lock-free, replace the worker's mutex+deque queue with a lock-free MPSC queue, replace insert's leaf-root refusal with an automatic wrap, and move reset's db-dependent guards + archive copy into the worker.
 
 ## Context
@@ -55,3 +59,16 @@ The shared archive guard helpers (`validate_archive_destination`, `archive_curre
 - ADR-0021/0023 — sole-writer worker, drain protocol, wrapper citizen, depths-at-creation (the leaf-root wrap reuses the same conventions). This ADR supersedes ADR-0021's "Reset archive placement" app-wiring paragraph (the archive now runs in the worker, not the handler).
 - ADR-0007 — apps are wiring points; the snapshot and archive helpers live app-side.
 - `apps/mcp-server/maintenance_worker.{hpp,cpp}`, `apps/mcp-server/mcp_server_tools.{hpp,cpp}`, `apps/mcp-server/main.cpp`, `libs/maintain/src/insert_leaf.cpp`.
+
+## Amendment 2026-09-10 — path map (ADR-0026 merge)
+
+The app-side files this ADR names moved with the merge:
+
+| Cited path | Current path |
+| --- | --- |
+| `apps/mcp-server/maintenance_worker.{hpp,cpp}` | `apps/server/native/maintenance_worker.{hpp,cpp}` |
+| `apps/mcp-server/mcp_server_tools.{hpp,cpp}` | `apps/server/native/engine_ops.{hpp,cpp}` (the same seven handlers as free functions) |
+| `apps/mcp-server/main.cpp` | `apps/server/native/engine_api.cpp` (snapshot ownership + the worker wiring) |
+| `apps/mcp-server/archive_helpers.hpp` | `apps/server/native/archive_helpers.hpp` |
+
+The decisions are unaffected: the published `std::atomic<std::shared_ptr<const Tree>>` snapshot, the lock-free MPSC queue with `std::atomic::wait` wakeups, the leaf-root wrap in `insert_leaf`, and the worker-side reset archive all ship as recorded. `libs/maintain/src/insert_leaf.cpp` is untouched by the merge.

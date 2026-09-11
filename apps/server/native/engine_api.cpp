@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -39,16 +40,93 @@ std::string env_or_empty(const char *name) {
     return (value == nullptr) ? std::string() : std::string(value);
 }
 
+// The never-malloc'd, always-valid JSON fallback for an allocation failure. The
+// FFI boundary must never hand the host a null pointer, and setr_engine_free
+// ignores this one (it does not come from malloc). It is the same shape as
+// internal_error().
+//
+// The buffer lives in READ-ONLY storage on purpose: it is shared by every call
+// and every thread, so a host that wrote through the returned pointer would
+// corrupt every later fallback document (and race concurrent calls). Read-only
+// storage turns that mistake into an immediate fault instead of silent
+// corruption, and the cast below only removes const for the C ABI's benefit.
+char *oom_fallback() {
+    static const char kFallback[] = "{\"ok\":false,\"kind\":\"internal\"}";
+    return const_cast<char *>(kFallback);
+}
+
 // All result strings cross the FFI boundary malloc'd; setr_engine_free releases
-// them. dup_string never returns null for the (bounded) engine results.
+// them. An allocation failure returns the static fallback above, never null.
 char *dup_string(const std::string &s) {
     char *p = static_cast<char *>(std::malloc(s.size() + 1));
     if (p == nullptr) {
-        return nullptr;
+        return oom_fallback();
     }
     std::memcpy(p, s.data(), s.size());
     p[s.size()] = '\0';
     return p;
+}
+
+// Shapes one result document into the malloc'd string the host reads. Never
+// returns null and never throws: an allocation failure while BUILDING the
+// document (the json object, its dump, or the copy) falls back to the static
+// internal-error document, so a bad_alloc inside these noexcept entry points
+// cannot terminate the process (or escape the extern-C boundary).
+//
+// UTF-8 POLICY — this is the ONE place every engine result is serialized, and it
+// must never fail on the PAYLOAD. Tool results carry arbitrary knowledge-base
+// text (node summaries and assertions) and that text is only as valid as its
+// source: a mojibake byte in one node made every retrieve and stats whose cover
+// touched it fail as an opaque `{"ok":false,"kind":"internal"}` (nlohmann's
+// strict dump raises type_error.316 on invalid UTF-8 — the C ABI was the only
+// layer that cared, and it turned a successful query into a server fault).
+// error_handler_t::replace substitutes U+FFFD for each invalid sequence, which
+// is the only representable answer on a JSON text wire; for VALID UTF-8 it never
+// engages, so well-formed payloads stay byte-identical (pinned by the engine API
+// test).
+char *result_string(const json &doc) noexcept {
+    try {
+        return dup_string(
+            doc.dump(-1, ' ', /*ensure_ascii=*/false, json::error_handler_t::replace));
+    } catch (...) {
+        return oom_fallback();
+    }
+}
+
+// The internal-error shape for a caught exception: same KIND as the opaque
+// internal error (the TS layer maps that kind to -32603 regardless), plus the
+// cause in the optional `text` field the contract already allows — so an
+// unexpected failure is diagnosable from the client instead of silent.
+json internal_error_with(const std::string &what) {
+    return json{{"ok", false}, {"kind", "internal"}, {"text", what}};
+}
+
+// The live-handle registry behind setr_engine_destroy's idempotence: destroy
+// deletes the handle, so a second call with the same pointer would be a
+// double-free — an unknown pointer is a no-op instead. Only create/destroy touch
+// the registry; no engine op holds the lock. (A pointer the allocator later
+// recycles for a NEW handle is live again by address — destroying a stale
+// pointer after that is a host bug the registry cannot see.)
+std::mutex &handle_registry_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_set<void *> &handle_registry() {
+    static std::unordered_set<void *> handles;
+    return handles;
+}
+
+void register_live_handle(void *handle) {
+    std::lock_guard<std::mutex> lock(handle_registry_mutex());
+    handle_registry().insert(handle);
+}
+
+// True when `handle` was live and is now unregistered (the caller owns the
+// delete); false when it is unknown (already destroyed) — the no-op case.
+bool unregister_live_handle(void *handle) {
+    std::lock_guard<std::mutex> lock(handle_registry_mutex());
+    return handle_registry().erase(handle) > 0;
 }
 
 json internal_error() {
@@ -91,6 +169,15 @@ struct EngineHandle {
     std::mutex mutation_mutex;
     std::atomic<std::shared_ptr<const core::Tree>> tree_snapshot{
         std::make_shared<const core::Tree>()};
+    // The id space of the tree `op_trigger_maintain`'s SYNCHRONOUS fallback will
+    // hand to the maintenance pass. `tree` is loaded with load_tree below, so it
+    // starts as a LoadedTree (its ids are the loader's dense renumbering of the
+    // stored rows); the pass persists the arena, after which the two spaces
+    // coincide as SavedArena (the op updates this in place), and a setr_switch
+    // adopts a freshly load_tree'd source tree again. Only the synchronous seam
+    // reads it: production always runs maintenance through the worker, which
+    // owns its oracle in memory.
+    store::OracleIdSpace tree_id_space{store::OracleIdSpace::LoadedTree};
     std::unique_ptr<app::MaintenanceWorker> worker;
 
     EngineHandle(app::CliOptions o, app::ServerConfig c, std::vector<std::string> &warnings)
@@ -98,6 +185,15 @@ struct EngineHandle {
           tree_store(opts.db_path),  // throws runtime_error if unopenable
           embedder(resolve_model_path(opts), resolve_vocab_path(opts)),  // throws if absent
           calib(cfg.beta, cfg.tau) {
+        // Warm the embedder HERE, at engine create, so the query path never pays
+        // a one-time cost inside its latency budget (ADR-0005 §5: the retrieve
+        // path is bounded by the 1000 ms hard cap, and the embedder is the only
+        // part of it that can be slow for a reason unrelated to the prompt).
+        // Constructing the ONNX session already happens at create (the member
+        // init list above); this additionally pays the deferred first-Run work —
+        // the intra-op thread pool, the CPU arena, first-touch of the weights.
+        // The cost lands in boot, where it is expected.
+        embedder.warm_up();
         // The Target LLM is OPTIONAL: built only when llm_base_url is non-empty.
         // The API key is env-first (SETR_LLM_API_KEY); the passed override wins.
         // The transport timeout defaults to kDefaultLlmTimeoutS unless
@@ -303,12 +399,12 @@ extern "C" char *setr_engine_create(const char *config_json) noexcept {
             doc = json::parse(config_json);
         }
         if (!doc.is_object()) {
-            return dup_string(create_error("engine config: config_json must be an object").dump());
+            return result_string(create_error("engine config: config_json must be an object"));
         }
 
         app::CliOptions opts;
         if (const std::optional<std::string> error = build_options(doc, opts)) {
-            return dup_string(create_error(*error).dump());
+            return result_string(create_error(*error));
         }
 
         // --llm-model / --llm-api-key without --llm-base-url: warn and ignore (the
@@ -334,33 +430,49 @@ extern "C" char *setr_engine_create(const char *config_json) noexcept {
             config_path.empty() ? app::ServerConfig{} : app::load_config_file(config_path);
         apply_cli_overrides(cfg, opts);
         EngineHandle *handle = new EngineHandle(std::move(opts), cfg, warnings);
-        return dup_string(json{
-            {"ok", true},
-            {"handle", std::to_string(reinterpret_cast<std::uintptr_t>(handle))},
-            {"warnings",
-             warnings}}.dump());
+        try {
+            // Registered before it is handed to the host so destroy() can tell a
+            // live handle from an already-destroyed one. A registration failure
+            // must not leak the freshly built engine.
+            register_live_handle(handle);
+        } catch (...) {
+            delete handle;
+            throw;
+        }
+        char *ok_result =
+            result_string(json{{"ok", true},
+                               {"handle", std::to_string(reinterpret_cast<std::uintptr_t>(handle))},
+                               {"warnings", warnings}});
+        if (ok_result == oom_fallback()) {
+            // The ok-result could not be allocated, so the host receives an error
+            // document with NO handle: the engine would be unreachable and could
+            // never be destroyed. Unregister and free it before returning.
+            (void)unregister_live_handle(handle);
+            delete handle;
+        }
+        return ok_result;
     } catch (const json::parse_error &) {
         // The pinned detail for an unparseable config_json (the one exception
         // whose message is deliberately not surfaced verbatim).
-        return dup_string(create_error("engine config: JSON parse error").dump());
+        return result_string(create_error("engine config: JSON parse error"));
     } catch (const std::exception &ex) {
-        return dup_string(create_error(ex.what()).dump());
+        return result_string(create_error(ex.what()));
     }
 }
 
 extern "C" char *setr_engine_call(void *handle, const char *op, const char *args_json) noexcept {
     if (handle == nullptr || op == nullptr || args_json == nullptr) {
-        return dup_string(internal_error().dump());
+        return result_string(internal_error());
     }
     auto *h = static_cast<EngineHandle *>(handle);
     json args;
     try {
         args = json::parse(args_json);
     } catch (const json::parse_error &) {
-        return dup_string(internal_error().dump());
+        return result_string(internal_error());
     }
     if (!args.is_object()) {
-        return dup_string(internal_error().dump());
+        return result_string(internal_error());
     }
 
     const std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref =
@@ -375,7 +487,7 @@ extern "C" char *setr_engine_call(void *handle, const char *op, const char *args
             result = app::op_trigger_maintain(
                 h->tree, h->embedder, h->tree_store, llm_ref, h->calib, h->cfg.epsilon,
                 h->cfg.faithfulness_threshold, h->cfg.max_concurrency, h->cfg.resolution,
-                h->cfg.k_neighbors, h->worker.get(), args);
+                h->cfg.k_neighbors, h->tree_id_space, h->worker.get(), args);
         } else if (name == "insert") {
             result = app::op_insert(h->tree, h->embedder, h->tree_store, h->mutation_mutex,
                                     h->worker.get(), args);
@@ -392,43 +504,66 @@ extern "C" char *setr_engine_call(void *handle, const char *op, const char *args
         } else if (name == "setr_switch") {
             result = app::op_setr_switch(h->tree, h->tree_store, h->mutation_mutex, h->worker.get(),
                                          &h->tree_snapshot, args);
+            if (!result.is_error && h->worker == nullptr) {
+                // The synchronous switch adopts a tree loaded with load_tree from
+                // the new store, so the arena is a LoadedTree renumbering again.
+                // (With a worker, the worker reloaded its own oracle instead.)
+                h->tree_id_space = store::OracleIdSpace::LoadedTree;
+            }
         } else {
             // Unknown op name -> internal error (mirrors the old -32603).
-            return dup_string(internal_error().dump());
+            return result_string(internal_error());
         }
-        return dup_string(
-            json{{"ok", true}, {"content", result.text}, {"isError", result.is_error}}.dump());
+        return result_string(
+            json{{"ok", true}, {"content", result.text}, {"isError", result.is_error}});
     } catch (const std::invalid_argument &ex) {
-        return dup_string(handler_error(ex.what()).dump());
+        return result_string(handler_error(ex.what()));
     } catch (const std::runtime_error &ex) {
-        return dup_string(handler_error(ex.what()).dump());
+        return result_string(handler_error(ex.what()));
     } catch (const std::logic_error &ex) {
-        return dup_string(handler_error(ex.what()).dump());
-    } catch (const std::exception &) {
-        return dup_string(internal_error().dump());
+        return result_string(handler_error(ex.what()));
+    } catch (const std::exception &ex) {
+        // Anything outside the allowlist (nlohmann's own type_error/out_of_range,
+        // Ort::Exception, bad_alloc, ...) is an internal error — keep the kind the
+        // TS layer maps to -32603 and add the cause so it is no longer silent.
+        return result_string(internal_error_with(ex.what()));
     }
 }
 
 extern "C" void setr_engine_destroy(void *handle) noexcept {
-    if (handle == nullptr) {
-        return;
-    }
-    auto *h = static_cast<EngineHandle *>(handle);
-    // EOF-on-stdin path of the old main(): stop and join the worker before any
-    // member teardown; deleting the handle then destroys the remaining members
-    // in reverse boot order (the worker's own destructor no-ops on the second
-    // stop()). destroy must never throw across the extern-C boundary: stop() is
-    // wrapped defensively (it does not throw in practice — no allocations, no
-    // user code), and `delete h` cannot throw (every member destructor is
-    // noexcept).
     try {
-        h->worker->stop();
+        if (handle == nullptr) {
+            return;
+        }
+        // Idempotent per handle: a pointer that is no longer live (already
+        // destroyed, or never returned by setr_engine_create) is a no-op instead
+        // of a double free.
+        if (!unregister_live_handle(handle)) {
+            return;
+        }
+        auto *h = static_cast<EngineHandle *>(handle);
+        // EOF-on-stdin path of the old main(): stop and join the worker before
+        // any member teardown; deleting the handle then destroys the remaining
+        // members in reverse boot order (the worker's own destructor no-ops on
+        // the second stop()). destroy must never throw across the extern-C
+        // boundary: stop() is wrapped defensively (it does not throw in
+        // practice — no allocations, no user code), and `delete h` cannot throw
+        // (every member destructor is noexcept).
+        try {
+            h->worker->stop();
+        } catch (...) {
+            // Swallow: destroy stays noexcept regardless of worker state.
+        }
+        delete h;
     } catch (...) {
-        // Swallow: destroy stays noexcept regardless of worker state.
+        // Swallow: no registry/lock failure may cross the extern-C boundary.
     }
-    delete h;
 }
 
 extern "C" void setr_engine_free(void *p) noexcept {
+    // nullptr and the static OOM fallback (never malloc'd) are both no-ops.
+    if (p == nullptr || p == oom_fallback()) {
+        return;
+    }
     std::free(p);
 }

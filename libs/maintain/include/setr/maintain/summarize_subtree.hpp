@@ -122,11 +122,14 @@ struct SummarizeResult {
 //     insert_leaf. Deep-descendant validation is no longer performed: only direct
 //     children of P and direct children of ε-qualifying children are validated.
 //   * The SENT children total M_sent = Σ estimate_tokens of the texts actually
-//     sent must be positive (with ≥ 1 child the 1-token estimate floor already
-//     guarantees this for the raw M; a context window too small to fit any
-//     child text throws std::logic_error); any positive opts.summary_token_cap
-//     is a legal output budget — the cap can never invalidate the input side
-//     (only the LLM context window truncates inputs, ADR-0017 §8).
+//     sent must be positive: with ≥ 1 child the 1-token estimate floor already
+//     guarantees this for the raw M, a context window too small to fit any
+//     child text throws std::logic_error, and a tree whose children are all
+//     still Empty (M_sent == 0 with every budget satisfied) throws the per-node
+//     std::runtime_error the maintenance pass isolates. Any positive
+//     opts.summary_token_cap is a legal output budget — the cap can never
+//     invalidate the input side (only the LLM context window truncates inputs,
+//     ADR-0017 §8).
 //   * embedder.embed(final).size() must equal embedder.dim() (else std::logic_error).
 SummarizeResult summarize_subtree(setr::core::Tree &tree, const setr::core::Embedder &embedder,
                                   const TargetLLM &llm, const SummarizeOptions &opts,

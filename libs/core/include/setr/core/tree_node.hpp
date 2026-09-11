@@ -31,10 +31,14 @@ struct Node {
     std::vector<float> fidelity;  // ambient dim d_emb; empty until computed
     float loss{0.0F};             // additive scalar
 
-    // Baseline default-constructed, filled by the whole-tree depth pass
-    // (core::compute_subtree_depths): the max root-to-leaf path below THIS node,
-    // counted in edges. A leaf has no children, so its subtree depth is 0; an
-    // internal node's is 1 + max over its children.
+    // The max root-to-leaf path below THIS node, counted in edges. Set AT
+    // CREATION everywhere the maintenance path creates nodes: a leaf is 0, the
+    // born root of an empty-tree insert and a carried-singleton wrapper are 1,
+    // and create_parent is 1 + max child depth (ADR-0023 structural-gap
+    // closure). No whole-tree depth pass runs in the maintenance path
+    // (insert_leaf, build_tree, maintenance_pass, incremental_rebuild); the
+    // legacy whole-tree pass (core::compute_subtree_depths) survives only for
+    // apps/playground and the core tests.
     std::uint32_t subtree_depth{0};
 };
 

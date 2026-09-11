@@ -23,15 +23,13 @@
 # — the online/offline seam stays intact because setr_core never links these.
 #
 # Dependencies found via pkg-config (verified on this system: `libcurl`, `nlohmann_json`
-# both present). No hard-coded include paths.
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.84)
-pkg_check_modules(NLOHMANN_JSON REQUIRED IMPORTED_TARGET nlohmann_json)
+# both present). No hard-coded include paths; the imports themselves live in
+# cmake/setr_deps.cmake (shared with the engine and the engine tests).
+include(${CMAKE_SOURCE_DIR}/cmake/setr_deps.cmake)
 
 # The Phase 2 ThreadPool (per-community batch jobs) uses std::thread/std::mutex
-# -> Threads. Tests that exercise it (tests/maintain/thread_pool_test.cpp) also
-# link Threads explicitly.
-find_package(Threads REQUIRED)
+# -> Threads (Threads::Threads, resolved by the module above). Tests that
+# exercise it (tests/maintain/thread_pool_test.cpp) also link Threads explicitly.
 
 add_library(setr_maintain STATIC
     src/insert_leaf.cpp

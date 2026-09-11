@@ -228,7 +228,18 @@ ChatResult OpenAiCompatibleLlm::complete(const ChatParams &params) const {
     CURL *const handle = context.handle;
 
     const std::string url = endpoint_url(config_.base_url);
-    const std::string body = serialize_request(params, config_.model).dump();
+    // UTF-8 policy at the wire boundary: message content is the knowledge base's
+    // own text (node summaries and assertions) and is only as valid as its
+    // source — a Latin-1-sourced corpus carries mojibake. nlohmann's strict dump
+    // raises type_error.316 on invalid UTF-8, and that is NOT a
+    // std::runtime_error, so it would escape the per-node isolation in the
+    // maintenance pass and abort the whole pass (one corrupt node text would
+    // stop every summarization). Replacing each invalid sequence with U+FFFD is
+    // the only representable answer on a JSON text wire; valid UTF-8 is passed
+    // through byte-identically.
+    const std::string body =
+        serialize_request(params, config_.model)
+            .dump(-1, ' ', /*ensure_ascii=*/false, json::error_handler_t::replace);
     CurlSlistGuard headers;
     headers.list = curl_slist_append(nullptr, "Content-Type: application/json");
     if (headers.list == nullptr) {

@@ -70,3 +70,17 @@ Test gap: `setr_host_test` — the only live HTTP wire test — was removed toge
 ## Amendment 2026-09-09 — merged into apps/server (ADR-0026)
 
 The Bun app moved and merged: `apps/inspect` is now `apps/server` (package `setr-server`), the merged app whose roles are the one-shot dump, `host` (this host), and the `mcp` role (ADR-0026). `src/serve.ts` was deleted — host boot lives solely in `src/index.ts` (`bun apps/server/src/index.ts --db <path> host`; the trailing-`host`-token compatibility in the parser remains). The host contract of Decisions 2–4 (loopback binding, tab set, snapshot + reload, host-only flags) is unchanged; the Chat tab now drives the in-process engine (ADR-0025, amended) instead of a spawned server.
+
+## Clarification 2026-09-10 — the `Source:` line above is stale
+
+The `**Source:**` line near the top still names `apps/inspect` and `src/serve.ts` as "the current implementation". That is no longer true and contradicts this ADR's own amendment below. The accurate mapping is:
+
+| Named in the text above | Actual current path |
+| --- | --- |
+| `apps/inspect/src/host.ts` (Decision 2 host boot) | `apps/server/src/host.ts` |
+| `apps/inspect/src/serve.ts` | **deleted** — host boot lives in `apps/server/src/index.ts` (the `host` role) |
+| `apps/inspect/public/{index.html,app.js,styles.css}` | `apps/server/public/{index.html,app.js,styles.css}` |
+| `apps/inspect/CMakeLists.txt`, `tests/inspect/CMakeLists.txt` | **deleted** — the app has no CMake target and runs via Bun |
+| `setr-inspect --db <path> host` | `bun apps/server/src/index.ts --db <path> host` |
+
+Only the paths changed. Decisions 1–6 (loopback-only binding, the embedded single page, the tab set, snapshot + reload, the host-only flags, the hardening posture) are the live contract and are implemented in `apps/server/src/host.ts` + `apps/server/public/`. The package name is `setr-server`; the `setr-inspect` binary and the `apps/inspect-js` intermediate name are both historical.

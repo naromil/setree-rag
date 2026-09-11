@@ -36,6 +36,16 @@ std::string env_or_empty(const char *name) {
     return v == nullptr ? std::string{} : std::string{v};
 }
 
+// The all-MiniLM-L6-v2 asset directory: SETR_ALL_MINILM_ASSET_DIR when set and
+// non-empty (the fetch script's own override), else the compiled-in directory.
+std::filesystem::path asset_dir() {
+    const std::string env = env_or_empty("SETR_ALL_MINILM_ASSET_DIR");
+    if (!env.empty()) {
+        return std::filesystem::path{env};
+    }
+    return std::filesystem::path{std::string(config::kAllMiniLmAssetDir)};
+}
+
 const char *kInputIds = "input_ids";
 const char *kInputMask = "attention_mask";
 const char *kInputTypes = "token_type_ids";
@@ -43,16 +53,23 @@ const char *kOutput = "last_hidden_state";
 
 }  // namespace
 
+// Asset resolution precedence (both resolvers below):
+//   1. the explicit per-file env var (SETR_ALL_MINILM_VOCAB_PATH /
+//      SETR_ALL_MINILM_MODEL_PATH) — a given path always wins,
+//   2. SETR_ALL_MINILM_ASSET_DIR — the directory override shared with
+//      scripts/fetch_all_minilm_l6_v2.sh,
+//   3. the compiled-in asset directory (embed_config.h, itself configurable at
+//      configure time with -DSETR_ALL_MINILM_ASSET_DIR=...).
 std::filesystem::path default_all_minilm_vocab_path() {
     const std::string env = env_or_empty("SETR_ALL_MINILM_VOCAB_PATH");
     if (!env.empty()) return std::filesystem::path{env};
-    return std::filesystem::path{std::string(config::kAllMiniLmAssetDir)} / "vocab.txt";
+    return asset_dir() / "vocab.txt";
 }
 
 std::filesystem::path default_all_minilm_model_path() {
     const std::string env = env_or_empty("SETR_ALL_MINILM_MODEL_PATH");
     if (!env.empty()) return std::filesystem::path{env};
-    return std::filesystem::path{std::string(config::kAllMiniLmAssetDir)} / "model.onnx";
+    return asset_dir() / "model.onnx";
 }
 
 OnnxEmbedder::OnnxEmbedder(const OnnxEmbedderConfig &config)
@@ -84,6 +101,14 @@ OnnxEmbedder::OnnxEmbedder(const std::filesystem::path &model_path,
 }
 
 OnnxEmbedder::~OnnxEmbedder() = default;
+
+void OnnxEmbedder::warm_up() const {
+    // A fixed, non-empty sentinel: the tokens themselves are irrelevant (nothing
+    // observes the vector) — the point is to make ONNX Runtime pay its deferred
+    // first-Run work before any latency-budgeted query does.
+    static constexpr std::string_view kSentinel = "setr embedder warm-up";
+    (void)embed(kSentinel);
+}
 
 std::vector<float> OnnxEmbedder::embed(std::string_view text) const {
     const std::vector<std::int32_t> ids = tokenizer_.encode(text, max_seq_length_);

@@ -139,6 +139,9 @@ export async function runChatCli(opts: Options): Promise<void> {
     }
 
     const chatPath = resolveChatConfigPath(opts);
+    // The REPL's save target: the resolved file when there is one, else the
+    // default path the setup editor creates.
+    const savePath = chatPath ?? kDefaultChatConfigPath;
     let current: ChatConfig;
     if (chatPath === undefined) {
         process.stdout.write(kSetupNotice + "\n");
@@ -148,9 +151,9 @@ export async function runChatCli(opts: Options): Promise<void> {
             cfg = await editConfig(cfg);
             if (!isComplete(cfg)) throw new Error("chat is not configured");
         }
-        writeFileSync(kDefaultChatConfigPath, serializeChatConfig(cfg), { mode: 0o600 });
-        process.stdout.write("config saved to apps/server/chat.config.json\n");
-        current = loadChatConfig(kDefaultChatConfigPath);
+        writeFileSync(savePath, serializeChatConfig(cfg), { mode: 0o600 });
+        process.stdout.write(`config saved to ${savePath}\n`);
+        current = loadChatConfig(savePath);
     } else {
         current = loadChatConfig(chatPath);
     }
@@ -159,7 +162,7 @@ export async function runChatCli(opts: Options): Promise<void> {
     // ride along; the engine itself is created lazily on the first tool call.
     const client = new EngineClient(engineCliFromOptions(opts));
     client.updateEngineConfig(current.mcp);
-    const session = new ChatSession(current.llm, current.mcp, { client });
+    const session = new ChatSession(current.llm, { client });
 
     async function handleLine(line: string): Promise<"quit" | undefined> {
         const trimmed = line.trim();
@@ -257,10 +260,10 @@ export async function runChatCli(opts: Options): Promise<void> {
                 process.stdout.write(kIncompleteMessage + "\n");
                 return undefined;
             }
-            writeFileSync(kDefaultChatConfigPath, serializeChatConfig(edited), { mode: 0o600 });
-            current = loadChatConfig(kDefaultChatConfigPath);
+            writeFileSync(savePath, serializeChatConfig(edited), { mode: 0o600 });
+            current = loadChatConfig(savePath);
             session.reconfigure(current);
-            process.stdout.write("config saved + reloaded\n");
+            process.stdout.write(`config saved to ${savePath} + reloaded\n`);
             return undefined;
         }
         if (trimmed.startsWith("/")) {

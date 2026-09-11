@@ -67,7 +67,7 @@ bun run src/index.ts --db kb.db inspect --top-faithfulness 10
 bun run src/index.ts --db kb.db inspect --truncate 0   # full tree dump, no truncation
 ```
 
-The formatting flags are valid ONLY in `inspect` mode — passing one without the positional is a usage error (`option <flag> requires inspect mode`), and in `mcp`/host mode it is `option <flag> cannot be combined with <role> mode`. `inspect` is exclusive with `host`, `mcp`, and `--chat`. Within the mode the combination rules are enforced, not silently resolved: `--json` and `--flat` are mutually exclusive; both exclude the `--top-*` flags, which are mutually exclusive among themselves; `--node` excludes `--flat` and `--top-*`; `--full-vectors` requires `--json` and excludes `--node`. Node text defaults to 60 characters (`--truncate <n>`; `0` disables truncation). Text outputs append health warnings when the run finds anomalies. The dumps open the database read-only (`bun:sqlite` `readonly: true`) — inspection never writes.
+The formatting flags are valid ONLY in `inspect` mode — passing one without the positional is a usage error (`option <flag> requires inspect mode`), and in `mcp`/host mode it is `option <flag> cannot be combined with <role> mode`. `inspect` is exclusive with `host`, `mcp`, and `--chat`. Within the mode the combination rules are enforced, not silently resolved: `--json` and `--flat` are mutually exclusive; both exclude the `--top-*` flags, which are mutually exclusive among themselves; `--node` excludes `--flat` and `--top-*`; `--full-vectors` requires `--json` and excludes `--node`. Node text defaults to 60 characters (`--truncate <n>`; `0` disables truncation). Text outputs append health warnings when the run finds anomalies. The dumps open the database read-only (`bun:sqlite` `readonly: true`) — inspection never writes. Every role's pre-flight probe distinguishes the failure kinds: `no such file: <path>` when the file is absent, `cannot open <path> read-only: <sqlite detail>` when it exists but sqlite cannot open it (permissions, a lock), `not a SQLite database: <path>` when it opens but has no SQLite header, and `missing table '<t>' in <path>` when the schema is absent.
 
 ## Web host mode
 
@@ -79,7 +79,33 @@ bun run src/index.ts --db kb.db host
 - Opens your browser to the served URL by default (`xdg-open` / `open` / `start` per platform); `--no-open` opts out and `--open` is the explicit same-as-default. A failed open never stops the server.
 - Tabs over the same read-only data the inspector dumps: Overview (tree health), Tree (lazy browser — one level per expand), Node, Flat, Top, JSON — plus Chat when a chat config resolves; without one the Chat tab shows a settings form.
 - **Reload** re-reads the DB into a fresh snapshot through the same closure boot uses (boot and reload cannot drift apart); a failing reload keeps the old snapshot and answers 500. Reload is explicit only — no polling and no watch on the DB file — and every read opens the DB read-only: the host never writes.
+- `GET /api/json?full=1` is capped: above 2000 nodes it answers 400 `full vectors unavailable above 2000 nodes`. The dump renders every float through the nlohmann-parity formatter and the host serves requests on one thread, so an unbounded full-vector payload would stall the whole UI for minutes; single-node full vectors stay available through `GET /api/node/<id>?full=1`. The children route is a LIST route and never carries vectors: `GET /api/node/<id>/children?full=1` answers 400 `full vectors unavailable on the children route` instead of silently dropping the request (use `/api/node/<id>?full=1` on an individual child).
 - Host-mode flags are host-only: `--port`/`--open`/`--no-open` given without host mode are usage errors, and every formatting flag (valid only in `inspect` mode) is rejected in host mode.
+
+Routes (same loopback origin; `full` never defaults to on, and its meaning differs per route):
+
+| Route                                         | Returns                                                                             | Parameters                                                                          |
+| --------------------------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `GET /`                                       | `index.html` (`text/html`)                                                          | —                                                                                   |
+| `GET /app.js`                                 | the page script (`text/javascript`)                                                 | —                                                                                   |
+| `GET /styles.css`                             | the page styles (`text/css`)                                                        | —                                                                                   |
+| `GET /api/stats`                              | `{node_count, leaf_count, internal_count, max_depth, max_arity, root_id, warnings}` | —                                                                                   |
+| `GET /api/root`                               | `{node}` (null on an empty store)                                                   | —                                                                                   |
+| `GET /api/node/<id>`                          | `{node}`                                                                            | `?full=1` adds `own_embedding`; any other value behaves as absent                   |
+| `GET /api/node/<id>/children`                 | `{node_id, children[]}`                                                             | `?full=1` is 400; the list route never carries vectors                              |
+| `GET /api/flat`                               | `{truncate, rows[]}`                                                                | `?truncate=N` (default 60)                                                          |
+| `GET /api/top`                                | `{by, n, truncate, rows[]}`                                                         | `?by=loss\|fidelity\|faithfulness`, `?n>=1`, `?truncate=N` (default 60)             |
+| `GET /api/json`                               | the `inspect --json` dump                                                           | `?full=1\|0\|absent`; any other value is 400, and `?full=1` is 400 above 2000 nodes |
+| `POST /api/reload`                            | `{ok:true}` (a failing reload keeps the old snapshot and answers 500)               | —                                                                                   |
+| `GET /api/chat/status`                        | `{enabled, configured, connected, tools[]}` (always 200)                            | —                                                                                   |
+| `GET /api/chat/transcript`                    | `{events[]}` (always 200)                                                           | —                                                                                   |
+| `GET /api/chat/config`                        | `{ok:true, config}` (404 when unconfigured)                                         | —                                                                                   |
+| `POST /api/chat/turn`                         | `{text}` to `{events[]}`                                                            | 400 without `text`; a concurrent turn is a 200 error event                          |
+| `POST /api/chat/reset`, `POST /api/chat/stop` | `{ok:true}` (404 when unconfigured)                                                 | —                                                                                   |
+| `POST /api/chat/tool`                         | `{name, arguments?}` to `{event}` (unknown tool is a 200 error event)               | —                                                                                   |
+| `POST /api/chat/config`                       | `{ok:true}` (validates and saves mode 0600; 400 on errors)                          | —                                                                                   |
+
+Anything else — an unknown path, a non-GET/POST method, `DELETE`/`PUT` — is 404 `not found` (this API defines no 405); reads always open the DB read-only, so the host never writes.
 
 ## AI chat mode
 
@@ -93,11 +119,13 @@ Chat is the one deliberate exception to read-only: it drives the **in-process en
 ### Enablement
 
 - **CLI:** `--chat [path]` enters the REPL — chat is explicit opt-in; `--chat` is exclusive with the `inspect` positional and with `mcp`. `--chat <path>` uses that config file; a bare `--chat` starts at the first step of the resolution chain below.
-- **Host:** the Chat tab is agentic when a config resolves; otherwise it shows the settings form (`chat is not configured`) and chat routes answer 404 except `/api/chat/status`.
+- **Host:** the Chat tab is agentic when a config resolves; otherwise it shows the settings form and the chat routes answer 404 `chat is not configured` — except `/api/chat/status`, `GET /api/chat/transcript`, and `POST /api/chat/config` (the settings-form Save), which stay answered so the form can configure the session.
 - Config resolution order: the `--chat` config path when given → `SETR_SERVER_CONFIG` (a non-empty value counts as given; empty = not given) → the default `apps/server/chat.config.json` when that file exists.
 - When nothing resolves, the CLI walks an interactive field editor (empty input keeps the current value), requires `chat.base_url` to be complete, and saves the default path with mode 0600 before starting the session.
 
-REPL commands: `/exit`, `/quit`, and `/q` end the session (prints `bye`), `/reset` clears history, `/tools` lists the MCP tools (name — description), `/tool <name> [json-args]` runs one tool manually — without json-args it prints the tool's name, description, and input schema instead (parity with the web Chat tab, which pre-builds an args template from each tool's schema), `/config` edits the config and saves + reloads the session, and `/help` prints this command list.
+- One turn runs at a time per session: a second concurrent `POST /api/chat/turn` (or a second REPL turn is impossible by construction) answers 200 with a single `error` event `a turn is already running` — the transcript and the stop handle are single-turn state.
+
+REPL commands: `/exit`, `/quit`, and `/q` end the session (prints `bye`), `/reset` clears history, `/tools` lists the MCP tools (name — description), `/tool <name> [json-args]` runs one tool manually — without json-args it prints the tool's name, description, and input schema instead (parity with the web Chat tab, which pre-builds an args template from each tool's schema), `/config` edits the config and saves + reloads the session, and `/help` prints this command list. Every save writes the **resolved** config path (`--chat <path>` or `SETR_SERVER_CONFIG`, falling back to the default), so editing a session started from a custom file keeps that file current.
 
 ### Config file
 
@@ -127,7 +155,7 @@ The retired spawn keys `mcp.command`/`mcp.args`/`mcp.init_timeout_s` are gone �
 
 ## Development
 
-Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts`, `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
+Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts` (format/faithfulness parity plus the store-load and walk edges), `tests/store.test.ts` (remap, corrupt blobs, empty store), `tests/host.test.ts` (the loopback HTTP contract on an ephemeral port), `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
 
 ```sh
 bun test            # the suite
