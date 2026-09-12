@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -18,12 +19,12 @@
 #include <nlohmann/json.hpp>
 
 #include "archive_helpers.hpp"
-#include "maintenance_worker.hpp"
 #include "setr/core/context.hpp"
 #include "setr/core/query.hpp"
 #include "setr/core/tree_walk.hpp"
 #include "setr/maintain/build_tree.hpp"
 #include "setr/maintain/insert_leaf.hpp"
+#include "setr/maintain/maintenance_pass.hpp"
 #include "setr/store/store_helpers.hpp"
 
 namespace setr::app {
@@ -83,17 +84,15 @@ std::optional<std::string> remove_sidecars(store::SqliteTreeStore &store, std::s
     return store::remove_store_sidecars(store, tool);
 }
 
-// The shared reset/switch reopen: reopens the (fresh or switched) store.
-// If the reopen throws (std::runtime_error) it propagates
-// to the caller (-> isError); the store stays closed and the server must
-// be restarted.
+// The reset/switch reopen: reopens the (fresh or switched) store. If the reopen
+// throws (std::runtime_error) it propagates to the caller (-> isError); the
+// store stays closed and the server must be restarted.
 void reopen_store(store::SqliteTreeStore &store) {
     store.reopen();
 }
 
-// The pre-mutation arena snapshot both reset and switch report in their result
-// texts: the tallies (nodes/leaves) and the root id as text ("" for an empty
-// arena).
+// The pre-mutation arena snapshot the reset and switch messages report: the
+// tallies (nodes/leaves) and the root id as text ("" for an empty arena).
 struct ArenaSnapshot {
     ArenaTallies tallies;
     std::string root_text;
@@ -103,12 +102,50 @@ ArenaSnapshot snapshot_arena(const core::Tree &tree) {
     return {tally_arena(tree), tree.empty() ? std::string() : std::to_string(tree.root())};
 }
 
+// Publishes the mutated tree as the reader snapshot at the END of a run, AFTER
+// the pass and persistence, so readers see a fully-consistent tree. A failed
+// copy — a bad_alloc on a large arena — logs and keeps the previous snapshot: a
+// publish failure must never escape the run and take the engine down.
+void publish_snapshot(std::atomic<std::shared_ptr<const core::Tree>> &snapshot,
+                      const core::Tree &tree) {
+    try {
+        snapshot.store(std::make_shared<const core::Tree>(tree));
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "maintenance: snapshot publish failed: %s\n", e.what());
+    }
+}
+
+// Reloads the oracle for `tree` in the given id space, degrading to an empty
+// oracle on a throw.
+//
+// POLICY (deliberate, and the reason this catch is broader than the store's
+// philosophy): the STORE throws on a caller/space contradiction because that is
+// a bug the caller must fix; the ENGINE catches it and degrades to an empty
+// oracle because an engine that died here would take the whole server with it,
+// and the degraded outcome is safe and self-correcting — no oracle means the
+// next pass full-rebuilds and rewrites the table. Both call sites are correct by
+// construction (the build reloads the arena build_tree just wrote, the switch
+// reloads the arena load_tree just produced), so the degrade path is expected to
+// be unreachable rather than routine; it exists so that being wrong is
+// survivable.
+void reload_oracle(store::SqliteTreeStore &store, const core::Tree &tree,
+                   store::OracleIdSpace space, core::HierarchyState &hierarchy) {
+    try {
+        hierarchy = store.load_hierarchy_state(tree, space);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "engine: failed to reload hierarchy: %s\n", e.what());
+        hierarchy = core::HierarchyState{};
+    } catch (...) {
+        std::fprintf(stderr, "engine: failed to reload hierarchy: unknown\n");
+        hierarchy = core::HierarchyState{};
+    }
+}
+
 }  // namespace
 
-EngineOpResult op_retrieve(core::Tree &tree, const core::Embedder &embedder,
-                           const core::Calibration &calib, std::size_t default_budget,
-                           std::mutex &mutation_mutex, MaintenanceWorker *worker,
-                           std::atomic<std::shared_ptr<const core::Tree>> *snapshot,
+EngineOpResult op_retrieve(const core::Embedder &embedder, const core::Calibration &calib,
+                           std::size_t default_budget,
+                           const std::atomic<std::shared_ptr<const core::Tree>> &snapshot,
                            const nlohmann::json &arguments) {
     // Semantic checks ONLY (the TS tool layer already validated shape,
     // types, and required fields against the schema).
@@ -138,31 +175,17 @@ EngineOpResult op_retrieve(core::Tree &tree, const core::Embedder &embedder,
         budget = static_cast<std::size_t>(requested);
     }
 
-    const core::TreeCover cut = [&] {
-        if (worker != nullptr && snapshot != nullptr) {
-            // Lock-free reader path: serve the worker's latest published
-            // snapshot (a const copy) — readers never block on a
-            // mid-drain tree.
-            const std::shared_ptr<const core::Tree> snap = snapshot->load();
-            return core::retrieve(*snap, embedder, calib, prompt, budget);
-        }
-        // No-worker test seam: mutation_mutex is the WRITER-only lock —
-        // a reader takes it briefly around the live tree (the drain
-        // holds it for its whole run).
-        std::lock_guard<std::mutex> lock(mutation_mutex);
-        return core::retrieve(tree, embedder, calib, prompt, budget);
-    }();
+    // The lock-free reader path: serve the latest published snapshot (a const
+    // tree copy). A reader takes no lock, so it is never queued behind a pass;
+    // it sees a fully-consistent tree because the pass publishes only at its end.
+    const std::shared_ptr<const core::Tree> snap = snapshot.load();
+    const core::TreeCover cut = core::retrieve(*snap, embedder, calib, prompt, budget);
     const std::string context = core::assemble_context(cut, budget);
     return EngineOpResult{context, /*is_error=*/false};
 }
 
-EngineOpResult
-op_trigger_maintain(core::Tree &tree, const core::Embedder &embedder, core::TreeStore &store,
-                    const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
-                    const core::Calibration &calib, float epsilon, int faithfulness_threshold,
-                    std::size_t max_concurrency, float resolution, std::size_t k_neighbors,
-                    store::OracleIdSpace &oracle_space, MaintenanceWorker *worker,
-                    const nlohmann::json &) {
+EngineOpResult op_trigger_maintain(MaintenanceState &state, const std::optional<LLMRef> &llm,
+                                   const nlohmann::json &) {
     // Guard — the LLM gate, UNCONDITIONAL: every pass requires the Target
     // LLM for summarization. The engine deliberately boots without LLM
     // config (retrieve works); trigger_maintain is one of the surfaces
@@ -170,103 +193,49 @@ op_trigger_maintain(core::Tree &tree, const core::Embedder &embedder, core::Tree
     if (!llm.has_value()) {
         return EngineOpResult{kTargetLlmNotConfigured, /*is_error=*/true};
     }
-    // With a worker wired, request an asynchronous pass and ack immediately;
-    // the worker runs incremental rebuild with hierarchy persistence
-    // (baseline reload retired per ADR-0023). The worker holds its own oracle
-    // across drains, so it never re-derives an id space.
-    if (worker != nullptr) {
-        worker->request_maintain();
-        return EngineOpResult{"maintenance requested", /*is_error=*/false};
+    // Record the request; the next maintenance_run serves it. The flag is
+    // written under the queue mutex, which the run also takes to read-and-clear
+    // it, so the two threads never race it (an ack still only waits for that
+    // O(1) critical section, never for a pass).
+    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.maintain_requested = true;
     }
-    // Synchronous fallback (no worker — the test seam): run the pass
-    // here and report its summary, exactly as before.
-    // ε and faithfulness_threshold are taken HERE from the in-memory
-    // config at op entry (epsilon is absolute, no baseline scaling).
-    const maintain::MaintainOptions opts{.epsilon = epsilon,
-                                         .faithfulness_threshold = faithfulness_threshold,
-                                         .resolution = resolution,
-                                         .k_neighbors = k_neighbors,
-                                         .max_concurrency = max_concurrency};
-    const maintain::MaintainPassResult pass =
-        maintain::trigger_maintain(tree, embedder, llm->get(), store, oracle_space, calib, opts);
-    // The flip below happens ONLY on the success path, and that ordering is
-    // deliberate rather than incidental:
-    //
-    //   * On success the pass persisted `tree` (save_tree_with_hierarchy), so
-    //     this arena's ids now DEFINE the store's node ids and the identity
-    //     reading is the truthful one. Flipping before the pass instead would be
-    //     a LIE for the first pass after boot, whose arena is a load_tree image
-    //     of a possibly gapped store — exactly the mismatch OracleIdSpace exists
-    //     to catch.
-    //   * On a throw after incremental_rebuild mutated the arena (store
-    //     unwritten), the space stays as it was. That is safe when it was
-    //     already SavedArena: the arena is append-only and ids are never reused,
-    //     so the store's older ids remain valid ids of the same nodes and every
-    //     one is still < the grown arena.size(). When it was still LoadedTree
-    //     (a first pass that failed), the store's row count no longer matches
-    //     the grown arena, so the next load THROWS the "use SavedArena" error
-    //     rather than silently ranking ids into the wrong nodes — a loud failure
-    //     in preference to the pre-fix silent misread. Reachable only through
-    //     this no-worker test seam; the production engine always wires a worker,
-    //     whose oracle lives in memory across drains.
-    oracle_space = store::OracleIdSpace::SavedArena;
-    return EngineOpResult{describe_pass(pass), /*is_error=*/false};
+    return EngineOpResult{"maintenance requested", /*is_error=*/false};
 }
 
-EngineOpResult op_insert(core::Tree &tree, const core::Embedder &embedder, core::TreeStore &store,
-                         std::mutex &mutation_mutex, MaintenanceWorker *worker,
-                         const nlohmann::json &arguments) {
+EngineOpResult op_insert(MaintenanceState &state, const nlohmann::json &arguments) {
     const std::string assertion = arguments.at("assertion").get<std::string>();
     if (is_blank(assertion)) {
         return EngineOpResult{"insert: assertion must not be blank", /*is_error=*/true};
     }
-    // With a worker wired, enqueue the leaf insertion and ack
-    // immediately — the worker path NEVER takes a lock. A legacy
-    // leaf-root tree is wrapped into an internal frame by insert_leaf at
-    // apply time (ADR-0024), so there is no refusal to pre-check; the
-    // worker applies the insert (and runs a maintenance pass)
-    // asynchronously with hierarchy persistence (baseline reload retired
-    // per ADR-0023).
-    if (worker != nullptr) {
-        worker->enqueue_insert(assertion);
-        return EngineOpResult{"insert queued", /*is_error=*/false};
+    // Enqueue and ack immediately: the queue mutex is the only lock an
+    // interaction op ever takes, so an insert ack never waits for a pass. A
+    // legacy leaf-root tree is wrapped into an internal frame by insert_leaf at
+    // apply time (ADR-0024), so there is no refusal to pre-check.
+    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.queue.emplace_back(InsertMutation{assertion});
     }
-    // Synchronous fallback (no worker — the test seam): deterministic,
-    // no-LLM insertion under the writer-only mutation_mutex; persists
-    // hierarchy atomically inside (baseline reload retired per
-    // ADR-0023).
-    std::lock_guard<std::mutex> lock(mutation_mutex);
-    const maintain::InsertResult result = maintain::insert_leaf(tree, embedder, store, assertion);
-    return EngineOpResult{"inserted: id=" + std::to_string(result.new_node) + " affected_path=[" +
-                              join_ids(result.affected_path) + "]",
-                          /*is_error=*/false};
+    return EngineOpResult{"insert queued", /*is_error=*/false};
 }
 
-EngineOpResult op_build(core::Tree &tree, const core::Embedder &embedder, core::TreeStore &store,
-                        const std::optional<std::reference_wrapper<const maintain::TargetLLM>> &llm,
-                        std::mutex &mutation_mutex, float epsilon, std::size_t max_concurrency,
-                        float resolution, std::size_t k_neighbors, MaintenanceWorker *worker,
-                        std::atomic<std::shared_ptr<const core::Tree>> *snapshot,
-                        const nlohmann::json &arguments) {
+EngineOpResult op_build(MaintenanceState &state,
+                        const std::atomic<std::shared_ptr<const core::Tree>> &snapshot,
+                        const std::optional<LLMRef> &llm, const nlohmann::json &arguments) {
     // Guard 1 — the LLM gate, UNCONDITIONAL: every build call requires the
     // Target LLM for summarization (the 1-assertion shape build_tree could
     // serve without it is closed by the size guard below, not this gate).
     if (!llm.has_value()) {
         return EngineOpResult{kTargetLlmNotConfigured, /*is_error=*/true};
     }
-    // Guard 2 — build replaces an empty store only. With a worker wired,
-    // the guard reads the published snapshot (lock-free — the worker
-    // re-checks at apply time); without a worker (test seam) it reads the
-    // live tree under the writer-only mutation_mutex.
+    // Guard 2 — build replaces an empty store only. The guard reads the
+    // published snapshot (lock-free); the run re-checks the live tree at apply
+    // time, so a build queued behind another mutation cannot slip through.
     std::size_t occupied_nodes = 0;
     {
-        if (worker != nullptr && snapshot != nullptr) {
-            const std::shared_ptr<const core::Tree> snap = snapshot->load();
-            occupied_nodes = snap->empty() ? 0 : tally_arena(*snap).nodes;
-        } else {
-            std::lock_guard<std::mutex> lock(mutation_mutex);
-            occupied_nodes = tree.empty() ? 0 : tally_arena(tree).nodes;
-        }
+        const std::shared_ptr<const core::Tree> snap = snapshot.load();
+        occupied_nodes = snap->empty() ? 0 : tally_arena(*snap).nodes;
     }
     if (occupied_nodes > 0) {
         return EngineOpResult{"build: tree is not empty (" + std::to_string(occupied_nodes) +
@@ -301,84 +270,27 @@ EngineOpResult op_build(core::Tree &tree, const core::Embedder &embedder, core::
                                   /*is_error=*/true};
         }
     }
-
-    // With a worker wired, enqueue the build and ack immediately;
-    // the worker builds asynchronously with hierarchy persistence
-    // (baseline reload retired per ADR-0023).
-    if (worker != nullptr) {
-        std::vector<std::string> texts;
-        texts.reserve(assertions.size());
-        for (const auto &item : assertions) {
-            texts.push_back(item.get<std::string>());
-        }
-        worker->enqueue_build(std::move(texts));
-        return EngineOpResult{"build queued", /*is_error=*/false};
-    }
-
-    // Synchronous fallback (no worker — the test seam): build here and
-    // report the summary, exactly as before.
-    std::lock_guard<std::mutex> lock(mutation_mutex);
-    std::vector<maintain::LeafInput> leaves;
-    leaves.reserve(assertions.size());
+    std::vector<std::string> texts;
+    texts.reserve(assertions.size());
     for (const auto &item : assertions) {
-        leaves.push_back(maintain::LeafInput{item.get<std::string>()});
+        texts.push_back(item.get<std::string>());
     }
-
-    maintain::BuildOptions opts;
-    // ε is absolute (no baseline scaling); max_concurrency comes from
-    // the engine config (0 = auto = up to 256 in-flight calls per level,
-    // 1 = serial, >= 2 = explicit cap). resolution/k_neighbors carry the
-    // in-memory config (defaults 1.0 / 32). The rest of BuildOptions stays
-    // at the ship defaults.
-    opts.resolution = resolution;
-    opts.k_neighbors = k_neighbors;
-    opts.summarize.epsilon = epsilon;
-    opts.max_concurrency = max_concurrency;
-
-    // build_tree clusters a LOCAL arena and persists it inside via
-    // save_tree. Adopt the arena only on success (plain value move;
-    // ids stay stable, so `result.root` remains valid).
-    maintain::BuildResult result = maintain::build_tree(leaves, embedder, llm->get(), store, opts);
-    tree = std::move(result.tree);
-
-    const core::Node &root_node = tree.node(result.root);
-    const ArenaTallies tallies = tally_arena(tree);
-    return EngineOpResult{"build complete: nodes=" + std::to_string(tallies.nodes) +
-                              " leaves=" + std::to_string(tallies.leaves) +
-                              " root=" + std::to_string(result.root) +
-                              " depth=" + std::to_string(root_node.subtree_depth),
-                          /*is_error=*/false};
+    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.queue.emplace_back(BuildMutation{std::move(texts)});
+    }
+    return EngineOpResult{"build queued", /*is_error=*/false};
 }
 
-EngineOpResult op_stats(core::Tree &tree, std::mutex &mutation_mutex, MaintenanceWorker *worker,
-                        std::atomic<std::shared_ptr<const core::Tree>> *snapshot,
+EngineOpResult op_stats(const std::atomic<std::shared_ptr<const core::Tree>> &snapshot,
                         const nlohmann::json &) {
-    if (worker != nullptr && snapshot != nullptr) {
-        // Lock-free reader path: tally the latest published snapshot.
-        const std::shared_ptr<const core::Tree> snap = snapshot->load();
-        if (snap->empty()) {
-            return EngineOpResult{"empty tree: 0 nodes", /*is_error=*/false};
-        }
-        const core::Node &root_node = snap->node(snap->root());
-        const ArenaTallies tallies = tally_arena(*snap);
-        return EngineOpResult{"stats: nodes=" + std::to_string(tallies.nodes) +
-                                  " leaves=" + std::to_string(tallies.leaves) +
-                                  " internal=" + std::to_string(tallies.nodes - tallies.leaves) +
-                                  " root=" + std::to_string(root_node.id) +
-                                  " depth=" + std::to_string(root_node.subtree_depth) +
-                                  " root_text=" + root_node.text +
-                                  " max_arity=" + std::to_string(tallies.max_arity),
-                              /*is_error=*/false};
-    }
-    // No-worker test seam: mutation_mutex is the WRITER-only lock — a
-    // reader takes it briefly around the live tree (the drain holds it
-    // for its whole run).
-    std::lock_guard<std::mutex> lock(mutation_mutex);
-    if (tree.empty()) {
+    // Lock-free reader path: tally the latest published snapshot.
+    const std::shared_ptr<const core::Tree> snap = snapshot.load();
+    if (snap->empty()) {
         return EngineOpResult{"empty tree: 0 nodes", /*is_error=*/false};
     }
-    const core::Node &root_node = tree.node(tree.root());
-    const ArenaTallies tallies = tally_arena(tree);
+    const core::Node &root_node = snap->node(snap->root());
+    const ArenaTallies tallies = tally_arena(*snap);
     return EngineOpResult{"stats: nodes=" + std::to_string(tallies.nodes) +
                               " leaves=" + std::to_string(tallies.leaves) +
                               " internal=" + std::to_string(tallies.nodes - tallies.leaves) +
@@ -388,109 +300,34 @@ EngineOpResult op_stats(core::Tree &tree, std::mutex &mutation_mutex, Maintenanc
                           /*is_error=*/false};
 }
 
-EngineOpResult op_reset(core::Tree &tree, store::SqliteTreeStore &store, std::mutex &mutation_mutex,
-                        MaintenanceWorker *worker, const nlohmann::json &arguments) {
-    // With a worker wired, perform ONLY the filesystem-safe
-    // argument checks (blank, canonical self/sidecar, exists) and
-    // enqueue; the worker runs the db-dependent guards (read-only
-    // store, WAL journal mode), the archive copy, and the destructive
-    // sequence at apply time (db access must never race the worker's
-    // connection), so those rejections surface ASYNCHRONOUSLY in the
-    // worker log and the client ack is "reset queued".
-    if (worker != nullptr) {
-        std::optional<std::string> archive;
-        const auto archive_it = arguments.find("archive_path");
-        if (archive_it != arguments.end()) {
-            const std::string archive_path = archive_it->get<std::string>();
-            if (const std::optional<std::string> error =
-                    validate_archive_destination(store, archive_path, "reset")) {
-                return EngineOpResult{*error, /*is_error=*/true};
-            }
-            archive = archive_path;
-        }
-        worker->enqueue_reset(std::move(archive));
-        return EngineOpResult{"reset queued", /*is_error=*/false};
-    }
-
-    // No-worker synchronous seam (test): the whole reset here, unchanged.
-    // Guard 1 — a read-only store can never be reset: its connection
-    // stays read-only across reopen and its file must be deleted.
-    if (const std::optional<std::string> error = require_read_write_store(store, "reset")) {
-        return EngineOpResult{*error, /*is_error=*/true};
-    }
-
-    // Hold the writer-only mutation_mutex for the whole handler: the
-    // archive copy reads the live db file, which the worker (the sole
-    // writer) mutates during a drain — locking prevents a torn archive
-    // copy.
-    std::lock_guard<std::mutex> lock(mutation_mutex);
-
-    // archive_path is optional; when present it must pass every boundary
-    // guard of the shared archive helper (which also performs the copy).
-    // The destination is client-controlled and the copy is a filesystem
-    // write — this is a trusted/admin surface.
+EngineOpResult op_reset(MaintenanceState &state, store::SqliteTreeStore &store,
+                        const nlohmann::json &arguments) {
+    // ONLY the filesystem-safe argument checks run here (blank, canonical
+    // self/sidecar, exists); the db-dependent guards (read-only store, WAL
+    // journal mode), the archive copy and the destructive sequence run at apply
+    // time inside maintenance_run, while it owns the store connection and the
+    // writer-only lock — those rejections surface in the run's failures. The ack
+    // here is "reset queued".
     std::optional<std::string> archive;
     const auto archive_it = arguments.find("archive_path");
     if (archive_it != arguments.end()) {
         const std::string archive_path = archive_it->get<std::string>();
         if (const std::optional<std::string> error =
-                archive_current_db(store, archive_path, "reset")) {
+                validate_archive_destination(store, archive_path, "reset")) {
             return EngineOpResult{*error, /*is_error=*/true};
         }
         archive = archive_path;
     }
-
-    // Synchronous fallback (no worker — the test seam): perform the whole
-    // reset here, exactly as before.
-
-    // Snapshot the pre-reset arena BEFORE any mutation so the result text
-    // reports what was cleared (nodes/leaves/root).
-    const ArenaSnapshot arena_snapshot = snapshot_arena(tree);
-    const bool was_empty = tree.empty();
-
-    // Destructive sequence: close, then remove the sidecars FIRST and the
-    // db LAST, so any real failure leaves the old db intact for reopen.
-    // An absent sidecar (clear error_code, remove returns false) counts
-    // as success.
-    store.close();
-
-    if (const std::optional<std::string> error = remove_sidecars(store, "reset")) {
-        return EngineOpResult{*error, /*is_error=*/true};
+    {
+        std::lock_guard<std::mutex> lock(state.queue_mutex);
+        state.queue.emplace_back(ResetMutation{std::move(archive)});
     }
-    std::error_code db_remove_ec;
-    std::filesystem::remove(store.db_path(), db_remove_ec);
-    if (db_remove_ec) {
-        store.reopen();
-        return EngineOpResult{"reset: failed to remove db " + store.db_path().string() + ": " +
-                                  db_remove_ec.message(),
-                              /*is_error=*/true};
-    }
-
-    // Reopen a fresh empty store. If this throws (std::runtime_error) it
-    // propagates to the caller (-> isError); the store stays
-    // closed and the server must be restarted (the old db is gone).
-    reopen_store(store);
-
-    tree = core::Tree{};
-
-    if (was_empty) {
-        return EngineOpResult{"reset complete: tree was already empty", /*is_error=*/false};
-    }
-
-    std::string result =
-        "reset complete: tree cleared (was nodes=" + std::to_string(arena_snapshot.tallies.nodes) +
-        " leaves=" + std::to_string(arena_snapshot.tallies.leaves) +
-        " root=" + arena_snapshot.root_text + ")";
-    if (archive.has_value()) {
-        result += " archived=" + *archive;
-    }
-    result += " store is empty (0 nodes)";
-    return EngineOpResult{result, /*is_error=*/false};
+    return EngineOpResult{"reset queued", /*is_error=*/false};
 }
 
 EngineOpResult op_setr_switch(core::Tree &tree, store::SqliteTreeStore &store,
-                              std::mutex &mutation_mutex, MaintenanceWorker *worker,
-                              std::atomic<std::shared_ptr<const core::Tree>> *snapshot,
+                              std::mutex &mutation_mutex, MaintenanceState &state,
+                              std::atomic<std::shared_ptr<const core::Tree>> &snapshot,
                               const nlohmann::json &arguments) {
     // Guard 1 — a read-only store can never be switched: its connection
     // stays read-only across reopen and its file must be replaced.
@@ -545,15 +382,14 @@ EngineOpResult op_setr_switch(core::Tree &tree, store::SqliteTreeStore &store,
         archive = archive_path;
     }
 
-    // setr_switch must NOT race the worker (the sole writer to the tree):
-    // acquire the WRITER-ONLY mutation_mutex for the whole switch and
-    // require the worker to be idle (queue empty AND not mid-drain).
-    // Acquiring mutation_mutex already blocks until any in-flight drain
-    // completes; the is_idle() check additionally refuses a switch while
-    // mutations are queued but not yet drained. If the worker is busy,
-    // fail loudly and let the client retry.
-    std::lock_guard<std::mutex> lock(mutation_mutex);
-    if (worker != nullptr && !worker->is_idle()) {
+    // setr_switch must not race a run (the only writer to the tree): take the
+    // WRITER-ONLY mutation_mutex with try_lock — never block — and refuse a
+    // switch while mutations are queued but not yet drained. A blocking switch
+    // would stall the interaction thread for the pass's whole duration, which is
+    // exactly what the two-thread split exists to prevent; busy is a loud,
+    // retryable refusal instead.
+    std::unique_lock<std::mutex> lock(mutation_mutex, std::try_to_lock);
+    if (!lock.owns_lock() || !state.queue_empty()) {
         return EngineOpResult{"setr_switch: worker busy, retry later", /*is_error=*/true};
     }
 
@@ -648,7 +484,7 @@ EngineOpResult op_setr_switch(core::Tree &tree, store::SqliteTreeStore &store,
     if (rename_ec) {
         // The old db is still intact: reopen it, drop the temp, and fail
         // loudly; the tree is NOT replaced.
-        store.reopen();
+        reopen_store(store);
         std::error_code temp_remove_ec;
         std::filesystem::remove(temp_path, temp_remove_ec);
         return EngineOpResult{"setr_switch: failed to replace db " + store.db_path().string() +
@@ -661,18 +497,15 @@ EngineOpResult op_setr_switch(core::Tree &tree, store::SqliteTreeStore &store,
     // closed and the server must be restarted (the old db is gone).
     reopen_store(store);
 
-    // Adopt the pre-flight-loaded source tree and reload hierarchy state.
+    // Adopt the pre-flight-loaded source tree and reload the oracle for it:
+    // `tree` is a load_tree image of the NEW store, so the oracle is read in the
+    // LoadedTree id space (see OracleIdSpace).
     tree = std::move(source_tree);
-    if (worker != nullptr) {
-        // HierarchyState is private — reload via worker; logs on failure.
-        worker->reload_hierarchy();
-    }
+    reload_oracle(store, tree, store::OracleIdSpace::LoadedTree, state.hierarchy);
     // Republish the snapshot so lock-free readers see the switched tree
-    // immediately (the switch is the one writer-side mutation that runs
-    // outside drain_once; still under the writer-only mutation_mutex).
-    if (worker != nullptr && snapshot != nullptr) {
-        snapshot->store(std::make_shared<const core::Tree>(tree));
-    }
+    // immediately (the switch is the one mutation that runs outside
+    // maintenance_run; it holds the writer-only mutation_mutex).
+    publish_snapshot(snapshot, tree);
 
     if (tree.empty()) {
         return EngineOpResult{"setr_switch complete: tree is now empty (source=" + source_path +
@@ -692,6 +525,224 @@ EngineOpResult op_setr_switch(core::Tree &tree, store::SqliteTreeStore &store,
         result += " archived=" + *archive;
     }
     return EngineOpResult{result, /*is_error=*/false};
+}
+
+EngineOpResult op_maintenance_run(setr::core::Tree &tree, const setr::core::Embedder &embedder,
+                                  store::SqliteTreeStore &store, const core::Calibration &calib,
+                                  std::mutex &mutation_mutex, MaintenanceState &state,
+                                  std::atomic<std::shared_ptr<const core::Tree>> &snapshot,
+                                  const std::optional<LLMRef> &llm, const MaintenanceKnobs &knobs,
+                                  const nlohmann::json &) {
+    // The writer-only lock for the WHOLE run. Taking it is what setr_switch's
+    // try_lock detects; readers never take it (they serve the published
+    // snapshot), so the run's duration never reaches the interaction path.
+    std::lock_guard<std::mutex> lock(mutation_mutex);
+
+    // Pop the whole queue (FIFO) and exchange the pending-request flag under the
+    // queue mutex: interaction ops only ever wait for this O(1) critical
+    // section, never for the pass. A request that arrives DURING the run is not
+    // lost — it is served by the next run, exactly like a mutation enqueued
+    // after this pop.
+    std::deque<Mutation> mutations;
+    bool maintain_was_requested = false;
+    {
+        std::lock_guard<std::mutex> queue_lock(state.queue_mutex);
+        mutations.swap(state.queue);
+        maintain_was_requested = state.maintain_requested;
+        state.maintain_requested = false;
+    }
+
+    // TWO channels, because the host renders them differently: `messages` is the
+    // PROGRESS/SUCCESS channel (the applied-mutation lines, printed as-is) and
+    // `failures` is the DIAGNOSTIC channel (the four catch-path lines, warned on).
+    // One array made a successful insert print as "setr-server: warning: inserted:
+    // …" on the TS side, which reads as an error for a mutation that worked.
+    std::vector<std::string> messages;
+    std::vector<std::string> failures;
+    std::size_t insert_applied = 0;
+    bool build_applied = false;
+    bool reset_applied = false;
+
+    // Per-mutation isolation: a mutation that throws leaves the tree in its own
+    // partial state, is reported as ONE failure line, and does not stop the run —
+    // the remaining mutations (and the pass) still run.
+    for (Mutation &mutation : mutations) {
+        if (std::holds_alternative<InsertMutation>(mutation)) {
+            InsertMutation &insert = std::get<InsertMutation>(mutation);
+            try {
+                const maintain::InsertResult result =
+                    maintain::insert_leaf(tree, embedder, store, insert.assertion);
+                messages.push_back("inserted: id=" + std::to_string(result.new_node) +
+                                   " affected_path=[" + join_ids(result.affected_path) + "]");
+                ++insert_applied;
+            } catch (const std::exception &e) {
+                failures.push_back(std::string("maintenance: insert failed: ") + e.what());
+            }
+        } else if (std::holds_alternative<ResetMutation>(mutation)) {
+            ResetMutation &reset = std::get<ResetMutation>(mutation);
+            try {
+                // Full guards at apply time (the reset op enqueues after only
+                // filesystem-safe checks): the read-only and WAL journal-mode
+                // guards are db access and must run here, while the run owns the
+                // store connection. The archive copy happens BEFORE any
+                // destructive step — on any refusal or copy failure the reset
+                // mutation is aborted with the tree untouched.
+                if (const std::optional<std::string> error =
+                        require_read_write_store(store, "reset")) {
+                    throw std::runtime_error(*error);
+                }
+                if (reset.archive_path.has_value()) {
+                    if (const std::optional<std::string> error =
+                            archive_current_db(store, *reset.archive_path, "reset")) {
+                        throw std::runtime_error(*error);
+                    }
+                }
+                // Snapshot the pre-reset arena BEFORE any mutation so the message
+                // reports what was cleared (nodes/leaves/root).
+                const ArenaSnapshot arena_snapshot = snapshot_arena(tree);
+                const bool was_empty = tree.empty();
+                store.close();
+                if (const std::optional<std::string> error = remove_sidecars(store, "reset")) {
+                    throw std::runtime_error(*error);
+                }
+                std::error_code db_remove_ec;
+                std::filesystem::remove(store.db_path(), db_remove_ec);
+                if (db_remove_ec) {
+                    reopen_store(store);
+                    throw std::runtime_error("reset: failed to remove db " +
+                                             store.db_path().string() + ": " +
+                                             db_remove_ec.message());
+                }
+                reopen_store(store);
+                tree = core::Tree{};
+                state.hierarchy = core::HierarchyState{};
+                state.levels_rebuilt = 0;
+                state.parents_created = 0;
+                state.wrappers_created = 0;
+                state.empty_nodes = 0;
+                state.reused_nodes = 0;
+                state.nodes_re_summarized = 0;
+                state.errors = 0;
+                build_applied = false;
+                reset_applied = true;
+                if (was_empty) {
+                    messages.push_back("reset complete: tree was already empty");
+                } else {
+                    std::string text = "reset complete: tree cleared (was nodes=" +
+                                       std::to_string(arena_snapshot.tallies.nodes) +
+                                       " leaves=" + std::to_string(arena_snapshot.tallies.leaves) +
+                                       " root=" + arena_snapshot.root_text + ")";
+                    if (reset.archive_path.has_value()) {
+                        text += " archived=" + *reset.archive_path;
+                    }
+                    text += " store is empty (0 nodes)";
+                    messages.push_back(std::move(text));
+                }
+            } catch (const std::exception &e) {
+                failures.push_back(std::string("maintenance: reset failed: ") + e.what());
+            }
+        } else {
+            BuildMutation &build = std::get<BuildMutation>(mutation);
+            try {
+                if (!llm.has_value()) {
+                    throw std::logic_error("build mutation requires a configured TargetLLM");
+                }
+                if (!tree.empty()) {
+                    throw std::logic_error(
+                        "build mutation skipped — tree is not empty at apply time");
+                }
+                std::vector<maintain::LeafInput> leaves;
+                leaves.reserve(build.assertions.size());
+                for (std::string &text : build.assertions) {
+                    leaves.push_back(maintain::LeafInput{std::move(text)});
+                }
+                maintain::BuildOptions opts;
+                opts.resolution = knobs.resolution;
+                opts.k_neighbors = knobs.k_neighbors;
+                opts.summarize.epsilon = knobs.epsilon;
+                opts.max_concurrency = knobs.max_concurrency;
+                maintain::BuildResult result =
+                    maintain::build_tree(leaves, embedder, llm->get(), store, opts);
+                const core::NodeId root = result.root;
+                tree = std::move(result.tree);
+                // Reload hierarchy after build (build_tree already persisted it).
+                // `tree` is the arena build_tree just wrote, so the stored ids
+                // ARE its ids: SavedArena (the report for a load_tree image — a
+                // LoadedTree claim — would also hold here, since the fresh arena
+                // is dense, but the truthful statement is this one).
+                reload_oracle(store, tree, store::OracleIdSpace::SavedArena, state.hierarchy);
+                build_applied = true;
+                const core::Node &root_node = tree.node(root);
+                const ArenaTallies tallies = tally_arena(tree);
+                messages.push_back("build complete: nodes=" + std::to_string(tallies.nodes) +
+                                   " leaves=" + std::to_string(tallies.leaves) +
+                                   " root=" + std::to_string(root) +
+                                   " depth=" + std::to_string(root_node.subtree_depth));
+            } catch (const std::exception &e) {
+                failures.push_back(std::string("maintenance: build failed: ") + e.what());
+            }
+        }
+    }
+
+    // Publishing a snapshot means deep-copying the whole arena (nodes, text,
+    // embeddings, fidelity), so it happens only when the run actually changed
+    // the tree: an applied insert/build/reset, or a pass that rebuilt levels or
+    // re-summarized nodes. A run that only took the maintenance clean skip
+    // (levels_rebuilt == 0, nothing re-summarized) leaves the arena
+    // byte-identical, and skipping the publish is safe because the previous
+    // snapshot IS the current tree.
+    bool mutated = insert_applied > 0 || build_applied || reset_applied;
+    bool maintain_ran = false;
+    std::string summary;
+    if (llm.has_value() && (insert_applied > 0 || build_applied || maintain_was_requested)) {
+        maintain_ran = true;
+        try {
+            maintain::MaintainOptions opts;
+            opts.epsilon = knobs.epsilon;
+            opts.faithfulness_threshold = knobs.faithfulness_threshold;
+            opts.resolution = knobs.resolution;
+            opts.k_neighbors = knobs.k_neighbors;
+            opts.max_concurrency = knobs.max_concurrency;
+            const maintain::MaintainPassResult pass = maintain::run_maintenance_pass(
+                tree, embedder, llm->get(), store, state.hierarchy, calib, opts);
+            mutated = mutated || pass.levels_rebuilt > 0 || pass.nodes_re_summarized > 0;
+            state.levels_rebuilt += pass.levels_rebuilt;
+            state.parents_created += pass.parents_created;
+            state.wrappers_created += pass.wrappers_created;
+            state.empty_nodes += pass.empty_nodes;
+            state.reused_nodes += pass.reused_nodes;
+            state.nodes_re_summarized += pass.nodes_re_summarized;
+            state.errors += pass.errors;
+            summary = describe_pass(pass);
+        } catch (const std::exception &e) {
+            // The pass threw mid-way: structural changes may already have landed
+            // on the tree, so publish conservatively.
+            mutated = true;
+            failures.push_back(std::string("maintenance pass failed: ") + e.what());
+        }
+    }
+
+    if (mutated) {
+        publish_snapshot(snapshot, tree);
+    }
+
+    const nlohmann::json payload{{"applied",
+                                  {{"insert", insert_applied},
+                                   {"build", static_cast<std::size_t>(build_applied ? 1 : 0)},
+                                   {"reset", static_cast<std::size_t>(reset_applied ? 1 : 0)}}},
+                                 {"mutated", mutated},
+                                 {"maintain", maintain_ran},
+                                 {"messages", messages},
+                                 {"failures", failures},
+                                 {"pass",
+                                  {{"levels_rebuilt", state.levels_rebuilt},
+                                   {"parents_created", state.parents_created},
+                                   {"wrappers_created", state.wrappers_created},
+                                   {"empty_nodes", state.empty_nodes},
+                                   {"reused_nodes", state.reused_nodes},
+                                   {"nodes_re_summarized", state.nodes_re_summarized},
+                                   {"errors", state.errors}}}};
+    return EngineOpResult{std::move(summary), /*is_error=*/false, payload};
 }
 
 }  // namespace setr::app

@@ -10,145 +10,166 @@
 
 #include <nlohmann/json.hpp>
 
+#include "maintenance_state.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/tree.hpp"
-#include "setr/core/tree_store.hpp"
 #include "setr/maintain/target_llm.hpp"
 #include "setr/store/sqlite_tree_store.hpp"
 
 namespace setr::app {
 
-// The in-process maintenance worker (host wiring). Forward-declared so the ops
-// can take a pointer to it without pulling the worker's full definition into
-// this header; the ops only enqueue / query it.
-class MaintenanceWorker;
-
-// The engine's tool-result surface: one op returns the tool text plus the
-// isError flag exactly like the old MCP tool handlers did (the TS layer renders
-// isError results and turns handler throws into the protocol's allowlist).
+// The engine's tool-result surface: one op returns the tool text, the isError
+// flag and a structured payload exactly like the old MCP tool handlers did (the
+// TS layer renders isError results and turns handler throws into the protocol's
+// allowlist). `payload` is always present on the wire; an op with nothing
+// structured to report leaves it an empty object.
 struct EngineOpResult {
     std::string text;
     bool is_error{false};
+    nlohmann::json payload{nlohmann::json::object()};
 };
 
-// The seven engine ops — one free function per tool of the former
-// apps/mcp-server surface, namespace setr::app. Each parameter list is the
-// handler's closure-capture set from the registration seam (worker-path vs
-// synchronous-path duality preserved per op); `arguments` is the tool-call
+// The knobs one maintenance run needs (the maintenance slice of ServerConfig).
+// ε is absolute (no baseline scaling), the threshold gates re-summarization, and
+// resolution/k_neighbors wire into both the build and the pass. max_concurrency
+// bounds in-flight LLM calls (0 = auto, 1 = serial).
+struct MaintenanceKnobs {
+    float epsilon{1.0F};
+    int faithfulness_threshold{60};
+    float resolution{1.0F};
+    std::size_t k_neighbors{32};
+    std::size_t max_concurrency{0};
+};
+
+using LLMRef = std::reference_wrapper<const setr::maintain::TargetLLM>;
+
+// The engine ops — one free function per tool of the former apps/mcp-server
+// surface, namespace setr::app. Each parameter list is the handler's
+// closure-capture set from the registration seam; `arguments` is the tool-call
 // `arguments` JSON object, already shape/type-validated by the TS tool layer
 // (the ops perform the SEMANTIC checks ONLY — empty prompt, budget < 1, blank
-// assertion, the build guard order, the reset/switch boundary rejects — and
-// read keys exactly as the MCP handlers did).
+// assertion, the build guard order, the reset/switch boundary rejects — and read
+// keys exactly as the MCP handlers did).
 //
-// The maintenance pass runs under MaintainOptions{.epsilon = epsilon, k_anchor
-// = 3, faithfulness_threshold, resolution, k_neighbors} with ε/threshold/
-// resolution/k_neighbors carrying the in-memory config at op entry; build wires
-// the same ε/resolution/k_neighbors into BuildOptions (see engine_ops.cpp).
-// resolution and k_neighbors are file-only (calibration.resolution/k_neighbors)
-// and default to the MaintainOptions/BuildOptions ship defaults (1.0 / 32).
+// Two kinds of op, and the split is the contract:
+//   * INTERACTION ops (retrieve, stats, insert, build, reset, trigger_maintain,
+//     setr_switch) answer from the published snapshot, push onto the mutation
+//     queue, or check guards. Every one of them is short and takes no lock that
+//     the pass holds for its duration; none of them can be stalled by a pass.
+//   * ONE PASS op (maintenance_run): applies the queued mutations, optionally
+//     runs the maintenance pass, persists and republishes the snapshot. It holds
+//     the writer-only `mutation_mutex` for its whole duration and is the only
+//     op that writes the tree.
 //
-// Ownership contract (mirrors the old main.cpp wiring): `tree`, `embedder`,
-// `store`, `calib`, `mutation_mutex`, and the pointed-to `worker`/`snapshot`
-// must outlive every call. `worker` non-null means the modification ops
-// (trigger_maintain, insert, build, reset) enqueue and return an ack instead of
-// mutating synchronously; null is the synchronous test seam. `snapshot` is the
-// published-tree atomic (shared_ptr to a CONST Tree) the reader ops (retrieve,
-// stats, build's empty-tree guard) serve lock-free when a worker is wired; it
-// must be non-null whenever `worker` is non-null. `mutation_mutex` is the
-// WRITER-ONLY lock (never held by readers).
+// Ownership contract: `tree`, `embedder`, `store`, `calib`, `mutation_mutex`,
+// `maint` and `snapshot` must outlive every call. `snapshot` is the
+// published-tree atomic (shared_ptr to a CONST Tree) the reader ops serve
+// lock-free and the writing ops republish. `mutation_mutex` is the WRITER-ONLY
+// lock: only maintenance_run holds it for a whole run; setr_switch takes it with
+// try_lock (never waits); readers never take it at all.
 //
-// CALLER CONTRACT — single thread: these ops assume ONE calling thread for the
-// whole engine lifetime (the FFI host's rule, engine_api.hpp). The enqueue paths
-// take no lock, so a second thread calling concurrently with the same engine
-// would race the worker's queue and the writer-only mutex discipline; the
-// lock-free reader snapshot only makes readers safe against the WORKER, not
-// against another caller.
+// CALLER CONTRACT — two threads, fixed division (engine_api.hpp): the
+// interaction thread drives the interaction ops (reads, enqueues, guards,
+// switch) and never blocks on the pass; the pass thread drives maintenance_run
+// only, at most one at a time. A third caller would have to respect the same
+// division — the writer-only mutex is what serializes writers, and there is no
+// blanket "one caller" rule anymore.
 
-// retrieve(prompt, budget?) -> context. `budget` is the Context Budget in
-// TOKENS; absent -> `default_budget`. core::retrieve/core::assemble_context
+// retrieve(prompt, budget?) -> context. Serves the published snapshot
+// unconditionally: a reader loads one atomic shared_ptr and never takes a lock,
+// so retrieval is never queued behind pass work. `budget` is the Context Budget
+// in TOKENS; absent -> `default_budget`. core::retrieve/core::assemble_context
 // exceptions propagate to the caller (invalid_argument/runtime_error/logic_error
 // map to isError results engine-side).
-EngineOpResult op_retrieve(setr::core::Tree &tree, const setr::core::Embedder &embedder,
+EngineOpResult op_retrieve(const setr::core::Embedder &embedder,
                            const setr::core::Calibration &calib, std::size_t default_budget,
-                           std::mutex &mutation_mutex, MaintenanceWorker *worker,
-                           std::atomic<std::shared_ptr<const setr::core::Tree>> *snapshot,
+                           const std::atomic<std::shared_ptr<const setr::core::Tree>> &snapshot,
                            const nlohmann::json &arguments);
 
-// trigger_maintain() -> ack / pass summary. With a worker wired, requests one
-// asynchronous maintenance pass ("maintenance requested"); without one, runs
-// maintain::trigger_maintain synchronously under the calibration passed in.
-// Requires the Target LLM: when `llm` is disengaged the op returns the pinned
-// kTargetLlmNotConfigured isError result.
-//
-// `oracle_space` describes `tree`'s id space and is IN/OUT: it is the space the
-// synchronous pass loads the persisted oracle in, and the op sets it to
-// `SavedArena` after a successful synchronous pass (that pass persists `tree`,
-// so `tree`'s ids now define the store's). The async path ignores it — the
-// worker owns its own oracle. See store::OracleIdSpace for the contract and for
-// what a wrong space silently does.
-EngineOpResult op_trigger_maintain(
-    setr::core::Tree &tree, const setr::core::Embedder &embedder, setr::core::TreeStore &store,
-    const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
-    const setr::core::Calibration &calib, float epsilon, int faithfulness_threshold,
-    std::size_t max_concurrency, float resolution, std::size_t k_neighbors,
-    setr::store::OracleIdSpace &oracle_space, MaintenanceWorker *worker,
-    const nlohmann::json &arguments);
+// trigger_maintain() -> ack. Requires the Target LLM: when `llm` is disengaged
+// the op returns the pinned kTargetLlmNotConfigured isError result; otherwise it
+// records ONE pending maintenance request ("maintenance requested") that the
+// next maintenance_run serves. The request is a flag, not a queue entry, so a
+// burst of calls coalesces into one pass; a request that arrives while a run is
+// in flight is served by that run's successor rather than lost (the run
+// exchanges the flag at its top).
+EngineOpResult op_trigger_maintain(MaintenanceState &state, const std::optional<LLMRef> &llm,
+                                   const nlohmann::json &arguments);
 
-// insert(assertion) -> ack / inserted summary. With a worker wired, enqueues
-// the leaf insertion ("insert queued", never takes a lock); without one,
-// performs the deterministic no-LLM insertion synchronously under the
-// writer-only mutation_mutex. Blank assertion -> isError in BOTH paths.
-EngineOpResult op_insert(setr::core::Tree &tree, const setr::core::Embedder &embedder,
-                         setr::core::TreeStore &store, std::mutex &mutation_mutex,
-                         MaintenanceWorker *worker, const nlohmann::json &arguments);
+// insert(assertion) -> ack. Blank assertion -> isError. Otherwise the insertion
+// is enqueued under the queue mutex only ("insert queued", O(1), never waits for
+// a pass) and applied by the next maintenance_run. A legacy leaf-root tree is
+// wrapped into an internal frame at apply time (ADR-0024), so there is no
+// refusal to pre-check.
+EngineOpResult op_insert(MaintenanceState &state, const nlohmann::json &arguments);
 
-// build(assertions) -> ack / build summary. With a worker wired, enqueues the
-// initial build ("build queued"); without one, performs the full deterministic
-// initial build synchronously. Guards, IN ORDER, each an isError result in BOTH
-// paths: (1) no Target LLM; (2) a non-empty tree (with a worker the guard reads
-// the published snapshot lock-free; without one it reads the live tree under
-// the writer-only mutation_mutex); (3) an empty `assertions` array; (4) fewer
-// than 2 assertions; (5) any non-string element; (6) any blank element.
-EngineOpResult
-op_build(setr::core::Tree &tree, const setr::core::Embedder &embedder, setr::core::TreeStore &store,
-         const std::optional<std::reference_wrapper<const setr::maintain::TargetLLM>> &llm,
-         std::mutex &mutation_mutex, float epsilon, std::size_t max_concurrency, float resolution,
-         std::size_t k_neighbors, MaintenanceWorker *worker,
-         std::atomic<std::shared_ptr<const setr::core::Tree>> *snapshot,
-         const nlohmann::json &arguments);
+// build(assertions) -> ack. Guards, IN ORDER, each an isError result: (1) no
+// Target LLM; (2) a non-empty published snapshot; (3) an empty `assertions`
+// array; (4) fewer than 2 assertions; (5) any non-string element; (6) any blank
+// element. On success the build is enqueued ("build queued") and applied by the
+// next maintenance_run, which re-checks the LLM and the empty-tree precondition
+// against the live tree at apply time.
+EngineOpResult op_build(MaintenanceState &state,
+                        const std::atomic<std::shared_ptr<const setr::core::Tree>> &snapshot,
+                        const std::optional<LLMRef> &llm, const nlohmann::json &arguments);
 
-// stats() -> structural summary. Read-only; serves the published snapshot
-// lock-free when a worker is wired, else the live tree under the writer-only
-// mutation_mutex.
-EngineOpResult op_stats(setr::core::Tree &tree, std::mutex &mutation_mutex,
-                        MaintenanceWorker *worker,
-                        std::atomic<std::shared_ptr<const setr::core::Tree>> *snapshot,
+// stats() -> structural summary. Read-only; serves the published snapshot.
+EngineOpResult op_stats(const std::atomic<std::shared_ptr<const setr::core::Tree>> &snapshot,
                         const nlohmann::json &arguments);
 
-// reset(archive_path?) -> ack / reset summary. With a worker wired, performs
-// only the FILESYSTEM-SAFE archive-destination checks and enqueues a
-// ResetMutation ("reset queued"; the worker runs the db-dependent guards, the
-// archive copy, and the destructive sequence at apply time). Without a worker,
-// performs the whole reset synchronously under the writer-only mutation_mutex
-// and reports the pre-reset tallies; the synchronous path owns ALL boundary
-// rejects as isError results (read-only store, blank archive_path, canonical
-// self/sidecar destination, existing destination, WAL-mode store).
-EngineOpResult op_reset(setr::core::Tree &tree, setr::store::SqliteTreeStore &store,
-                        std::mutex &mutation_mutex, MaintenanceWorker *worker,
+// reset(archive_path?) -> ack. Performs ONLY the filesystem-safe
+// archive-destination checks (blank, canonical self/sidecar, exists) and
+// enqueues a ResetMutation ("reset queued"). The maintenance run applies the
+// db-dependent guards (read-only store, WAL journal mode), the archive copy and
+// the destructive sequence, while it owns the store connection — so those
+// rejections surface as "maintenance: reset failed: …" lines in the run's
+// payload.failures rather than as op-level isError results.
+EngineOpResult op_reset(MaintenanceState &state, setr::store::SqliteTreeStore &store,
                         const nlohmann::json &arguments);
 
 // setr_switch(source_path, archive_path?) -> switch summary. ADMIN surface:
-// hot-switches the tracked database. Acquires the writer-only mutation_mutex
-// and requires the worker to be idle ("setr_switch: worker busy, retry later"
-// when it is not); on success republishes the tree snapshot so lock-free
-// readers see the switched tree immediately. Owns ALL boundary rejects as
-// isError results (read-only store, blank/non-regular source, canonical
-// self/sidecar source, archive-vs-source self-clobber, the shared archive
-// guards prefixed "setr_switch", a WAL-mode source, an invalid source db).
+// hot-switches the tracked database. Takes the writer-only mutation_mutex with
+// try_lock and requires a drained queue — a held lock or a non-empty queue is
+// the pinned "setr_switch: worker busy, retry later" isError, never a wait; on
+// success it copies the source over the tracked db, adopts the loaded tree,
+// reloads the oracle (OracleIdSpace::LoadedTree) and republishes the snapshot so
+// lock-free readers see the switched tree immediately. Owns ALL boundary rejects
+// as isError results (read-only store, blank/non-regular source, canonical
+// self/sidecar source, archive-vs-source self-clobber, the shared archive guards
+// prefixed "setr_switch", a WAL-mode source, an invalid source db).
 EngineOpResult op_setr_switch(setr::core::Tree &tree, setr::store::SqliteTreeStore &store,
-                              std::mutex &mutation_mutex, MaintenanceWorker *worker,
-                              std::atomic<std::shared_ptr<const setr::core::Tree>> *snapshot,
+                              std::mutex &mutation_mutex, MaintenanceState &state,
+                              std::atomic<std::shared_ptr<const setr::core::Tree>> &snapshot,
                               const nlohmann::json &arguments);
+
+// maintenance_run() -> run report. THE pass op: takes the writer-only
+// mutation_mutex for the whole run, pops the queue (FIFO) and applies every
+// mutation with per-mutation isolation (a failure is one line on the failures
+// channel, the tree keeps that mutation's partial state, the store is reopened
+// where the reset body reopens it), then runs the maintenance pass when the gate
+// fires (`llm engaged && (an insert applied || a build applied || maintain
+// requested)`) and republishes the snapshot iff the tree mutated.
+//
+// The result: `text` is the pass summary when a pass ran, else ""; `payload` is
+// {applied: {insert, build, reset}, mutated, maintain, messages: [...],
+// failures: [...], pass: {levels_rebuilt, parents_created, wrappers_created,
+// empty_nodes, reused_nodes, nodes_re_summarized, errors}}.
+//
+// `messages` and `failures` are the SAME line texts as the deleted worker's
+// stderr lines split into two channels, because the host renders them with
+// different severity: `messages` carries what the run DID ("inserted: id=…",
+// "build complete: …", "reset complete: …") and `failures` carries what the run
+// could not do ("maintenance: insert/reset/build failed: …", "maintenance pass
+// failed: …"). One array forced the host either to warn on successes or to print
+// failures as ordinary progress, so the split is the contract, not a formatting
+// choice. `arguments` is ignored.
+EngineOpResult op_maintenance_run(setr::core::Tree &tree, const setr::core::Embedder &embedder,
+                                  setr::store::SqliteTreeStore &store,
+                                  const setr::core::Calibration &calib, std::mutex &mutation_mutex,
+                                  MaintenanceState &state,
+                                  std::atomic<std::shared_ptr<const setr::core::Tree>> &snapshot,
+                                  const std::optional<LLMRef> &llm, const MaintenanceKnobs &knobs,
+                                  const nlohmann::json &arguments);
 
 }  // namespace setr::app

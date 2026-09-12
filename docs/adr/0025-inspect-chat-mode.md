@@ -91,7 +91,7 @@ The `Source:` line and Decision 2's resolution chain name the pre-merge app. Cur
 | Named in the text above | Actual current path |
 | --- | --- |
 | `apps/inspect/src/chat/{config,guardrails,agent,chat_cli}.ts` | `apps/server/src/chat/{config,guardrails,agent}.ts` + `apps/server/src/chat_cli.ts` |
-| `apps/inspect/src/chat/mcp_client.ts` | **deleted** — the chat drives the in-process engine through the `ChatClient` seam (`EngineClient` in `apps/server/src/mcp/engine.ts`) |
+| `apps/inspect/src/chat/mcp_client.ts` | **deleted** — the chat drives the in-process engine through the `ChatClient` seam (`EngineClient` in `apps/server/src/engine/client.ts`) |
 | `SETR_INSPECT_CONFIG` | `SETR_SERVER_CONFIG` |
 | default `apps/inspect/chat.config.json` | `apps/server/chat.config.json` |
 | `mcp.command`/`mcp.args`/`mcp.init_timeout_s` | retired — the `mcp` object now carries the engine option fields (`model`/`vocab`/`llm_base_url`/`llm_model`/`llm_timeout_s`/`beta`/`tau`/`default_budget`/`max_concurrency`/`context_window`) |

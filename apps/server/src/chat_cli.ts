@@ -18,7 +18,8 @@ import {
 } from "./chat/config.ts";
 import { ChatSession, type ChatTurnEvent } from "./chat/agent.ts";
 import type { McpToolDescriptor } from "./mcp/types.ts";
-import { EngineClient, engineCliFromOptions } from "./mcp/engine.ts";
+import { EngineClient } from "./engine/client.ts";
+import { engineCliFromOptions } from "./engine/config.ts";
 
 const kSetupNotice =
     "no chat config found — configure the chat LLM and engine now; " +

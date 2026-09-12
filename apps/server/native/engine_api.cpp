@@ -19,7 +19,6 @@
 
 #include "config.hpp"
 #include "engine_ops.hpp"
-#include "maintenance_worker.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/embed/onnx_embedder.hpp"
 #include "setr/maintain/openai_compatible_llm.hpp"
@@ -152,12 +151,9 @@ std::filesystem::path resolve_vocab_path(const app::CliOptions &opts) {
 }
 
 // The engine handle owns the exact objects of the former main.cpp boot order;
-// members are declared in BOOT order so destruction runs in REVERSE boot order
-// (the worker — declared last — stops and joins first, mirroring main.cpp's
-// worker.stop() before scope exit). The worker is a unique_ptr so it can be
-// constructed in the ctor body AFTER the tree is loaded (main.cpp order); the
-// LLM is emplaced in the body too (OpenAiCompatibleLlm is non-movable, so it is
-// never returned by value — exactly like main.cpp's llm.emplace).
+// members are declared in BOOT order so destruction runs in REVERSE boot order.
+// The LLM is emplaced in the ctor body (OpenAiCompatibleLlm is non-movable, so
+// it is never returned by value — exactly like main.cpp's llm.emplace).
 struct EngineHandle {
     app::CliOptions opts;
     app::ServerConfig cfg;
@@ -169,16 +165,10 @@ struct EngineHandle {
     std::mutex mutation_mutex;
     std::atomic<std::shared_ptr<const core::Tree>> tree_snapshot{
         std::make_shared<const core::Tree>()};
-    // The id space of the tree `op_trigger_maintain`'s SYNCHRONOUS fallback will
-    // hand to the maintenance pass. `tree` is loaded with load_tree below, so it
-    // starts as a LoadedTree (its ids are the loader's dense renumbering of the
-    // stored rows); the pass persists the arena, after which the two spaces
-    // coincide as SavedArena (the op updates this in place), and a setr_switch
-    // adopts a freshly load_tree'd source tree again. Only the synchronous seam
-    // reads it: production always runs maintenance through the worker, which
-    // owns its oracle in memory.
-    store::OracleIdSpace tree_id_space{store::OracleIdSpace::LoadedTree};
-    std::unique_ptr<app::MaintenanceWorker> worker;
+    // The passive maintenance state: the mutation queue, the pending request and
+    // the in-memory oracle. The engine hosts no thread — the interaction thread
+    // enqueues and reads, the pass thread runs it (see engine_api.hpp).
+    app::MaintenanceState maint;
 
     EngineHandle(app::CliOptions o, app::ServerConfig c, std::vector<std::string> &warnings)
         : opts(std::move(o)), cfg(c),
@@ -220,18 +210,32 @@ struct EngineHandle {
             }
             warnings.push_back(std::string(ex.what()) + " — starting with an empty tree");
         }
-        // The worker: sole writer to the tree; takes the LLM pointer (null when
-        // none is configured — mutations apply but no pass ever runs). Started
-        // right away, exactly like the old server boot.
-        worker = std::make_unique<app::MaintenanceWorker>(
-            tree, embedder, llm.has_value() ? &*llm : nullptr, tree_store, calib, cfg.epsilon,
-            cfg.faithfulness_threshold, cfg.max_concurrency, mutation_mutex, cfg.resolution,
-            cfg.k_neighbors, &tree_snapshot);
-        worker->start();
+        // The boot oracle load: read the persisted hierarchy for the arena
+        // load_tree produced, so the first pass can take the incremental path.
+        // `tree` is a load_tree image, hence LoadedTree (the store checks that
+        // claim's shape and throws rather than returning misaddressed ids).
+        //
+        // POLICY (deliberate, and the reason this catch is broader than the
+        // store's philosophy): the STORE throws on a caller/space contradiction
+        // because that is a bug the caller must fix; the ENGINE catches it and
+        // degrades to an empty oracle because an engine that died at boot would
+        // take the whole server with it, and the degraded outcome is safe and
+        // self-correcting — no oracle means the next pass full-rebuilds and
+        // rewrites the table. The claim is also correct by construction here
+        // (this is the arena load_tree just produced, so the sizes agree whenever
+        // an oracle exists), so the degrade path is expected to be unreachable
+        // rather than routine; it exists so that being wrong is survivable.
+        try {
+            maint.hierarchy =
+                tree_store.load_hierarchy_state(tree, store::OracleIdSpace::LoadedTree);
+        } catch (const std::exception &e) {
+            std::fprintf(stderr, "engine: failed to load hierarchy: %s\n", e.what());
+            maint.hierarchy = core::HierarchyState{};
+        }
         // Publish the tree loaded from the store (or the empty arena on a fresh
         // db) as the INITIAL snapshot: readers serve the snapshot lock-free, so
         // without this a restart on a non-empty db serves an empty tree until
-        // the first mutation drain republishes.
+        // the first run republishes.
         tree_snapshot.store(std::make_shared<const core::Tree>(tree));
     }
 };
@@ -373,7 +377,7 @@ std::optional<std::string> build_options(const json &doc, app::CliOptions &opts)
     return std::nullopt;
 }
 
-// The worker-facing reference for ops that need the Target LLM (disengaged when
+// The reference the maintenance ops take for the Target LLM (disengaged when
 // none is configured).
 std::optional<std::reference_wrapper<const maintain::TargetLLM>>
 llm_ref_for(const EngineHandle &h) {
@@ -481,41 +485,41 @@ extern "C" char *setr_engine_call(void *handle, const char *op, const char *args
         app::EngineOpResult result;
         const std::string_view name(op);
         if (name == "retrieve") {
-            result = app::op_retrieve(h->tree, h->embedder, h->calib, h->cfg.default_budget,
-                                      h->mutation_mutex, h->worker.get(), &h->tree_snapshot, args);
+            result = app::op_retrieve(h->embedder, h->calib, h->cfg.default_budget,
+                                      h->tree_snapshot, args);
         } else if (name == "trigger_maintain") {
-            result = app::op_trigger_maintain(
-                h->tree, h->embedder, h->tree_store, llm_ref, h->calib, h->cfg.epsilon,
-                h->cfg.faithfulness_threshold, h->cfg.max_concurrency, h->cfg.resolution,
-                h->cfg.k_neighbors, h->tree_id_space, h->worker.get(), args);
+            result = app::op_trigger_maintain(h->maint, llm_ref, args);
         } else if (name == "insert") {
-            result = app::op_insert(h->tree, h->embedder, h->tree_store, h->mutation_mutex,
-                                    h->worker.get(), args);
+            result = app::op_insert(h->maint, args);
         } else if (name == "build") {
-            result = app::op_build(h->tree, h->embedder, h->tree_store, llm_ref, h->mutation_mutex,
-                                   h->cfg.epsilon, h->cfg.max_concurrency, h->cfg.resolution,
-                                   h->cfg.k_neighbors, h->worker.get(), &h->tree_snapshot, args);
+            result = app::op_build(h->maint, h->tree_snapshot, llm_ref, args);
         } else if (name == "stats") {
-            result =
-                app::op_stats(h->tree, h->mutation_mutex, h->worker.get(), &h->tree_snapshot, args);
+            result = app::op_stats(h->tree_snapshot, args);
         } else if (name == "reset") {
-            result =
-                app::op_reset(h->tree, h->tree_store, h->mutation_mutex, h->worker.get(), args);
+            result = app::op_reset(h->maint, h->tree_store, args);
         } else if (name == "setr_switch") {
-            result = app::op_setr_switch(h->tree, h->tree_store, h->mutation_mutex, h->worker.get(),
-                                         &h->tree_snapshot, args);
-            if (!result.is_error && h->worker == nullptr) {
-                // The synchronous switch adopts a tree loaded with load_tree from
-                // the new store, so the arena is a LoadedTree renumbering again.
-                // (With a worker, the worker reloaded its own oracle instead.)
-                h->tree_id_space = store::OracleIdSpace::LoadedTree;
-            }
+            result = app::op_setr_switch(h->tree, h->tree_store, h->mutation_mutex, h->maint,
+                                         h->tree_snapshot, args);
+        } else if (name == "maintenance_run") {
+            // The one long call: the pass thread runs this off the interaction
+            // path, through the same handle (see engine_api.hpp).
+            result = app::op_maintenance_run(
+                h->tree, h->embedder, h->tree_store, h->calib, h->mutation_mutex, h->maint,
+                h->tree_snapshot, llm_ref,
+                app::MaintenanceKnobs{.epsilon = h->cfg.epsilon,
+                                      .faithfulness_threshold = h->cfg.faithfulness_threshold,
+                                      .resolution = h->cfg.resolution,
+                                      .k_neighbors = h->cfg.k_neighbors,
+                                      .max_concurrency = h->cfg.max_concurrency},
+                args);
         } else {
             // Unknown op name -> internal error (mirrors the old -32603).
             return result_string(internal_error());
         }
-        return result_string(
-            json{{"ok", true}, {"content", result.text}, {"isError", result.is_error}});
+        return result_string(json{{"ok", true},
+                                  {"content", result.text},
+                                  {"isError", result.is_error},
+                                  {"payload", result.payload}});
     } catch (const std::invalid_argument &ex) {
         return result_string(handler_error(ex.what()));
     } catch (const std::runtime_error &ex) {
@@ -541,20 +545,12 @@ extern "C" void setr_engine_destroy(void *handle) noexcept {
         if (!unregister_live_handle(handle)) {
             return;
         }
-        auto *h = static_cast<EngineHandle *>(handle);
-        // EOF-on-stdin path of the old main(): stop and join the worker before
-        // any member teardown; deleting the handle then destroys the remaining
-        // members in reverse boot order (the worker's own destructor no-ops on
-        // the second stop()). destroy must never throw across the extern-C
-        // boundary: stop() is wrapped defensively (it does not throw in
-        // practice — no allocations, no user code), and `delete h` cannot throw
-        // (every member destructor is noexcept).
-        try {
-            h->worker->stop();
-        } catch (...) {
-            // Swallow: destroy stays noexcept regardless of worker state.
-        }
-        delete h;
+        // The engine hosts no thread: the handle is passive data, and every op
+        // has already returned (releasing the writer-only mutex) before the host
+        // can reach here, so deleting it cannot race anything. No teardown
+        // beyond the registry: `delete h` destroys every member in reverse boot
+        // order and cannot throw (all the destructors are noexcept).
+        delete static_cast<EngineHandle *>(handle);
     } catch (...) {
         // Swallow: no registry/lock failure may cross the extern-C boundary.
     }

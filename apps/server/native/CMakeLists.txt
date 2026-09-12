@@ -1,18 +1,19 @@
 # setr-engine — the shared engine library embedded into the merged TS app
 # (apps/server, setr-server) via bun:ffi. Exposes the C++ compute
-# (embedding/retrieval/insert/build/maintenance/worker) behind a narrow
-# extern-C API (engine_api.{hpp,cpp}); no binary of its own. The engine ops
-# are the former apps/mcp-server tool handlers refactored to free functions
-# (engine_ops.{hpp,cpp}); config.cpp is the startup config loader seam.
+# (embedding/retrieval/insert/build/maintenance) behind a narrow extern-C API
+# (engine_api.{hpp,cpp}); no binary of its own. The engine ops are the former
+# apps/mcp-server tool handlers refactored to free functions
+# (engine_ops.{hpp,cpp}); the passive maintenance state (queue + oracle) lives in
+# maintenance_state.hpp; config.cpp is the startup config loader seam.
 # Dependencies (nlohmann_json for the config/result documents, Threads for the
-# maintenance worker) come from the shared module — never re-declared here.
+# store/maintain thread pools) come from the shared module — never re-declared
+# here.
 include(${CMAKE_SOURCE_DIR}/cmake/setr_deps.cmake)
 
 add_library(setr_engine SHARED
     config.cpp
     engine_api.cpp
     engine_ops.cpp
-    maintenance_worker.cpp
 )
 
 target_link_libraries(setr_engine PRIVATE

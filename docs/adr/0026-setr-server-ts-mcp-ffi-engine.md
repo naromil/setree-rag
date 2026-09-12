@@ -1,6 +1,6 @@
 # ADR-0026: Merge MCP server into apps/server — TS MCP layer + FFI-embedded C++ engine
 
-**Status:** Accepted — amended 2026-09-10 (default role is the stdio MCP server; the inspector moved behind `inspect`)
+**Status:** Accepted — amended 2026-09-10 (default role is the stdio MCP server; the inspector moved behind `inspect`); amended 2026-09-12 (the FFI host is two threads over one handle — `maintenance_run` on a Bun Worker; the call result gains `payload` — ADR-0027)
 **Date:** 2026-09-09
 **Source:** SETR_SERVER_MERGE_PLAN.md (the phase-by-phase record of this change), the C++ sources it replaced (apps/mcp-server, libs/mcp, apps/inspect), and the bun tests that mirror them (apps/server/tests/mcp/).
 
@@ -14,7 +14,7 @@ Decision: merge everything into ONE Bun app `apps/server` (package `setr-server`
 
 ### 1. Topology: one TS app + one C++ engine shared lib
 
-`apps/server/src/` owns CLI parsing, the one-shot inspector, the web host, chat (config/agent/REPL), the MCP protocol, the static tool registry, and the engine adapter (`src/mcp/{protocol,registry,types,engine}.ts`). `apps/server/native/` is a CMake SHARED target `setr_engine` (`OUTPUT_NAME setr-engine` → `build[/-release]/apps/server/native/libsetr-engine.so`) carrying the former mcp-server wiring (config seam, engine ops, maintenance worker) behind a narrow extern-C API:
+`apps/server/src/` owns CLI parsing, the one-shot inspector, the web host, chat (config/agent/REPL), the MCP protocol, the static tool registry, and the engine adapter (`src/mcp/{protocol,registry,types,engine}.ts`). `apps/server/native/` is a CMake SHARED target `setr_engine` (`OUTPUT_NAME setr-engine` → `build[/-release]/apps/server/native/libsetr-engine.so`) carrying the former mcp-server wiring (config seam, engine ops, passive maintenance state) behind a narrow extern-C API:
 
 ```c
 extern "C" {
@@ -25,7 +25,7 @@ void  setr_engine_free(void* p);
 }
 ```
 
-`setr_engine_create` receives `{"config_file": "<path>"|"", "overrides": {...}}` and replicates the deleted binary's boot order; overrides are validated TS-side (grammar/bounds mirror the C++ CLI parse rules). Create results carry `warnings`; call results are `{ok, content, isError}` or `{ok:false, kind: "handler"|"internal"}` (handler = the C++ allowlist → isError tool result, always carrying `text`; internal → -32603). An unexpected internal failure adds the optional `text` field with its cause (`engine_api.cpp:94-96`, used at `:500`), so the client sees a diagnosable `-32603` instead of a bare kind; a bad handle/op/args yields the text-less internal shape. N-API was rejected: it would need vendored Node headers (repo rule: no new dependencies); `bun:ffi` is a Bun builtin.
+`setr_engine_create` receives `{"config_file": "<path>"|"", "overrides": {...}}` and replicates the deleted binary's boot order; overrides are validated TS-side (grammar/bounds mirror the C++ CLI parse rules). Create results carry `warnings`; call results are `{ok, content, isError}` or `{ok:false, kind: "handler"|"internal"}` (handler = the C++ allowlist → isError tool result, always carrying `text`; internal → -32603). An unexpected internal failure adds the optional `text` field with its cause (`engine_api.cpp:99`, used at `:533`), so the client sees a diagnosable `-32603` instead of a bare kind; a bad handle/op/args yields the text-less internal shape. N-API was rejected: it would need vendored Node headers (repo rule: no new dependencies); `bun:ffi` is a Bun builtin.
 
 ### 2. FFI sync calls: bounded stalls accepted
 
@@ -39,7 +39,7 @@ void  setr_engine_free(void* p);
 
 ### 4. Engine boot timing: lazy in chat, eager in the mcp role
 
-The old client spawned the server on first tools use. Now: `start()` dlopens only (idempotent, single-flight); the engine CREATE happens lazily inside the first tool CALL — `/tools` and the web status list the registry without booting the engine (`connected` = engine created). The `mcp` role deviates deliberately: it creates the engine EAGERLY at boot (fail-fast parity with the deleted binary — create failure is `setr-server: fatal: <detail>` + exit 1, warnings print to stderr as `setr-server: warning: <w>`). The mcp role branch landed with Phase 5 so the advertised positional is never mis-routed. Close always destroys the engine (the db is current between worker drains; `worker.stop()` drops queued mutations — parity with the old process kill).
+The old client spawned the server on first tools use. Now: `start()` dlopens only (idempotent, single-flight); the engine CREATE happens lazily inside the first tool CALL — `/tools` and the web status list the registry without booting the engine (`connected` = engine created). The `mcp` role deviates deliberately: it creates the engine EAGERLY at boot (fail-fast parity with the deleted binary — create failure is `setr-server: fatal: <detail>` + exit 1, warnings print to stderr as `setr-server: warning: <w>`). The mcp role branch landed with Phase 5 so the advertised positional is never mis-routed. Close always destroys the engine (the db is current between engine runs); `close()` awaits the worker's `stop` reply — which the synchronous dispatch posts only after an in-flight `maintenance_run` returns — before terminating the Bun Worker and destroying the handle (ADR-0027).
 
 ### 5. Config and env renames; the chat config's `mcp` key now carries engine fields
 
@@ -59,17 +59,17 @@ The old client spawned the server on first tools use. Now: `start()` dlopens onl
 
 ### 8. Engine lib loading: trees, env, sanitizers
 
-The loader tries `build-release/apps/server/native/libsetr-engine.<suffix>` FIRST then `build/…` (the Release tree is the default because a Debug-tree lib is unusable under bun — amended 2026-09-09; repo root is four dirs up from `src/mcp/`); `SETR_ENGINE_LIB` (non-empty) wins. **Bun runs use the Release-tree lib.** Debug-tree libs are ASan/UBSan-instrumented and are NOT supported under bun: dlopening one without the sanitizer runtimes preloaded aborts the process, and on this toolchain even with `LD_PRELOAD` the instrumented lib crashed at a C++ exception boundary inside the engine (empty-store load path) — the Debug tree remains the ctest/unit-test tree, where the sanitizers run natively. Worker log lines stay on the app's stderr (no capture). `scripts/locomo/run_locomo.py` (a pure stdio JSON-RPC client) now spawns `bun apps/server/src/index.ts … mcp`.
+The loader tries `build-release/apps/server/native/libsetr-engine.<suffix>` FIRST then `build/…` (the Release tree is the default because a Debug-tree lib is unusable under bun — amended 2026-09-09; repo root is four dirs up from `src/engine/`); `SETR_ENGINE_LIB` (non-empty) wins. **Bun runs use the Release-tree lib.** Debug-tree libs are ASan/UBSan-instrumented and are NOT supported under bun: dlopening one without the sanitizer runtimes preloaded aborts the process, and on this toolchain even with `LD_PRELOAD` the instrumented lib crashed at a C++ exception boundary inside the engine (empty-store load path) — the Debug tree remains the ctest/unit-test tree, where the sanitizers run natively. Maintenance diagnostics ride the run's `payload.failures` and are warned on the app's stderr (no capture); the run's `payload.messages` progress lines print as plain `setr-server: <line>`. `scripts/locomo/run_locomo.py` (a pure stdio JSON-RPC client) now spawns `bun apps/server/src/index.ts … mcp`.
 
 ## Consequences
 
 1. **One process, one db path.** Chat and the mcp role mutate the same store the inspector reads, through the engine; no child process, no spawn contract, no `--db` wart. The 7-tool surface and the wire semantics are unchanged for clients (a client cannot tell the server was reimplemented — byte-identical responses).
-2. **Protocol coverage moved to bun tests.** `tests/mcp/protocol_test.cpp` was deleted with `libs/mcp`; its groups are mirrored 1:1 in `apps/server/tests/mcp/protocol.test.ts` (identical request strings; a subset additionally pins full wire bytes), and the registry is pinned byte-for-byte by `tests/mcp/registry.test.ts`. `tests/engine/` carries the C++ engine-semantics suites (`setr_engine_{ops,worker,config}_test`) plus the C-ABI suite `setr_engine_api_test` (added 2026-09-10, restoring the total to 20); the merge itself took ctest from 20 to 19 targets.
+2. **Protocol coverage moved to bun tests.** `tests/mcp/protocol_test.cpp` was deleted with `libs/mcp`; its groups are mirrored 1:1 in `apps/server/tests/mcp/protocol.test.ts` (identical request strings; a subset additionally pins full wire bytes), and the registry is pinned byte-for-byte by `tests/mcp/registry.test.ts`. `tests/engine/` carries the C++ engine-semantics suites (`setr_engine_{ops,config}_test`) plus the C-ABI suite `setr_engine_api_test`; the merge itself took ctest from 20 to 19 targets, the API suite (added 2026-09-10) restored 20, and deleting `setr_engine_worker_test` with the worker (ADR-0027) returns the total to 19.
 3. **bun test never dlopens the engine lib.** The loader is an injected seam; the adapter level (`EngineLibSymbols`) returns plain strings, so the engine adapter's pure logic (config precedence, result mapping, error texts) is unit-tested with fakes. Real-lib verification is end-to-end (mcp-role wire check, chat REPL) with the lib guaranteed present.
 4. **Chat enablement shrank to `chat.base_url`.** The interactive setup editor and the web settings form no longer ask for a server command — the engine fields are optional (leave empty → CLI flags/defaults).
 5. **Docs and names.** AGENTS.md/CONTEXT.md/architecture.md/README.md and the e2e workflow describe the merged app; ADR-0016 and ADR-0025 are amended in place (this record supersedes their spawn-era mechanics, not their contracts).
 
-Cross-refs: ADR-0025 (chat semantics; amended for the in-process engine), ADR-0016 (web host; renamed into apps/server), ADR-0007 (apps are wiring points — now the TS app + the engine lib), ADR-0024 (worker/lock-free readers inside the engine), ADR-0023 (incremental rebuild unchanged, engine-side).
+Cross-refs: ADR-0025 (chat semantics; amended for the in-process engine), ADR-0016 (web host; renamed into apps/server), ADR-0007 (apps are wiring points — now the TS app + the engine lib), ADR-0024 (the published snapshot / lock-free readers), ADR-0027 (TS-owned maintenance cadence; the two-thread FFI host), ADR-0023 (incremental rebuild unchanged, engine-side).
 
 ## Amendment 2026-09-10 — default role is the stdio MCP server; the inspector moves behind `inspect`
 
@@ -83,8 +83,21 @@ The `Source:` and Context sections above name `apps/mcp-server`, `apps/inspect` 
 
 | Retired | Current home |
 | --- | --- |
-| `apps/mcp-server` (C++ binary) | deleted; its wiring is `apps/server/native/` (`engine_api.{hpp,cpp}` boot, `engine_ops.{hpp,cpp}` handlers, `maintenance_worker.{hpp,cpp}`, `config.{hpp,cpp}`, `archive_helpers.hpp`), its CLI grammar `apps/server/src/cli.ts` |
+| `apps/mcp-server` (C++ binary) | deleted; its wiring is `apps/server/native/` (`engine_api.{hpp,cpp}` boot, `engine_ops.{hpp,cpp}` handlers, `maintenance_state.hpp` — the passive queue/oracle state behind `maintenance_run`, `config.{hpp,cpp}`, `archive_helpers.hpp`), its CLI grammar `apps/server/src/cli.ts` |
 | `libs/mcp` (C++ protocol library) | deleted; ported to `apps/server/src/mcp/protocol.ts` + `registry.ts` |
 | `apps/inspect` (Bun diagnostics app) | deleted; merged into `apps/server/` (`src/index.ts` roles, `src/host.ts`, `src/inspect.ts`, `src/chat/`, `public/`) |
 
-`tests/engine/` hosts the retargeted C++ engine-semantics suites (`setr_engine_{ops,worker,config}_test`) and the Bun suite in `apps/server/tests/` mirrors the deleted C++ protocol tests 1:1.
+`tests/engine/` hosts the retargeted C++ engine-semantics suites (`setr_engine_{ops,config}_test` + the C-ABI `setr_engine_api_test`; `setr_engine_worker_test` was deleted with the worker — ADR-0027) and the Bun suite in `apps/server/tests/` mirrors the deleted C++ protocol tests 1:1.
+
+## Amendment 2026-09-12 — the FFI host is two threads; `maintenance_run` runs on a Bun Worker
+
+Decision 1's engine no longer hosts a thread: `maintenance_worker.{hpp,cpp}` is deleted and its drain loop becomes the single `maintenance_run` op, driven by the TS orchestrator (ADR-0027). The engine adapter also leaves `src/mcp/`: it is now `apps/server/src/engine/{client,worker,drain,config,protocol}.ts` (the protocol/registry half stays in `src/mcp/`).
+
+Decision 2's bounded-stall contract holds unchanged for the interaction ops, but the pass is deliberately NOT on the interaction thread — it would be the one unbounded call. The FFI host is **two threads over ONE handle**:
+
+- the **interaction thread** (the Bun main thread) runs `retrieve`, `stats`, the four mutating ops' guard/enqueue paths, and `setr_switch`;
+- a **Bun Worker** (`apps/server/src/engine/worker.ts`) runs `maintenance_run` only, at most one at a time, serialized by the engine's writer-only `mutation_mutex`.
+
+Ownership stays on the interaction thread (`setr_engine_create`/`setr_engine_destroy`); the worker borrows the handle. A successful call result gains a **`payload`** field: `{ok: true, content, isError, payload}` — always an object on the wire (`{}` where an op has nothing to report). `maintenance_run`'s payload carries `applied` (`{insert, build, reset}`), `mutated`, `maintain`, `pass`, and **two string arrays**: `messages` — the progress/success lines the deleted worker used to print ("inserted: id=… affected_path=[…]", "build complete: …", "reset complete: …") — and `failures` — the diagnostic lines ("maintenance: insert failed: …", "maintenance: reset failed: …", "maintenance: build failed: …", "maintenance pass failed: …"). The TS driver renders the two channels differently: `failures` as `setr-server: warning: <line>`, `messages` as `setr-server: <line>`, so a successful mutation is never dressed as a warning (the dead `"maintenance worker: "` prefix is gone either way). This two-channel split supersedes MAINTENANCE_WORKER_PLAN.md's single-`payload.messages` clause; the remaining keys are as planned.
+
+Two Context-section figures above are merge-time history: the suite list `setr_engine_{ops,worker,config}_test` and the ctest 19 → 20 target count. After this change the engine suites are `setr_engine_{ops,config}_test` plus `setr_engine_api_test`, and ctest totals 19.

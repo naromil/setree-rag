@@ -18,7 +18,8 @@ import {
     type EngineConfig,
 } from "./config.ts";
 import type { ChatClient, McpCallResult, McpToolDescriptor } from "../mcp/types.ts";
-import { EngineClient, type EngineCliOptions } from "../mcp/engine.ts";
+import { EngineClient } from "../engine/client.ts";
+import type { EngineCliOptions } from "../engine/config.ts";
 import { fitHistoryToWindow } from "./guardrails.ts";
 import type { ChatMessage } from "./guardrails.ts";
 import { writeFileSync } from "node:fs";

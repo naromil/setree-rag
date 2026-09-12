@@ -1,11 +1,11 @@
 # ADR-0023: Incremental HIT-Oracle Rebuild with Interval Carry-Forward and Faithfulness-Gated Reuse
 
-**Status:** Accepted — supersedes ADR-0021 and ADR-0022 (component rebuild, structural gate, endpoint reproduction)
+**Status:** Accepted — supersedes ADR-0021 and ADR-0022 (component rebuild, structural gate, endpoint reproduction); amended 2026-09-12 (§6 — the sole writer is the engine's `maintenance_run`, invoked from the orchestrator's Bun Worker under the writer-only `mutation_mutex` — ADR-0027)
 **Date:** 2026-08-27
 **Source:** The e2e real-case insert/maintain round (2026-08-21) and the HIT-Leiden paper + `randomvariable/hit-leiden` reference implementation
 **Supersedes:** ADR-0021, ADR-0022
 
-The component-based loss-gated rebuild (ADR-0021/0022) with `loss_baseline`/`fidelity_baseline` calibration and forced-grouping endpoint reproduction proved too coarse for incremental inserts (the e2e 30-insert case buried a fact under a bloated leaf-parent and `trigger_maintain` left the tree byte-identical). We replace it with an always-upward, per-Clustering-Level incremental rebuild driven by a persisted HIT oracle (`CommunityState` per level), G1 `O(level_size·d)` kNN patching, retained `natural_subcluster` as the final partition step, interval carry-forward on `height = subtree_depth`, and faithfulness-gated summary reuse; the worker remains the sole writer with a two-phase drain (structural → faithfulness resummarization).
+The component-based loss-gated rebuild (ADR-0021/0022) with `loss_baseline`/`fidelity_baseline` calibration and forced-grouping endpoint reproduction proved too coarse for incremental inserts (the e2e 30-insert case buried a fact under a bloated leaf-parent and `trigger_maintain` left the tree byte-identical). We replace it with an always-upward, per-Clustering-Level incremental rebuild driven by a persisted HIT oracle (`CommunityState` per level), G1 `O(level_size·d)` kNN patching, retained `natural_subcluster` as the final partition step, interval carry-forward on `height = subtree_depth`, and faithfulness-gated summary reuse; the sole writer is the engine's `maintenance_run`, run on the orchestrator's Bun Worker under the writer-only `mutation_mutex` (ADR-0027), with a two-phase drain (structural → faithfulness resummarization).
 
 ## Context
 
@@ -41,9 +41,9 @@ _For `natural_subcluster`:_ after the first Leiden on the patched kNN graph, `na
 
 `Height` = `Node::subtree_depth` (longest leaf distance, set at parent creation — no whole-tree pass runs in the maintenance path; see Implementation notes). `Clustering Level` ≠ `Height`. A node with `height(C_i) < height(P)-1` has interval presence on every Clustering Level in `[height(C_i), height(P)-1)` as a **single id, multi-level presence** (one `PerLevelHierarchyState` per Clustering Level, same id appears in multiple levels). If it joins a plural community at `L_mid`, its presence above `L_mid` is deleted (represented by its parent). Wrappers are not distinguished in community detection but are still created normally when a leaf attaches to a branch-parent to preserve the Layer Invariant.
 
-### 6. Two-phase drain on the maintenance worker, faithfulness-gated reuse
+### 6. Two-phase drain (`maintenance_run`), faithfulness-gated reuse
 
-The maintenance worker remains the **sole writer**; the server thread only enqueues mutations and the worker's drain loop (`Drain Loop`) coalesces bursts (rejected: synchronous structural phase on the caller thread — it would block `insert` RPCs and amplify bulk inserts). One drain pass is: **Phase 2 structural** (dirty-level rebuild via Decisions 2-5, creating Empty nodes) → `compute_fidelity_loss` → **Phase 3 faithfulness resummarization** (bottom-up, `faithfulness<60 or unknown`). Structurally clean nodes can still be re-summarized.
+The tree is written by exactly one thread at a time — the engine's `maintenance_run`, invoked from the orchestrator's Bun Worker under the writer-only `mutation_mutex` (ADR-0027); interaction calls never take that lock, and the interaction thread only enqueues mutations. The orchestrator's drain loop (`Drain Loop`) coalesces bursts (rejected: synchronous structural phase on the caller thread — it would block `insert` RPCs and amplify bulk inserts). One drain pass is: **Phase 2 structural** (dirty-level rebuild via Decisions 2-5, creating Empty nodes) → `compute_fidelity_loss` → **Phase 3 faithfulness resummarization** (bottom-up, `faithfulness<60 or unknown`). Structurally clean nodes can still be re-summarized.
 
 _Reuse:_ a new internal node tries to reuse a summary from its **candidate list = former parents of its children** (or the shared string when all children have identical summaries). A candidate is reusable iff `faithfulness(candidate_emb, centroid(new)) ≥ faithfulness_threshold` (same 60 as the gate). Among satisfying candidates, pick `argmax faithfulness` (tie → smallest former parent `NodeId`). No satisfying candidate ⇒ **Empty Node** (`text=""`, `own_embedding=mean(child own_embeddings)`, `subtree_depth` set, fidelity pending) which is summarized fresh in Phase 3. The identical-children fast-path is also gated — no bypass.
 

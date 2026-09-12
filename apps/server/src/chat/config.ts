@@ -3,8 +3,8 @@
 // optional; unknown keys at ANY level are errors, numeric gates are loud, and
 // every failure throws "config file <path>: <detail>" (bare detail for
 // applyChatConfigField). Bounds mirror the C++ CLI parse rules; the engine
-// merges these under the app's CLI flags (see src/mcp/engine.ts
-// createConfig).
+// merges these under the app's CLI flags (see src/engine/config.ts
+// createEngineConfig).
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -275,10 +275,10 @@ export function resolveChatConfigPath(
 // The canonical engine-field key map: each camel EngineConfig field (the
 // in-memory and web-settings-wire shape) -> its chat-config FILE key.
 // Typed over every EngineConfig field, so adding a field without a map entry
-// here (or in engine.ts's FFI derivation) is a compile error — no silent
-// pass-through. serializeChatConfig (here) and agent.ts's web-settings wire
-// map consume it directly; engine.ts derives its FFI override keys from it
-// (only model/vocab differ there, as model_path/vocab_path).
+// here (or in engine/config.ts's FFI derivation) is a compile error — no
+// silent pass-through. serializeChatConfig (here) and agent.ts's web-settings
+// wire map consume it directly; engine/config.ts derives its FFI override keys
+// from it (only model/vocab differ there, as model_path/vocab_path).
 export const kEngineFieldFileKeys: Record<keyof EngineConfig, string> = {
     model: "model",
     vocab: "vocab",

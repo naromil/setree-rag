@@ -1,22 +1,26 @@
-// Engine op-surface tests — the seven engine ops of
+// Engine op-surface tests — the eight engine ops of
 // apps/server/native/engine_ops.{hpp,cpp} (the former register_default_tools /
-// register_dev_tools handlers refactored to free functions), driven DIRECTLY on
-// the fixture members — no JSON-RPC envelope (the protocol/validation/tools-list
-// surface moved to the bun tests in apps/server, mirroring the deleted C++
-// protocol suite).
+// register_dev_tools handlers refactored to free functions, plus the
+// maintenance_run pass op), driven DIRECTLY on the fixture members — no
+// JSON-RPC envelope (the protocol/validation/tools-list surface moved to the
+// bun tests in apps/server, mirroring the deleted C++ protocol suite).
 //
 // Zero-dependency assert harness (mirrors tests/maintain/maintenance_pass_test.cpp):
-// CHECK macro + main returning failure. The app's seam sources (engine_ops.cpp,
-// maintenance_worker.cpp) are compiled directly into this test (see
-// tests/engine/CMakeLists.txt for the deliberate deviation rationale) and every
-// op is called with the same fixture wiring the old registration seam captured.
+// CHECK macro + main returning failure. engine_ops.cpp is compiled directly into
+// this test (see tests/engine/CMakeLists.txt for the deliberate deviation
+// rationale) and every op is called with the same fixture wiring the engine
+// installs (engine_api.cpp). The fixture IS the production shape: the mutating
+// ops (insert/build/reset/trigger_maintain) only enqueue and return an ack, the
+// readers (retrieve/stats) serve the published snapshot, and drain() is one
+// op_maintenance_run call — there is no second, synchronous path to choose
+// between.
 //
 // Test doubles: a zero-vector FakeEmbedder (tests/core/main.cpp TestEmbedder
 // pattern — dim()=kDim, embed() returns the zero vector, which Embedding::normalize
 // leaves unchanged), a scripted FakeLLM (tests/maintain doubles pattern —
 // complete() returns canned ChatResult entries), and a REAL SqliteTreeStore against
-// a unique temp file (tests/store pattern) so the trigger_maintain persistence and
-// baseline-reload assertions exercise genuine on-disk state.
+// a unique temp file (tests/store pattern) so the persistence assertions exercise
+// genuine on-disk state.
 //
 // The tree fixture is the maintain-test G6 skewed arena (DP-consistent, depths
 // computed, saved to the store):
@@ -34,13 +38,14 @@
 // and discards every leaf.
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -48,6 +53,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,7 +61,7 @@
 #include <unistd.h>
 
 #include "engine_ops.hpp"
-#include "maintenance_worker.hpp"
+#include "maintenance_state.hpp"
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/fidelity.hpp"
@@ -311,72 +317,115 @@ void build_skewed_tree(core::Tree &t) {
     t.set_root(0);
 }
 
-// The G6 skewed arena (see file header for the shape). Every op-call helper
-// forwards the fixture's own members with the wiring the old registration seam
-// captured: no worker, no snapshot (the synchronous test seam), ship-default
-// resolution 1.0 / k_neighbors 32, faithfulness_threshold 60.
-struct ServerFixture {
+// The production shape of the engine's op surface, as engine_api.cpp wires it:
+// mutating ops enqueue under the queue mutex and ack, readers serve the
+// published snapshot, and drain() is ONE op_maintenance_run call under the
+// writer-only lock. `cal` is the calibration retrieve/pass serve with;
+// `epsilon_`/`max_concurrency_`/`faithfulness_threshold_` are the
+// MaintenanceKnobs slice; `default_budget_` is retrieve's fallback.
+template <typename EmbedderT, typename LlmT> struct FixtureCore {
     TempDb db;
     store::SqliteTreeStore store;
-    core::Tree tree;
-    FakeEmbedder embedder;
+    core::Tree tree;  // default-constructed: the empty arena
+    EmbedderT embedder;
     core::Calibration calib;
-    std::optional<FakeLLM> llm;
+    std::optional<LlmT> llm;
     std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
-    std::mutex tree_mutex;
+    std::mutex mutation_mutex;
+    app::MaintenanceState maint;
+    // The published reader snapshot, wired like the engine's tree_snapshot.
+    std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
     std::size_t default_budget_{4096};
     float epsilon_{1.0F};
-    // The id space of `tree` for the SYNCHRONOUS trigger_maintain seam, which
-    // loads the persisted oracle for it. The ctor saves this very arena
-    // (store.save_tree(tree)), so the stored ids ARE its ids: SavedArena. The op
-    // keeps it at SavedArena after each successful pass. See store::OracleIdSpace.
-    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
+    int faithfulness_threshold_{60};
+    std::size_t max_concurrency_{0};
 
-    // `cal` is the calibration the engine serves with; `script` scripts the
-    // FakeLLM when the LLM is engaged; `epsilon` is the ε passed to the ops
-    // (slice B6 — ε is absolute, no baseline scaling).
-    ServerFixture(const core::Calibration &cal, std::size_t default_budget, bool engage_llm,
+    explicit FixtureCore(const core::Calibration &cal) : store(db.path), calib(cal) {}
+
+    // Constructs the Target LLM IN PLACE from the double's own constructor
+    // arguments (neither double is movable) and engages the ops' reference.
+    // Named differently from the ctors' `with_llm` flag to avoid shadowing.
+    template <typename... Args> void engage_llm(Args &&...args) {
+        llm.emplace(std::forward<Args>(args)...);
+        llm_ref.emplace(*llm);
+    }
+
+    // Publishes `tree` as the reader snapshot, exactly like the engine's boot:
+    // readers serve the snapshot, so a fixture arena that was never published is
+    // invisible to retrieve/stats and to build's non-empty guard.
+    void publish() { snapshot.store(std::make_shared<const core::Tree>(tree)); }
+
+    // Pin the pass's faithfulness gate below its [-100, 100] range so a run's
+    // summarizer leg skips every node: the tests that assert the MUTATED arena
+    // (draft texts, structure, LLM call counts) isolate the mutation leg from
+    // the maintenance leg, which still runs and clean-skips the rebuild.
+    void never_re_summarize() { faithfulness_threshold_ = -100; }
+
+    app::MaintenanceKnobs knobs() const {
+        return app::MaintenanceKnobs{.epsilon = epsilon_,
+                                     .faithfulness_threshold = faithfulness_threshold_,
+                                     .resolution = 1.0F,
+                                     .k_neighbors = 32,
+                                     .max_concurrency = max_concurrency_};
+    }
+
+    app::EngineOpResult retrieve(const nlohmann::json &arguments) {
+        return app::op_retrieve(embedder, calib, default_budget_, snapshot, arguments);
+    }
+    app::EngineOpResult stats(const nlohmann::json &arguments) {
+        return app::op_stats(snapshot, arguments);
+    }
+    app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
+        return app::op_trigger_maintain(maint, llm_ref, arguments);
+    }
+    app::EngineOpResult insert(const nlohmann::json &arguments) {
+        return app::op_insert(maint, arguments);
+    }
+    app::EngineOpResult build(const nlohmann::json &arguments) {
+        return app::op_build(maint, snapshot, llm_ref, arguments);
+    }
+    app::EngineOpResult reset(const nlohmann::json &arguments) {
+        return app::op_reset(maint, store, arguments);
+    }
+    app::EngineOpResult setr_switch(const nlohmann::json &arguments) {
+        return app::op_setr_switch(tree, store, mutation_mutex, maint, snapshot, arguments);
+    }
+    // The ONE pass call: applies everything queued (plus a pending
+    // trigger_maintain request), runs the pass when the gate fires, persists and
+    // republishes the snapshot.
+    app::EngineOpResult drain() {
+        return app::op_maintenance_run(tree, embedder, store, calib, mutation_mutex, maint,
+                                       snapshot, llm_ref, knobs(), nlohmann::json::object());
+    }
+    bool queue_empty() { return maint.queue_empty(); }
+};
+
+// Persists the fixture's in-memory arena and publishes it as the reader
+// snapshot. The production engine's tree is in memory and its readers serve the
+// snapshot, so a test that builds an arena directly must do both before any read
+// (and before a pass, whose oracle the store holds).
+template <typename Fx> void adopt_arena(Fx &fx) {
+    fx.store.save_tree(fx.tree);
+    fx.publish();
+}
+
+// The G6 skewed arena in memory, saved to the store and published: the reader
+// path (retrieve/stats) and build's non-empty guard serve the published
+// snapshot, so the fixture publishes it at construction, exactly like the
+// engine's boot.
+struct ServerFixture : FixtureCore<FakeEmbedder, FakeLLM> {
+    ServerFixture(const core::Calibration &cal, std::size_t default_budget, bool with_llm,
                   std::vector<std::string> script, float epsilon = 1.0F)
-        : store(db.path), calib(cal) {
+        : FixtureCore<FakeEmbedder, FakeLLM>(cal) {
         default_budget_ = default_budget;
         epsilon_ = epsilon;
         build_skewed_tree(tree);
         core::compute_fidelity_loss(tree, kDim);
         core::compute_subtree_depths(tree);
-        store.save_tree(tree);  // the engine loads the tree from the store
-
-        if (engage_llm) {
-            llm.emplace(std::move(script));
-            llm_ref.emplace(*llm);
+        adopt_arena(*this);
+        if (with_llm) {
+            engage_llm(std::move(script));
         }
-    }
-
-    app::EngineOpResult retrieve(const nlohmann::json &arguments) {
-        return app::op_retrieve(tree, embedder, calib, default_budget_, tree_mutex, nullptr,
-                                nullptr, arguments);
-    }
-    app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
-        return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, epsilon_,
-                                        /*faithfulness_threshold=*/60, /*max_concurrency=*/0,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
-                                        nullptr, arguments);
-    }
-    app::EngineOpResult insert(const nlohmann::json &arguments) {
-        return app::op_insert(tree, embedder, store, tree_mutex, nullptr, arguments);
-    }
-    app::EngineOpResult build(const nlohmann::json &arguments) {
-        return app::op_build(tree, embedder, store, llm_ref, tree_mutex, epsilon_,
-                             /*max_concurrency=*/0, /*resolution=*/1.0F, /*k_neighbors=*/32,
-                             nullptr, nullptr, arguments);
-    }
-    app::EngineOpResult stats(const nlohmann::json &arguments) {
-        return app::op_stats(tree, tree_mutex, nullptr, nullptr, arguments);
-    }
-    app::EngineOpResult reset(const nlohmann::json &arguments) {
-        return app::op_reset(tree, store, tree_mutex, nullptr, arguments);
-    }
-    app::EngineOpResult setr_switch(const nlohmann::json &arguments) {
-        return app::op_setr_switch(tree, store, tree_mutex, nullptr, nullptr, arguments);
     }
 };
 
@@ -463,42 +512,20 @@ void build_epsilon_arena(core::Tree &t) {
     core::compute_subtree_depths(t);
 }
 
-// The ε-gate fixture: the purpose-built arena saved to a temp-file store, served
-// with the given calibration and ε (mirrors ServerFixture but builds the epsilon
-// arena — the G6 arena cannot exercise the ε gate, see build_epsilon_arena).
-struct EpsilonFixture {
-    TempDb db;
-    store::SqliteTreeStore store;
-    core::Tree tree;
-    FakeEmbedder embedder;
-    core::Calibration calib;
-    std::optional<FakeLLM> llm;
-    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
-    std::mutex tree_mutex;
-    float epsilon_{1.0F};
-    // The id space of `tree` for the SYNCHRONOUS trigger_maintain seam, which
-    // loads the persisted oracle for it. The ctor saves this very arena
-    // (store.save_tree(tree)), so the stored ids ARE its ids: SavedArena. The op
-    // keeps it at SavedArena after each successful pass. See store::OracleIdSpace.
-    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
-
-    EpsilonFixture(const core::Calibration &cal, bool engage_llm, std::vector<std::string> script,
+// The ε-gate fixture: the purpose-built arena saved to a temp-file store and
+// published, served with the given calibration and ε (mirrors ServerFixture but
+// builds the epsilon arena — the G6 arena cannot exercise the ε gate, see
+// build_epsilon_arena).
+struct EpsilonFixture : FixtureCore<FakeEmbedder, FakeLLM> {
+    EpsilonFixture(const core::Calibration &cal, bool with_llm, std::vector<std::string> script,
                    float epsilon)
-        : store(db.path), calib(cal) {
+        : FixtureCore<FakeEmbedder, FakeLLM>(cal) {
         epsilon_ = epsilon;
         build_epsilon_arena(tree);
-        store.save_tree(tree);
-        if (engage_llm) {
-            llm.emplace(std::move(script));
-            llm_ref.emplace(*llm);
+        adopt_arena(*this);
+        if (with_llm) {
+            engage_llm(std::move(script));
         }
-    }
-
-    app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
-        return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, epsilon_,
-                                        /*faithfulness_threshold=*/60, /*max_concurrency=*/0,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
-                                        nullptr, arguments);
     }
 };
 
@@ -538,6 +565,76 @@ BuildSummary parse_build_summary(const std::string &text, const char *tag) {
     s.root = parse_number_field(text, "root", tag);
     s.depth = parse_number_field(text, "depth", tag);
     return s;
+}
+
+// The string array of a run-payload channel (`messages` = progress, `failures` =
+// diagnostics) — a CHECK failure when the payload carries no such array, so the
+// caller can keep running.
+const nlohmann::json &payload_channel(const app::EngineOpResult &run, const char *channel,
+                                      const char *tag) {
+    static const nlohmann::json kEmpty = nlohmann::json::array();
+    const auto it = run.payload.find(channel);
+    if (it == run.payload.end() || !it->is_array()) {
+        CHECK(false, "the run payload must carry the channel array", tag);
+        return kEmpty;
+    }
+    return *it;
+}
+
+// The run channel's entry at `index` (a CHECK failure when absent, yielding ""
+// so the run continues).
+std::string channel_at(const app::EngineOpResult &run, const char *channel, std::size_t index,
+                       const char *tag) {
+    const nlohmann::json &lines = payload_channel(run, channel, tag);
+    if (lines.size() <= index) {
+        CHECK(false, "the run payload channel must carry the line", tag);
+        return std::string();
+    }
+    return lines[index].get<std::string>();
+}
+
+std::size_t channel_count(const app::EngineOpResult &run, const char *channel, const char *tag) {
+    return payload_channel(run, channel, tag).size();
+}
+
+// The two channels by name, so a call site states which one it means.
+std::string message_at(const app::EngineOpResult &run, std::size_t index, const char *tag) {
+    return channel_at(run, "messages", index, tag);
+}
+std::size_t message_count(const app::EngineOpResult &run, const char *tag) {
+    return channel_count(run, "messages", tag);
+}
+std::string failure_at(const app::EngineOpResult &run, std::size_t index, const char *tag) {
+    return channel_at(run, "failures", index, tag);
+}
+std::size_t failure_count(const app::EngineOpResult &run, const char *tag) {
+    return channel_count(run, "failures", tag);
+}
+
+// A numeric field of the run payload, addressed by group ("applied"/"pass") and
+// key ("" for a top-level key).
+std::size_t payload_number(const app::EngineOpResult &run, const char *group, const char *key,
+                           const char *tag) {
+    const auto group_it = run.payload.find(group);
+    if (group_it == run.payload.end() || !group_it->is_object()) {
+        CHECK(false, "the run payload must carry the group", tag);
+        return 0;
+    }
+    const auto key_it = group_it->find(key);
+    if (key_it == group_it->end() || !key_it->is_number_unsigned()) {
+        CHECK(false, "the run payload group must carry the numeric key", tag);
+        return 0;
+    }
+    return key_it->get<std::size_t>();
+}
+
+bool payload_flag(const app::EngineOpResult &run, const char *key, const char *tag) {
+    const auto it = run.payload.find(key);
+    if (it == run.payload.end() || !it->is_boolean()) {
+        CHECK(false, "the run payload must carry the flag", tag);
+        return false;
+    }
+    return it->get<bool>();
 }
 
 // The root_text segment of a stats text — the substring between "root_text=" and
@@ -654,203 +751,379 @@ bool leaves_covered_exactly_once(const core::Tree &t, std::size_t leaf_count) {
 // -----------------------------------------------------------------------------------
 
 // The state insert's birth path and build's replace-only-empty-store guard need:
-// a store whose store holds NO tree and whose in-memory tree is the empty arena
-// (unlike ServerFixture, which pre-saves the skewed fixture tree). Templated on
-// the embedder so the insert tests keep the zero-vector FakeEmbedder while the
-// build tests use the FNV-seeded FnvFakeEmbedder.
-template <typename EmbedderT> struct EmptyStoreFixture {
-    TempDb db;
-    store::SqliteTreeStore store;
-    core::Tree tree;  // default-constructed: the empty arena
-    EmbedderT embedder;
-    core::Calibration calib;
-    std::optional<FakeLLM> llm;
-    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
-    std::mutex tree_mutex;
-    std::size_t default_budget_{4096};
-    std::size_t max_concurrency_{0};
-    // The id space of `tree` for the SYNCHRONOUS trigger_maintain seam. The ctor
-    // leaves both the store and the arena empty (so no oracle exists and the
-    // claim is moot), and the sync build/insert this fixture drives persist the
-    // arena they create: SavedArena is the truthful label throughout.
-    // See store::OracleIdSpace.
-    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
-
-    EmptyStoreFixture(bool engage_llm, std::vector<std::string> script,
+// a store that holds NO tree and an empty in-memory arena (unlike ServerFixture,
+// which pre-saves and publishes the skewed fixture tree). Templated on the
+// embedder so the insert tests keep the zero-vector FakeEmbedder while the build
+// tests use the FNV-seeded FnvFakeEmbedder.
+template <typename EmbedderT> struct EmptyStoreFixture : FixtureCore<EmbedderT, FakeLLM> {
+    EmptyStoreFixture(bool with_llm, std::vector<std::string> script,
                       std::optional<std::size_t> throw_on_call = std::nullopt,
                       std::size_t max_concurrency = 0)
-        : store(db.path), calib(kRetrieveCal) {
-        max_concurrency_ = max_concurrency;
-        if (engage_llm) {
-            llm.emplace(std::move(script), throw_on_call);
-            llm_ref.emplace(*llm);
+        : FixtureCore<EmbedderT, FakeLLM>(kRetrieveCal) {
+        this->max_concurrency_ = max_concurrency;
+        if (with_llm) {
+            this->engage_llm(std::move(script), throw_on_call);
         }
-    }
-
-    app::EngineOpResult retrieve(const nlohmann::json &arguments) {
-        return app::op_retrieve(tree, embedder, calib, default_budget_, tree_mutex, nullptr,
-                                nullptr, arguments);
-    }
-    app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
-        return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, /*epsilon=*/1.0F,
-                                        /*faithfulness_threshold=*/60, max_concurrency_,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
-                                        nullptr, arguments);
-    }
-    app::EngineOpResult insert(const nlohmann::json &arguments) {
-        return app::op_insert(tree, embedder, store, tree_mutex, nullptr, arguments);
-    }
-    app::EngineOpResult build(const nlohmann::json &arguments) {
-        return app::op_build(tree, embedder, store, llm_ref, tree_mutex, /*epsilon=*/1.0F,
-                             max_concurrency_, /*resolution=*/1.0F, /*k_neighbors=*/32, nullptr,
-                             nullptr, arguments);
-    }
-    app::EngineOpResult stats(const nlohmann::json &arguments) {
-        return app::op_stats(tree, tree_mutex, nullptr, nullptr, arguments);
-    }
-    app::EngineOpResult reset(const nlohmann::json &arguments) {
-        return app::op_reset(tree, store, tree_mutex, nullptr, arguments);
-    }
-    app::EngineOpResult setr_switch(const nlohmann::json &arguments) {
-        return app::op_setr_switch(tree, store, tree_mutex, nullptr, nullptr, arguments);
     }
 };
 
 // -----------------------------------------------------------------------------------
-// Async-contract fixture: ops wired to a real MaintenanceWorker
+// The run contract: mutating ops ack immediately and maintenance_run applies
 // -----------------------------------------------------------------------------------
 
-// The async-contract fixture: a fixture whose modification ops (insert, build,
-// trigger_maintain, reset) are wired to a real MaintenanceWorker (host wiring).
-// The worker is constructed WITHOUT auto-starting its thread (start() is never
-// called), so the test drives drain_once() explicitly as a synchronous test seam:
-// invoke the op (which enqueues + returns the ack), then call worker.drain_once()
-// so assertions can observe the applied state. The worker must be constructed
-// BEFORE any op call (the ops hold &worker) and outlive every call. `snapshot`
-// is the published-tree atomic, wired like main.cpp: the worker republishes it
-// at the end of every drain and the reader ops serve it lock-free.
-struct AsyncFixture {
-    TempDb db;
-    store::SqliteTreeStore store;
-    core::Tree tree;  // default-constructed: the empty arena
-    FnvFakeEmbedder embedder;
-    core::Calibration calib;
-    std::optional<FakeLLM> llm;
-    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
-    std::mutex tree_mutex;
-    std::size_t default_budget_{4096};
-    std::size_t max_concurrency_{0};
-    // Unused on this fixture's path: a worker is wired, so op_trigger_maintain
-    // returns the ack WITHOUT loading an oracle (the worker owns its own oracle
-    // across drains). Kept truthful rather than arbitrary — after a drain `tree`
-    // is the arena the worker's build/insert persisted, i.e. SavedArena.
-    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
+void run_queued_insert_applies_only_at_the_run() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    const app::EngineOpResult ack = fx.insert(nlohmann::json{{"assertion", "async alpha fact"}});
+    CHECK(!ack.is_error, "an insert must return an ack, not an error", "run insert");
+    CHECK(ack.text == "insert queued", "the insert must return the pinned ack", "run insert");
+    // Nothing is applied before the run: neither the tree, the store, nor the
+    // published snapshot.
+    CHECK(fx.tree.empty(), "the tree must be untouched before the run", "run insert");
+    CHECK(fx.stats(nlohmann::json::object()).text == "empty tree: 0 nodes",
+          "the published snapshot must be untouched before the run", "run insert");
+    CHECK(!fx.queue_empty(), "the queued mutation must make the queue non-empty", "run insert");
 
-    // The published-tree snapshot, wired like main.cpp.
-    std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
-    std::unique_ptr<setr::app::MaintenanceWorker> worker;
-
-    AsyncFixture(bool engage_llm, std::vector<std::string> script, std::size_t max_concurrency = 0)
-        : store(db.path), calib(kRetrieveCal) {
-        max_concurrency_ = max_concurrency;
-        if (engage_llm) {
-            llm.emplace(std::move(script));
-            llm_ref.emplace(*llm);
-        }
-        const maintain::TargetLLM *llm_ptr = llm.has_value() ? &*llm : nullptr;
-        worker = std::make_unique<setr::app::MaintenanceWorker>(
-            tree, embedder, llm_ptr, store, calib, /*epsilon=*/1.0F, /*faithfulness_threshold=*/60,
-            max_concurrency, tree_mutex, /*resolution=*/1.0F, /*k_neighbors=*/32, &snapshot);
-    }
-
-    app::EngineOpResult retrieve(const nlohmann::json &arguments) {
-        return app::op_retrieve(tree, embedder, calib, default_budget_, tree_mutex, worker.get(),
-                                &snapshot, arguments);
-    }
-    app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
-        return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, /*epsilon=*/1.0F,
-                                        /*faithfulness_threshold=*/60, max_concurrency_,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
-                                        worker.get(), arguments);
-    }
-    app::EngineOpResult insert(const nlohmann::json &arguments) {
-        return app::op_insert(tree, embedder, store, tree_mutex, worker.get(), arguments);
-    }
-    app::EngineOpResult build(const nlohmann::json &arguments) {
-        return app::op_build(tree, embedder, store, llm_ref, tree_mutex, /*epsilon=*/1.0F,
-                             max_concurrency_, /*resolution=*/1.0F, /*k_neighbors=*/32,
-                             worker.get(), &snapshot, arguments);
-    }
-    app::EngineOpResult stats(const nlohmann::json &arguments) {
-        return app::op_stats(tree, tree_mutex, worker.get(), &snapshot, arguments);
-    }
-    app::EngineOpResult reset(const nlohmann::json &arguments) {
-        return app::op_reset(tree, store, tree_mutex, worker.get(), arguments);
-    }
-    app::EngineOpResult setr_switch(const nlohmann::json &arguments) {
-        return app::op_setr_switch(tree, store, tree_mutex, worker.get(), &snapshot, arguments);
-    }
-};
-
-// -----------------------------------------------------------------------------------
-// Async contract: insert/build/trigger_maintain return acks, then drain
-// -----------------------------------------------------------------------------------
-
-void run_async_insert_ack() {
-    AsyncFixture fx(/*engage_llm=*/false, {});
-    const app::EngineOpResult response =
-        fx.insert(nlohmann::json{{"assertion", "async alpha fact"}});
-    CHECK(!response.is_error, "an async insert must return an ack, not an error", "async insert");
-    CHECK(response.text == "insert queued", "the async insert must return the pinned ack",
-          "async insert");
-    CHECK(fx.tree.empty(), "the tree must be untouched before the drain", "async insert");
-
-    // The synchronous test seam: drain the worker to apply the queued insert.
-    const std::size_t drained = fx.worker->drain_once();
-    CHECK(drained == 1, "the drain must apply the queued insert", "async insert");
-    CHECK(fx.tree.size() == 2, "the insert must apply (birth root + leaf)", "async insert");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the run must succeed", "run insert");
+    CHECK(message_count(run, "run insert") == 1, "one mutation must report one message",
+          "run insert");
+    CHECK(message_at(run, 0, "run insert").starts_with("inserted: id="),
+          "the run must report the pinned insert line", "run insert");
+    CHECK(message_at(run, 0, "run insert").find("affected_path=[0]") != std::string::npos,
+          "the birth insert's affected chain must be the birth root (id 0)", "run insert");
+    CHECK(fx.tree.size() == 2, "the insert must apply (birth root + leaf)", "run insert");
+    CHECK(fx.queue_empty(), "the run must empty the queue", "run insert");
+    // And everything after: the snapshot now serves the mutated tree.
+    const app::EngineOpResult stats = fx.stats(nlohmann::json::object());
+    CHECK(!stats.is_error && parse_number_field(stats.text, "nodes", "run insert") == 2,
+          "the run must republish the mutated tree", "run insert");
 }
 
-void run_async_build_ack() {
+void run_queued_build_applies_only_at_the_run() {
     const std::vector<std::string> assertions = {"alpha", "beta", "gamma", "delta"};
     std::vector<std::string> script;
     for (std::size_t i = 1; i <= 8; ++i) {
         script.push_back("draft " + std::to_string(i));
     }
-    AsyncFixture fx(/*engage_llm=*/true, std::move(script));
-    const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", assertions}});
-    CHECK(!response.is_error, "an async build must return an ack, not an error", "async build");
-    CHECK(response.text == "build queued", "the async build must return the pinned ack",
-          "async build");
-    CHECK(fx.tree.empty(), "the tree must be untouched before the drain", "async build");
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, std::move(script));
+    const app::EngineOpResult ack = fx.build(nlohmann::json{{"assertions", assertions}});
+    CHECK(!ack.is_error, "a build must return an ack, not an error", "run build");
+    CHECK(ack.text == "build queued", "the build must return the pinned ack", "run build");
+    CHECK(fx.tree.empty(), "the tree must be untouched before the run", "run build");
 
-    const std::size_t drained = fx.worker->drain_once();
-    CHECK(drained == 1, "the drain must apply the queued build", "async build");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the run must succeed", "run build");
+    CHECK(message_at(run, 0, "run build").starts_with("build complete: "),
+          "the run must report the pinned build line", "run build");
     CHECK(fx.tree.leaf_count() == assertions.size(), "every input assertion must be a leaf",
-          "async build");
-    CHECK(!fx.tree.node(fx.tree.root()).is_leaf, "the built root must be internal", "async build");
+          "run build");
+    CHECK(!fx.tree.node(fx.tree.root()).is_leaf, "the built root must be internal", "run build");
 }
 
-void run_async_trigger_maintain_ack() {
-    AsyncFixture fx(/*engage_llm=*/true, {"bad1", "bad2"});
-    // Pre-populate the G6 skewed tree so the pass has something to re-summarize
-    // (the fidelity leg fires on C1, calling the LLM).
-    core::Tree t;
-    build_skewed_tree(t);
-    core::compute_fidelity_loss(t, kDim);
-    core::compute_subtree_depths(t);
-    fx.store.save_tree(t);
-    fx.tree = fx.store.load_tree();
+void run_queued_burst_applies_in_order() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    for (std::size_t i = 0; i < 3; ++i) {
+        const app::EngineOpResult ack =
+            fx.insert(nlohmann::json{{"assertion", "burst fact " + std::to_string(i)}});
+        CHECK(ack.text == "insert queued", "every burst insert must ack", "run burst");
+    }
+    const app::EngineOpResult run = fx.drain();
+    CHECK(message_count(run, "run burst") == 3,
+          "one run must report every queued mutation (coalesced burst)", "run burst");
+    CHECK(payload_number(run, "applied", "insert", "run burst") == 3,
+          "the payload must count all three applied inserts", "run burst");
+    // The queue is FIFO: the first insert is the birth root (id 0), the two
+    // later inserts are ids 2/3 under it.
+    CHECK(message_at(run, 0, "run burst").find("inserted: id=1") != std::string::npos &&
+              message_at(run, 1, "run burst").find("inserted: id=2") != std::string::npos &&
+              message_at(run, 2, "run burst").find("inserted: id=3") != std::string::npos,
+          "the run must apply the burst in FIFO order", "run burst");
+    CHECK(fx.tree.size() == 4, "three inserts must leave the birth root plus three leaves",
+          "run burst");
+}
 
-    const app::EngineOpResult response = fx.trigger_maintain(nlohmann::json::object());
-    CHECK(!response.is_error, "an async trigger_maintain must return an ack, not an error",
-          "async maintain");
-    CHECK(response.text == "maintenance requested",
-          "the async trigger_maintain must return the pinned ack", "async maintain");
+void run_requested_pass_runs_with_an_empty_queue() {
+    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*with_llm=*/true, {"bad1", "bad2"});
+    const app::EngineOpResult ack = fx.trigger_maintain(nlohmann::json::object());
+    CHECK(!ack.is_error, "an engaged trigger_maintain must return an ack", "run maintain");
+    CHECK(ack.text == "maintenance requested", "trigger_maintain must return the pinned ack",
+          "run maintain");
 
-    const std::size_t drained = fx.worker->drain_once();
-    CHECK(drained == 0, "an empty queue drains to zero", "async maintain");
-    CHECK(true, "the drain must run the requested maintenance pass", "async maintain");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the run must succeed", "run maintain");
+    CHECK(payload_number(run, "applied", "insert", "run maintain") == 0 &&
+              payload_number(run, "applied", "build", "run maintain") == 0 &&
+              payload_number(run, "applied", "reset", "run maintain") == 0,
+          "an empty queue must apply nothing", "run maintain");
+    CHECK(message_count(run, "run maintain") == 0 && failure_count(run, "run maintain") == 0,
+          "an empty-queue pass reports neither progress nor failure lines", "run maintain");
+    CHECK(payload_flag(run, "maintain", "run maintain"),
+          "the request must run the maintenance pass", "run maintain");
+    CHECK(run.text.starts_with("maintenance pass complete: "),
+          "a run that ran a pass must return the pass summary as its content", "run maintain");
+    CHECK(payload_flag(run, "mutated", "run maintain"),
+          "the pass re-summarizes nodes on the G6 arena, so the run mutated", "run maintain");
+    // The request was exchanged: a second run has nothing to do.
+    const app::EngineOpResult again = fx.drain();
+    CHECK(!payload_flag(again, "maintain", "run maintain"),
+          "the request must be cleared by the run that served it", "run maintain");
+    CHECK(!payload_flag(again, "mutated", "run maintain"), "the second run must be a no-op",
+          "run maintain");
+}
+
+void run_empty_queue_is_a_noop() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/true, {"bad1", "bad2"});
+    const std::shared_ptr<const core::Tree> before = fx.snapshot.load();
+
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "a run with nothing to do must succeed", "run noop");
+    CHECK(run.text.empty(), "a run with no pass must report an empty content", "run noop");
+    CHECK(message_count(run, "run noop") == 0 && failure_count(run, "run noop") == 0,
+          "a no-op run must report neither progress nor failure lines", "run noop");
+    CHECK(!payload_flag(run, "maintain", "run noop"), "no request: the pass must not run",
+          "run noop");
+    CHECK(!payload_flag(run, "mutated", "run noop"), "a no-op run must report mutated=false",
+          "run noop");
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 0, "a no-op run must not call the LLM",
+          "run noop");
+    CHECK(fx.snapshot.load() == before, "a no-op run must publish nothing", "run noop");
+}
+
+void run_payload_shape() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    CHECK(fx.insert(nlohmann::json{{"assertion", "payload fact"}}).text == "insert queued",
+          "precondition: the insert must queue", "run payload");
+
+    const app::EngineOpResult run = fx.drain();
+    CHECK(run.payload.is_object(), "the run payload must be an object", "run payload");
+    const std::vector<std::string> keys = {"applied",  "mutated",  "maintain",
+                                           "messages", "failures", "pass"};
+    for (const std::string &key : keys) {
+        CHECK(run.payload.contains(key), "the run payload must carry every pinned key",
+              "run payload");
+    }
+    CHECK(run.payload["applied"].is_object() &&
+              run.payload["applied"]["insert"].get<std::size_t>() == 1 &&
+              run.payload["applied"]["build"].get<std::size_t>() == 0 &&
+              run.payload["applied"]["reset"].get<std::size_t>() == 0,
+          "applied must count the mutations per kind", "run payload");
+    CHECK(run.payload["mutated"].get<bool>() && !run.payload["maintain"].get<bool>(),
+          "an insert-only run mutates it and runs no pass", "run payload");
+    CHECK(run.payload["messages"].is_array() && run.payload["messages"].size() == 1 &&
+              run.payload["messages"][0].is_string(),
+          "messages must be the string array of progress lines", "run payload");
+    CHECK(run.payload["failures"].is_array() && run.payload["failures"].empty(),
+          "an all-success run must leave failures empty", "run payload");
+    const std::vector<std::string> pass_keys = {
+        "levels_rebuilt",      "parents_created", "wrappers_created", "empty_nodes", "reused_nodes",
+        "nodes_re_summarized", "errors"};
+    CHECK(run.payload["pass"].is_object() && run.payload["pass"].size() == pass_keys.size(),
+          "pass must carry exactly the seven counters", "run payload");
+    for (const std::string &key : pass_keys) {
+        CHECK(run.payload["pass"][key].is_number_unsigned(),
+              "every pass counter must be an unsigned number", "run payload");
+    }
+}
+
+void run_failed_insert_is_isolated_and_skips_the_pass() {
+    // A mutation that fails at APPLY time is isolated: the run reports the
+    // failure, the tree stays as it was, and the pass gate does not fire (no LLM
+    // call) — a failed mutation is not an applied one.
+    //
+    // The op-level blank check rejects a blank assertion before it can queue, so
+    // the failing mutation is seeded directly into the queue (the seam the test
+    // owns: MaintenanceState is plain data) to reach the apply path.
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/true, {"bad1", "bad2"});
+    {
+        std::lock_guard<std::mutex> lock(fx.maint.queue_mutex);
+        fx.maint.queue.emplace_back(app::InsertMutation{"   "});
+    }
+
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the run survives a failing mutation", "run fail");
+    CHECK(message_count(run, "run fail") == 0 && failure_count(run, "run fail") == 1,
+          "one failed mutation reports one FAILURE line and no progress line", "run fail");
+    CHECK(failure_at(run, 0, "run fail").starts_with("maintenance: insert failed: "),
+          "the failure must be a pinned failure line", "run fail");
+    CHECK(payload_number(run, "applied", "insert", "run fail") == 0,
+          "a failed insert must not count as applied", "run fail");
+    CHECK(!payload_flag(run, "mutated", "run fail"), "a failed insert must not mutate the tree",
+          "run fail");
+    CHECK(fx.tree.empty(), "the failed insert must leave the tree empty", "run fail");
+    CHECK(fx.llm.has_value() && fx.llm->call_count() == 0,
+          "a failed insert must not trigger a maintenance pass", "run fail");
+
+    // The run survives: a subsequent valid mutation still applies.
+    CHECK(fx.insert(nlohmann::json{{"assertion", "valid fact"}}).text == "insert queued",
+          "a subsequent insert must queue", "run fail");
+    const app::EngineOpResult next = fx.drain();
+    CHECK(payload_number(next, "applied", "insert", "run fail") == 1 && !fx.tree.empty(),
+          "the subsequent valid insert must apply", "run fail");
+}
+
+void run_success_and_failure_lines_travel_on_separate_channels() {
+    // THE channel contract: one run that applies one mutation and fails another
+    // must put the applied line ONLY on `messages` and the refused line ONLY on
+    // `failures`. One array would force the host either to warn on a success or to
+    // print a failure as ordinary progress, so the split is pinned here, in one
+    // run, on both channels.
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    {
+        std::lock_guard<std::mutex> lock(fx.maint.queue_mutex);
+        fx.maint.queue.emplace_back(app::InsertMutation{"mixed success fact"});
+        fx.maint.queue.emplace_back(app::InsertMutation{"   "});  // blank -> apply-time failure
+    }
+
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "a mixed run must still succeed", "run mixed");
+    CHECK(message_count(run, "run mixed") == 1 && failure_count(run, "run mixed") == 1,
+          "a mixed run must report one progress line and one failure line", "run mixed");
+
+    const std::string progress = message_at(run, 0, "run mixed");
+    const std::string failure = failure_at(run, 0, "run mixed");
+    CHECK(progress.starts_with("inserted: id="), "the applied mutation is the progress line",
+          "run mixed");
+    CHECK(failure.starts_with("maintenance: insert failed: "),
+          "the refused mutation is the failure line", "run mixed");
+    // The channels do not cross: neither line is also on the other.
+    CHECK(failure.find("inserted: id=") == std::string::npos &&
+              progress.find("maintenance: insert failed:") == std::string::npos,
+          "neither line may appear on the other channel", "run mixed");
+    CHECK(payload_number(run, "applied", "insert", "run mixed") == 1,
+          "only the applied mutation counts", "run mixed");
+    CHECK(payload_flag(run, "mutated", "run mixed"), "the applied mutation must republish the tree",
+          "run mixed");
+}
+
+void run_queued_build_behind_an_insert_fails_at_apply_time() {
+    // The build's op-level guard read an EMPTY snapshot, so the mutation was
+    // accepted; at apply time the queued insert has filled the tree, and the
+    // build body's re-check refuses it with the pinned logic_error text. The
+    // insert survives, the build does not, and no pass runs.
+    std::vector<std::string> script;
+    for (std::size_t i = 1; i <= 8; ++i) {
+        script.push_back("draft " + std::to_string(i));
+    }
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, std::move(script));
+    // The insert applies, so the run's pass gate DOES fire; pin the faithfulness
+    // leg off so the only LLM traffic a failure could cause is a rebuild draft
+    // (there is none — the rebuild is LLM-free).
+    fx.never_re_summarize();
+    CHECK(fx.insert(nlohmann::json{{"assertion", "first fact"}}).text == "insert queued",
+          "precondition: the insert must queue", "run build behind insert");
+    CHECK(fx.build(nlohmann::json{{"assertions", {"alpha", "beta", "gamma", "delta"}}}).text ==
+              "build queued",
+          "precondition: the build must queue (the snapshot is still empty)",
+          "run build behind insert");
+
+    const app::EngineOpResult run = fx.drain();
+    CHECK(message_count(run, "run build behind insert") == 1 &&
+              failure_count(run, "run build behind insert") == 1,
+          "the applied insert is one progress line and the refused build one failure line",
+          "run build behind insert");
+    CHECK(message_at(run, 0, "run build behind insert").starts_with("inserted: id="),
+          "the insert applies first (FIFO)", "run build behind insert");
+    CHECK(failure_at(run, 0, "run build behind insert") ==
+              "maintenance: build failed: build mutation skipped — tree is not empty at apply time",
+          "the build must fail at apply time with the pinned text", "run build behind insert");
+    CHECK(payload_number(run, "applied", "build", "run build behind insert") == 0,
+          "the refused build must not count as applied", "run build behind insert");
+    // The insert survived the refused build: its tree is still there (the pass
+    // may have restructured it, so the pin is the inserted leaf's presence).
+    bool saw_inserted_leaf = false;
+    for (std::size_t i = 0; i < node_count(fx.tree); ++i) {
+        const core::Node &node = fx.tree.node(static_cast<core::NodeId>(i));
+        saw_inserted_leaf = saw_inserted_leaf || (node.is_leaf && node.text == "first fact");
+    }
+    // The applied insert legitimately takes the pass (the gate sees it), so the
+    // pin is the refused build's own contribution: no build draft, no build
+    // mutation — the failure message above is the whole of it.
+    CHECK(!fx.tree.empty() && saw_inserted_leaf, "the insert's tree must survive the refused build",
+          "run build behind insert");
+}
+
+void run_build_without_llm_fails_at_apply_time() {
+    // A Build mutation with no LLM configured is an illegal state: the apply path
+    // throws the pinned logic_error, which the per-mutation isolation reports.
+    // The tree stays empty and a subsequent valid mutation still applies.
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    // The op-level gate refuses a build without an LLM, so the queue entry is
+    // seeded directly: the apply-time re-check is what this test pins.
+    {
+        std::lock_guard<std::mutex> lock(fx.maint.queue_mutex);
+        fx.maint.queue.emplace_back(
+            app::BuildMutation{std::vector<std::string>{"alpha", "beta", "gamma", "delta"}});
+    }
+    const app::EngineOpResult run = fx.drain();
+    CHECK(failure_at(run, 0, "run build no llm") ==
+              "maintenance: build failed: build mutation requires a configured TargetLLM",
+          "the illegal build must report the pinned text", "run build no llm");
+    CHECK(fx.tree.empty(), "the illegal build must leave the tree empty", "run build no llm");
+
+    CHECK(fx.insert(nlohmann::json{{"assertion", "valid fact"}}).text == "insert queued",
+          "the run must survive: a subsequent insert queues", "run build no llm");
+    CHECK(payload_number(fx.drain(), "applied", "insert", "run build no llm") == 1,
+          "the subsequent valid insert must apply", "run build no llm");
+}
+
+void run_reset_clears_a_pending_build() {
+    // FIFO: the build applies first, the reset then wipes the result and clears
+    // `build_applied`, so the run ends clean and takes no pass.
+    const std::vector<std::string> assertions = {"alpha", "beta", "gamma", "delta"};
+    std::vector<std::string> script;
+    for (std::size_t i = 1; i <= 8; ++i) {
+        script.push_back("draft " + std::to_string(i));
+    }
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, std::move(script));
+    fx.never_re_summarize();
+    CHECK(fx.build(nlohmann::json{{"assertions", assertions}}).text == "build queued",
+          "precondition: the build must queue", "run reset build");
+    CHECK(fx.reset(nlohmann::json::object()).text == "reset queued",
+          "precondition: the reset must queue", "run reset build");
+
+    const app::EngineOpResult run = fx.drain();
+    CHECK(message_count(run, "run reset build") == 2, "both mutations must report",
+          "run reset build");
+    CHECK(message_at(run, 0, "run reset build").starts_with("build complete: "),
+          "the build must apply before the reset", "run reset build");
+    CHECK(message_at(run, 1, "run reset build").find("reset complete: tree cleared") !=
+              std::string::npos,
+          "the reset must report the cleared arena", "run reset build");
+    CHECK(payload_number(run, "applied", "build", "run reset build") == 0,
+          "the reset must clear the applied build", "run reset build");
+    CHECK(payload_number(run, "applied", "reset", "run reset build") == 1,
+          "the reset must count as applied", "run reset build");
+    CHECK(!payload_flag(run, "maintain", "run reset build"),
+          "a cleared build must not take the pass (the gate sees no applied mutation)",
+          "run reset build");
+    CHECK(fx.tree.empty(), "the run must end with the reset's empty tree", "run reset build");
+    CHECK(fx.stats(nlohmann::json::object()).text == "empty tree: 0 nodes",
+          "the published snapshot must be the reset tree", "run reset build");
+}
+
+void run_snapshot_publishes_only_on_mutation() {
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    const std::shared_ptr<const core::Tree> initial = fx.snapshot.load();
+    CHECK(initial != nullptr, "precondition: the fixture publishes an initial snapshot",
+          "run snapshot");
+
+    CHECK(fx.insert(nlohmann::json{{"assertion", "alpha fact"}}).text == "insert queued",
+          "precondition: the insert must queue", "run snapshot");
+    CHECK(fx.drain().is_error == false, "the insert must drain", "run snapshot");
+    const std::shared_ptr<const core::Tree> after_insert = fx.snapshot.load();
+    CHECK(after_insert != initial && !after_insert->empty(),
+          "a mutating run must publish the mutated tree", "run snapshot");
+
+    CHECK(!fx.drain().is_error, "the no-op run must succeed", "run snapshot");
+    CHECK(fx.snapshot.load() == after_insert, "a no-op run must not republish the snapshot",
+          "run snapshot");
+
+    CHECK(fx.reset(nlohmann::json::object()).text == "reset queued",
+          "precondition: the reset must queue", "run snapshot");
+    CHECK(!fx.drain().is_error, "the reset must drain", "run snapshot");
+    const std::shared_ptr<const core::Tree> after_reset = fx.snapshot.load();
+    CHECK(after_reset != after_insert && after_reset->empty(),
+          "a reset run must publish the (empty) reset tree", "run snapshot");
 }
 
 // -----------------------------------------------------------------------------------
@@ -858,7 +1131,7 @@ void run_async_trigger_maintain_ack() {
 // -----------------------------------------------------------------------------------
 
 void run_retrieve_happy_path() {
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const app::EngineOpResult response = fx.retrieve(
         nlohmann::json{{"prompt", "how does the user manage their developer tooling?"}});
     CHECK(!response.is_error, "a clean retrieve must not be an error result", "retrieve happy");
@@ -873,7 +1146,7 @@ void run_retrieve_happy_path() {
 }
 
 void run_retrieve_explicit_budget() {
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     // A budget of 2 cannot hold L1+L2+C2 (3 tokens): the heap selects C1 and C2
     // (each 1 token, carrying the root P) and discards every leaf (2+1>2). The
     // explicit budget must be honored — the cover is {C1, C2} at 2 tokens.
@@ -895,7 +1168,7 @@ void run_retrieve_explicit_budget() {
 // -----------------------------------------------------------------------------------
 
 void run_retrieve_handler_rejections() {
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
 
     // Empty-string prompt is a SEMANTIC rejection -> isError result.
     const app::EngineOpResult empty = fx.retrieve(nlohmann::json{{"prompt", ""}});
@@ -923,7 +1196,7 @@ void run_retrieve_handler_rejections() {
 // -----------------------------------------------------------------------------------
 
 void run_trigger_maintain_disengaged() {
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const app::EngineOpResult response = fx.trigger_maintain(nlohmann::json::object());
     CHECK(response.is_error, "trigger_maintain without an LLM must be an isError result",
           "maintain disengaged");
@@ -932,12 +1205,16 @@ void run_trigger_maintain_disengaged() {
 }
 
 void run_trigger_maintain_engaged() {
-    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true, {"bad1", "bad2"});
+    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*with_llm=*/true, {"bad1", "bad2"});
 
-    const app::EngineOpResult response = fx.trigger_maintain(nlohmann::json::object());
-    CHECK(!response.is_error, "an engaged trigger_maintain must succeed", "maintain engaged");
+    const app::EngineOpResult ack = fx.trigger_maintain(nlohmann::json::object());
+    CHECK(!ack.is_error && ack.text == "maintenance requested",
+          "an engaged trigger_maintain must return the pinned ack", "maintain engaged");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error && payload_flag(run, "maintain", "maintain engaged"),
+          "the request must run the pass", "maintain engaged");
 
-    const std::string summary = response.text;
+    const std::string summary = run.text;
     CHECK(summary.find("nodes_processed=") != std::string::npos,
           "summary must contain nodes_processed", "maintain engaged");
     CHECK(summary.find("nodes_re_summarized=") != std::string::npos,
@@ -987,11 +1264,15 @@ void run_trigger_maintain_engaged() {
 
 void run_trigger_maintain_epsilon_gate() {
     {
-        EpsilonFixture fx(kRetrieveCal, /*engage_llm=*/true, {"ok"},
+        EpsilonFixture fx(kRetrieveCal, /*with_llm=*/true, {"ok"},
                           /*epsilon=*/1.0F);
-        const app::EngineOpResult response = fx.trigger_maintain(nlohmann::json::object());
-        CHECK(!response.is_error, "an engaged trigger_maintain must succeed", "maintain epsilon");
-        const std::string summary = response.text;
+        const app::EngineOpResult ack = fx.trigger_maintain(nlohmann::json::object());
+        CHECK(!ack.is_error && ack.text == "maintenance requested",
+              "an engaged trigger_maintain must return the pinned ack", "maintain epsilon");
+        const app::EngineOpResult run = fx.drain();
+        CHECK(!run.is_error && payload_flag(run, "maintain", "maintain epsilon"),
+              "the request must run the pass", "maintain epsilon");
+        const std::string summary = run.text;
         CHECK(summary.find("nodes_processed=") != std::string::npos,
               "summary must contain nodes_processed", "maintain epsilon");
         CHECK(summary.find("nodes_re_summarized=") != std::string::npos,
@@ -1024,12 +1305,15 @@ void run_trigger_maintain_epsilon_gate() {
     }
 
     {
-        EpsilonFixture fx(kStaleCal, /*engage_llm=*/true, {"ok"},
+        EpsilonFixture fx(kStaleCal, /*with_llm=*/true, {"ok"},
                           /*epsilon=*/1.0F);
-        const app::EngineOpResult response = fx.trigger_maintain(nlohmann::json::object());
-        CHECK(!response.is_error, "an engaged trigger_maintain must succeed",
-              "maintain epsilon stale");
-        const std::string summary = response.text;
+        const app::EngineOpResult ack = fx.trigger_maintain(nlohmann::json::object());
+        CHECK(!ack.is_error && ack.text == "maintenance requested",
+              "an engaged trigger_maintain must return the pinned ack", "maintain epsilon stale");
+        const app::EngineOpResult run = fx.drain();
+        CHECK(!run.is_error && payload_flag(run, "maintain", "maintain epsilon stale"),
+              "the request must run the pass", "maintain epsilon stale");
+        const std::string summary = run.text;
         CHECK(summary.find("nodes_processed=") != std::string::npos,
               "summary must contain nodes_processed", "maintain epsilon stale");
         CHECK(summary.find("levels_rebuilt=") != std::string::npos,
@@ -1044,11 +1328,14 @@ void run_trigger_maintain_epsilon_gate() {
 }
 
 void run_trigger_maintain_extra_arguments_ignored() {
-    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*engage_llm=*/true, {"bad1", "bad2"});
-    const app::EngineOpResult response = fx.trigger_maintain(nlohmann::json{{"foo", 1}});
-    CHECK(!response.is_error, "an extra unknown argument must not block the pass",
-          "maintain extra arg");
-    const std::string summary = response.text;
+    ServerFixture fx(kStaleCal, /*default_budget=*/4096, /*with_llm=*/true, {"bad1", "bad2"});
+    const app::EngineOpResult ack = fx.trigger_maintain(nlohmann::json{{"foo", 1}});
+    CHECK(!ack.is_error && ack.text == "maintenance requested",
+          "an extra unknown argument must not block the ack", "maintain extra arg");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error && payload_flag(run, "maintain", "maintain extra arg"),
+          "the pass must still run", "maintain extra arg");
+    const std::string summary = run.text;
     CHECK(summary.find("nodes_processed=") != std::string::npos,
           "extra arg pass must contain nodes_processed", "maintain extra arg");
     CHECK(summary.find("nodes_re_summarized=") != std::string::npos,
@@ -1074,15 +1361,17 @@ void run_trigger_maintain_extra_arguments_ignored() {
 // -----------------------------------------------------------------------------------
 
 void run_insert_into_empty_tree() {
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
 
     // First insert on the fresh store: the birth root (id 0) is the affected chain.
     const app::EngineOpResult first =
         fx.insert(nlohmann::json{{"assertion", "alpha assertion: the token rotates"}});
-    CHECK(!first.is_error, "the first insert into an empty tree must succeed", "insert first");
-    const std::string first_text = first.text;
+    CHECK(!first.is_error && first.text == "insert queued",
+          "the first insert into an empty tree must ack", "insert first");
+    const app::EngineOpResult first_run = fx.drain();
+    const std::string first_text = message_at(first_run, 0, "insert first");
     CHECK(first_text.starts_with("inserted: id="),
-          "the insert result must start with the pinned prefix", "insert first");
+          "the applied insert must start with the pinned prefix", "insert first");
     CHECK(first_text.find("affected_path=[0]") != std::string::npos,
           "the first insert's affected chain must be the birth root (id 0)", "insert first");
     CHECK(!fx.tree.empty() && fx.tree.root() == 0 && !fx.tree.node(0).is_leaf,
@@ -1092,11 +1381,10 @@ void run_insert_into_empty_tree() {
     // ends at the root.
     const app::EngineOpResult second =
         fx.insert(nlohmann::json{{"assertion", "beta assertion: the socket binds"}});
-    CHECK(!second.is_error, "a second insert into the non-empty tree must succeed",
-          "insert second");
-    const std::string second_text = second.text;
-    CHECK(second_text.starts_with("inserted: id="),
-          "the second insert must carry the pinned prefix too", "insert second");
+    CHECK(!second.is_error && second.text == "insert queued",
+          "a second insert into the non-empty tree must ack", "insert second");
+    const app::EngineOpResult second_run = fx.drain();
+    const std::string second_text = message_at(second_run, 0, "insert second");
     CHECK(affected_path_ends_with(second_text, std::to_string(fx.tree.root()), "insert second"),
           "the second insert's affected chain must end at the root", "insert second");
     CHECK(node_count(fx.tree) == 3, "two inserts must leave the root plus two leaves",
@@ -1115,19 +1403,27 @@ void run_insert_persistence_round_trip() {
         store::SqliteTreeStore store(db.path);
         core::Tree tree;
         FakeEmbedder embedder;
+        core::Calibration calib = kRetrieveCal;
+        std::mutex mutation_mutex;
+        app::MaintenanceState maint;
+        std::atomic<std::shared_ptr<const core::Tree>> snapshot{
+            std::make_shared<const core::Tree>()};
         // A disengaged optional that OUTLIVES the calls below: the ops take it by
         // reference, so a temporary would dangle.
-        const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
-        std::mutex tree_mutex;
+        const std::optional<app::LLMRef> no_llm;
+        const app::MaintenanceKnobs knobs;
 
         const app::EngineOpResult a =
-            app::op_insert(tree, embedder, store, tree_mutex, nullptr,
-                           nlohmann::json{{"assertion", "persisted alpha"}});
-        CHECK(!a.is_error, "first insert must succeed", "insert persist 1");
+            app::op_insert(maint, nlohmann::json{{"assertion", "persisted alpha"}});
+        CHECK(!a.is_error, "first insert must queue", "insert persist 1");
         const app::EngineOpResult b =
-            app::op_insert(tree, embedder, store, tree_mutex, nullptr,
-                           nlohmann::json{{"assertion", "persisted beta"}});
-        CHECK(!b.is_error, "second insert must succeed", "insert persist 2");
+            app::op_insert(maint, nlohmann::json{{"assertion", "persisted beta"}});
+        CHECK(!b.is_error, "second insert must queue", "insert persist 2");
+        const app::EngineOpResult run =
+            app::op_maintenance_run(tree, embedder, store, calib, mutation_mutex, maint, snapshot,
+                                    no_llm, knobs, nlohmann::json::object());
+        CHECK(payload_number(run, "applied", "insert", "insert persist 1") == 2,
+              "both queued inserts must apply in the run", "insert persist 1");
     }  // store destroyed
 
     // A FRESH store connection on the same db file must see exactly the inserted
@@ -1169,14 +1465,23 @@ void run_insert_leaf_root_wraps() {
     store.save_tree(tree);
 
     FakeEmbedder embedder;
+    core::Calibration calib = kRetrieveCal;
+    std::mutex mutation_mutex;
+    app::MaintenanceState maint;
+    std::atomic<std::shared_ptr<const core::Tree>> snapshot{
+        std::make_shared<const core::Tree>(tree)};
     // Disengaged optional that OUTLIVES the calls (see run_insert_persistence_round_trip).
-    const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
-    std::mutex tree_mutex;
+    const std::optional<app::LLMRef> no_llm;
+    const app::MaintenanceKnobs knobs;
 
-    const app::EngineOpResult response = app::op_insert(
-        tree, embedder, store, tree_mutex, nullptr, nlohmann::json{{"assertion", "another fact"}});
-    CHECK(!response.is_error, "insert below a leaf root must succeed by wrapping it",
+    const app::EngineOpResult ack =
+        app::op_insert(maint, nlohmann::json{{"assertion", "another fact"}});
+    CHECK(!ack.is_error && ack.text == "insert queued", "insert below a leaf root must queue",
           "insert leaf root wrap");
+    const app::EngineOpResult run =
+        app::op_maintenance_run(tree, embedder, store, calib, mutation_mutex, maint, snapshot,
+                                no_llm, knobs, nlohmann::json::object());
+    CHECK(!run.is_error, "the run must succeed", "insert leaf root wrap");
     CHECK(!tree.empty() && !tree.node(tree.root()).is_leaf,
           "the root must be the new internal frame", "insert leaf root wrap");
     CHECK(tree.node(tree.root()).child_ids.size() == 2, "both leaves must sit under the frame",
@@ -1203,9 +1508,11 @@ void run_insert_birth_root_retrieval_visible() {
     // zero-vector FakeEmbedder the leaf scores 0.5 == tau=0.5 (the quality floor
     // does not fire), so the cover carries the root and the leaf — the inserted
     // assertion must appear in the assembled context.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     const app::EngineOpResult inserted = fx.insert(nlohmann::json{{"assertion", "first fact"}});
-    CHECK(!inserted.is_error, "the first insert must succeed", "insert birth visible");
+    CHECK(!inserted.is_error && inserted.text == "insert queued", "the first insert must ack",
+          "insert birth visible");
+    CHECK(!fx.drain().is_error, "the run must apply the insert", "insert birth visible");
 
     const app::EngineOpResult response =
         fx.retrieve(nlohmann::json{{"prompt", "prompt"}, {"budget", 2}});
@@ -1226,68 +1533,59 @@ void run_insert_descends_retrieval_visible() {
     // leaf directly — NO new internal node is created (ADR-0018 §2, amended: no
     // γ-fail). A budget-5 retrieve on the same prompt must select the new leaf
     // (root 1 + C2 1 + leaf 3 tokens) and render its text.
-    const TempDb db;
-    {
-        store::SqliteTreeStore store(db.path);
-        core::Tree tree;
-        core::Node root;
-        root.text = "root";
-        root.is_leaf = false;
-        root.own_embedding = make_emb({1.0F, 0.05F});
-        tree.add_node(std::move(root));  // id 0
-        core::Node c1;
-        c1.text = "C1";
-        c1.is_leaf = false;
-        c1.own_embedding = make_emb({1.0F, 0.0F});
-        tree.add_node(std::move(c1));  // id 1
-        core::Node l1;
-        l1.text = "l1";
-        l1.is_leaf = true;
-        l1.own_embedding = make_emb({1.0F, 0.0F});
-        tree.add_node(std::move(l1));  // id 2
-        core::Node c2;
-        c2.text = "C2";
-        c2.is_leaf = false;
-        c2.own_embedding = make_emb({1.0F, 0.1F});
-        tree.add_node(std::move(c2));  // id 3
-        core::Node l2;
-        l2.text = "l2";
-        l2.is_leaf = true;
-        l2.own_embedding = make_emb({1.0F, 0.1F});
-        tree.add_node(std::move(l2));  // id 4
-        tree.node(0).child_ids = {1, 3};
-        tree.node(1).child_ids = {2};
-        tree.node(3).child_ids = {4};
-        tree.set_root(0);
-        core::compute_fidelity_loss(tree, kDim);
-        core::compute_subtree_depths(tree);
-        store.save_tree(tree);
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/false, {});
+    core::Node root;
+    root.text = "root";
+    root.is_leaf = false;
+    root.own_embedding = make_emb({1.0F, 0.05F});
+    fx.tree.add_node(std::move(root));  // id 0
+    core::Node c1;
+    c1.text = "C1";
+    c1.is_leaf = false;
+    c1.own_embedding = make_emb({1.0F, 0.0F});
+    fx.tree.add_node(std::move(c1));  // id 1
+    core::Node l1;
+    l1.text = "l1";
+    l1.is_leaf = true;
+    l1.own_embedding = make_emb({1.0F, 0.0F});
+    fx.tree.add_node(std::move(l1));  // id 2
+    core::Node c2;
+    c2.text = "C2";
+    c2.is_leaf = false;
+    c2.own_embedding = make_emb({1.0F, 0.1F});
+    fx.tree.add_node(std::move(c2));  // id 3
+    core::Node l2;
+    l2.text = "l2";
+    l2.is_leaf = true;
+    l2.own_embedding = make_emb({1.0F, 0.1F});
+    fx.tree.add_node(std::move(l2));  // id 4
+    fx.tree.node(0).child_ids = {1, 3};
+    fx.tree.node(1).child_ids = {2};
+    fx.tree.node(3).child_ids = {4};
+    fx.tree.set_root(0);
+    core::compute_fidelity_loss(fx.tree, kDim);
+    core::compute_subtree_depths(fx.tree);
+    adopt_arena(fx);
 
-        FnvFakeEmbedder embedder;
-        embedder.overrides["orthogonal fact"] = {-1.0F, 0.0F};
-        embedder.overrides["prompt"] = {-1.0F, 0.0F};
-        core::Calibration calib = kRetrieveCal;
-        // Disengaged optional that OUTLIVES the calls (see run_insert_persistence_round_trip).
-        const std::optional<std::reference_wrapper<const maintain::TargetLLM>> no_llm;
-        std::mutex tree_mutex;
+    fx.embedder.overrides["orthogonal fact"] = {-1.0F, 0.0F};
+    fx.embedder.overrides["prompt"] = {-1.0F, 0.0F};
 
-        const app::EngineOpResult inserted =
-            app::op_insert(tree, embedder, store, tree_mutex, nullptr,
-                           nlohmann::json{{"assertion", "orthogonal fact"}});
-        CHECK(!inserted.is_error, "the insert must succeed", "insert descends visible");
-        CHECK(inserted.text.find("affected_path=[3, 0]") != std::string::npos,
-              "the fact must descend into C2 (id 3): affected_path=[3, 0], no new branch",
-              "insert descends visible");
+    const app::EngineOpResult inserted =
+        fx.insert(nlohmann::json{{"assertion", "orthogonal fact"}});
+    CHECK(!inserted.is_error && inserted.text == "insert queued", "the insert must queue",
+          "insert descends visible");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(message_at(run, 0, "insert descends visible").find("affected_path=[3, 0]") !=
+              std::string::npos,
+          "the fact must descend into C2 (id 3): affected_path=[3, 0], no new branch",
+          "insert descends visible");
 
-        const app::EngineOpResult response =
-            app::op_retrieve(tree, embedder, calib, /*default_budget=*/4096, tree_mutex, nullptr,
-                             nullptr, nlohmann::json{{"prompt", "prompt"}, {"budget", 5}});
-        CHECK(!response.is_error, "retrieve after the insert must succeed",
-              "insert descends visible");
-        const std::string context = response.text;
-        CHECK(context.find("orthogonal fact") != std::string::npos,
-              "the inserted leaf's text must appear in the context", "insert descends visible");
-    }
+    const app::EngineOpResult response =
+        fx.retrieve(nlohmann::json{{"prompt", "prompt"}, {"budget", 5}});
+    CHECK(!response.is_error, "retrieve after the insert must succeed", "insert descends visible");
+    const std::string context = response.text;
+    CHECK(context.find("orthogonal fact") != std::string::npos,
+          "the inserted leaf's text must appear in the context", "insert descends visible");
 }
 
 // -----------------------------------------------------------------------------------
@@ -1310,13 +1608,25 @@ void run_build_success() {
     for (std::size_t i = 1; i <= 8; ++i) {
         script.push_back("draft " + std::to_string(i));
     }
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, std::move(script));
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, std::move(script));
+    // Isolate the mutation leg: the pass still runs (build_applied), but its
+    // faithfulness gate is pinned below its range, so it clean-skips the rebuild
+    // and re-summarizes nothing — the arena below is exactly what build_tree
+    // produced.
+    fx.never_re_summarize();
 
-    const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", assertions}});
-    CHECK(!response.is_error, "a fresh-store build must succeed", "build success");
-    const std::string text = response.text;
+    const app::EngineOpResult ack = fx.build(nlohmann::json{{"assertions", assertions}});
+    CHECK(!ack.is_error && ack.text == "build queued", "a fresh-store build must ack",
+          "build success");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the build run must succeed", "build success");
+    CHECK(payload_number(run, "pass", "levels_rebuilt", "build success") == 0 &&
+              payload_number(run, "pass", "nodes_re_summarized", "build success") == 0,
+          "the pass must clean-skip: the built arena is what the run leaves behind",
+          "build success");
+    const std::string text = message_at(run, 0, "build success");
     CHECK(text.starts_with("build complete: "),
-          "the build result must start with the pinned prefix", "build success");
+          "the applied build must start with the pinned prefix", "build success");
 
     const BuildSummary summary = parse_build_summary(text, "build success");
     CHECK(summary.leaves == assertions.size(), "every input assertion must become a leaf",
@@ -1370,7 +1680,7 @@ void run_build_success() {
 void run_build_refuses_nonempty() {
     // Guard 2 fires on the 8-node fixture tree BEFORE build_tree runs, so the
     // engaged LLM must never be consulted.
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/true, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/true, {});
     const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", {"x"}}});
     CHECK(response.is_error, "build on a non-empty tree must be an isError refusal",
           "build nonempty");
@@ -1384,7 +1694,7 @@ void run_build_refuses_nonempty() {
 void run_build_no_llm() {
     // Guard 1: build without an LLM reuses trigger_maintain's pinned no-LLM
     // message — assert the two texts are byte-identical.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     const app::EngineOpResult build_response = fx.build(nlohmann::json{{"assertions", {"x"}}});
     CHECK(build_response.is_error, "build without an LLM must be an isError result",
           "build no llm");
@@ -1400,7 +1710,7 @@ void run_build_no_llm() {
 
 void run_build_empty_array() {
     // minItems: 1 is advisory at dispatch — the handler owns the boundary reject.
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {});
     const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", {}}});
     CHECK(response.is_error, "an empty assertions array must be an isError result",
           "build empty array");
@@ -1412,7 +1722,7 @@ void run_build_single_assertion() {
     // Guard 4: a 1-assertion build is an unrecoverable dead end (a leaf root) —
     // rejected at the boundary with the LLM-independent size message, before any
     // LLM call.
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {});
     const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", {"only"}}});
     CHECK(response.is_error, "a 1-assertion build must be an isError result", "build single");
     CHECK(response.text == "build: assertions must contain at least 2 assertions",
@@ -1422,7 +1732,7 @@ void run_build_single_assertion() {
 
     // Guard-order pair: on a NON-empty tree the guard-2 message wins over the size
     // guard — the refusal names the occupied arena, never the assertion count.
-    ServerFixture gx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/true, {});
+    ServerFixture gx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/true, {});
     const app::EngineOpResult nonempty = gx.build(nlohmann::json{{"assertions", {"only"}}});
     CHECK(nonempty.is_error, "a 1-assertion build on a non-empty tree must still be refused",
           "build single nonempty");
@@ -1438,7 +1748,7 @@ void run_build_non_string_elements() {
     // Guard 5: nlohmann's type_error must never escape — a non-string element is
     // a per-index isError, not an internal error (two elements, so the size guard
     // fires only after the type checks).
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {});
     const app::EngineOpResult number_response =
         fx.build(nlohmann::json{{"assertions", {42, "ok"}}});
     CHECK(number_response.is_error,
@@ -1456,48 +1766,39 @@ void run_build_non_string_elements() {
 void run_build_blank_entry() {
     // Guard 6: blank entries (build_tree would throw invalid_argument) are
     // rejected per-index at the handler boundary.
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {});
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {});
     const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", {"  ", "ok"}}});
     CHECK(response.is_error, "a blank element must be an isError result", "build blank entry");
     CHECK(response.text == "build: assertions[0] must not be blank",
           "the per-index blank reject must name index 0", "build blank entry");
 }
 
-// True iff fn() throws std::runtime_error whose message equals `expected`. The
-// old JSON-RPC dispatch converted allowlist handler throws (runtime_error and
-// friends) into isError tool results; the direct op call surfaces the throw, and
-// the engine API maps it to {"ok":false,"kind":"handler","text":<what>} — so the
-// semantic pin (message + nothing-mutated) is asserted here at the throw site.
-bool throws_message(const std::function<void()> &fn, const std::string &expected) {
-    try {
-        fn();
-    } catch (const std::runtime_error &ex) {
-        return ex.what() == expected;
-    }
-    return false;
-}
-
 void run_build_failure_atomicity() {
-    // Variant 1 — a THROWING LLM mid-build on a fresh empty store: the throw maps
-    // to an isError tool result, the in-memory tree stays the pre-build empty
-    // state, and nothing is persisted (build_tree saves only at the very end).
+    // Variant 1 — a THROWING LLM mid-build on a fresh empty store: the run
+    // isolates the throw into a message, the in-memory tree stays the pre-build
+    // empty state, and nothing is persisted (build_tree saves only at the very
+    // end).
     {
-        EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {},
-                                              /*throw_on_call=*/0);
-        CHECK(throws_message(
-                  [&] {
-                      (void)fx.build(
-                          nlohmann::json{{"assertions", {"alpha", "beta", "gamma", "delta"}}});
-                  },
-                  "fake llm failure"),
-              "a mid-build LLM throw must surface as an allowlist isError result", "build throw");
+        EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {}, /*throw_on_call=*/0);
+        const app::EngineOpResult ack =
+            fx.build(nlohmann::json{{"assertions", {"alpha", "beta", "gamma", "delta"}}});
+        CHECK(!ack.is_error && ack.text == "build queued", "the build must ack", "build throw");
+
+        const app::EngineOpResult run = fx.drain();
+        CHECK(!run.is_error, "the run maps the throw to a failure line, not an isError result",
+              "build throw");
+        CHECK(failure_at(run, 0, "build throw") == "maintenance: build failed: fake llm failure",
+              "the mid-build LLM throw must be reported as the pinned failure line", "build throw");
         CHECK(fx.embedder.embed_count() > 0,
               "the build must have started (leaves embedded) before the throw", "build throw");
 
-        // In-memory tree untouched: still the pre-build empty state.
+        // In-memory tree untouched: still the pre-build empty state, and no pass.
         const app::EngineOpResult stats = fx.stats(nlohmann::json::object());
         CHECK(!stats.is_error && stats.text.find("empty tree: 0 nodes") != std::string::npos,
               "the in-memory tree must still be the pre-build empty state", "build throw");
+        CHECK(!payload_flag(run, "mutated", "build throw") &&
+                  !payload_flag(run, "maintain", "build throw"),
+              "a failed build must not mutate the tree nor run a pass", "build throw");
 
         // Store untouched: nothing was persisted.
         store::SqliteTreeStore reader(fx.db.path);
@@ -1514,57 +1815,43 @@ void run_build_failure_atomicity() {
     // Variant 2 — a PRE-POPULATED store with an empty in-memory tree: the failed
     // build must leave the previous persisted content fully readable.
     {
-        const TempDb db;
-        {
-            store::SqliteTreeStore store(db.path);
-            core::Tree pre;
-            core::Node r;
-            r.text = "R";
-            r.is_leaf = false;
-            r.own_embedding = make_emb({0.5F, 0.5F});
-            pre.add_node(std::move(r));  // id 0
-            core::Node l1;
-            l1.text = "L1 fact";
-            l1.is_leaf = true;
-            l1.own_embedding = make_emb({1.0F, 0.0F});
-            pre.add_node(std::move(l1));  // id 1
-            core::Node l2;
-            l2.text = "L2 fact";
-            l2.is_leaf = true;
-            l2.own_embedding = make_emb({0.0F, 1.0F});
-            pre.add_node(std::move(l2));  // id 2
-            pre.node(0).child_ids = {1, 2};
-            pre.set_root(0);
-            core::compute_fidelity_loss(pre, kDim);
-            core::compute_subtree_depths(pre);
-            store.save_tree(pre);
+        EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {}, /*throw_on_call=*/0);
+        // Pre-populate the STORE while the in-memory tree stays empty: the store
+        // and the arena disagree, which is exactly the state the atomicity
+        // contract is about.
+        core::Tree pre;
+        core::Node r;
+        r.text = "R";
+        r.is_leaf = false;
+        r.own_embedding = make_emb({0.5F, 0.5F});
+        pre.add_node(std::move(r));  // id 0
+        core::Node l1;
+        l1.text = "L1 fact";
+        l1.is_leaf = true;
+        l1.own_embedding = make_emb({1.0F, 0.0F});
+        pre.add_node(std::move(l1));  // id 1
+        core::Node l2;
+        l2.text = "L2 fact";
+        l2.is_leaf = true;
+        l2.own_embedding = make_emb({0.0F, 1.0F});
+        pre.add_node(std::move(l2));  // id 2
+        pre.node(0).child_ids = {1, 2};
+        pre.set_root(0);
+        core::compute_fidelity_loss(pre, kDim);
+        core::compute_subtree_depths(pre);
+        fx.store.save_tree(pre);
 
-            core::Tree tree;  // EMPTY in-memory tree next to a populated store
-            FnvFakeEmbedder embedder;
-            FakeLLM llm({}, /*throw_on_call=*/0);
-            // Engaged optional that OUTLIVES the calls (the ops take it by
-            // reference — see run_insert_persistence_round_trip).
-            const std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref(llm);
-            std::mutex tree_mutex;
+        CHECK(fx.build(nlohmann::json{{"assertions", {"alpha", "beta", "gamma", "delta"}}}).text ==
+                  "build queued",
+              "the build must ack", "build throw keep");
+        const app::EngineOpResult run = fx.drain();
+        CHECK(
+            failure_at(run, 0, "build throw keep") == "maintenance: build failed: fake llm failure",
+            "the mid-build throw must be reported as the pinned failure line", "build throw keep");
+        CHECK(fx.tree.empty(), "the empty in-memory tree must survive the failed build",
+              "build throw keep");
 
-            CHECK(throws_message(
-                      [&] {
-                          (void)app::op_build(
-                              tree, embedder, store, llm_ref, tree_mutex, /*epsilon=*/1.0F,
-                              /*max_concurrency=*/0, /*resolution=*/1.0F, /*k_neighbors=*/32,
-                              nullptr, nullptr,
-                              nlohmann::json{{"assertions", {"alpha", "beta", "gamma", "delta"}}});
-                      },
-                      "fake llm failure"),
-                  "the mid-build throw must surface as an allowlist isError result",
-                  "build throw keep");
-
-            const app::EngineOpResult stats =
-                app::op_stats(tree, tree_mutex, nullptr, nullptr, nlohmann::json::object());
-            CHECK(stats.text.find("empty tree: 0 nodes") != std::string::npos,
-                  "the empty in-memory tree must survive the failed build", "build throw keep");
-        }
-        store::SqliteTreeStore reader(db.path);
+        store::SqliteTreeStore reader(fx.db.path);
         const core::Tree loaded = reader.load_tree();
         CHECK(node_count(loaded) == 3 && loaded.node(0).text == "R",
               "the previous persisted content must survive the failed build", "build throw keep");
@@ -1609,55 +1896,12 @@ void add_two_cluster_overrides(FnvFakeEmbedder &embedder) {
 // empty store with the FNV embedder, a ContentFakeLLM, and the given
 // max_concurrency. The content fake's drafts are pure functions of the prompts,
 // so the built arena is deterministic under ANY scheduling (the parity contract).
-struct ConcurrencyBuildFixture {
-    TempDb db;
-    store::SqliteTreeStore store;
-    core::Tree tree;  // default-constructed: the empty arena
-    FnvFakeEmbedder embedder;
-    core::Calibration calib;
-    ContentFakeLLM llm;
-    std::optional<std::reference_wrapper<const maintain::TargetLLM>> llm_ref;
-    std::mutex tree_mutex;
-    std::size_t default_budget_{4096};
-    std::size_t max_concurrency_{0};
-    // Unused on this fixture's path: a worker is wired, so op_trigger_maintain
-    // returns the ack WITHOUT loading an oracle (the worker owns its own oracle
-    // across drains). Kept truthful rather than arbitrary — after a drain `tree`
-    // is the arena the worker's build/insert persisted, i.e. SavedArena.
-    store::OracleIdSpace oracle_space{store::OracleIdSpace::SavedArena};
-
+struct ConcurrencyBuildFixture : FixtureCore<FnvFakeEmbedder, ContentFakeLLM> {
     explicit ConcurrencyBuildFixture(std::size_t max_concurrency)
-        : store(db.path), calib(kRetrieveCal) {
+        : FixtureCore<FnvFakeEmbedder, ContentFakeLLM>(kRetrieveCal) {
         max_concurrency_ = max_concurrency;
-        llm_ref.emplace(llm);
-    }
-
-    app::EngineOpResult retrieve(const nlohmann::json &arguments) {
-        return app::op_retrieve(tree, embedder, calib, default_budget_, tree_mutex, nullptr,
-                                nullptr, arguments);
-    }
-    app::EngineOpResult trigger_maintain(const nlohmann::json &arguments) {
-        return app::op_trigger_maintain(tree, embedder, store, llm_ref, calib, /*epsilon=*/1.0F,
-                                        /*faithfulness_threshold=*/60, max_concurrency_,
-                                        /*resolution=*/1.0F, /*k_neighbors=*/32, oracle_space,
-                                        nullptr, arguments);
-    }
-    app::EngineOpResult insert(const nlohmann::json &arguments) {
-        return app::op_insert(tree, embedder, store, tree_mutex, nullptr, arguments);
-    }
-    app::EngineOpResult build(const nlohmann::json &arguments) {
-        return app::op_build(tree, embedder, store, llm_ref, tree_mutex, /*epsilon=*/1.0F,
-                             max_concurrency_, /*resolution=*/1.0F, /*k_neighbors=*/32, nullptr,
-                             nullptr, arguments);
-    }
-    app::EngineOpResult stats(const nlohmann::json &arguments) {
-        return app::op_stats(tree, tree_mutex, nullptr, nullptr, arguments);
-    }
-    app::EngineOpResult reset(const nlohmann::json &arguments) {
-        return app::op_reset(tree, store, tree_mutex, nullptr, arguments);
-    }
-    app::EngineOpResult setr_switch(const nlohmann::json &arguments) {
-        return app::op_setr_switch(tree, store, tree_mutex, nullptr, nullptr, arguments);
+        engage_llm();
+        never_re_summarize();
     }
 };
 
@@ -1692,14 +1936,18 @@ void run_build_max_concurrency_serial() {
     // level-0 batch would race and the drafts would land in arrival order
     // instead — this test would fail with the wrong arena texts.
     const std::vector<std::string> assertions = make_two_cluster_assertions();
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, {"dA", "dB", "dRoot"},
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, {"dA", "dB", "dRoot"},
                                           /*throw_on_call=*/std::nullopt,
                                           /*max_concurrency=*/1);
     add_two_cluster_overrides(fx.embedder);
+    fx.never_re_summarize();
 
     const app::EngineOpResult response = fx.build(nlohmann::json{{"assertions", assertions}});
-    CHECK(!response.is_error, "a 2-community serial build must succeed", "build mc serial");
-    const BuildSummary summary = parse_build_summary(response.text, "build mc serial");
+    CHECK(!response.is_error, "a 2-community serial build must ack", "build mc serial");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the serial build run must succeed", "build mc serial");
+    const BuildSummary summary =
+        parse_build_summary(message_at(run, 0, "build mc serial"), "build mc serial");
     CHECK(summary.leaves == 12 && summary.nodes == 15 && summary.depth == 2,
           "12 leaves + 2 level-1 parents + 1 root must be the 15-node shape", "build mc serial");
     // The two level-1 nodes exist ONLY if level 0 split into two communities —
@@ -1728,17 +1976,19 @@ void run_build_max_concurrency_parity() {
     add_two_cluster_overrides(serial.embedder);
     add_two_cluster_overrides(capped.embedder);
 
-    const app::EngineOpResult serial_response =
-        serial.build(nlohmann::json{{"assertions", assertions}});
+    CHECK(serial.build(nlohmann::json{{"assertions", assertions}}).text == "build queued",
+          "the serial build must ack", "build mc parity");
+    const app::EngineOpResult serial_response = serial.drain();
     CHECK(!serial_response.is_error, "the serial build must succeed", "build mc parity");
-    const app::EngineOpResult capped_response =
-        capped.build(nlohmann::json{{"assertions", assertions}});
+    CHECK(capped.build(nlohmann::json{{"assertions", assertions}}).text == "build queued",
+          "the capped build must ack", "build mc parity");
+    const app::EngineOpResult capped_response = capped.drain();
     CHECK(!capped_response.is_error, "the capped build must succeed", "build mc parity");
 
     const BuildSummary serial_summary =
-        parse_build_summary(serial_response.text, "build mc parity");
+        parse_build_summary(message_at(serial_response, 0, "build mc parity"), "build mc parity");
     const BuildSummary capped_summary =
-        parse_build_summary(capped_response.text, "build mc parity");
+        parse_build_summary(message_at(capped_response, 0, "build mc parity"), "build mc parity");
     CHECK(serial_summary.nodes == capped_summary.nodes &&
               serial_summary.leaves == capped_summary.leaves &&
               serial_summary.root == capped_summary.root &&
@@ -1746,7 +1996,8 @@ void run_build_max_concurrency_parity() {
           "serial and capped builds must report identical summaries", "build mc parity");
     CHECK(serial_summary.leaves == 12 && serial_summary.nodes == 15 && serial_summary.depth == 2,
           "the 2-community shape must hold under concurrency", "build mc parity");
-    CHECK(serial.llm.call_count() == 3 && capped.llm.call_count() == 3,
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access) -- engage_llm() sets the optional
+    CHECK(serial.llm->call_count() == 3 && capped.llm->call_count() == 3,
           "both builds must make exactly one call per internal node (3)", "build mc parity");
     CHECK(arenas_same_surface(serial.tree, capped.tree),
           "the capped build must leave an arena identical to the serial build", "build mc parity");
@@ -1757,7 +2008,7 @@ void run_build_max_concurrency_parity() {
 // -----------------------------------------------------------------------------------
 
 void run_stats_empty_tree() {
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     const app::EngineOpResult response = fx.stats(nlohmann::json::object());
     CHECK(!response.is_error, "stats on an empty tree must succeed", "stats empty");
     const std::string text = response.text;
@@ -1771,13 +2022,17 @@ void run_stats_built_tree() {
     for (std::size_t i = 1; i <= 8; ++i) {
         script.push_back("draft " + std::to_string(i));
     }
-    EmptyStoreFixture<FnvFakeEmbedder> fx(/*engage_llm=*/true, std::move(script));
+    EmptyStoreFixture<FnvFakeEmbedder> fx(/*with_llm=*/true, std::move(script));
+    fx.never_re_summarize();
     const app::EngineOpResult build = fx.build(nlohmann::json{
         {"assertions",
          {"alpha assertion: the token rotates", "beta assertion: the socket binds",
           "gamma assertion: the cache warms", "delta assertion: the ledger settles"}}});
-    CHECK(!build.is_error, "the build must succeed first", "stats built");
-    const BuildSummary summary = parse_build_summary(build.text, "stats built");
+    CHECK(!build.is_error, "the build must ack first", "stats built");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the build run must succeed", "stats built");
+    const BuildSummary summary =
+        parse_build_summary(message_at(run, 0, "stats built"), "stats built");
 
     const app::EngineOpResult response = fx.stats(nlohmann::json::object());
     CHECK(!response.is_error, "stats on the built tree must succeed", "stats built");
@@ -1794,9 +2049,10 @@ void run_stats_built_tree() {
 }
 
 void run_stats_insert_only() {
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     const app::EngineOpResult inserted = fx.insert(nlohmann::json{{"assertion", "first fact"}});
-    CHECK(!inserted.is_error, "the insert must succeed first", "stats insert only");
+    CHECK(!inserted.is_error, "the insert must ack first", "stats insert only");
+    CHECK(!fx.drain().is_error, "the insert must apply", "stats insert only");
 
     const app::EngineOpResult response = fx.stats(nlohmann::json::object());
     CHECK(!response.is_error, "stats on the birth tree must succeed", "stats insert only");
@@ -1818,15 +2074,19 @@ void run_stats_insert_only() {
 // -----------------------------------------------------------------------------------
 
 // The two-inserts precondition (the plan's "insert 2"): first the birth
-// root, then a second leaf. The pinned texts let the archive/guard checks
-// identify the leaves.
+// root, then a second leaf, both queued and applied by one run. The pinned texts
+// let the archive/guard checks identify the leaves.
 template <typename Fixture> void reset_insert_two(Fixture &fx, const char *tag) {
     const app::EngineOpResult first =
         fx.insert(nlohmann::json{{"assertion", "reset alpha: the token rotates"}});
-    CHECK(!first.is_error, "precondition: the first insert must succeed", tag);
+    CHECK(!first.is_error && first.text == "insert queued",
+          "precondition: the first insert must ack", tag);
     const app::EngineOpResult second =
         fx.insert(nlohmann::json{{"assertion", "reset beta: the socket binds"}});
-    CHECK(!second.is_error, "precondition: the second insert must succeed", tag);
+    CHECK(!second.is_error && second.text == "insert queued",
+          "precondition: the second insert must ack", tag);
+    CHECK(payload_number(fx.drain(), "applied", "insert", tag) == 2,
+          "precondition: both inserts must apply", tag);
 }
 
 // True when a loaded tree is the post-two-inserts arena: the birth root plus
@@ -1851,16 +2111,18 @@ constexpr const char *kEmptyStoreMessage =
 void run_reset_clears_store() {
     // Insert 2 -> reset -> the store is empty on a fresh connection -> the same
     // session keeps working (the 3.4 in-session loop).
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     reset_insert_two(fx, "reset clears");
 
-    const app::EngineOpResult response = fx.reset(nlohmann::json::object());
-    CHECK(!response.is_error, "reset on a populated store must succeed", "reset clears");
-    const std::string text = response.text;
+    const app::EngineOpResult ack = fx.reset(nlohmann::json::object());
+    CHECK(!ack.is_error && ack.text == "reset queued", "the reset must ack", "reset clears");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the reset run must succeed", "reset clears");
+    const std::string text = message_at(run, 0, "reset clears");
     CHECK(text.find("reset complete: tree cleared") != std::string::npos &&
               text.find("nodes=3") != std::string::npos &&
               text.find("leaves=2") != std::string::npos,
-          "the reset result must report the cleared arena size", "reset clears");
+          "the reset message must report the cleared arena size", "reset clears");
 
     // In-session: the in-memory tree is the empty arena again.
     const app::EngineOpResult stats = fx.stats(nlohmann::json::object());
@@ -1886,22 +2148,26 @@ void run_reset_clears_store() {
     // store (the reset must not have left the store unusable).
     const app::EngineOpResult again =
         fx.insert(nlohmann::json{{"assertion", "post-reset fact: the phoenix reboots"}});
-    CHECK(!again.is_error && again.text.starts_with("inserted: id="),
-          "an insert after reset must succeed on the reopened store", "reset clears");
+    CHECK(!again.is_error && again.text == "insert queued",
+          "an insert after reset must queue on the reopened store", "reset clears");
+    CHECK(message_at(fx.drain(), 0, "reset clears").starts_with("inserted: id="),
+          "an insert after reset must apply on the reopened store", "reset clears");
 }
 
 void run_reset_archive_round_trip() {
     // Archive the pre-reset db, then reset: the archive holds the exact
     // pre-reset arena and the live db is empty.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     reset_insert_two(fx, "reset archive");
     const std::string archive = fx.db.path.string() + ".archive";
 
-    const app::EngineOpResult response = fx.reset(nlohmann::json{{"archive_path", archive}});
-    CHECK(!response.is_error, "an archived reset must succeed", "reset archive");
-    const std::string text = response.text;
+    const app::EngineOpResult ack = fx.reset(nlohmann::json{{"archive_path", archive}});
+    CHECK(!ack.is_error && ack.text == "reset queued", "an archived reset must ack",
+          "reset archive");
+    const app::EngineOpResult run = fx.drain();
+    const std::string text = message_at(run, 0, "reset archive");
     CHECK(text.find("archived=" + archive) != std::string::npos,
-          "the reset result must report the archive path", "reset archive");
+          "the reset message must report the archive path", "reset archive");
     CHECK(std::filesystem::exists(archive), "the archive file must exist after the reset",
           "reset archive");
 
@@ -1937,26 +2203,31 @@ void run_reset_archive_round_trip() {
 void run_reset_idempotent_on_empty() {
     // A fresh empty fixture: reset succeeds with the pinned already-empty
     // message — never an error.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
-    const app::EngineOpResult response = fx.reset(nlohmann::json::object());
-    CHECK(!response.is_error, "reset on an already-empty tree must succeed, not error",
-          "reset empty");
-    CHECK(response.text == "reset complete: tree was already empty",
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
+    const app::EngineOpResult ack = fx.reset(nlohmann::json::object());
+    CHECK(!ack.is_error && ack.text == "reset queued",
+          "reset on an already-empty tree must ack, not error", "reset empty");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the empty reset run must succeed", "reset empty");
+    CHECK(message_at(run, 0, "reset empty") == "reset complete: tree was already empty",
           "the empty reset must report the pinned already-empty message", "reset empty");
 }
 
 void run_reset_keeps_beta_tau() {
     // The reset must leave the in-memory beta/tau placeholders untouched.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     fx.calib.beta = 2.5F;
     fx.calib.tau = 0.75F;
 
     const app::EngineOpResult inserted =
         fx.insert(nlohmann::json{{"assertion", "calib reset fact"}});
-    CHECK(!inserted.is_error, "precondition: the insert must succeed", "reset calib");
+    CHECK(!inserted.is_error, "precondition: the insert must ack", "reset calib");
+    CHECK(!fx.drain().is_error, "precondition: the insert must apply", "reset calib");
 
-    const app::EngineOpResult response = fx.reset(nlohmann::json::object());
-    CHECK(!response.is_error, "the reset must succeed", "reset calib");
+    const app::EngineOpResult ack = fx.reset(nlohmann::json::object());
+    CHECK(!ack.is_error && ack.text == "reset queued", "the reset must ack", "reset calib");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(!run.is_error, "the reset run must succeed", "reset calib");
     CHECK(fx.calib.beta == 2.5F && fx.calib.tau.has_value() && floats_close(*fx.calib.tau, 0.75F),
           "beta/tau are in-memory placeholders and must survive the reset untouched",
           "reset calib");
@@ -1965,7 +2236,7 @@ void run_reset_keeps_beta_tau() {
 void run_reset_guard_errors_leave_store_untouched() {
     // Every guarded archive destination must be refused BEFORE any filesystem
     // mutation: the store stays open and the pre-reset arena stays intact.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     reset_insert_two(fx, "reset guards");
 
     // A sentinel archive target: a pre-existing file the reset must refuse to
@@ -2045,16 +2316,20 @@ void run_reset_guard_errors_leave_store_untouched() {
 void run_reset_archive_copy_failure() {
     // An archive whose parent directory does not exist: the copy fails before
     // any destructive step — isError, nothing destroyed, store still open.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     reset_insert_two(fx, "reset copy fail");
     const std::string missing_parent =
         (fx.db.path.parent_path() / "no-such-reset-dir" / "archive.db").string();
 
-    const app::EngineOpResult response = fx.reset(nlohmann::json{{"archive_path", missing_parent}});
-    CHECK(response.is_error, "an archive copy failure must be an isError result",
-          "reset copy fail");
-    CHECK(response.text.find("reset: archive copy failed: ") != std::string::npos,
-          "the isError text must carry the copy-failure guard message", "reset copy fail");
+    // The copy is a db-dependent step, so it runs at APPLY time: the op acks and
+    // the failure surfaces as the run's message.
+    const app::EngineOpResult ack = fx.reset(nlohmann::json{{"archive_path", missing_parent}});
+    CHECK(!ack.is_error && ack.text == "reset queued", "the reset must ack", "reset copy fail");
+    const app::EngineOpResult run = fx.drain();
+    const std::string failure = failure_at(run, 0, "reset copy fail");
+    CHECK(failure.find("maintenance: reset failed: reset: archive copy failed: ") !=
+              std::string::npos,
+          "the failure line must carry the copy-failure guard text", "reset copy fail");
     CHECK(!std::filesystem::exists(missing_parent),
           "the failed copy must not create the destination or its parent", "reset copy fail");
 
@@ -2074,7 +2349,7 @@ void run_reset_wal_archive_refused() {
     // journal mode is persistent in the db header, but the fixture store's
     // connection caches its open-time mode, so the raw flip must be followed by
     // a reopen for the journal_mode() query to see "wal".
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     reset_insert_two(fx, "reset wal archive");
     const std::string archive = fx.db.path.string() + ".wal-archive";
 
@@ -2098,11 +2373,14 @@ void run_reset_wal_archive_refused() {
     CHECK(fx.store.journal_mode() == "wal", "precondition: the reopened store must report WAL mode",
           "reset wal archive");
 
-    const app::EngineOpResult response = fx.reset(nlohmann::json{{"archive_path", archive}});
-    CHECK(response.is_error, "an archived reset on a WAL-mode db must be an isError refusal",
-          "reset wal archive");
-    CHECK(response.text == "reset supports rollback-journal dbs",
-          "the refusal must carry the exact pinned WAL message", "reset wal archive");
+    // The journal mode is db access, so the guard runs at APPLY time: the op
+    // acks and the refusal surfaces as the run's message.
+    const app::EngineOpResult ack = fx.reset(nlohmann::json{{"archive_path", archive}});
+    CHECK(!ack.is_error && ack.text == "reset queued", "the reset must ack", "reset wal archive");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(failure_at(run, 0, "reset wal archive") ==
+              "maintenance: reset failed: reset supports rollback-journal dbs",
+          "the refusal must carry the exact pinned WAL failing line", "reset wal archive");
     CHECK(!std::filesystem::exists(archive), "the refused reset must not create the archive file",
           "reset wal archive");
 
@@ -2119,10 +2397,11 @@ void run_reset_wal_archive_refused() {
 void run_reset_removes_stale_journal() {
     // A stale rollback-journal sidecar next to the live db must be removed by
     // the reset's sidecar sweep.
-    EmptyStoreFixture<FakeEmbedder> fx(/*engage_llm=*/false, {});
+    EmptyStoreFixture<FakeEmbedder> fx(/*with_llm=*/false, {});
     const app::EngineOpResult inserted =
         fx.insert(nlohmann::json{{"assertion", "journal reset fact"}});
-    CHECK(!inserted.is_error, "precondition: the insert must succeed", "reset journal");
+    CHECK(!inserted.is_error, "precondition: the insert must ack", "reset journal");
+    CHECK(!fx.drain().is_error, "precondition: the insert must apply", "reset journal");
 
     const std::string journal = fx.db.path.string() + "-journal";
     if (std::FILE *dummy = std::fopen(journal.c_str(), "w")) {
@@ -2132,9 +2411,13 @@ void run_reset_removes_stale_journal() {
     CHECK(std::filesystem::exists(journal), "precondition: the dummy journal must exist",
           "reset journal");
 
-    const app::EngineOpResult response = fx.reset(nlohmann::json::object());
-    CHECK(!response.is_error, "reset must succeed with a stale journal file present",
-          "reset journal");
+    const app::EngineOpResult ack = fx.reset(nlohmann::json::object());
+    CHECK(!ack.is_error && ack.text == "reset queued",
+          "reset must ack with a stale journal file present", "reset journal");
+    const app::EngineOpResult run = fx.drain();
+    CHECK(message_at(run, 0, "reset journal").find("reset complete: tree cleared") !=
+              std::string::npos,
+          "the reset must complete with a stale journal file present", "reset journal");
     CHECK(!std::filesystem::exists(journal),
           "the stale db-journal sidecar must be removed by the reset", "reset journal");
 
@@ -2173,15 +2456,29 @@ void run_reset_read_only_guard() {
     }  // writer closed; the file holds the saved tree
 
     store::SqliteTreeStore read_only_store(db.path, /*read_only=*/true);
-    core::Tree tree;  // empty in-memory arena; the guard fires before it is used
-    std::mutex tree_mutex;
 
-    const app::EngineOpResult response =
-        app::op_reset(tree, read_only_store, tree_mutex, nullptr, nlohmann::json::object());
-    CHECK(response.is_error, "reset on a read-only store must be an isError refusal",
-          "reset read-only");
-    CHECK(response.text == "reset requires a read-write store",
-          "the refusal must carry the pinned read-only message", "reset read-only");
+    // The read-only check is db access, so it is an APPLY-time guard: the op acks
+    // and the refusal surfaces as the run's message.
+    app::MaintenanceState maint;
+    const app::EngineOpResult ack = app::op_reset(maint, read_only_store, nlohmann::json::object());
+    CHECK(!ack.is_error && ack.text == "reset queued",
+          "the reset must ack before the apply-time guard", "reset read-only");
+    app::EngineOpResult run;
+    {
+        core::Tree tree;
+        FakeEmbedder embedder;
+        core::Calibration calib = kRetrieveCal;
+        std::mutex mutation_mutex;
+        std::atomic<std::shared_ptr<const core::Tree>> snapshot{
+            std::make_shared<const core::Tree>()};
+        const std::optional<app::LLMRef> no_llm;
+        run = app::op_maintenance_run(tree, embedder, read_only_store, calib, mutation_mutex, maint,
+                                      snapshot, no_llm, app::MaintenanceKnobs{},
+                                      nlohmann::json::object());
+    }
+    CHECK(failure_at(run, 0, "reset read-only") ==
+              "maintenance: reset failed: reset requires a read-write store",
+          "the refusal must carry the pinned read-only failing line", "reset read-only");
 
     CHECK(std::filesystem::exists(db.path), "the read-only guard must leave the db file in place",
           "reset read-only");
@@ -2244,7 +2541,7 @@ void run_switch_basic() {
     const std::string source_bytes = file_bytes(source_db.path);
     const std::string source = source_db.path.string();
 
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const app::EngineOpResult response = fx.setr_switch(nlohmann::json{{"source_path", source}});
     CHECK(!response.is_error, "a switch onto a populated source must succeed", "switch basic");
     const std::string text = response.text;
@@ -2284,7 +2581,7 @@ void run_switch_to_empty_source() {
     }
     const std::string source = source_db.path.string();
 
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const app::EngineOpResult response = fx.setr_switch(nlohmann::json{{"source_path", source}});
     CHECK(!response.is_error, "a switch onto an empty source must succeed", "switch empty source");
     CHECK(response.text == "setr_switch complete: tree is now empty (source=" + source + ")",
@@ -2298,7 +2595,7 @@ void run_switch_archive_round_trip() {
     make_populated_source_db(source_db.path);
     const std::string source = source_db.path.string();
 
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     // Snapshot the pre-switch tracked content (the G6 arena).
     store::SqliteTreeStore pre_reader(fx.db.path);
     const core::Tree pre = pre_reader.load_tree();
@@ -2343,8 +2640,11 @@ void run_switch_guards() {
         core::Tree tree;
         std::mutex tree_mutex;
 
+        app::MaintenanceState maint;
+        std::atomic<std::shared_ptr<const core::Tree>> snapshot{
+            std::make_shared<const core::Tree>()};
         const app::EngineOpResult response =
-            app::op_setr_switch(tree, read_only_store, tree_mutex, nullptr, nullptr,
+            app::op_setr_switch(tree, read_only_store, tree_mutex, maint, snapshot,
                                 nlohmann::json{{"source_path", db.path.string()}});
         CHECK(response.is_error, "setr_switch on a read-only store must be an isError refusal",
               "switch read-only");
@@ -2355,7 +2655,7 @@ void run_switch_guards() {
     }
 
     // The remaining source guards on a populated tracked store.
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const std::string db = fx.db.path.string();
     const std::string before = file_bytes(db);
     // A dummy sidecar so the sidecar guard's is_regular_file check passes.
@@ -2406,7 +2706,7 @@ void run_switch_invalid_source() {
         std::fprintf(out, "this is not a setr db\n");
         std::fclose(out);
     }
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const std::string before = file_bytes(fx.db.path);
 
     const app::EngineOpResult response =
@@ -2472,7 +2772,7 @@ void run_switch_wal_source_refused() {
         sqlite3_close(raw);
     }
 
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const std::string before = file_bytes(fx.db.path);
     const app::EngineOpResult response =
         fx.setr_switch(nlohmann::json{{"source_path", source_db.path.string()}});
@@ -2489,7 +2789,7 @@ void run_switch_copy_failure() {
     // byte-identical, store still open.
     const TempDb source_db;
     make_populated_source_db(source_db.path);
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const std::string temp_dir = fx.db.path.string() + ".switch-tmp";
     std::filesystem::create_directory(temp_dir);
     CHECK(std::filesystem::is_directory(temp_dir),
@@ -2524,7 +2824,7 @@ void run_switch_archive_then_copy_failure() {
     make_populated_source_db(source_db.path);
     const std::string source = source_db.path.string();
 
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const std::string temp_dir = fx.db.path.string() + ".switch-tmp";
     std::filesystem::create_directory(temp_dir);
     CHECK(std::filesystem::is_directory(temp_dir),
@@ -2601,8 +2901,10 @@ void run_switch_sidecar_removal_failure() {
         std::filesystem::perm_options::replace);
     const std::string before = file_bytes(db);
 
+    app::MaintenanceState maint;
+    std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
     const app::EngineOpResult response = app::op_setr_switch(
-        tree, store, tree_mutex, nullptr, nullptr, nlohmann::json{{"source_path", source}});
+        tree, store, tree_mutex, maint, snapshot, nlohmann::json{{"source_path", source}});
     CHECK(response.is_error, "a sidecar-removal failure must be an isError result",
           "switch sidecar fail");
     CHECK(response.text.find("setr_switch: failed to remove sidecar ") != std::string::npos,
@@ -2663,8 +2965,10 @@ void run_switch_rename_failure() {
         std::filesystem::perm_options::replace);
     const std::string before = file_bytes(db);
 
+    app::MaintenanceState maint;
+    std::atomic<std::shared_ptr<const core::Tree>> snapshot{std::make_shared<const core::Tree>()};
     const app::EngineOpResult response = app::op_setr_switch(
-        tree, store, tree_mutex, nullptr, nullptr, nlohmann::json{{"source_path", source}});
+        tree, store, tree_mutex, maint, snapshot, nlohmann::json{{"source_path", source}});
     CHECK(response.is_error, "a rename failure must be an isError result", "switch rename fail");
     CHECK(response.text.find("setr_switch: failed to replace db ") != std::string::npos,
           "the isError text must carry the rename-failure guard message", "switch rename fail");
@@ -2684,7 +2988,7 @@ void run_switch_archive_guards() {
     make_populated_source_db(source_db.path);
     const std::string source = source_db.path.string();
 
-    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*engage_llm=*/false, {});
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
     const std::string db = fx.db.path.string();
     const std::string before = file_bytes(db);
     // A sentinel archive target the no-clobber guard must refuse to touch.
@@ -2725,39 +3029,97 @@ void run_switch_archive_guards() {
     std::filesystem::remove(sentinel, cleanup_ec);
 }
 
-void run_switch_worker_busy_rejection() {
+void run_switch_busy_rejection() {
     // A populated source db (passes every source guard) so the busy guard is the
-    // only thing that can reject the switch. The AsyncFixture wires a real
-    // MaintenanceWorker (no auto-start) into the ops.
+    // only thing that can reject the switch.
     const TempDb source_db;
     make_populated_source_db(source_db.path);
     const std::string source = source_db.path.string();
 
-    AsyncFixture fx(/*engage_llm=*/false, {});
-    // Enqueue a mutation WITHOUT draining: the worker is not idle.
-    fx.worker->enqueue_insert("busy fact");
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
+    // Queue a mutation WITHOUT draining: the pending work makes the switch
+    // refuse through the non-blocking try_lock / queue check.
+    CHECK(fx.insert(nlohmann::json{{"assertion", "busy fact"}}).text == "insert queued",
+          "precondition: the insert must queue", "switch busy");
 
     const app::EngineOpResult busy = fx.setr_switch(nlohmann::json{{"source_path", source}});
-    CHECK(busy.is_error, "a switch while the worker is busy must be an isError result",
-          "switch busy");
+    CHECK(busy.is_error, "a switch with queued work must be an isError result", "switch busy");
     CHECK(busy.text == "setr_switch: worker busy, retry later",
           "the busy rejection must carry the exact pinned message", "switch busy");
+    // The refusal is non-blocking: the queued work is still queued, untouched.
+    CHECK(!fx.queue_empty(), "a refused switch must leave the queue untouched", "switch busy");
+    CHECK(node_count(fx.tree) == 8, "a refused switch must not replace the tree", "switch busy");
 
-    // Drain the worker, then a subsequent switch succeeds (no longer busy).
-    fx.worker->drain_once();
+    // Drain the queue, then a subsequent switch succeeds (no longer busy).
+    CHECK(!fx.drain().is_error, "the queued insert must drain", "switch after drain");
     const app::EngineOpResult ok = fx.setr_switch(nlohmann::json{{"source_path", source}});
-    CHECK(!ok.is_error, "a switch after the worker drains must succeed", "switch after drain");
+    CHECK(!ok.is_error, "a switch after the drain must succeed", "switch after drain");
     CHECK(ok.text.find("setr_switch complete: tree switched") != std::string::npos,
           "the post-drain switch must complete", "switch after drain");
 }
 
+void run_switch_refuses_while_the_writer_lock_is_held() {
+    // maintenance_run holds the writer-only mutation_mutex for its WHOLE run, so a
+    // switch arriving mid-pass must REFUSE through the fail-fast try_lock rather
+    // than wait: waiting would stall the interaction thread for the pass's
+    // duration, which the two-thread split exists to prevent (REQUIREMENTS.md
+    // §Build & Insertion & Maintenance). A second thread holds the lock exactly as
+    // an in-flight pass does; the ordering is promise-enforced, so no timing
+    // assumption is involved. The hold is BOUNDED, so a regression to a blocking
+    // lock shows up as the switch succeeding after the holder gives up (a wrong
+    // result) instead of deadlocking the suite.
+    const TempDb source_db;
+    make_populated_source_db(source_db.path);
+    const std::string source = source_db.path.string();
+
+    ServerFixture fx(kRetrieveCal, /*default_budget=*/4096, /*with_llm=*/false, {});
+    const std::string tracked_before = file_bytes(fx.db.path);
+
+    std::promise<void> locked;
+    std::promise<void> release;
+    std::thread holder([&fx, &locked, &release] {
+        std::unique_lock<std::mutex> writer(fx.mutation_mutex);  // the pass's whole-run lock
+        locked.set_value();
+        (void)release.get_future().wait_for(std::chrono::seconds(5));
+    });
+    locked.get_future().wait();  // the lock is held before the switch is attempted
+
+    const app::EngineOpResult busy = fx.setr_switch(nlohmann::json{{"source_path", source}});
+    CHECK(busy.is_error, "a switch during an in-flight pass must be an isError result",
+          "switch held lock");
+    CHECK(busy.text == "setr_switch: worker busy, retry later",
+          "the held-lock refusal must carry the exact pinned message", "switch held lock");
+    // The refusal precedes every destructive step: the tracked db is
+    // byte-identical and the tree is untouched.
+    CHECK(file_bytes(fx.db.path) == tracked_before,
+          "a refused switch must leave the tracked db byte-identical", "switch held lock");
+    CHECK(node_count(fx.tree) == 8, "a refused switch must not replace the tree",
+          "switch held lock");
+
+    release.set_value();
+    holder.join();
+    // The lock is free again: the same switch now succeeds, so the refusal was
+    // the held lock and not the source db.
+    const app::EngineOpResult ok = fx.setr_switch(nlohmann::json{{"source_path", source}});
+    CHECK(!ok.is_error && ok.text.find("setr_switch complete: tree switched") != std::string::npos,
+          "the switch must succeed once the writer lock is released", "switch held lock");
+}
 }  // namespace
 
 // NOLINTNEXTLINE(bugprone-exception-escape) -- test main throws by design
 int main() {
-    run_async_insert_ack();
-    run_async_build_ack();
-    run_async_trigger_maintain_ack();
+    run_queued_insert_applies_only_at_the_run();
+    run_queued_build_applies_only_at_the_run();
+    run_queued_burst_applies_in_order();
+    run_requested_pass_runs_with_an_empty_queue();
+    run_empty_queue_is_a_noop();
+    run_payload_shape();
+    run_failed_insert_is_isolated_and_skips_the_pass();
+    run_success_and_failure_lines_travel_on_separate_channels();
+    run_queued_build_behind_an_insert_fails_at_apply_time();
+    run_build_without_llm_fails_at_apply_time();
+    run_reset_clears_a_pending_build();
+    run_snapshot_publishes_only_on_mutation();
     run_retrieve_happy_path();
     run_retrieve_explicit_budget();
     run_retrieve_handler_rejections();
@@ -2803,7 +3165,8 @@ int main() {
     run_switch_sidecar_removal_failure();
     run_switch_rename_failure();
     run_switch_archive_guards();
-    run_switch_worker_busy_rejection();
+    run_switch_busy_rejection();
+    run_switch_refuses_while_the_writer_lock_is_held();
 
     if (g_failures == 0) {
         std::printf("setr-engine-ops-test: ALL CHECKS PASSED\n");

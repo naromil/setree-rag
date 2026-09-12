@@ -11,6 +11,10 @@
 // results (the C ABI's contract IS JSON), and it is the same library the engine
 // itself uses.
 //
+// The maintenance seam is DRIVEN from here rather than by an engine thread: the
+// engine hosts none, so a queued insert is applied only by an explicit
+// `maintenance_run` call, which is what these suites issue.
+//
 // Asset gating: booting the engine constructs the real OnnxEmbedder. main() runs
 // `run_asset_path_precedence` and `run_error_shapes_without_asset` FIRST (they
 // need no model), then probes for model.onnx and exits 77 (ctest's
@@ -28,7 +32,6 @@
 
 #include <unistd.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -37,7 +40,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -314,6 +316,63 @@ void run_handle_lifecycle() {
         setr_engine_free(result);
     }
 
+    // maintenance_run on a fresh, empty queue with nothing requested is a no-op:
+    // it reports no pass, no mutation, no lines on either channel, and an
+    // applied-count of zero per kind — and its payload always rides the wire.
+    {
+        char *result = setr_engine_call(handle, "maintenance_run", "{}");
+        const json doc = parse_or_discard(result);
+        CHECK(doc.value("ok", false) == true && doc.value("isError", true) == false &&
+                  doc.value("content", std::string()).empty(),
+              "a no-op maintenance_run must succeed with an empty content", "lifecycle run");
+        const json payload = doc.value("payload", json::object());
+        CHECK(payload.is_object() && payload["applied"].is_object() &&
+                  payload["applied"]["insert"].get<std::size_t>() == 0 &&
+                  payload["applied"]["build"].get<std::size_t>() == 0 &&
+                  payload["applied"]["reset"].get<std::size_t>() == 0 &&
+                  payload["mutated"].get<bool>() == false &&
+                  payload["maintain"].get<bool>() == false && payload["messages"].empty() &&
+                  payload["failures"].empty() && payload["pass"].is_object(),
+              "the run payload must carry the applied counts, the flags, the progress and failure "
+              "lines and the pass counters",
+              "lifecycle run");
+        setr_engine_free(result);
+    }
+    // A queued insert is applied by ONE maintenance_run (the engine has no thread
+    // to do it), and the tool result then serves the mutated snapshot.
+    {
+        char *queued =
+            setr_engine_call(handle, "insert", R"({"assertion":"the tower is in paris"})");
+        const json queued_doc = parse_or_discard(queued);
+        CHECK(queued_doc.value("ok", false) == true && queued_doc.value("isError", true) == false &&
+                  queued_doc.value("content", std::string()) == "insert queued",
+              "the insert must be an immediate enqueue ack", "lifecycle insert");
+        setr_engine_free(queued);
+
+        char *run = setr_engine_call(handle, "maintenance_run", "{}");
+        const json run_doc = parse_or_discard(run);
+        CHECK(
+            run_doc.value("ok", false) == true && run_doc.value("isError", true) == false &&
+                run_doc.value("payload", json::object())["applied"]["insert"].get<std::size_t>() ==
+                    1 &&
+                run_doc.value("payload", json::object())["mutated"].get<bool>() == true,
+            "the run must apply the queued insert and report it", "lifecycle run");
+        CHECK(run_doc.value("payload", json::object())["messages"].size() == 1 &&
+                  run_doc.value("payload", json::object())["messages"][0]
+                      .get<std::string>()
+                      .starts_with("inserted: id="),
+              "the applied insert must travel in payload.messages", "lifecycle run");
+        setr_engine_free(run);
+
+        char *stats = setr_engine_call(handle, "stats", "{}");
+        const json stats_doc = parse_or_discard(stats);
+        CHECK(stats_doc.value("ok", false) == true && stats_doc.value("isError", true) == false &&
+                  stats_doc.value("content", std::string()).find("nodes=2 leaves=1") !=
+                      std::string::npos,
+              "the published snapshot must serve the applied insert", "lifecycle run");
+        setr_engine_free(stats);
+    }
+
     // destroy is idempotent per handle: the second call must not double free
     // (ASan fails the test if it does), and a later call with the same pointer
     // value must not resurrect anything.
@@ -393,6 +452,18 @@ void run_mojibake_payload_round_trip() {
     const auto handle = reinterpret_cast<void *>(
         static_cast<std::uintptr_t>(std::stoull(created_doc["handle"].get<std::string>())));
 
+    // Apply the boot tree through one maintenance_run before reading: the mojibake
+    // db holds a tree, and the run republishes it as the reader snapshot (the
+    // engine publishes its own boot tree too, so this only proves the run path
+    // serves corrupt text just as safely).
+    {
+        char *run = setr_engine_call(handle, "maintenance_run", "{}");
+        const json run_doc = parse_or_discard(run);
+        CHECK(run_doc.value("ok", false) == true && run_doc.value("isError", true) == false,
+              "a maintenance_run over corrupt-UTF-8 persisted text must succeed", "mojibake");
+        setr_engine_free(run);
+    }
+
     // retrieve: the assembled context contains the corrupt text. Serializing it
     // must NOT fail the call (strict JSON dumping raises type_error.316 on
     // invalid UTF-8, which used to surface as an opaque internal error).
@@ -463,8 +534,18 @@ void run_embedder_materialized_at_create() {
             static_cast<std::uintptr_t>(std::stoull(created_doc["handle"].get<std::string>())));
         char *result =
             setr_engine_call(handle, "insert", R"({"assertion":"the tower is in paris"})");
-        setr_engine_free(result);  // queued; the worker applies it
-        std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+        setr_engine_free(result);  // queued; the caller drives the pass
+        // The engine hosts no thread: the queued insert is applied by ONE
+        // maintenance_run call, which must work without the model file on disk
+        // exactly like every other call after create.
+        char *run = setr_engine_call(handle, "maintenance_run", "{}");
+        const json run_doc = parse_or_discard(run);
+        CHECK(
+            run_doc.value("ok", false) == true && run_doc.value("isError", true) == false &&
+                run_doc.value("payload", json::object())["applied"]["insert"].get<std::size_t>() ==
+                    1,
+            "the queued insert must apply without the model file", "materialized");
+        setr_engine_free(run);
         char *retrieved =
             setr_engine_call(handle, "retrieve", R"({"prompt":"where is the tower"})");
         const json doc = parse_or_discard(retrieved);

@@ -23,8 +23,9 @@ add_subdirectory(store)
 add_subdirectory(maintain)
 
 # Engine tests (Phase 4): the C++ engine seams of apps/server/native —
-# op surface (tools_test.cpp), the async maintenance worker, and the config
-# loader, each compiling the app seam source directly (ADR-0007 keeps wiring
-# app-side). The JSON-RPC protocol coverage moved to the bun tests.
+# the eight-op surface (tools_test.cpp), the startup config loader
+# (config_test.cpp) and the C-ABI suite (engine_api_test.cpp), each compiling
+# the app seam source directly (ADR-0007 keeps wiring app-side). The JSON-RPC
+# protocol coverage moved to the bun tests.
 add_subdirectory(engine)
 

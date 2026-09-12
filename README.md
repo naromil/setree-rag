@@ -8,7 +8,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up over their leaf-centroids (exact kNN + Leiden), with all summaries generated in a single deferred pass, into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
 - **Query time:** the prompt is embedded once and the tree is walked greedily from a single global best-first heap. Each step pops the child with the highest per-child **capability score** (the direction in which its parent is least capable) and selects it. The result is a **tree cover** — every leaf covered at least once, with carried nodes (all their children selected) hidden from output — assembled within a per-call token budget. Query path: P50 ≤ 100ms, hard cap 1000ms; the target LLM is never called at query time.
-- **Maintenance time:** maintenance is event-driven and strictly per-mutation. An **in-process worker thread** (the sole writer to the tree) runs a drain loop: each pass runs a two-phase incremental rebuild — a level-0 clean skip by exact member-id comparison against the persisted oracle; otherwise a per-level dirty loop (a level is dirty iff its member set changed or any member's clustering centroid differs component-wise by exact `!=`), G1-patching the kNN graph at every dirty level, rerunning `natural_subcluster` per affected community with parent preservation (an unchanged community keeps its old parent node — zero LLM work), and stopping early at the first clean level; an empty or unusable oracle delegates to the full `cluster_hierarchy` rebuild. The fidelity DP runs inside the rebuild and `subtree_depth` is set at parent creation. The oracle is persisted atomically as `PerLevelHierarchyState` (per-level `member_ids`/`member_centroids`/`parent_ids`/`leiden_assignment` + kNN adjacency) alongside the tree via `save_tree_with_hierarchy` — then a whole-tree faithfulness re-summarization (faithfulness < threshold or unknown, default 60). Baselines (`loss_baseline`/`fidelity_baseline`/`refresh_baselines`/`save_calibration_baselines`) are retired by ADR-0023; capability is `β·per_level_loss` raw (see ADR-0023).
+- **Maintenance time:** maintenance is event-driven and strictly per-mutation. The cadence is TS-owned: after each accepted mutation the orchestrator coalesces a 500 ms burst, then a Bun Worker issues one atomic `maintenance_run` engine op (the sole writer to the tree). Each pass runs a two-phase incremental rebuild — a level-0 clean skip by exact member-id comparison against the persisted oracle; otherwise a per-level dirty loop (a level is dirty iff its member set changed or any member's clustering centroid differs component-wise by exact `!=`), G1-patching the kNN graph at every dirty level, rerunning `natural_subcluster` per affected community with parent preservation (an unchanged community keeps its old parent node — zero LLM work), and stopping early at the first clean level; an empty or unusable oracle delegates to the full `cluster_hierarchy` rebuild. The fidelity DP runs inside the rebuild and `subtree_depth` is set at parent creation. The oracle is persisted atomically as `PerLevelHierarchyState` (per-level `member_ids`/`member_centroids`/`parent_ids`/`leiden_assignment` + kNN adjacency) alongside the tree via `save_tree_with_hierarchy` — then a whole-tree faithfulness re-summarization (faithfulness < threshold or unknown, default 60). Baselines (`loss_baseline`/`fidelity_baseline`/`refresh_baselines`/`save_calibration_baselines`) are retired by ADR-0023; capability is `β·per_level_loss` raw (see ADR-0023).
 
 ## Quickstart
 
@@ -25,7 +25,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
-ctest --test-dir build          # 20 targets; the ONNX-dependent and benchmark smokes skip (exit 77) if the model is absent
+ctest --test-dir build          # 19 targets; the ONNX-dependent and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
 
@@ -77,7 +77,7 @@ Note: `kb.db` need not hold a pre-existing tree — a fresh database is populate
 
 `--llm-base-url` must point at a live OpenAI-compatible chat-completions endpoint (e.g. llama-server, Ollama, vLLM, or a tiny local stub) — otherwise `build` (and `trigger_maintain`) return an `isError` tool result.
 
-**Async modifications:** `insert`, `build`, and `trigger_maintain` are **asynchronous** — they enqueue work to the in-process maintenance worker and return an **ack** immediately ("insert queued" / "build queued" / "maintenance requested") rather than a synchronous result. The worker applies the queued mutations (sole writer) and runs a maintenance pass after draining. `retrieve` and `stats` remain synchronous.
+**Async modifications:** `insert`, `build`, and `trigger_maintain` are **asynchronous** — they enqueue work to the engine's maintenance queue and return an **ack** immediately ("insert queued" / "build queued" / "maintenance requested") rather than a synchronous result. The TS orchestrator drains the queue with one atomic `maintenance_run` engine op (run on a Bun Worker, the sole writer) after a 500 ms quiescence window. `retrieve` and `stats` remain synchronous.
 
 ### Server config file (optional)
 
@@ -111,7 +111,8 @@ apps/server/         merged Bun+TS app (setr-server): default (or explicit `mcp`
                      stdio MCP server over the embedded engine; `inspect` = read-only
                      DB inspector (dumps, flat/top/json views); `host` = loopback web UI + chat
 apps/server/native/  C++ engine shared lib (setr_engine -> libsetr-engine.so): the
-                     former mcp-server wiring (ops, config seam, maintenance worker)
+                     former mcp-server wiring (ops, config seam, the passive
+                     MaintenanceState behind the single maintenance_run op)
                      behind the extern-C setr_engine_{create,call,destroy,free} API
 apps/benchmark/      benchmark harness: corpus reader + scaling ladder + latency proof (stub LLM by default, optional --llm-base-url)
 apps/bench-insert/   insertion-only HIT benchmark (no LLM): insert_leaf + incremental_rebuild timing + G1 patch microbench
@@ -119,7 +120,7 @@ libs/core/           dependency-free core: domain types, interfaces, capability,
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
 libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
-docs/adr/            decision records 0001–0026
+docs/adr/            decision records 0001–0027
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
 scripts/             asset fetch scripts (minilm model, benchmark corpus) + locomo/
@@ -132,7 +133,7 @@ The app (stdio MCP server, one-shot inspector, loopback web UI + chat) runs on B
 
 - **CONTEXT.md** — canonical glossary (Tree Cover, Carried, Capability Score, Fidelity, Loss, Context Budget, Offset-Aware Summarization, …).
 - **architecture.md** — module topology, contracts, data flow, latency budget.
-- **docs/adr/0001–0026** — the decision records, one per number: 0001 fidelity formulation (per-node PCA), 0002 capability decision (semantic embedding approach), 0003 fidelity restate (ambient vector, loss scalar, capability score) with the spherical fidelity recurrence, 0004 leaf granularity / clustering / maintenance model, 0005 maintenance state machine and latency budget, 0006 v0 calibration lockdown, 0007 module structure and library topology, 0008 embedder stack (all-MiniLM-L6-v2, WordPiece, CPU ONNX), 0009 node model (own-embedding, whole-tree DP), 0010 persistence (SQLite replace-all), 0011 TargetLLM client contract, 0012 summarizer delivery contract (E4), 0013 Leiden community-detection contract, 0014 initial build orchestration (build_tree), 0015 concurrent summarization, 0016 web inspect host, 0017 hard arity cap removal, 0018 layer invariant and absolute-space descent for insert (superseded), 0019 centroid-based clustering + deferred summarization, 0020 singleton carry-forward, 0021 event-driven component-rebuild maintenance, 0022 constrained full-dissolution rebuild, 0023 incremental HIT-oracle rebuild, 0024 lock-free readers + MPSC mutation queue + leaf-root wrap, 0025 inspect chat mode, 0026 merge MCP server into apps/server.
+- **docs/adr/0001–0027** — the decision records, one per number: 0001 fidelity formulation (per-node PCA), 0002 capability decision (semantic embedding approach), 0003 fidelity restate (ambient vector, loss scalar, capability score) with the spherical fidelity recurrence, 0004 leaf granularity / clustering / maintenance model, 0005 maintenance state machine and latency budget, 0006 v0 calibration lockdown, 0007 module structure and library topology, 0008 embedder stack (all-MiniLM-L6-v2, WordPiece, CPU ONNX), 0009 node model (own-embedding, whole-tree DP), 0010 persistence (SQLite replace-all), 0011 TargetLLM client contract, 0012 summarizer delivery contract (E4), 0013 Leiden community-detection contract, 0014 initial build orchestration (build_tree), 0015 concurrent summarization, 0016 web inspect host, 0017 hard arity cap removal, 0018 layer invariant and absolute-space descent for insert (superseded), 0019 centroid-based clustering + deferred summarization, 0020 singleton carry-forward, 0021 event-driven component-rebuild maintenance, 0022 constrained full-dissolution rebuild, 0023 incremental HIT-oracle rebuild, 0024 lock-free readers + MPSC mutation queue + leaf-root wrap, 0025 inspect chat mode, 0026 merge MCP server into apps/server, 0027 TS-owned maintenance cadence over one atomic `maintenance_run`.
 
 ## Acknowledgements
 

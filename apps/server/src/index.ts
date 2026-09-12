@@ -23,7 +23,8 @@ import { startHostServer } from "./host.ts";
 import { loadChatConfig, resolveChatConfigPath } from "./chat/config.ts";
 import { createChatHost, createUnconfiguredChatHost, type ChatHostDeps } from "./chat/agent.ts";
 import { runChatCli } from "./chat_cli.ts";
-import { EngineClient, engineCliFromOptions } from "./mcp/engine.ts";
+import { EngineClient } from "./engine/client.ts";
+import { engineCliFromOptions } from "./engine/config.ts";
 import { kTools } from "./mcp/registry.ts";
 import { McpProtocolServer, serveStdio } from "./mcp/protocol.ts";
 

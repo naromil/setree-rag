@@ -1,13 +1,15 @@
 // OnnxEmbedder concurrency regression test — gated on the presence of the model
 // file, mirroring onnx_smoke.cpp (SKIP_RETURN_CODE 77 when the asset is absent).
 //
-// The embedding path is about to run CONCURRENTLY for the first time: the MCP
-// server's setr_retrieve handler will embed prompts on a request thread while the
-// background maintenance worker embeds assertions/summaries on another thread,
-// sharing ONE OnnxEmbedder instance. This test embeds a fixed set of strings once
-// single-threaded (the reference), then runs 8 threads x 10 iterations over the
-// SAME embedder object and asserts every concurrent result matches the reference
-// within a small absolute tolerance per component.
+// The embedding path runs CONCURRENTLY in production: the engine's interaction
+// thread embeds prompts for retrieve while the maintenance pass — driven by the
+// orchestrator's Bun Worker through the same engine handle, on the pass thread —
+// embeds assertions and summaries. Both share ONE OnnxEmbedder instance (the
+// engine handle owns it; the pass is one `maintenance_run` call carrying that
+// embedder). This test embeds a fixed set of strings once single-threaded (the
+// reference), then runs 8 threads x 10 iterations over the SAME embedder object
+// and asserts every concurrent result matches the reference within a small
+// absolute tolerance per component.
 //
 // Tolerance (1e-4 absolute), not bit-exact equality: embed() is deterministic in
 // serial use (fixed inputs, fixed op order — see onnx_embedder.cpp), but ORT's

@@ -1,12 +1,12 @@
-// Shared reset/switch archive helpers (apps layer — both engine_ops.cpp
-// and maintenance_worker.cpp use these; ADR-0007: apps are the wiring points).
+// Shared reset/switch archive helpers (apps layer — the engine ops use these;
+// ADR-0007: apps are the wiring points).
 //
-// The reset handler performs the FILESYSTEM-SAFE argument guards up front
-// (validate_archive_destination) and enqueues; the worker re-runs the FULL
+// The reset op performs the FILESYSTEM-SAFE argument guards up front
+// (validate_archive_destination) and enqueues; maintenance_run re-runs the FULL
 // guard set plus the archive copy at apply time (archive_current_db), including
 // the db-access guards (read-only store, WAL journal-mode PRAGMA) that must run
-// on the worker thread while it owns the store connection. setr_switch stays
-// fully handler-side and uses both helpers directly.
+// while the run owns the store connection. setr_switch stays fully handler-side
+// and uses both helpers directly.
 #pragma once
 
 #include <cctype>
@@ -40,7 +40,7 @@ inline std::vector<std::filesystem::path> db_sidecars(const std::filesystem::pat
 }
 
 // The FILESYSTEM-SAFE archive-destination guards shared by the reset handler
-// (worker path) and the archive helper: blank, canonical self/sidecar, exists
+// and the archive helper: blank, canonical self/sidecar, exists
 // (no clobber). No db access — safe to run on the handler thread. Returns
 // nullopt on success, or the full prefixed isError text on any refusal.
 inline std::optional<std::string> validate_archive_destination(const store::SqliteTreeStore &store,
@@ -78,8 +78,9 @@ inline std::optional<std::string> validate_archive_destination(const store::Sqli
 // destructive step (failure atomicity): a refusal or copy failure leaves the
 // store open and untouched. `tool` names the calling tool ("reset" /
 // "setr_switch") so reset's pinned texts stay byte-identical while switch reuses
-// the same guards. MUST run on the worker thread (or under the writer mutex)
-// while the store connection is quiescent.
+// the same guards. MUST run under the writer-only mutation_mutex (the
+// maintenance run holds it for its whole duration) while the store connection is
+// quiescent.
 inline std::optional<std::string> archive_current_db(const store::SqliteTreeStore &store,
                                                      const std::string &archive_path,
                                                      std::string_view tool) {
@@ -105,8 +106,8 @@ inline std::optional<std::string> archive_current_db(const store::SqliteTreeStor
 // connection stays read-only across reopen and its file must be deleted/
 // replaced). Returns nullopt for a writable store, or the full prefixed isError
 // text ("reset requires a read-write store" / "setr_switch requires a
-// read-write store"). db access — the reset handler defers it to the worker at
-// apply time; setr_switch keeps it handler-side.
+// read-write store"). The reset op defers it to maintenance_run's apply time;
+// setr_switch keeps it handler-side.
 inline std::optional<std::string> require_read_write_store(const store::SqliteTreeStore &store,
                                                            std::string_view tool) {
     if (store.read_only()) {

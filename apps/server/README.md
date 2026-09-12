@@ -8,7 +8,7 @@ The merged SETree app (Bun + TypeScript, package `setr-server`): the stdio MCP s
 
 ## The engine
 
-The C++ compute engine (embedding/retrieval/insert/build/maintenance/worker) is a CMake shared lib, `apps/server/native` → `build[/-release]/apps/server/native/libsetr-engine.so` (target `setr_engine`; extern-C API `setr_engine_{create,call,destroy,free}` — see [ADR-0026](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md)). Bun loads it with `bun:ffi` (sync calls; every engine op is bounded by the engine's own caps). Build it with:
+The C++ compute engine (embedding/retrieval/insert/build/maintenance) is a CMake shared lib, `apps/server/native` → `build[/-release]/apps/server/native/libsetr-engine.so` (target `setr_engine`; extern-C API `setr_engine_{create,call,destroy,free}` — see [ADR-0026](../../docs/adr/0026-setr-server-ts-mcp-ffi-engine.md)). Bun loads it with `bun:ffi` (sync calls; every interaction op is bounded by the engine's own caps). Build it with:
 
 ```sh
 cmake --build build-release --target setr_engine
@@ -21,6 +21,8 @@ export SETR_ENGINE_LIB="$PWD/build-release/apps/server/native/libsetr-engine.so"
 ```
 
 The engine is created lazily inside the first tool call (chat/host); the default `mcp` role creates it eagerly at boot and fails fast.
+
+The engine hosts no thread. FFI calls come from exactly two threads over one handle: the interaction ops (`retrieve`, `stats`, the four mutating acks, `setr_switch`) on the Bun main thread, and `maintenance_run` on a Bun Worker (`src/engine/worker.ts`), at most one at a time under the engine's writer-only mutex. The TS orchestrator (`src/engine/drain.ts`) owns the maintenance cadence — a 500 ms quiescence debounce after each accepted mutation, then one `maintenance_run` per burst — and the worker borrows the main thread's handle: engine ownership and `setr_engine_destroy` stay on the main thread (ADR-0027).
 
 ## Running
 
@@ -155,7 +157,7 @@ The retired spawn keys `mcp.command`/`mcp.args`/`mcp.init_timeout_s` are gone �
 
 ## Development
 
-Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/stdout.test.ts` (the chunked stdout writer's backpressure contract), `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts` (format/faithfulness parity plus the store-load and walk edges), `tests/store.test.ts` (remap, corrupt blobs, empty store), `tests/host.test.ts` (the loopback HTTP contract on an ephemeral port), `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins + engine adapter with a fake loader — bun test never dlopens the engine lib), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
+Bun + TypeScript with the app's own toolchain here (`package.json` + `bun.lock`, `tsconfig.json`, `eslint.config.mjs`, `.prettierrc.json`) — the C++ engine lib is the only CMake piece. Tests live in `tests/`, mirroring `src/`: `tests/cli.test.ts`, `tests/stdout.test.ts` (the chunked stdout writer's backpressure contract), `tests/roles.test.ts` (role dispatch against the real entry — the default role is the MCP server, `inspect` is the one-shot dumps, the formatting flags stay inspect-only), `tests/chat_cli.test.ts`, `tests/inspect.test.ts` (format/faithfulness parity plus the store-load and walk edges), `tests/store.test.ts` (remap, corrupt blobs, empty store), `tests/host.test.ts` (the loopback HTTP contract on an ephemeral port), `tests/json_float.test.ts`, the MCP suite under `tests/mcp/` (protocol mirror + registry byte-pins), the engine adapter suite under `tests/engine/` (`config`/`client`/`drain` against a fake loader and worker — bun test never dlopens the engine lib and never spawns a real Worker), the end-to-end orchestrator integration in `tests/orchestrator.test.ts` (skipped unless the Release lib and the model asset both exist), and the chat module tests under `tests/chat/`. The four gates, run from this directory:
 
 ```sh
 bun test            # the suite
