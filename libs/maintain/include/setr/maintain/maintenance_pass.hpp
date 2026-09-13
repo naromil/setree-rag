@@ -41,8 +41,13 @@ struct MaintainOptions {
     float epsilon{0.0F};      // summarizer ε — absolute per-child fidelity floor
     std::size_t k_anchor{3};  // anchor count per qualifying child (ADR-0006 §2c)
     int faithfulness_threshold{
-        60};                 // re-summarize iff faithfulness < threshold or unknown ([-100,100])
-    float resolution{1.0F};  // Leiden modularity gamma for incremental_rebuild
+        0};  // re-summarize iff faithfulness < threshold or unknown ([-100,100])
+
+    /* User temporarily overrides: faithfulness_threshold: 60 -> 0.
+    Faithfulness-gated resummarization is currently not as effectively as I imagined.
+    Temporarily disabled until a better way is found. */
+
+    float resolution{1.0F};       // Leiden modularity gamma for incremental_rebuild
     std::size_t k_neighbors{32};  // exact-kNN neighborhood size for hierarchy_state
     std::size_t max_concurrency{
         0};  // 0 = auto (kAutoConcurrencyCap); 1 = sequential; >1 = parallel

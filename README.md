@@ -102,6 +102,7 @@ Startup calibration comes from a JSON config file, the CLI, or built-in defaults
 - `beta`/`tau`/`epsilon`/`faithfulness_threshold` must be finite; `epsilon >= 0`, `faithfulness_threshold` is an int in [-100,100] default 60; `default_budget` ≥ 1. `epsilon` is absolute per-child fidelity floor (no baseline scaling); `faithfulness_threshold` is the bottom-up re-summarization gate. Capability is `β·per_level_loss` raw (no `loss_baseline` normalization — ADR-0023).
 - The dynamic baseline is **retired by ADR-0023** — the store no longer has a calibration table; `PerLevelHierarchyState` (per-Clustering-Level HIT-oracle state — per-level `member_ids`/`member_centroids`/`parent_ids`/`leiden_assignment` + kNN adjacency) is persisted atomically with `save_tree_with_hierarchy` as the HIT oracle. Historical `loss_baseline` (median per-level loss) and `save_calibration_baselines`/`refresh_baselines` are retired.
 - `--beta` / `--tau` / `--default-budget` override the file; the file overrides the built-in defaults.
+- faithfulness_threshold may be temporarily changed to 0 by the user. See the code for more. If not then remove this line.
 
 ## Repository layout
 
