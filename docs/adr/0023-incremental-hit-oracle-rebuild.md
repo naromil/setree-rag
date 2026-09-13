@@ -1,6 +1,6 @@
 # ADR-0023: Incremental HIT-Oracle Rebuild with Interval Carry-Forward and Faithfulness-Gated Reuse
 
-**Status:** Accepted — supersedes ADR-0021 and ADR-0022 (component rebuild, structural gate, endpoint reproduction); amended 2026-09-12 (§6 — the sole writer is the engine's `maintenance_run`, invoked from the orchestrator's Bun Worker under the writer-only `mutation_mutex` — ADR-0027; and Decision 1/§6 — the faithfulness resummarization gate is temporarily disabled by default, see the amendment below)
+**Status:** Accepted — supersedes ADR-0021 and ADR-0022 (component rebuild, structural gate, endpoint reproduction); amended 2026-09-12 (§6 — the sole writer is the engine's `maintenance_run`, invoked from the orchestrator's Bun Worker under the writer-only `mutation_mutex` — ADR-0027)
 **Date:** 2026-08-27
 **Source:** The e2e real-case insert/maintain round (2026-08-21) and the HIT-Leiden paper + `randomvariable/hit-leiden` reference implementation
 **Supersedes:** ADR-0021, ADR-0022
@@ -15,7 +15,7 @@ ADR-0021 introduced a loss-leg gate (`per_level_loss > λ_l·loss_baseline`) and
 
 ### 1. Delete `loss_baseline` (and `fidelity_baseline` already deleted) — no baseline normalization
 
-`per_level_loss(P) = loss(P)/(subtree_depth(P)+1)` stays as the per-node loss signal, but capability becomes `β·per_level_loss(P)` raw (no `/loss_baseline`; `β=1.0` placeholder until re-tuned). The faithfulness gate (`faithfulness < 60 or unknown`) replaces the fidelity-gated resummarization threshold (`ε = α₁·fidelity_baseline` is gone). *Temporarily amended 2026-09-12: this gate is disabled by default — see the amendment below.* The maintenance pass no longer calls `refresh_baselines`; `TreeStore::save_calibration_baselines` is retained only for `β/τ` if needed, not for loss.
+`per_level_loss(P) = loss(P)/(subtree_depth(P)+1)` stays as the per-node loss signal, but capability becomes `β·per_level_loss(P)` raw (no `/loss_baseline`; `β=1.0` placeholder until re-tuned). The faithfulness gate (`faithfulness < 60 or unknown`) replaces the fidelity-gated resummarization threshold (`ε = α₁·fidelity_baseline` is gone). The maintenance pass no longer calls `refresh_baselines`; `TreeStore::save_calibration_baselines` is retained only for `β/τ` if needed, not for loss.
 
 _Rationale:_ baselines made the gate stable but also insensitive to single-insert drift; always-upward dirty propagation makes a gate unnecessary for structure — structure is driven by centroid/member-set change, not by loss magnitude. Faithfulness remains the only summarization gate.
 
@@ -43,7 +43,7 @@ _For `natural_subcluster`:_ after the first Leiden on the patched kNN graph, `na
 
 ### 6. Two-phase drain (`maintenance_run`), faithfulness-gated reuse
 
-The tree is written by exactly one thread at a time — the engine's `maintenance_run`, invoked from the orchestrator's Bun Worker under the writer-only `mutation_mutex` (ADR-0027); interaction calls never take that lock, and the interaction thread only enqueues mutations. The orchestrator's drain loop (`Drain Loop`) coalesces bursts (rejected: synchronous structural phase on the caller thread — it would block `insert` RPCs and amplify bulk inserts). One drain pass is: **Phase 2 structural** (dirty-level rebuild via Decisions 2-5, creating Empty nodes) → `compute_fidelity_loss` → **Phase 3 faithfulness resummarization** (bottom-up, `faithfulness<60 or unknown` — *temporarily disabled by default, see the amendment below*). Structurally clean nodes can still be re-summarized.
+The tree is written by exactly one thread at a time — the engine's `maintenance_run`, invoked from the orchestrator's Bun Worker under the writer-only `mutation_mutex` (ADR-0027); interaction calls never take that lock, and the interaction thread only enqueues mutations. The orchestrator's drain loop (`Drain Loop`) coalesces bursts (rejected: synchronous structural phase on the caller thread — it would block `insert` RPCs and amplify bulk inserts). One drain pass is: **Phase 2 structural** (dirty-level rebuild via Decisions 2-5, creating Empty nodes) → `compute_fidelity_loss` → **Phase 3 faithfulness resummarization** (bottom-up, `faithfulness<60 or unknown`). Structurally clean nodes can still be re-summarized.
 
 _Reuse:_ a new internal node tries to reuse a summary from its **candidate list = former parents of its children** (or the shared string when all children have identical summaries). A candidate is reusable iff `faithfulness(candidate_emb, centroid(new)) ≥ faithfulness_threshold` (same 60 as the gate). Among satisfying candidates, pick `argmax faithfulness` (tie → smallest former parent `NodeId`). No satisfying candidate ⇒ **Empty Node** (`text=""`, `own_embedding=mean(child own_embeddings)`, `subtree_depth` set, fidelity pending) which is summarized fresh in Phase 3. The identical-children fast-path is also gated — no bypass.
 
@@ -105,9 +105,3 @@ Decision 3 above says the oracle "is persisted in SQLite atomically with `save_t
 - **The atomic tree+oracle path is `save_tree_with_hierarchy`** (`sqlite_tree_store.hpp`), which replaces `nodes`/`edges`/`root` **and** `hierarchy_state` in a single `BEGIN IMMEDIATE` transaction; the maintenance pass uses it (`libs/maintain/src/maintenance_pass.cpp:148,152`, via the shared `detail::save_tree_and_hierarchy` glue).
 
 Decision 3's *intent* — tree and oracle never diverge in a way that defeats the restart-insert case, and the oracle is never rebuilt from the tree on startup — stands, and `save_tree_with_hierarchy` is what realizes it. Only the API named in that sentence is wrong; the stale-by-design gap between an insert and the next pass is the accepted behavior, not a defect.
-
-### Amendment 2026-09-12 — the faithfulness resummarization gate is temporarily off by default
-
-Decision 1's faithfulness gate and Decision 6's **Phase 3** are **temporarily amended**: `MaintainOptions::faithfulness_gate_enabled` defaults to `false`, so Phase 3 re-summarizes only structurally incomplete nodes — empty summary text (the Empty nodes this rebuild creates) or unset `own_embedding` — and a node is no longer resummarized merely because its faithfulness is unknown or below `faithfulness_threshold`. `faithfulness_gate_enabled = true` restores the documented `faithfulness<60 or unknown` gate.
-
-Decision 6's _Reuse_ gate is a **different mechanism and is unaffected**: it still reuses a summary iff `faithfulness(candidate_emb, centroid(new)) ≥ faithfulness_threshold`. The full note and rationale are in ADR-0021, Amendment 2026-09-12.

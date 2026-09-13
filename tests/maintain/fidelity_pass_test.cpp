@@ -1,15 +1,11 @@
 // fidelity_pass tests (ADR-0021 Decision 7) — the whole-tree faithfulness
-// re-summarization leg. Its trigger is structural completeness (empty text or
-// unset own_embedding) plus, while MaintainOptions::faithfulness_gate_enabled is
-// set, the faithfulness gate (faithfulness = round(100*cos) in [-100,100],
-// unknown when own_embedding empty or fidelity empty with r<1e-6; triggers when
-// faithfulness < faithfulness_threshold (default 60) or unknown). The gate cases
-// — leaf-parent handling, per-node runtime-error isolation, the level-end-DP
-// case, and the stale-ancestor case (after a rebuild changes a node's children,
-// an ancestor above threshold is re-summarized — the pass gates on fresh fidelity
-// from a caller-run compute_fidelity_loss) — opt the gate in explicitly;
-// run_gate_disabled_completeness_only covers the shipped default, where only
-// structurally incomplete nodes are drafted.
+// re-summarization leg: the faithfulness gate (faithfulness = round(100*cos)
+// in [-100,100], unknown when own_embedding empty or fidelity empty with
+// r<1e-6; gate triggers when faithfulness < faithfulness_threshold (default 60)
+// or unknown) is exercised for leaf-parent handling, per-node runtime-error
+// isolation, and the stale-ancestor case (after a rebuild changes a node's
+// children, an ancestor above threshold is re-summarized — the pass gates on
+// fresh fidelity from a caller-run compute_fidelity_loss).
 //
 // Zero-dependency assert harness (mirrors the other maintain tests): CHECK macro
 // + main returning failure. A FakeEmbedder (map overrides + deterministic
@@ -25,7 +21,6 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -36,7 +31,6 @@
 #include "setr/core/capability.hpp"
 #include "setr/core/embedder.hpp"
 #include "setr/core/embedding.hpp"
-#include "setr/core/faithfulness.hpp"
 #include "setr/core/fidelity.hpp"
 #include "setr/core/tree.hpp"
 #include "setr/core/tree_node.hpp"
@@ -239,7 +233,6 @@ void run_fidelity_leg_gating() {
     FakeLLM llm({"draftB"});
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
-    opts.faithfulness_gate_enabled = true;
 
     const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
@@ -247,86 +240,6 @@ void run_fidelity_leg_gating() {
     CHECK(llm.call_count() == 1, "exactly one summarize call", "gate");
     CHECK(tree.node(4).text == "draftB", "B's summary must be the accepted draft", "gate");
     CHECK(tree.node(1).text == "A", "A (faithful) must be untouched", "gate");
-}
-
-// -----------------------------------------------------------------------------------
-// G1b — the shipped default: faithfulness_gate_enabled is false. Only structurally
-// incomplete nodes are drafted. G carries non-empty text with a zero centroid (own
-// {1,0} + fidelity {-1,0}, r<1e-6) — exactly the node the enabled gate would
-// re-summarize — while E is an Empty rebuild node (text="", own_embedding = the
-// children's mean, so its faithfulness is a healthy 100). Both must live at the
-// same depth so the difference is the gate alone, not the level walk.
-// -----------------------------------------------------------------------------------
-void run_gate_disabled_completeness_only() {
-    //   root(0) -> G(1) -> g1(2), g2(3)   [G: text "G", degraded faithfulness]
-    //              E(4) -> e1(5), e2(6)   [E: text "", the rebuild's Empty node]
-    core::Tree tree;
-    core::Node root;
-    root.text = "root";
-    root.is_leaf = false;
-    root.own_embedding = make_emb({0.0F, 0.0F});
-    tree.add_node(std::move(root));
-
-    core::Node g;
-    g.text = "G";
-    g.is_leaf = false;
-    g.own_embedding = make_emb({1.0F, 0.0F});
-    tree.add_node(std::move(g));
-    core::Node g1;
-    g1.text = "g1 fact";
-    g1.is_leaf = true;
-    g1.own_embedding = make_emb({0.0F, 0.0F});
-    tree.add_node(std::move(g1));
-    core::Node g2;
-    g2.text = "g2 fact";
-    g2.is_leaf = true;
-    g2.own_embedding = make_emb({0.0F, 0.0F});
-    tree.add_node(std::move(g2));
-
-    core::Node e;
-    e.text = "";
-    e.is_leaf = false;
-    e.own_embedding = make_emb({0.5F, 0.5F});  // the rebuild's birth mean of e1/e2
-    tree.add_node(std::move(e));
-    core::Node e1;
-    e1.text = "e1 fact";
-    e1.is_leaf = true;
-    e1.own_embedding = make_emb({0.0F, 1.0F});
-    tree.add_node(std::move(e1));
-    core::Node e2;
-    e2.text = "e2 fact";
-    e2.is_leaf = true;
-    e2.own_embedding = make_emb({1.0F, 0.0F});
-    tree.add_node(std::move(e2));
-
-    tree.node(0).child_ids = {1, 4};
-    tree.node(1).child_ids = {2, 3};
-    tree.node(4).child_ids = {5, 6};
-    tree.set_root(0);
-    core::compute_fidelity_loss(tree, 2);
-    // Hand-set AFTER the DP (the DP would overwrite it): G's centroid becomes own
-    // {1,0} + fidelity {-1,0} = {0,0}, r<1e-6. Asserted BEFORE the pass, because
-    // the level-end DP rewrites G's fidelity once E commits.
-    tree.node(1).fidelity = {-1.0F, 0.0F};
-    CHECK(
-        !core::compute_faithfulness(tree.node(1).own_embedding, tree.node(1).fidelity).has_value(),
-        "G's faithfulness is unknown: the ENABLED gate would re-summarize it", "bypass-pre");
-
-    FakeEmbedder emb(2);
-    emb.overrides["filled"] = {0.5F, 0.5F};
-    FakeLLM llm({"filled"});
-    const core::Calibration cal{1.0F, 1.0F};
-    // DEFAULTS: the gate is off; faithfulness_threshold stays at its 60 ship value.
-    maintain::MaintainOptions opts;
-
-    const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
-
-    CHECK(count == 1, "gate disabled: only the structurally incomplete node is drafted", "bypass");
-    CHECK(llm.call_count() == 1, "gate disabled: exactly one LLM call, none for G", "bypass-llm");
-    CHECK(tree.node(4).text == "filled", "the Empty node's text becomes the scripted draft",
-          "bypass-empty");
-    CHECK(tree.node(1).text == "G", "G (non-empty text, degraded faithfulness) stays untouched",
-          "bypass-g");
 }
 
 // -----------------------------------------------------------------------------------
@@ -342,7 +255,6 @@ void run_leaf_parent_handling() {
     FakeLLM llm({"draftP"});
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
-    opts.faithfulness_gate_enabled = true;
 
     const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
@@ -371,7 +283,6 @@ void run_per_node_error_isolation() {
     // per-node text assertions below would flake. Pin 1 (sequential) to keep the
     // deterministic post-order A-before-B draft order the assertions rely on.
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
-    opts.faithfulness_gate_enabled = true;
     opts.max_concurrency = 1;
 
     const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
@@ -393,7 +304,7 @@ void run_per_node_error_isolation() {
 void run_no_content_children_isolated() {
     core::Tree tree;
     core::Node parent;
-    parent.text = "";  // Empty node: the pass always drafts an empty-text node
+    parent.text = "";  // Empty node: the faithfulness gate triggers on empty text
     parent.is_leaf = false;
     parent.own_embedding = make_emb({0.5F, 0.5F});
     parent.subtree_depth = 1;
@@ -448,7 +359,6 @@ void run_level_dp_canonical_after_pass() {
     FakeLLM llm({"!!!THROW!!!", "draftB"});
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
-    opts.faithfulness_gate_enabled = true;
     opts.max_concurrency = 1;
 
     const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
@@ -499,10 +409,6 @@ void run_dp_preconditions_checked_before_mutation() {
     FakeLLM llm({"draftB"});
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
-    // B is the gated candidate whose commit would land before a missing
-    // up-front DP check — the scenario the "no partial mutation" assertion
-    // depends on, so the gate stays on here.
-    opts.faithfulness_gate_enabled = true;
     opts.max_concurrency = 1;
 
     bool threw_logic = false;
@@ -546,7 +452,6 @@ void run_stale_ancestor() {
     FakeLLM llm({"sum"});
     const core::Calibration cal{1.0F, 1.0F};
     maintain::MaintainOptions opts{.faithfulness_threshold = 60};
-    opts.faithfulness_gate_enabled = true;
 
     const std::size_t count = maintain::re_summarize_faithfulness_pass(tree, emb, llm, opts, cal);
 
@@ -571,12 +476,9 @@ void run_empty_tree() {
     CHECK(llm.call_count() == 0, "an empty tree never calls the LLM", "empty");
 }
 
-// Empty-node Phase 3: the rebuild's Empty parent (text="") must be filled by this
-// pass — the structural-completeness trigger does that under the shipped default
-// (gate disabled) and keeps doing it with the gate enabled. The own_embedding is
-// deliberately drifted from the children's mean {0,0} (a real birth mean would
-// equal it), so with the gate enabled the node's centroid would be {0,0}
-// (r=0) and it would additionally qualify as faithfulness-unknown.
+// Empty-node Phase 3: empty parent (text="", own_embedding drifted from children's
+// mean) must be re-summarized via faithfulness gate (unknown r<1e-6). Children's
+// mean is {0,0}, own at {10,0} => fidelity {-10,0}, centroid {0,0}, r=0 unknown.
 void run_empty_node_phase3() {
     core::Tree tree;
     core::Node root;
@@ -587,7 +489,7 @@ void run_empty_node_phase3() {
     core::Node empty_parent;
     empty_parent.text = "";
     empty_parent.is_leaf = false;
-    // own_embedding deliberately drifted from the children's mean (which is {0,0})
+    // own_embedding = mean of children would be {0,0} but we set drifted to trigger gate
     empty_parent.own_embedding = make_emb({10.0F, 0.0F});
     empty_parent.subtree_depth = 1;
     tree.add_node(std::move(empty_parent));
@@ -614,8 +516,7 @@ void run_empty_node_phase3() {
     }
     core::compute_fidelity_loss(tree, 2);
     core::compute_subtree_depths(tree);
-    // After DP, empty_parent fidelity = {-10,0}; the empty text is what qualifies
-    // it here (its centroid is {0,0}, r=0, the gate-enabled unknown case).
+    // After DP, empty_parent fidelity = {-10,0}, centroid {0,0} norm 0 => unknown => gate triggers
     FakeEmbedder emb(2);
     emb.overrides["summarized"] = {0.0F, 0.0F};
     FakeLLM llm({"summarized"});
@@ -636,7 +537,6 @@ void run_empty_node_phase3() {
 
 int main() {
     run_fidelity_leg_gating();
-    run_gate_disabled_completeness_only();
     run_leaf_parent_handling();
     run_per_node_error_isolation();
     run_no_content_children_isolated();

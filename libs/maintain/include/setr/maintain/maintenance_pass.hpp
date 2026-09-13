@@ -24,13 +24,9 @@ enum class OracleIdSpace : std::uint8_t;
 // every dirty level, affected-community recomputation with parent preservation,
 // interval carry via subtree_depth set at parent creation) recomputes fidelity
 // internally before recording the oracle -> re_summarize_faithfulness_pass
-// (structural completeness — empty text or unset own_embedding — always
-// re-summarizes, so the rebuild's Empty nodes are filled; while
-// MaintainOptions::faithfulness_gate_enabled is set it additionally gates
-// faithfulness = round(100·cos) ∈ [-100,100], unknown when empty or r<1e-6, and
-// faithfulness < threshold (default 60) or unknown, argmax tie lowest NodeId,
-// wrapper fusion) -> atomic save_tree_with_hierarchy. The flag is false by
-// default (a deliberate TEMPORARY bypass, user-requested). No separate
+// (faithfulness = round(100·cos) ∈ [-100,100], unknown when empty or r<1e-6,
+// gate faithfulness < threshold (default 60) or unknown, argmax tie lowest
+// NodeId, wrapper fusion) -> atomic save_tree_with_hierarchy. No separate
 // compute_fidelity_loss / compute_subtree_depths pass runs in the maintenance
 // path.
 namespace setr::maintain {
@@ -42,17 +38,11 @@ namespace setr::maintain {
 inline constexpr std::size_t kAutoConcurrencyCap = 256;
 
 struct MaintainOptions {
-    float epsilon{0.0F};             // summarizer ε — absolute per-child fidelity floor
-    std::size_t k_anchor{3};         // anchor count per qualifying child (ADR-0006 §2c)
-    int faithfulness_threshold{60};  // re-summarize iff faithfulness < threshold or unknown
-                                     // ([-100,100]); read only when faithfulness_gate_enabled
-    // TEMPORARY, user-requested: false — the shipped default — disables the
-    // faithfulness gate, so re_summarize_faithfulness_pass drafts only
-    // structurally incomplete nodes (empty text or unset own_embedding) and never
-    // reads faithfulness_threshold. true restores the threshold- and
-    // unknown-driven gate above. Remove the flag when the gate is re-enabled.
-    bool faithfulness_gate_enabled{false};
-    float resolution{1.0F};       // Leiden modularity gamma for incremental_rebuild
+    float epsilon{0.0F};      // summarizer ε — absolute per-child fidelity floor
+    std::size_t k_anchor{3};  // anchor count per qualifying child (ADR-0006 §2c)
+    int faithfulness_threshold{
+        60};                 // re-summarize iff faithfulness < threshold or unknown ([-100,100])
+    float resolution{1.0F};  // Leiden modularity gamma for incremental_rebuild
     std::size_t k_neighbors{32};  // exact-kNN neighborhood size for hierarchy_state
     std::size_t max_concurrency{
         0};  // 0 = auto (kAutoConcurrencyCap); 1 = sequential; >1 = parallel
@@ -115,12 +105,7 @@ MaintainPassResult trigger_maintain(core::Tree &tree, const core::Embedder &embe
                                     HierarchyState &hierarchy, const core::Calibration &cal,
                                     const MaintainOptions &opts);
 
-// Faithfulness re-summarization leg: bottom-up. Structural completeness (empty
-// text or unset own_embedding) always re-summarizes — that is how the rebuild's
-// Empty nodes get their summary, so the leg never skips them. The faithfulness
-// criterion — gate faithfulness < threshold or unknown — applies only while
-// MaintainOptions::faithfulness_gate_enabled is set (default false, a deliberate
-// TEMPORARY bypass, user-requested).
+// Faithfulness re-summarization leg: bottom-up, gate faithfulness < threshold or unknown.
 // DP precondition: caller must have run compute_fidelity_loss so centroid is fresh; the
 // commits use SummarizeDpScope::Deferred and ONE whole-tree DP runs after each level's
 // commit loop, so the next level's gate/drafts read fresh fidelity at Θ(depth·N·d)

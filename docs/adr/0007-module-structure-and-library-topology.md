@@ -155,7 +155,3 @@ Decision 6's dynamic-baseline bullet cites `libs/core/include/setr/core/tree_sto
 ### Correction 2026-09-10 — `maintenance_pass.hpp` line map (Decision 6)
 
 Decision 6's config-key-set bullet cites `maintenance_pass.hpp:27` for "λ_loss = 2.0 stays locked in MaintainOptions defaults" and `:30` for `faithfulness_threshold = 60`. After ADR-0023, `MaintainOptions` declares only `epsilon` (`:37`), `k_anchor` (`:38`), `faithfulness_threshold` (`:39`), `resolution` (`:41`), `k_neighbors` (`:42`) and `max_concurrency` (`:43-44`) — **λ_loss/λ_l is gone entirely** (the loss-leg gate is retired), so that half of the sentence no longer has a referent. `faithfulness_threshold = 60` is still correct and now lives at `:39`.
-
-### Amendment 2026-09-12 — the re-summarization gate is temporarily off by default
-
-Decision 3's `setr_maintain` surface bullet and Decision 6's epsilon/faithfulness-wiring point describe the gate as active; both are **temporarily amended**. `MaintainOptions::faithfulness_gate_enabled` defaults to `false`, so only structurally incomplete nodes (empty summary text or unset `own_embedding`) are re-summarized and `true` restores the documented threshold/unknown gate. The topology decisions here are otherwise unaffected. Full note: ADR-0021, Amendment 2026-09-12.

@@ -258,7 +258,3 @@ Every citation of `libs/core/include/setr/core/tree_store.hpp:33` in this ADR (t
 | `maintenance_pass.hpp:35` | `min_component_size` = 5 | **removed** — the component machinery is retired (ADR-0023) |
 
 The parameter *semantics* this ADR locked (absolute ε, `faithfulness_threshold` 60, `k_anchor` 3) are unchanged; `k_anchor` is at `:38`. Only the line references and the two retired fields are stale.
-
-### Amendment 2026-09-12 — the faithfulness re-summarization gate is temporarily off by default
-
-§6's faithfulness leg and the `faithfulness_threshold` row in the v0 Calibration Pool describe the gate as active; both are **temporarily amended**. `MaintainOptions::faithfulness_gate_enabled` defaults to `false`, so a node is no longer re-summarized merely because its faithfulness is unknown or below `faithfulness_threshold` (60) — only structurally incomplete nodes (empty summary text or unset `own_embedding`) are re-summarized, and `true` restores the parameter's documented trigger. The parameter's value and range (int ∈ [-100,100], default 60) are unchanged, and the pool row still describes the gate whenever the flag is on. Full note: ADR-0021, Amendment 2026-09-12.

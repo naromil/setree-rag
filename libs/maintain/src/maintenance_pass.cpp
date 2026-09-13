@@ -87,27 +87,22 @@ void require_dp_ready(const Tree &tree, NodeId id, std::size_t d_emb) {
     }
 }
 
-// The re-summarization trigger. Structural completeness (empty text or unset
-// own_embedding) ALWAYS qualifies: filling the rebuild's Empty nodes is this
-// pass's job, so it never skips them. The faithfulness criterion sits behind
-// MaintainOptions::faithfulness_gate_enabled (default false — a deliberate
-// TEMPORARY bypass, user-requested): disabled, this returns right after the
-// completeness check and never computes faithfulness nor reads the threshold;
-// enabled, it additionally qualifies unknown faithfulness (empty or r<1e-6) and
-// faithfulness < threshold, byte-identical to the legacy per-node check.
-bool needs_resummarize(const Node &cur, const MaintainOptions &opts) {
-    if (cur.text.empty() || cur.own_embedding.values.empty()) {
+// The faithfulness gate, byte-identical to the legacy per-node check: a node is
+// re-summarized when its summary text is empty, its own_embedding is unset, its
+// faithfulness is unknown (empty or r<1e-6), or faithfulness < threshold.
+bool needs_resummarize(const Node &cur, int threshold) {
+    if (cur.text.empty()) {
         return true;
     }
-    if (!opts.faithfulness_gate_enabled) {
-        return false;
+    if (cur.own_embedding.values.empty()) {
+        return true;
     }
     const std::optional<int> faith =
         setr::core::compute_faithfulness(cur.own_embedding, cur.fidelity);
     if (!faith.has_value()) {
         return true;
     }
-    return *faith < opts.faithfulness_threshold;
+    return *faith < threshold;
 }
 
 // The two-phase drain shared by the HierarchyState overloads: incremental
@@ -246,14 +241,12 @@ std::size_t re_summarize_faithfulness_pass(Tree &tree, const setr::core::Embedde
             continue;
         }
 
-        // (1) Candidate gate — read-only, sequential, per-node. Structural
-        // completeness always qualifies (the rebuild's Empty nodes are filled
-        // here); the legacy faithfulness criterion applies only while
-        // MaintainOptions::faithfulness_gate_enabled is set.
+        // (1) Faithfulness gate — read-only, sequential, per-node (the same gate
+        // as the legacy walk; a faithful node is never drafted).
         std::vector<NodeId> candidates;
         candidates.reserve(level.size());
         for (const NodeId P : level) {
-            if (needs_resummarize(tree.node(P), opts)) {
+            if (needs_resummarize(tree.node(P), opts.faithfulness_threshold)) {
                 candidates.push_back(P);
             }
         }
