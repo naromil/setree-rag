@@ -4,6 +4,16 @@ A retrieval algorithm for LLMs that organizes a user's knowledge base into a hie
 
 The goal is an **overall view of the user while not disregarding details**: a prompt about a niche corner of the knowledge base resolves to the specific facts it needs — nothing is silently dropped, and nothing generic is padded in.
 
+## See it in a minute
+
+Three saved trees from the project's experiments are in [demo/](demo/README.md). With [Bun](https://bun.sh) installed and nothing to build:
+
+```sh
+bun apps/server/src/index.ts --db demo/3-closest-child.db host
+```
+
+![Two trees grown from the same facts by two insertion rules: the second rule scatters new facts into groups of one, the third keeps two branches](demo/second-rule-and-third-rule.png)
+
 ## How it works
 
 - **Index time:** leaf facts (atomic assertions) are embedded and clustered bottom-up over their leaf-centroids (exact kNN + Leiden), with all summaries generated in a single deferred pass, into a hierarchy of summaries. Every internal node carries its **fidelity** — an embedding-vector measure of how far its summary drifts from its subtree leaves — plus a scalar **loss**. A parent summary's token size is constrained to be no larger than its children's total, making the hierarchy budget-monotone.
@@ -24,7 +34,7 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 ./scripts/fetch_all_minilm_l6_v2.sh
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
-cmake --build build
+cmake --build build -j
 ctest --test-dir build          # 19 targets; the ONNX-dependent and benchmark smokes skip (exit 77) if the model is absent
 ./build/apps/playground/setr-playground
 ```
@@ -37,7 +47,7 @@ ctest --test-dir build          # 19 targets; the ONNX-dependent and benchmark s
 
 # benchmarks are timing measurements — build Release; Debug builds distort timings
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release
+cmake --build build-release -j
 
 # the default run: full ladder 100 → 50,000 sentences, results into bench-out/
 ./build-release/apps/benchmark/setr-benchmark
@@ -121,6 +131,7 @@ libs/core/           dependency-free core: domain types, interfaces, capability,
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
 libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
+demo/                three saved trees to open in the viewer
 docs/adr/            decision records 0001–0027
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)
