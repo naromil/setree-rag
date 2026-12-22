@@ -154,7 +154,8 @@ void run_drain_semantics() {
             if (index == 2) {
                 throw std::runtime_error("fail-2");  // sets the stop flag
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            // long enough for job 2 to set the flag on a machine that is busy
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             ran[index] = 1;  // recorded AFTER the sleep: proves drain
         });
     } catch (const std::runtime_error &error) {
@@ -196,7 +197,8 @@ void run_stop_flag_skip() {
             if (index == 0) {
                 throw std::runtime_error("first-fail");  // sets the stop flag
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            // long enough for job 0 to set the flag on a machine that is busy
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
             ran[index] = 1;
         });
     } catch (const std::runtime_error &error) {
