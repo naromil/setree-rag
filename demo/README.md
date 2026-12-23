@@ -2,6 +2,8 @@
 
 Real trees from the experiments of August 2026, so the viewer has something to show without building the engine or connecting a language model. All it needs is [Bun](https://bun.sh).
 
+They are also [on the web](https://naromil.github.io/setree-rag/): `web/build.ts` records the viewer's answers for each tree, and `.github/workflows/pages.yml` publishes them.
+
 From the repo root:
 
 ```sh

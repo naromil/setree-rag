@@ -1,0 +1,16 @@
+/* The web demo only: the introduction, and no controls that need the local server. */
+#tab-chat, #btn-reload, .toggle-row[for="json-full"], .mast-kicker, .mast-title { display: none; }
+.demo-intro { max-width: 1100px; margin: 0 0 28px; color: var(--dim); font-size: 13px; }
+.demo-intro p { margin: 0 0 14px; max-width: 88ch; }
+.demo-intro a { color: var(--accent); }
+.demo-trees { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0 0 14px; }
+.demo-trees a {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
+  border: 1px solid var(--line); background: var(--bg1); color: var(--dim); text-decoration: none;
+}
+.demo-trees a:hover { border-color: var(--line-strong); }
+.demo-trees a[aria-current] { border-color: var(--accent); background: var(--bg2); }
+.demo-trees b { color: var(--ink); font-weight: 600; }
+.demo-trees i { font-style: normal; color: var(--amber); margin-top: auto; }
+.demo-note b { color: var(--ink); font-weight: 600; }
+@media (max-width: 900px) { .demo-trees { grid-template-columns: 1fr; } }

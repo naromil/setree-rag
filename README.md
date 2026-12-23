@@ -6,7 +6,9 @@ The goal is an **overall view of the user while not disregarding details**: a pr
 
 ## See it in a minute
 
-Three saved trees from the project's experiments are in [demo/](demo/README.md). With [Bun](https://bun.sh) installed and nothing to build:
+**[Open three saved trees in the browser](https://naromil.github.io/setree-rag/)**, from the project's experiments.
+
+The same trees are in [demo/](demo/README.md). With [Bun](https://bun.sh) installed and nothing to build:
 
 ```sh
 bun apps/server/src/index.ts --db demo/3-closest-child.db host
@@ -131,7 +133,7 @@ libs/core/           dependency-free core: domain types, interfaces, capability,
 libs/embed/          all-MiniLM-L6-v2 embedder (ONNX Runtime, hand-rolled WordPiece tokenizer)
 libs/store/          SQLite TreeStore (schema, serialization, PerLevelHierarchyState per-level persistence)
 libs/maintain/       offline: insert_leaf, summarizer, incremental rebuild (incremental_rebuild/cluster_hierarchy with HIT oracle + G1 patching), maintenance passes, Leiden, build_tree
-demo/                three saved trees to open in the viewer
+demo/                three saved trees to open in the viewer; demo/web/ puts them on GitHub Pages
 docs/adr/            decision records 0001–0027
 architecture.md      module topology, contracts, data flow
 CONTEXT.md           glossary (canonical terminology)

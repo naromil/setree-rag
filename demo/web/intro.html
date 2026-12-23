@@ -1,0 +1,15 @@
+    <section class="demo-intro" aria-label="About this demo">
+      <p>SETree keeps what an AI knows about someone as a tree: facts at the bottom, a summary above every group.
+        These three trees started from the same 50 facts and got the same 30 new ones. Only the rule for where
+        a new fact goes differs.</p>
+      <nav class="demo-trees" id="demo-trees" aria-label="Saved trees">
+        <a href="?tree=1"><b>1 · Below the parent</b><span>new branch if the best child is less similar to the fact than the parent is</span><i>15 groups under the root, 9 in the tree hold a single fact</i></a>
+        <a href="?tree=2"><b>2 · Below the group</b><span>new branch if the fact is less similar than the group's own cohesion</span><i>20 groups under the root, 12 in the tree hold a single fact</i></a>
+        <a href="?tree=3"><b>3 · Closest child</b><span>always go to the most similar child; maintenance reshapes the tree later</span><i>2 groups under the root, none holds a single fact</i></a>
+      </nav>
+      <p class="demo-note">Click a row to open it. <b>◆</b> is a summary and <b>○</b> a fact; <b>a1</b> marks a group holding a single
+        fact, and the percentage says how faithful a summary is to the facts below it. The third rule is the one the
+        project kept; its tree was saved after maintenance had run, the other two before.
+        <a href="https://github.com/naromil/setree-rag">Code and how it works</a>.
+        The facts are about March 7th, a character in <i>Honkai: Star Rail</i>; the game and its text belong to HoYoverse.</p>
+    </section>
